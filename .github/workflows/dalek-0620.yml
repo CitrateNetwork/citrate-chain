@@ -41,6 +41,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      # The probe builds the crate with cargo and needs an x86_64 host: the
+      # local-CI replay skips this job off Linux (cargo never runs on the Mac).
+      LOCAL_CI_PLATFORMS: linux
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
@@ -58,6 +62,7 @@ jobs:
     permissions:
       contents: read
     env:
+      LOCAL_CI_PLATFORMS: linux
       # Plain `cargo` in fuzz/ would pick rust-toolchain.toml (1.96.0); fuzz.yml
       # runs `cargo +nightly`, so the probe selects nightly the same way.
       RUSTUP_TOOLCHAIN: nightly
