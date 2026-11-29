@@ -170,7 +170,9 @@ pub static NETWORK_BYTES_SENT: Lazy<prometheus::CounterVec> = Lazy::new(|| {
 });
 
 // Producer F2 catch-up gate (VERIFY-255-F2-M1: read-only ops status the fleet monitor
-// scrapes off the loopback-bound metrics server). `state` is producing|refusing|latched.
+// scrapes off the loopback-bound metrics server). `state` is producing|refusing|latched,
+// plus split_guard (see `update_producer_split_guard`) and cannot_reconcile (see
+// `update_producer_cannot_reconcile`).
 pub static PRODUCER_CATCHUP_STATE: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
     crate::metrics::must(
         register_gauge_vec!(
@@ -181,6 +183,52 @@ pub static PRODUCER_CATCHUP_STATE: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
         "Failed to register producer catchup state metric",
     )
 });
+
+/// Slots the producer skipped because ECVRF proving failed. A non-zero rate means the
+/// node holds a key it cannot prove with: it produces nothing until that is fixed.
+pub static PRODUCER_VRF_PROVE_FAILURES: Lazy<prometheus::CounterVec> = Lazy::new(|| {
+    crate::metrics::must(
+        register_counter_vec!(
+            "citrate_producer_vrf_prove_failures_total",
+            "Block production slots skipped because ECVRF proving failed",
+            &[]
+        ),
+        "Failed to register producer VRF prove failure metric",
+    )
+});
+
+/// Count one slot skipped because ECVRF proving failed.
+pub fn record_producer_vrf_prove_failure() {
+    PRODUCER_VRF_PROVE_FAILURES.with_label_values(&[]).inc();
+}
+
+/// Total slots skipped because ECVRF proving failed (read side of the counter).
+pub fn producer_vrf_prove_failures() -> f64 {
+    PRODUCER_VRF_PROVE_FAILURES.with_label_values(&[]).get()
+}
+
+/// Slots the producer skipped because its candidate block failed a rule a peer
+/// applies on admission. Non-zero means producer and peer rules have drifted apart.
+pub static PRODUCER_PRESEAL_REJECTS: Lazy<prometheus::CounterVec> = Lazy::new(|| {
+    crate::metrics::must(
+        register_counter_vec!(
+            "citrate_producer_preseal_rejects_total",
+            "Block production slots skipped because the candidate failed a peer admission rule",
+            &[]
+        ),
+        "Failed to register producer pre-seal reject metric",
+    )
+});
+
+/// Count one slot skipped by the pre-seal peer check.
+pub fn record_producer_preseal_reject() {
+    PRODUCER_PRESEAL_REJECTS.with_label_values(&[]).inc();
+}
+
+/// Total slots skipped by the pre-seal peer check (read side of the counter).
+pub fn producer_preseal_rejects() -> f64 {
+    PRODUCER_PRESEAL_REJECTS.with_label_values(&[]).get()
+}
 
 pub static PRODUCER_CATCHUP_HEIGHTS: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
     crate::metrics::must(
@@ -302,6 +350,25 @@ pub fn update_producer_catchup_status(
         .set(applied_tip as f64);
 }
 
+/// Publish the producer split guard (`citrate_producer_catchup_state{state="split_guard"}`):
+/// 1 while a majority of producers keep extending a branch this node cannot admit and
+/// the producer holds off sealing rather than fork itself off. Page on it.
+pub fn update_producer_split_guard(active: bool) {
+    PRODUCER_CATCHUP_STATE
+        .with_label_values(&["split_guard"])
+        .set(active as u8 as f64);
+}
+
+/// CV-5: publish `citrate_producer_catchup_state{state="cannot_reconcile"}`: 1 while
+/// the producer holds off sealing because more than a third of the producers extend a
+/// branch it cannot admit and fork choice ranks that branch above its own tip. The
+/// node has stopped producing and asked for a resync. Page on it.
+pub fn update_producer_cannot_reconcile(active: bool) {
+    PRODUCER_CATCHUP_STATE
+        .with_label_values(&["cannot_reconcile"])
+        .set(active as u8 as f64);
+}
+
 /// Record RPC request
 pub fn record_rpc_request(method: &str, duration: f64, success: bool) {
     RPC_REQUEST_DURATION
@@ -323,4 +390,88 @@ pub fn record_parallel_groups(count: usize) {
     PARALLEL_EXECUTION_GROUPS
         .with_label_values(&[])
         .observe(count as f64);
+}
+
+// r1007 CV-4b (sortition: design and measure only). Slot statistics over the
+// last completed window of slots, published by the node's slot-stats task
+// (`node/src/slot_stats.rs`; sources: the DAG store's slot index and the
+// applied tip). S1 decides the sortition threshold from these.
+pub static SLOT_STATS: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
+    crate::metrics::must(
+        register_gauge_vec!(
+            "citrate_slot_stats",
+            "Per-window slot statistics: blocks_per_slot, blocks_per_slot_max, empty_slot_rate, \
+             merge_rate, merge_parents_mean, reorg_rate, reorg_depth_max, window_slots",
+            &["stat"]
+        ),
+        "Failed to register slot stats metric",
+    )
+});
+
+/// Selected-chain reorgs seen by the slot-stats task (applied tip moved off
+/// its own chain), labelled by depth bucket.
+pub static SELECTED_CHAIN_REORGS: Lazy<prometheus::CounterVec> = Lazy::new(|| {
+    crate::metrics::must(
+        register_counter_vec!(
+            "citrate_selected_chain_reorgs_total",
+            "Selected-chain reorgs of the applied tip, by depth bucket (1, 2, 3, 4-10, >10)",
+            &["depth"]
+        ),
+        "Failed to register selected-chain reorg metric",
+    )
+});
+
+/// Equivocations recorded by the DAG store (G10 evidence), a gauge of the
+/// durable count.
+pub static EQUIVOCATIONS_RECORDED: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
+    crate::metrics::must(
+        register_gauge_vec!(
+            "citrate_equivocations_recorded",
+            "Equivocation evidence records held by the DAG store (same proposer, same slot)",
+            &[]
+        ),
+        "Failed to register equivocation metric",
+    )
+});
+
+/// Publish one slot-stats window. `stat` names are the label values of
+/// `citrate_slot_stats`.
+pub fn update_slot_stats(stats: &[(&str, f64)]) {
+    for (stat, value) in stats {
+        SLOT_STATS.with_label_values(&[stat]).set(*value);
+    }
+}
+
+/// Read side of `citrate_slot_stats{stat}`.
+pub fn slot_stat(stat: &str) -> f64 {
+    SLOT_STATS.with_label_values(&[stat]).get()
+}
+
+/// Count one selected-chain reorg of `depth` blocks.
+pub fn record_selected_chain_reorg(depth: u64) {
+    let bucket = match depth {
+        0 | 1 => "1",
+        2 => "2",
+        3 => "3",
+        4..=10 => "4-10",
+        _ => ">10",
+    };
+    SELECTED_CHAIN_REORGS.with_label_values(&[bucket]).inc();
+}
+
+/// Read side of `citrate_selected_chain_reorgs_total{depth}`.
+pub fn selected_chain_reorgs(bucket: &str) -> f64 {
+    SELECTED_CHAIN_REORGS.with_label_values(&[bucket]).get()
+}
+
+/// Publish the number of equivocation evidence records.
+pub fn update_equivocations_recorded(count: usize) {
+    EQUIVOCATIONS_RECORDED
+        .with_label_values(&[])
+        .set(count as f64);
+}
+
+/// Read side of `citrate_equivocations_recorded`.
+pub fn equivocations_recorded() -> f64 {
+    EQUIVOCATIONS_RECORDED.with_label_values(&[]).get()
 }

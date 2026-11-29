@@ -10,15 +10,16 @@
 // be exercised by in-process multi-node tests. The node supplies only two inputs:
 //
 //   * the canonical block at a boundary height H once it is buried `vote_depth`
-//     blocks deep, plus that block's VRF beacon (`header.vrf_reveal.output`) —
-//     see `node/src/finality_driver.rs`;
+//     blocks deep — see `node/src/finality_driver.rs`. The committee for H is
+//     a function of H's epoch snapshot and H only, never of the block
+//     ([`FinalityGadget::committee_for`]);
 //   * the node's consensus signing key (`proposer.key`, spec D-4).
 //
-// SWITCH. Everything here is gated by a compiled-in, per-chain pin
-// ([`CHECKPOINT_VOTING_PINS`], the `hardening.rs` pattern — spec §6: rollout by
-// compiled pin, never env). Every chain is OFF in this release. With the switch
-// OFF the gadget proposes nothing, signs nothing, buffers nothing and relays
-// nothing; inbound votes take exactly the pre-Stage-1a path (`submit_vote`, then
+// SWITCH. r1007 (ADR CV-8): voting is on from genesis in this build
+// ([`CHECKPOINT_VOTING_FROM_GENESIS`]; no activation pin, never env). The
+// `enabled = false` side of the switch remains for tests: with it OFF the
+// gadget proposes nothing, signs nothing, buffers nothing and relays nothing;
+// inbound votes take exactly the pre-Stage-1a path (`submit_vote`, then
 // `finalize_checkpoint` on quorum).
 //
 // SIGNING PROTECTION (PR #321 review, P2). Before this node's vote is signed,
@@ -30,48 +31,103 @@
 // refused and logged as a safety stop. If the write fails, or there is no
 // persistent store, nothing is signed. See [`SignRefusal`].
 //
-// NOT HERE (Stage 1c): floor ENFORCEMENT (§4.5). Finalizing a checkpoint advances
-// `CheckpointManager::latest_finalized_height()` only; nothing in this module
-// raises the reorg floor.
+// FLOOR ENFORCEMENT (Stage 1c, §4.5) is NOT in this module: finalizing a
+// checkpoint advances `CheckpointManager::latest_finalized_height()` only. The
+// node's `finality_floor::FloorVerifier` re-verifies the certificate and checks
+// its hash against the node's own applied chain before anything uses it, and is
+// gated by a SEPARATE compiled table, [`CHECKPOINT_ENFORCEMENT_GENESES`]
+// (keyed by genesis, empty in this build). With it
+// pin ON it runs as the manager's `checkpoint::FinalizationGuard`, i.e. before
+// each finalization becomes visible (spec §5 S2), not only on its poll. When that
+// check fails (mismatch / invalid certificate) the verifier HALTS this gadget
+// ([`FinalityGadget::safety_stop`]): a halted gadget proposes and signs nothing
+// ([`SkipReason::Halted`]) until the verifier clears the halt.
+//
+// HALT / SIGN SERIALIZATION (PR #323 review, P2). The halt flag is a
+// [`SafetyStop`]: it is only ever set or cleared while holding its signing gate
+// (an async mutex), and the signing path holds that same gate across
+// halt-check -> durable authorization -> signature -> local submit -> queue for
+// broadcast, re-checking the flag under the gate before authorizing and again
+// before queueing. So a halt either completes before a signing decision begins
+// (that decision then sees it and signs nothing) or waits until an in-flight
+// decision has finished; a signer that read "not halted" earlier and then
+// suspended can never sign after the halt. Lock order (outermost first):
+//   CheckpointManager finalize serial -> FloorVerifier state -> SafetyStop gate
+//   -> GadgetState -> CheckpointManager RwLocks
+// (the persistent store is synchronous, below all of them; the node's advance
+// lock is taken under the verifier state). Finalization is never started while
+// holding the gate, GadgetState or a manager RwLock. The gate is
+// never awaited while holding GadgetState or any manager lock, and the verifier
+// state is never awaited while holding the gate.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::{debug, error, info, warn};
 
 use crate::checkpoint::{
-    sign_checkpoint_vote, verify_vote_signature, CheckpointError, CheckpointManager,
-    CheckpointVote, CommitteeSelector, ProposeOutcome,
+    committee_epoch_seed, sign_checkpoint_vote, verify_vote_signature, CheckpointError,
+    CheckpointManager, CheckpointVote, Committee, CommitteeSelector, ProposeOutcome,
 };
 use crate::crypto::Ed25519SigningKey;
 use crate::dag_store::{cf, KvOp, KvStore};
 use crate::types::{Hash, PublicKey};
 use crate::vrf::VrfProposerSelector;
 
-/// Compiled-in per-chain switch for the checkpoint-finality producer path
-/// (propose / sign / broadcast / buffer / relay), following the
-/// `hardening::PINNED_ACTIVATIONS` pattern: the rollout point is baked into the
-/// binary, auditable, and not a runtime toggle (spec §6). A chain that is not
-/// listed is OFF.
+/// r1007 (ADR CV-8, spec 06 §7 "On from block 0"): finality VOTING runs from
+/// genesis on the chain this build runs, so the soak measures it. There is no
+/// activation height and no per-chain pin: this build's consensus rules are the
+/// r1007 rules from block 0 (ADR CV-2), and voting is one of them. Voting is
+/// gossip plus a node-local certificate; it never changes block validity.
 ///
-/// OWNER STEP (enable release): flip 40204 to `true` only after the validator
-/// committee exists (spec §7: >= 4 staked, independent validators). Until then
-/// quorum is unreachable and enabling it would only produce gossip.
-pub const CHECKPOINT_VOTING_PINS: &[(u64, bool)] = &[(40204, false)];
+/// Replaces the pre-r1007 `CHECKPOINT_VOTING_PINS` table (OFF for every chain).
+pub const CHECKPOINT_VOTING_FROM_GENESIS: bool = true;
 
-/// Whether this release enables the checkpoint-finality producer path for
-/// `chain_id`. Data source: the compiled table [`CHECKPOINT_VOTING_PINS`].
-pub fn checkpoint_voting_pinned(chain_id: u64) -> bool {
-    pinned_in(CHECKPOINT_VOTING_PINS, chain_id)
+/// Whether this build runs the checkpoint-finality producer path (propose /
+/// sign / broadcast / buffer / relay). Data source: the compiled constant
+/// [`CHECKPOINT_VOTING_FROM_GENESIS`].
+pub fn checkpoint_voting_active() -> bool {
+    CHECKPOINT_VOTING_FROM_GENESIS
 }
 
-fn pinned_in(table: &[(u64, bool)], chain_id: u64) -> bool {
+/// Checkpoint-finality ENFORCEMENT (spec 06 §7; ADR CV-8): whether a verified
+/// finalized certificate raises this node's reorg floor, so fork choice only
+/// considers tips whose selected chain contains the finalized checkpoint. It is
+/// a fork-choice filter, never a block-validity rule.
+///
+/// Keyed by `(chain id, genesis hash)`, not chain id alone: r1006 and r1007
+/// share chain id 40204. EMPTY in this build: enforcement is OFF for every
+/// chain and genesis until governance flips it for r1007 after the soak (G5,
+/// C3-S3). The flip is a reviewed release change that adds the r1007 genesis
+/// here; it moves no block-validity rule, so it is a soft change (spec §11).
+pub const CHECKPOINT_ENFORCEMENT_GENESES: &[(u64, [u8; 32])] = &[];
+
+/// Whether this release enforces the checkpoint-finality floor for the node
+/// on `chain_id` whose loaded genesis is `genesis`. Data source: the compiled
+/// table [`CHECKPOINT_ENFORCEMENT_GENESES`].
+pub fn checkpoint_enforcement_pinned(chain_id: u64, genesis: &Hash) -> bool {
+    checkpoint_enforcement_on_for(CHECKPOINT_ENFORCEMENT_GENESES, chain_id, genesis)
+}
+
+/// [`checkpoint_enforcement_pinned`] over an explicit table: on only for a
+/// listed `(chain_id, genesis)` pair.
+pub fn checkpoint_enforcement_on_for(
+    table: &[(u64, [u8; 32])],
+    chain_id: u64,
+    genesis: &Hash,
+) -> bool {
     table
         .iter()
-        .find(|(id, _)| *id == chain_id)
-        .is_some_and(|(_, on)| *on)
+        .any(|(id, g)| *id == chain_id && g == genesis.as_bytes())
 }
+
+/// Epoch 0 (spec 06 §7): the epoch, i.e. the snapshot height bound into every
+/// vote, of a committee drawn from the genesis validator set. Block 0 is the
+/// genesis state the set is registered in, so the epoch is its height.
+pub const GENESIS_COMMITTEE_EPOCH: u64 = 0;
 
 /// §11.5 early-vote buffer bound: a vote more than this many blocks above the
 /// node's horizon base — the greater of its last observed canonical tip and its
@@ -121,6 +177,48 @@ pub const MAX_UNKNOWN_EARLY_VOTES: usize = 32;
 /// above the finalized floor never re-opens a height for signing.
 pub const MAX_SIGNED_HEIGHTS: usize = 1024;
 
+/// Finalization retry (certificate write): delay before the first retry of a
+/// checkpoint whose finalization failed although it already has quorum (its
+/// certificate could not be written durably). Each further failure doubles
+/// the delay up to [`FINALIZE_RETRY_CAP`]. See
+/// [`FinalityGadget::retry_finalizations`].
+pub const FINALIZE_RETRY_BASE: Duration = Duration::from_secs(1);
+/// Upper bound on the finalization retry delay: a store that stays broken is
+/// retried at most once per this interval, for as long as the checkpoint is
+/// pending with quorum.
+pub const FINALIZE_RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// Delay before the next finalization retry after `failures` failed attempts:
+/// [`FINALIZE_RETRY_BASE`] doubled per failure after the first, capped at
+/// [`FINALIZE_RETRY_CAP`] (`0` failures = the base delay).
+pub fn finalize_retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(31);
+    let factor = 2u32.checked_pow(doublings).unwrap_or(u32::MAX);
+    FINALIZE_RETRY_BASE
+        .checked_mul(factor)
+        .map_or(FINALIZE_RETRY_CAP, |d| d.min(FINALIZE_RETRY_CAP))
+}
+
+/// What one [`FinalityGadget::retry_finalizations`] tick did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FinalizeRetryOutcome {
+    /// Heights finalized by this tick, ascending.
+    pub finalized: Vec<u64>,
+    /// Heights retried by this tick that still failed, ascending.
+    pub failed: Vec<u64>,
+    /// Checkpoints still waiting for a retry after this tick.
+    pub pending: usize,
+}
+
+/// Lifetime counters of the finalization retry (for the node's metrics).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizeRetryStats {
+    /// Retry attempts made (each one a `finalize_checkpoint` call).
+    pub attempts: u64,
+    /// Retries that finalized their checkpoint.
+    pub recovered: u64,
+}
+
 /// `DAG_METADATA` key prefix of the durable signed-vote record:
 /// `checkpoint_signed:<chain_id>:<height>` -> the 32-byte block hash signed.
 /// (Distinct from the manager's `checkpoint:` finalized-certificate prefix.)
@@ -154,14 +252,16 @@ pub struct SignedVoteMeta {
 }
 
 impl SignedVoteMeta {
-    fn encode(&self) -> Vec<u8> {
+    /// The stored form: `floor || highest`, u64 big-endian.
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16);
         out.extend_from_slice(&self.floor.to_be_bytes());
         out.extend_from_slice(&self.highest.to_be_bytes());
         out
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    /// Parse the stored form; `None` unless exactly 16 bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let raw: [u8; 16] = bytes.try_into().ok()?;
         let (f, h) = raw.split_at(8);
         Some(Self {
@@ -186,6 +286,100 @@ pub enum SignRefusal {
     BelowSignedFloor { floor: u64 },
     /// A stored record or watermark did not decode (fail closed).
     CorruptRecord(String),
+    /// The Stage 1c safety stop was engaged before this signing decision took
+    /// the signing gate: nothing was authorized, signed or queued.
+    Halted,
+}
+
+/// Stage 1c safety stop shared by the finality gadget (signer) and the node's
+/// finality floor verifier (which engages / clears it).
+///
+/// The flag is written ONLY while holding `gate`; the signing path holds `gate`
+/// across its whole check -> authorize -> sign -> queue sequence (see
+/// [`SafetyStop::signing_permit`]). An unlocked [`SafetyStop::is_engaged`] read
+/// is a fast-path / reporting hint only and never authorizes a signature.
+#[derive(Debug, Default)]
+pub struct SafetyStop {
+    gate: Mutex<()>,
+    engaged: AtomicBool,
+    /// Held until the process exits : set by
+    /// [`SafetyStop::latch_until_exit`], never cleared, and independent of
+    /// `engaged`, so the floor verifier's recovery ([`SafetyStop::clear`])
+    /// cannot lift it.
+    exit_latched: AtomicBool,
+}
+
+/// Proof that the safety stop was NOT engaged when the signing gate was taken.
+/// While it is alive the stop cannot be engaged (engaging waits for the gate).
+pub struct SigningPermit<'a> {
+    stop: &'a SafetyStop,
+    _gate: MutexGuard<'a, ()>,
+}
+
+impl SigningPermit<'_> {
+    /// Re-check under the held gate. Always `false` while the permit is alive
+    /// (the flag only changes under the gate); kept as an explicit check at each
+    /// step so the invariant is local to the signing code, not only structural.
+    fn halted(&self) -> bool {
+        self.stop.stopped()
+    }
+}
+
+impl SafetyStop {
+    /// Engage the stop. Waits for any in-flight signing decision to finish;
+    /// once this returns, no new signature is created until [`Self::clear`].
+    pub async fn engage(&self) {
+        let _gate = self.gate.lock().await;
+        self.engaged.store(true, Ordering::SeqCst);
+    }
+
+    /// Clear the stop (the verifier does this only when a mismatch resolved).
+    /// Does not lift the exit latch.
+    pub async fn clear(&self) {
+        let _gate = self.gate.lock().await;
+        self.engaged.store(false, Ordering::SeqCst);
+    }
+
+    /// Stop signing for the rest of this process (a cold resync
+    /// exports the signed-vote record and exits; nothing may be signed after
+    /// the export). Waits for an in-flight signing decision like
+    /// [`Self::engage`]; unlike it, [`Self::clear`] does not lift it.
+    pub async fn latch_until_exit(&self) {
+        let _gate = self.gate.lock().await;
+        self.exit_latched.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.engaged.load(Ordering::SeqCst) || self.exit_latched.load(Ordering::SeqCst)
+    }
+
+    /// Unlocked read of the flag: a hint for fast paths and reporting. A signing
+    /// decision must use [`Self::signing_permit`] instead.
+    pub fn is_engaged(&self) -> bool {
+        self.stopped()
+    }
+
+    /// Take the signing gate. `None` if the stop is engaged or latched. The
+    /// returned permit must be held across authorization, signing and queueing.
+    async fn signing_permit(&self) -> Option<SigningPermit<'_>> {
+        let gate = self.gate.lock().await;
+        if self.stopped() {
+            return None;
+        }
+        Some(SigningPermit {
+            stop: self,
+            _gate: gate,
+        })
+    }
+}
+
+/// Test-only pause point in the signing path, after the unlocked pre-checks and
+/// before the signing gate is taken (the window PR #323's review identified).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SignPause {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) resume: tokio::sync::Notify,
 }
 
 impl SignRefusal {
@@ -293,6 +487,10 @@ pub struct BuriedOutcome {
 pub enum SkipReason {
     /// The compiled switch is OFF for this chain.
     Disabled,
+    /// The node's finality floor verifier found a finalized certificate that
+    /// does not match this node's chain (or does not verify) and halted the
+    /// gadget: nothing is proposed or signed until the halt clears.
+    Halted,
     /// No epoch validator-set snapshot is materialized for this height (no
     /// registry configured, or the governing S(E) has not been applied).
     NoCommittee,
@@ -503,6 +701,17 @@ struct GadgetState {
     /// (never at construction, so a switched-OFF gadget never touches the
     /// store) and updated only after a successful synced write.
     signed_meta: Option<SignedVoteMeta>,
+    /// Checkpoints pending WITH quorum whose finalization failed (the
+    /// certificate could not be written durably), by height: failures so far
+    /// and when the next retry is due. See [`FinalityGadget::retry_finalizations`].
+    finalize_retry: BTreeMap<u64, FinalizeRetry>,
+}
+
+/// Retry schedule of one checkpoint whose finalization failed.
+#[derive(Debug, Clone, Copy)]
+struct FinalizeRetry {
+    failures: u32,
+    next_at: Instant,
 }
 
 /// The producer/outbound half of checkpoint finality.
@@ -510,27 +719,44 @@ pub struct FinalityGadget {
     manager: Arc<CheckpointManager>,
     /// §4.1/§11.6 committee source: the shared proposer selector whose per-epoch
     /// history is filled by `registry_sync` from `ValidatorRegistry.activeSet()`
-    /// read at each snapshot block S(E). `None` = no registry configured = no
-    /// committee can be derived = nothing is proposed.
+    /// read at each snapshot block S(E). `None` = no registry configured: only
+    /// the genesis validator set (if any) can form a committee.
     committee_source: Option<Arc<VrfProposerSelector>>,
+    /// Epoch 0: the genesis validator set `(consensus key, stake)`, normalized
+    /// (stake > 0, sorted by key bytes, no key twice). It governs every
+    /// checkpoint no registry snapshot governs: heights at or below S(1) on a
+    /// chain with a ValidatorRegistry, every height on a chain without one.
+    /// `None` = the genesis compiles no validator set. Data source: the genesis
+    /// file compiled into this build (node `genesis::genesis_committee_set`).
+    genesis_committee: Option<Vec<(PublicKey, u128)>>,
     enabled: bool,
+    /// Stage 1c safety stop, engaged and cleared ONLY by the node's finality
+    /// floor verifier. While engaged, nothing is proposed or signed; signing is
+    /// serialized against it through its gate (module docs, lock order).
+    safety_stop: Arc<SafetyStop>,
     state: Mutex<GadgetState>,
+    /// [`FinalizeRetryStats::attempts`].
+    retry_attempts: AtomicU64,
+    /// [`FinalizeRetryStats::recovered`].
+    retry_recovered: AtomicU64,
+    #[cfg(test)]
+    sign_pause: Option<Arc<SignPause>>,
 }
 
 impl FinalityGadget {
-    /// Production constructor: the switch comes from the compiled pin for the
-    /// manager's chain id ([`checkpoint_voting_pinned`]).
+    /// Production constructor: the switch is this build's compiled constant
+    /// ([`checkpoint_voting_active`]; r1007: on from genesis, no pin).
     pub fn new(
         manager: Arc<CheckpointManager>,
         committee_source: Option<Arc<VrfProposerSelector>>,
     ) -> Self {
-        let enabled = checkpoint_voting_pinned(manager.config().chain_id);
+        let enabled = checkpoint_voting_active();
         Self::with_switch(manager, committee_source, enabled)
     }
 
     /// Construct with an explicit switch value. The node never calls this — it
-    /// uses [`Self::new`] (compiled pin). Exists so tests can exercise both sides
-    /// of the switch without a release that pins it on.
+    /// uses [`Self::new`] (compiled constant). Exists so tests can exercise the
+    /// switched-off side.
     pub fn with_switch(
         manager: Arc<CheckpointManager>,
         committee_source: Option<Arc<VrfProposerSelector>>,
@@ -539,9 +765,74 @@ impl FinalityGadget {
         Self {
             manager,
             committee_source,
+            genesis_committee: None,
             enabled,
+            safety_stop: Arc::new(SafetyStop::default()),
             state: Mutex::new(GadgetState::default()),
+            retry_attempts: AtomicU64::new(0),
+            retry_recovered: AtomicU64::new(0),
+            #[cfg(test)]
+            sign_pause: None,
         }
+    }
+
+    /// Epoch 0: attach the genesis validator set (see the field docs).
+    /// Entries with zero stake are dropped and a key listed twice keeps its
+    /// first stake; an empty result attaches nothing. The node passes the set
+    /// its genesis compiles; it is never read from config or env.
+    pub fn with_genesis_committee(mut self, set: Vec<(PublicKey, u128)>) -> Self {
+        let mut members: Vec<(PublicKey, u128)> =
+            set.into_iter().filter(|(_, stake)| *stake > 0).collect();
+        // Stable: the first stake listed for a key wins the dedup.
+        members.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        members.dedup_by(|later, first| later.0 == first.0);
+        self.genesis_committee = (!members.is_empty()).then_some(members);
+        self
+    }
+
+    /// The genesis validator set, if this chain compiles one.
+    pub fn genesis_committee(&self) -> Option<&[(PublicKey, u128)]> {
+        self.genesis_committee.as_deref()
+    }
+
+    /// The validator set a checkpoint at `height` draws its committee from, as
+    /// `(epoch, set)`, where the epoch is the snapshot height S(E) bound into
+    /// every vote:
+    ///
+    /// - a registry snapshot governs `height` (the greatest S(E) < height, on
+    ///   the selector's schedule): that snapshot's set, never the live tip set,
+    ///   and `None` while it is not on this node (it is behind);
+    /// - otherwise (heights at or below S(1), or no registry on this chain):
+    ///   the genesis validator set, epoch [`GENESIS_COMMITTEE_EPOCH`]; `None` if
+    ///   the genesis compiles none.
+    async fn committee_input(&self, height: u64) -> Option<(u64, Vec<(PublicKey, u128)>)> {
+        if let Some(source) = self.committee_source.as_ref() {
+            if source.governing_snapshot(height).is_some() {
+                return source.epoch_committee_set(height).await;
+            }
+        }
+        self.genesis_committee
+            .as_ref()
+            .map(|set| (GENESIS_COMMITTEE_EPOCH, set.clone()))
+    }
+
+    /// Install a pause point before the signing gate (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_sign_pause(mut self, pause: Arc<SignPause>) -> Self {
+        self.sign_pause = Some(pause);
+        self
+    }
+
+    /// The safety stop shared with the node's finality floor verifier, which
+    /// engages it on a certificate mismatch / invalid certificate and clears it
+    /// (mismatch only) once the certified block is canonical on this node again.
+    pub fn safety_stop(&self) -> Arc<SafetyStop> {
+        self.safety_stop.clone()
+    }
+
+    /// Whether the gadget is halted (unlocked hint; see [`SafetyStop`]).
+    pub fn halted(&self) -> bool {
+        self.safety_stop.is_engaged()
     }
 
     /// Whether the producer path is switched on.
@@ -554,25 +845,82 @@ impl FinalityGadget {
         &self.manager
     }
 
-    /// §4.1 / §11.6: the committee for the checkpoint at `height` whose block
-    /// carries VRF beacon `seed`.
+    /// §4.1 / §11.6: the committee for the checkpoint at `height`, the same for
+    /// every candidate block at that height (lead decision 2, 2026-11-09).
     ///
-    /// Validator set: the epoch snapshot that GOVERNS `height` (the greatest
-    /// S(E) < height), from the selector's per-epoch history — never the live
-    /// tip set — so two nodes on either side of an epoch boundary derive the
-    /// identical committee. Seed: the ECVRF output committed in the header of the
-    /// checkpoint block itself (the same beacon proposer election and
-    /// `prevrandao` use), fixed by `(height, block_hash)`. `None` when no snapshot
-    /// governs `height` on this node.
-    pub async fn committee_for(&self, height: u64, seed: &Hash) -> Option<Vec<PublicKey>> {
-        let source = self.committee_source.as_ref()?;
-        let (_snapshot, set) = source.epoch_committee_set(height).await?;
-        let committee =
-            CommitteeSelector::select(&set, height, seed, self.manager.config().committee_size);
-        if committee.is_empty() {
+    /// Validator set: [`Self::committee_input`] — the epoch snapshot that
+    /// GOVERNS `height` (the greatest S(E) < height) from the selector's
+    /// per-epoch history, never the live tip set, so two nodes on either side
+    /// of an epoch boundary derive the identical committee; or, where no
+    /// snapshot governs, the genesis validator set (epoch 0). Seed:
+    /// [`committee_epoch_seed`]`(genesis, epoch)`, a function of the epoch
+    /// only. The candidate block is deliberately NOT an input: when its VRF
+    /// beacon seeded the draw, sibling blocks at one height drew different
+    /// committees and two disjoint honest quorums could finalize both (S1).
+    /// The height still rotates seats within the epoch. Members carry their
+    /// stake (the quorum counts it, #185), and the committee its epoch (bound
+    /// into every vote). `None` when no validator set governs `height` here.
+    pub async fn committee_for(&self, height: u64) -> Option<Committee> {
+        let (snapshot, set) = self.committee_input(height).await?;
+        let seed = committee_epoch_seed(&self.manager.config().genesis_hash, snapshot);
+        let members = CommitteeSelector::select_weighted(
+            &set,
+            height,
+            &seed,
+            self.manager.config().committee_size,
+        );
+        if members.is_empty() {
             None
         } else {
-            Some(committee)
+            Some(Committee {
+                epoch: snapshot,
+                members,
+            })
+        }
+    }
+
+    /// The committee a node that is BEHIND the governing epoch expects for a
+    /// checkpoint at `height`, for judging a certificate it cannot install
+    /// (dead-branch evidence, `node/src/dead_branch.rs`). Never used to sign,
+    /// finalize, install or raise a floor.
+    ///
+    /// When [`Self::committee_for`] can derive the committee, it is that one.
+    /// Otherwise, when the selector's schedule names a governing snapshot S(E)
+    /// ABOVE every snapshot this node holds (it has not reached that epoch),
+    /// the committee is drawn exactly as [`Self::committee_for`] draws it, with
+    /// epoch S(E) and its seed, from the most recent validator set this node
+    /// holds (`latest_epoch_committee_set`), on the assumption that the set did
+    /// not change since. If it did, the real certificate's voters are not all
+    /// members (or do not reach the quorum) and verification fails closed. A
+    /// certificate that verifies against it carries signatures of validators
+    /// this node itself materialized, holding more than two thirds of that
+    /// committee's stake. `None`: no committee can be stood in (a governing
+    /// snapshot at or below the newest held one that is no longer held, or no
+    /// registry and no genesis set).
+    pub async fn committee_beyond_held_epochs(&self, height: u64) -> Option<Committee> {
+        if let Some(c) = self.committee_for(height).await {
+            return Some(c);
+        }
+        let source = self.committee_source.as_ref()?;
+        let snapshot = source.governing_snapshot(height)?;
+        let (held, set) = source.latest_epoch_committee_set().await?;
+        if held >= snapshot {
+            return None;
+        }
+        let seed = committee_epoch_seed(&self.manager.config().genesis_hash, snapshot);
+        let members = CommitteeSelector::select_weighted(
+            &set,
+            height,
+            &seed,
+            self.manager.config().committee_size,
+        );
+        if members.is_empty() {
+            None
+        } else {
+            Some(Committee {
+                epoch: snapshot,
+                members,
+            })
         }
     }
 
@@ -592,7 +940,6 @@ impl FinalityGadget {
         &self,
         height: u64,
         block_hash: Hash,
-        seed: &Hash,
         signer: Option<&Ed25519SigningKey>,
     ) -> BuriedOutcome {
         let mut out = BuriedOutcome::default();
@@ -600,7 +947,11 @@ impl FinalityGadget {
             out.skipped = Some(SkipReason::Disabled);
             return out;
         }
-        let Some(committee) = self.committee_for(height, seed).await else {
+        if self.halted() {
+            out.skipped = Some(SkipReason::Halted);
+            return out;
+        }
+        let Some(committee) = self.committee_for(height).await else {
             out.skipped = Some(SkipReason::NoCommittee);
             return out;
         };
@@ -653,39 +1004,7 @@ impl FinalityGadget {
         // Own vote first (it is the one peers are most likely missing). The
         // signing decision is made durable BEFORE the vote exists.
         if let (Some(key), true) = (signer, in_committee) {
-            let authorized = {
-                let mut st = self.state.lock().await;
-                self.authorize_sign(&mut st, height, block_hash)
-            };
-            if let Err(refusal) = &authorized {
-                match refusal {
-                    SignRefusal::Conflicting { signed } => error!(
-                        "checkpoint {}: SAFETY STOP — this node already signed {} at this \
-                         height; refusing to sign {} (would be equivocation)",
-                        height, signed, block_hash
-                    ),
-                    other => error!(
-                        "checkpoint {}: not signing {}: {:?}",
-                        height, block_hash, other
-                    ),
-                }
-                out.own_vote_retryable = refusal.is_recoverable();
-                out.sign_refused = Some(refusal.clone());
-            }
-            if authorized.is_ok() {
-                let vote =
-                    sign_checkpoint_vote(self.manager.config().chain_id, height, block_hash, key);
-                match self.manager.submit_vote(vote.clone()).await {
-                    Ok(quorum) => {
-                        out.signed_own_vote = true;
-                        out.outbound.push(vote);
-                        if quorum {
-                            out.finalized |= self.finalize(height).await;
-                        }
-                    }
-                    Err(e) => warn!("checkpoint {}: own vote not accepted: {}", height, e),
-                }
-            }
+            self.sign_own_vote(height, block_hash, key, &mut out).await;
         }
 
         // §11.5 replay: votes that arrived before this proposal.
@@ -724,6 +1043,100 @@ impl FinalityGadget {
         out
     }
 
+    /// Sign, submit and queue this node's own vote at `height`, serialized
+    /// against the safety stop: the signing gate is held from the halt check
+    /// through authorization, signature, local submit and queueing (lock order:
+    /// gate -> GadgetState, then gate -> manager; GadgetState is released before
+    /// any manager call). Finalization runs after the gate is released.
+    async fn sign_own_vote(
+        &self,
+        height: u64,
+        block_hash: Hash,
+        key: &Ed25519SigningKey,
+        out: &mut BuriedOutcome,
+    ) {
+        #[cfg(test)]
+        if let Some(pause) = &self.sign_pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+
+        let quorum = {
+            let Some(permit) = self.safety_stop.signing_permit().await else {
+                info!(
+                    "checkpoint {}: safety stop engaged; not signing {}",
+                    height, block_hash
+                );
+                out.sign_refused = Some(SignRefusal::Halted);
+                return;
+            };
+            // Re-check under the gate immediately before authorizing.
+            if permit.halted() {
+                out.sign_refused = Some(SignRefusal::Halted);
+                return;
+            }
+            let authorized = {
+                let mut st = self.state.lock().await;
+                self.authorize_sign(&mut st, height, block_hash)
+            };
+            if let Err(refusal) = authorized {
+                match &refusal {
+                    SignRefusal::Conflicting { signed } => error!(
+                        "checkpoint {}: SAFETY STOP — this node already signed {} at this \
+                         height; refusing to sign {} (would be equivocation)",
+                        height, signed, block_hash
+                    ),
+                    other => error!(
+                        "checkpoint {}: not signing {}: {:?}",
+                        height, block_hash, other
+                    ),
+                }
+                out.own_vote_retryable = refusal.is_recoverable();
+                out.sign_refused = Some(refusal);
+                return;
+            }
+            // The binding of the pending checkpoint: what this node's own copy
+            // of the block commits (state root, accepted root) and the epoch
+            // whose committee is voting (spec 06 §7).
+            let Some(binding) = self.manager.pending_binding(height).await else {
+                debug!(
+                    "checkpoint {}: no longer pending; not signing {}",
+                    height, block_hash
+                );
+                return;
+            };
+            let cfg = self.manager.config();
+            let vote = sign_checkpoint_vote(
+                cfg.chain_id,
+                &cfg.genesis_hash,
+                height,
+                block_hash,
+                &binding,
+                key,
+            );
+            // Re-check under the gate before the vote leaves this function.
+            if permit.halted() {
+                out.sign_refused = Some(SignRefusal::Halted);
+                return;
+            }
+            match self.manager.submit_vote(vote.clone()).await {
+                Ok(quorum) => {
+                    out.signed_own_vote = true;
+                    out.outbound.push(vote);
+                    quorum
+                }
+                Err(e) => {
+                    warn!("checkpoint {}: own vote not accepted: {}", height, e);
+                    return;
+                }
+            }
+            // `permit` (the gate) is released here.
+        };
+        if quorum {
+            out.finalized |= self.finalize(height).await;
+        }
+    }
+
     /// Record the latest canonical tip this node has applied (bounds the
     /// early-vote horizon), expire buffered votes the node has passed, and
     /// re-check unverified votes whose governing snapshot has since appeared.
@@ -747,13 +1160,10 @@ impl FinalityGadget {
             hs.dedup();
             hs
         };
-        let Some(source) = self.committee_source.as_ref() else {
-            return;
-        };
         // Snapshot lookups happen outside the state lock.
         let mut resolved = Vec::new();
         for h in pending_heights {
-            if let Some((_snapshot, set)) = source.epoch_committee_set(h).await {
+            if let Some((_snapshot, set)) = self.committee_input(h).await {
                 resolved.push((h, set));
             }
         }
@@ -826,11 +1236,15 @@ impl FinalityGadget {
                 votes: cp.votes.len(),
                 relay,
             },
-            Err(error) => InboundOutcome::FinalizeFailed {
-                height,
-                error,
-                relay,
-            },
+            Err(error) => {
+                self.note_finalize_failure(height, &error, Instant::now())
+                    .await;
+                InboundOutcome::FinalizeFailed {
+                    height,
+                    error,
+                    relay,
+                }
+            }
         }
     }
 
@@ -845,20 +1259,20 @@ impl FinalityGadget {
             return InboundOutcome::Rejected(CheckpointError::AlreadyExists(height));
         }
         // Verify before holding: an unverifiable vote must not take buffer space.
-        if let Err(e) = verify_vote_signature(&vote, cfg.chain_id) {
+        if let Err(e) = verify_vote_signature(&vote, cfg.chain_id, &cfg.genesis_hash) {
             return InboundOutcome::Rejected(e);
         }
-        // Authenticate the voter against the epoch validator snapshot that
-        // governs `height` (the same set `committee_for` selects from). Exact
-        // committee membership needs the block's VRF seed and is checked on
-        // replay; set membership is what keeps outsiders out of the buffer.
+        // Authenticate the voter against the validator set that governs
+        // `height` (the same set `committee_for` selects from). Exact committee
+        // membership is checked on replay against the proposed checkpoint's
+        // committee; set membership is what keeps outsiders out of the buffer.
         // `None` = the snapshot is not on this node yet => unverified quota.
-        let Some(source) = self.committee_source.as_ref() else {
+        if self.committee_source.is_none() && self.genesis_committee.is_none() {
             // No committee can ever be derived here; nothing to buffer for.
             return InboundOutcome::Rejected(CheckpointError::NotInCommittee(vote.voter));
-        };
-        let member = source
-            .epoch_committee_set(height)
+        }
+        let member = self
+            .committee_input(height)
             .await
             .map(|(_snapshot, set)| set.iter().any(|(pk, _)| *pk == vote.voter));
         if member == Some(false) {
@@ -866,9 +1280,9 @@ impl FinalityGadget {
         }
         // Governing snapshot missing: a provisional check against the latest
         // snapshot this node holds picks the unverified sub-quota (§11.5).
-        let provisional = match member {
-            Some(_) => false,
-            None => source
+        let provisional = match (member, self.committee_source.as_ref()) {
+            (Some(_), _) | (None, None) => false,
+            (None, Some(source)) => source
                 .latest_epoch_committee_set()
                 .await
                 .is_some_and(|(_snapshot, set)| set.iter().any(|(pk, _)| *pk == vote.voter)),
@@ -926,8 +1340,121 @@ impl FinalityGadget {
             }
             Err(e) => {
                 warn!("checkpoint {}: finalize failed: {}", height, e);
+                self.note_finalize_failure(height, &e, Instant::now()).await;
                 false
             }
+        }
+    }
+
+    /// Retry the finalization of every checkpoint that is pending WITH quorum
+    /// but did not finalize (its certificate write failed), once its backoff
+    /// delay has passed at `now`. Called on the driver's periodic tick, so a
+    /// checkpoint whose certificate write failed finalizes once the store
+    /// recovers even if no further vote ever arrives.
+    ///
+    /// Idempotent and never double-publishes: each attempt is an ordinary
+    /// `finalize_checkpoint` (serialized by the manager), so a checkpoint that
+    /// finalized meanwhile — through a late vote, or a concurrent tick — is no
+    /// longer pending and is simply dropped. A checkpoint that leaves the
+    /// pending set without finalizing (pruned below a later finalized height,
+    /// evicted) is dropped too. A failed attempt is fail-closed exactly like the
+    /// first one (no floor, nothing published, votes kept) and schedules the
+    /// next after [`finalize_retry_delay`], capped at [`FINALIZE_RETRY_CAP`];
+    /// retries continue while the checkpoint is pending with quorum. Bounded by
+    /// the pending set ([`crate::checkpoint::MAX_PENDING_CHECKPOINTS`]).
+    pub async fn retry_finalizations(&self, now: Instant) -> FinalizeRetryOutcome {
+        let mut out = FinalizeRetryOutcome::default();
+        let ready = self.manager.quorum_pending_heights().await;
+        let due: Vec<u64> = {
+            let mut st = self.state.lock().await;
+            st.finalize_retry.retain(|h, _| ready.contains(h));
+            // A quorum checkpoint not yet tracked (its finalization may still be
+            // in flight on the vote path) gets one base delay before a retry.
+            let first = now.checked_add(FINALIZE_RETRY_BASE).unwrap_or(now);
+            for h in &ready {
+                st.finalize_retry.entry(*h).or_insert(FinalizeRetry {
+                    failures: 0,
+                    next_at: first,
+                });
+            }
+            st.finalize_retry
+                .iter()
+                .filter(|(_, r)| r.next_at <= now)
+                .map(|(h, _)| *h)
+                .collect()
+        };
+        // No gadget lock is held across a finalization (module docs, lock order).
+        for height in due {
+            self.retry_attempts.fetch_add(1, Ordering::Relaxed);
+            match self.manager.finalize_checkpoint(height).await {
+                Ok(cp) => {
+                    let failed_before = self
+                        .state
+                        .lock()
+                        .await
+                        .finalize_retry
+                        .remove(&height)
+                        .map_or(0, |r| r.failures);
+                    self.retry_recovered.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        "checkpoint {}: finalized on retry ({} votes) after {} failed attempt(s)",
+                        cp.height,
+                        cp.votes.len(),
+                        failed_before
+                    );
+                    out.finalized.push(height);
+                }
+                Err(CheckpointError::BlockNotFound(_)) => {
+                    // No longer pending: finalized meanwhile by another path,
+                    // or pruned. Nothing to retry.
+                    self.state.lock().await.finalize_retry.remove(&height);
+                    debug!("checkpoint {}: retry found nothing pending", height);
+                }
+                Err(e) => {
+                    let mut st = self.state.lock().await;
+                    if let Some(r) = st.finalize_retry.get_mut(&height) {
+                        r.failures = r.failures.saturating_add(1);
+                        let delay = finalize_retry_delay(r.failures);
+                        r.next_at = now.checked_add(delay).unwrap_or(now);
+                        warn!(
+                            "checkpoint {}: finalize retry failed ({}; {} failure(s)); \
+                             nothing finalized, next attempt in {:?}",
+                            height, e, r.failures, delay
+                        );
+                    }
+                    out.failed.push(height);
+                }
+            }
+        }
+        if !out.finalized.is_empty() {
+            self.prune().await;
+        }
+        out.pending = self.state.lock().await.finalize_retry.len();
+        out
+    }
+
+    /// Record a failed finalization of `height` at `now` (the certificate write
+    /// failed) so [`Self::retry_finalizations`] retries it after the backoff.
+    async fn note_finalize_failure(&self, height: u64, error: &CheckpointError, now: Instant) {
+        if !matches!(error, CheckpointError::StorageError(_)) {
+            return;
+        }
+        let mut st = self.state.lock().await;
+        let entry = st.finalize_retry.entry(height).or_insert(FinalizeRetry {
+            failures: 0,
+            next_at: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next_at = now
+            .checked_add(finalize_retry_delay(entry.failures))
+            .unwrap_or(now);
+    }
+
+    /// Lifetime counters of [`Self::retry_finalizations`].
+    pub fn finalize_retry_stats(&self) -> FinalizeRetryStats {
+        FinalizeRetryStats {
+            attempts: self.retry_attempts.load(Ordering::Relaxed),
+            recovered: self.retry_recovered.load(Ordering::Relaxed),
         }
     }
 
@@ -1155,6 +1682,21 @@ mod tests {
 
     const CHAIN: u64 = 40204;
 
+    /// The binding the gadget derives for the test block at `height`: the
+    /// epoch is the snapshot governing it on the test schedule (EPOCH 1000,
+    /// LAG 999), test blocks have the default state root, and the accepted
+    /// root is the empty set's (spec 06 §7).
+    fn tb(height: u64) -> crate::checkpoint::VoteBinding {
+        crate::checkpoint::VoteBinding {
+            epoch: VrfProposerSelector::new()
+                .with_snapshot_schedule(1000, 999)
+                .governing_snapshot(height)
+                .unwrap_or(0),
+            state_root: Hash::default(),
+            accepted_root: crate::checkpoint::empty_accepted_root(),
+        }
+    }
+
     /// (column family, key) -> value.
     type MemMap = HashMap<(String, Vec<u8>), Vec<u8>>;
 
@@ -1164,6 +1706,10 @@ mod tests {
     struct MemKv {
         inner: std::sync::Mutex<MemMap>,
         fail_writes: AtomicBool,
+        /// Fail only writes of finalized certificates (`checkpoint:{height}`),
+        /// as a failed write or fsync of that record would; counts each one.
+        fail_certs: AtomicBool,
+        cert_failures: std::sync::atomic::AtomicUsize,
         batches: std::sync::atomic::AtomicUsize,
     }
 
@@ -1176,6 +1722,14 @@ mod tests {
         fn check_writable(&self) -> Result<(), String> {
             if self.fail_writes.load(Ordering::SeqCst) {
                 Err("injected write failure".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        fn check_cert(&self, key: &[u8]) -> Result<(), String> {
+            if key.starts_with(b"checkpoint:") && self.fail_certs.load(Ordering::SeqCst) {
+                self.cert_failures.fetch_add(1, Ordering::SeqCst);
+                Err("injected: certificate fsync failed (EIO)".to_string())
             } else {
                 Ok(())
             }
@@ -1201,6 +1755,7 @@ mod tests {
         }
         fn kv_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<(), String> {
             self.check_writable()?;
+            self.check_cert(key)?;
             self.inner
                 .lock()
                 .map_err(|e| e.to_string())?
@@ -1231,6 +1786,11 @@ mod tests {
         /// Atomic: all ops or none.
         fn kv_write_batch(&self, ops: &[KvOp]) -> Result<(), String> {
             self.check_writable()?;
+            for op in ops {
+                if let KvOp::Put { key, .. } = op {
+                    self.check_cert(key)?;
+                }
+            }
             self.batches.fetch_add(1, Ordering::SeqCst);
             let mut m = self.inner.lock().map_err(|e| e.to_string())?;
             for op in ops {
@@ -1264,6 +1824,7 @@ mod tests {
             committee_size: 100,
             quorum_threshold: 67,
             chain_id: CHAIN,
+            genesis_hash: Hash::default(),
             vote_depth: 3,
         }
     }
@@ -1320,20 +1881,21 @@ mod tests {
         (0..n).map(key).collect()
     }
 
+    /// r1007 (ADR CV-8): voting is on from genesis in this build, with no
+    /// per-chain pin (was: the pre-r1007 pin table, OFF for every chain).
     #[test]
     fn compiled_pin_is_off_for_every_chain_in_this_release() {
-        assert!(!checkpoint_voting_pinned(40204));
-        assert!(!checkpoint_voting_pinned(1337));
-        assert!(!checkpoint_voting_pinned(0));
-        assert!(pinned_in(&[(7, true)], 7));
-        assert!(!pinned_in(&[(7, true)], 8));
+        assert!(checkpoint_voting_active());
+        const { assert!(CHECKPOINT_VOTING_FROM_GENESIS) };
     }
 
+    /// The production constructor follows the compiled constant: on (was: the
+    /// 40204 pin, OFF).
     #[tokio::test]
     async fn production_constructor_follows_the_pin() {
         let mgr = Arc::new(CheckpointManager::new(config(), dag_with(4).await));
         let g = FinalityGadget::new(mgr, None);
-        assert!(!g.enabled(), "40204 is pinned OFF in this release");
+        assert!(g.enabled(), "r1007 votes from genesis");
     }
 
     /// Switch OFF: no propose, no own vote, no buffering, no relay.
@@ -1341,16 +1903,14 @@ mod tests {
     async fn switch_off_is_a_no_op() {
         let ks = keys(4);
         let g = gadget(&ks, false).await;
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([9; 32]), ks.first())
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
         assert_eq!(out.skipped, Some(SkipReason::Disabled));
         assert!(!out.proposed && !out.signed_own_vote && out.outbound.is_empty());
         assert_eq!(g.manager().pending_hash(10).await, None);
 
         // Inbound vote for an unproposed checkpoint: rejected as before, not buffered.
         let k1 = ks.get(1).expect("key 1");
-        let v = sign_checkpoint_vote(CHAIN, 10, block_hash(10), k1);
+        let v = sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(10), &tb(10), k1);
         let res = g.on_inbound_vote(v).await;
         assert!(matches!(res, InboundOutcome::Rejected(_)), "got {res:?}");
         assert!(res.relay().is_none());
@@ -1391,8 +1951,8 @@ mod tests {
             true,
         );
         let seed = Hash::new([0x42; 32]);
-        let ca = ga.committee_for(12, &seed).await.expect("A committee @12");
-        let cb = gb.committee_for(12, &seed).await.expect("B committee @12");
+        let ca = ga.committee_for(12).await.expect("A committee @12");
+        let cb = gb.committee_for(12).await.expect("B committee @12");
         assert_eq!(
             ca, cb,
             "same epoch-1 committee on both sides of the boundary"
@@ -1400,22 +1960,136 @@ mod tests {
         assert_eq!(ca.len(), 5);
         let epoch1_pks: Vec<PublicKey> = epoch1.iter().map(pk).collect();
         assert!(
-            ca.iter().all(|m| epoch1_pks.contains(m)),
+            ca.pubkeys().iter().all(|m| epoch1_pks.contains(m)),
             "drawn from epoch 1"
         );
         // A's LIVE set is epoch 2's: a tip-set committee would have differed.
         let live = CommitteeSelector::select(&set(&epoch2), 12, &seed, 5);
-        assert_ne!(ca, live, "must not use the live tip set");
+        assert_ne!(ca.pubkeys(), live, "must not use the live tip set");
         // Epoch-2 checkpoint: A can derive it, B (not yet materialized) cannot.
-        assert!(ga.committee_for(20, &seed).await.is_some());
-        assert!(gb.committee_for(20, &seed).await.is_none());
-        // Same inputs => same committee (seed fixed by H's block).
-        assert_eq!(ga.committee_for(12, &seed).await, Some(ca.clone()));
-        assert_ne!(
-            ga.committee_for(12, &Hash::new([0x43; 32])).await,
-            Some(ca),
-            "seed is an input"
+        assert!(ga.committee_for(20).await.is_some());
+        assert!(gb.committee_for(20).await.is_none());
+        // Same inputs => same committee; no candidate block is an input.
+        assert_eq!(ga.committee_for(12).await, Some(ca));
+    }
+
+    /// Dead-branch evidence: a node behind an epoch boundary (the r1007 member
+    /// at 274,810 holds snapshots up to 274,800; checkpoint 283,600 is governed
+    /// by 282,800) stands in its newest held set with the governing epoch and
+    /// its seed. With an unchanged set that is exactly the committee a node in
+    /// that epoch derives; a changed set gives a committee the real voters do
+    /// not match; a snapshot below the newest held one that is gone stands in
+    /// nothing; and a held epoch is never stood in for.
+    #[tokio::test]
+    async fn a_node_behind_the_epoch_stands_in_its_newest_set_with_that_epochs_seed() {
+        let ks: Vec<SigningKey> = (0u8..12).map(key).collect();
+        let others: Vec<SigningKey> = (80u8..92).map(key).collect();
+        let set = |ks: &[SigningKey]| -> Vec<(PublicKey, u128)> {
+            ks.iter()
+                .enumerate()
+                .map(|(i, k)| (pk(k), 1000u128.saturating_add(i as u128)))
+                .collect()
+        };
+        let mut cfg = config();
+        cfg.committee_size = 5;
+        // EPOCH 10, LAG 2: S(1) = 8, S(2) = 18, S(3) = 28 (governs 29..=38).
+        let ahead = Arc::new(VrfProposerSelector::new().with_snapshot_schedule(10, 2));
+        ahead.sync_active_set_at(8, set(&ks), 1).await;
+        ahead.sync_active_set_at(28, set(&ks), 1).await;
+        let behind = Arc::new(VrfProposerSelector::new().with_snapshot_schedule(10, 2));
+        behind.sync_active_set_at(8, set(&ks), 1).await;
+        let changed = Arc::new(VrfProposerSelector::new().with_snapshot_schedule(10, 2));
+        changed.sync_active_set_at(8, set(&others), 1).await;
+        let gadget = |sel: Arc<VrfProposerSelector>, cfg: CheckpointConfig| async move {
+            FinalityGadget::with_switch(
+                Arc::new(CheckpointManager::new(cfg, dag_with(40).await)),
+                Some(sel),
+                true,
+            )
+        };
+        let ga = gadget(ahead, cfg.clone()).await;
+        let gb = gadget(behind.clone(), cfg.clone()).await;
+        let gc = gadget(changed, cfg.clone()).await;
+        let real = ga.committee_for(30).await.expect("a node in epoch 3");
+        assert_eq!(real.epoch, 28);
+        assert_eq!(gb.committee_for(30).await, None, "not materialized behind");
+        assert_eq!(
+            gb.committee_beyond_held_epochs(30).await,
+            Some(real.clone()),
+            "same set, same epoch seed: the same committee"
         );
+        let stood = gc
+            .committee_beyond_held_epochs(30)
+            .await
+            .expect("a stand-in from the changed set");
+        assert_eq!(stood.epoch, 28);
+        assert!(
+            stood.pubkeys().iter().all(|m| !real.pubkeys().contains(m)),
+            "a changed set never yields the real committee's members"
+        );
+        // Held epoch: committee_for's answer, unchanged.
+        assert_eq!(
+            gb.committee_beyond_held_epochs(12).await,
+            gb.committee_for(12).await
+        );
+        // A governing snapshot at or below the newest held one that is not
+        // held (history pruned) stands in nothing.
+        let gapped = Arc::new(VrfProposerSelector::new().with_snapshot_schedule(10, 2));
+        gapped.sync_active_set_at(28, set(&ks), 1).await;
+        let gd = gadget(gapped, cfg).await;
+        assert_eq!(gd.committee_for(20).await, None);
+        assert_eq!(gd.committee_beyond_held_epochs(20).await, None);
+    }
+
+    /// S1 across siblings (lead decision 2, 2026-11-09): with more validators
+    /// than seats, every candidate block at one height gets ONE committee, a
+    /// function of the governing epoch snapshot and the height only: exactly
+    /// the stake-weighted draw over that snapshot's set seeded by
+    /// `committee_epoch_seed(genesis, epoch)`. Before, each candidate's own VRF
+    /// beacon seeded the draw, so siblings drew different committees and two
+    /// disjoint honest quorums could finalize both (the node-level split is
+    /// `sibling_candidates_at_one_height_share_one_committee`). Heights still
+    /// rotate the committee, and the seed binds the genesis and the epoch.
+    #[tokio::test]
+    async fn committee_is_independent_of_the_candidate_block() {
+        let ks: Vec<SigningKey> = (0u8..12).map(key).collect();
+        let sel = VrfProposerSelector::new().with_snapshot_schedule(1000, 999);
+        let set: Vec<(PublicKey, u128)> = ks.iter().map(|k| (pk(k), 1000u128)).collect();
+        sel.sync_active_set_at(1, set.clone(), 1).await;
+        let mut cfg = config();
+        cfg.committee_size = 5;
+        let g = FinalityGadget::with_switch(
+            Arc::new(CheckpointManager::new(cfg.clone(), dag_with(4).await)),
+            Some(Arc::new(sel)),
+            true,
+        );
+        let first = g.committee_for(12).await.expect("committee @12");
+        assert_eq!(first.len(), 5);
+        assert_eq!(first.epoch, 1);
+        let seed = committee_epoch_seed(&cfg.genesis_hash, 1);
+        let mut sorted = set.clone();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        assert_eq!(
+            first.members,
+            CommitteeSelector::select_weighted(&sorted, 12, &seed, 5),
+            "the epoch-seeded draw for height 12"
+        );
+        let mut differs = false;
+        for h in (14u64..=200).step_by(2) {
+            let c = g.committee_for(h).await.expect("committee");
+            assert_eq!(c.epoch, 1);
+            if c.members != first.members {
+                differs = true;
+                break;
+            }
+        }
+        assert!(differs, "the height still rotates the committee");
+        assert_ne!(
+            seed,
+            committee_epoch_seed(&Hash::new([1; 32]), 1),
+            "genesis"
+        );
+        assert_ne!(seed, committee_epoch_seed(&cfg.genesis_hash, 2), "epoch");
     }
 
     /// Below-min-stake members are not committee candidates.
@@ -1431,13 +2105,86 @@ mod tests {
         sel.sync_active_set_at(1, entries, 500).await;
         let mgr = Arc::new(CheckpointManager::new(config(), dag_with(4).await));
         let g = FinalityGadget::with_switch(mgr, Some(Arc::new(sel)), true);
-        let c = g
-            .committee_for(10, &Hash::new([1; 32]))
-            .await
-            .expect("committee");
+        let c = g.committee_for(10).await.expect("committee");
         assert_eq!(c.len(), 4);
         let k0 = ks.first().expect("key 0");
         assert!(!c.contains(&pk(k0)));
+    }
+
+    /// Epoch 0 (lead decision 1, 2026-11-09): on the production schedule
+    /// (EPOCH 1000, LAG 200) the first registry snapshot is S(1) = 800, so no
+    /// snapshot governs checkpoints 50..=800. The genesis validator set does:
+    /// those checkpoints get an epoch-0 committee drawn from it, and voting
+    /// starts at the first checkpoint. From 850 on, S(1) governs as before.
+    #[tokio::test]
+    async fn genesis_committee_governs_checkpoints_below_the_first_snapshot() {
+        let genesis: Vec<SigningKey> = (0u8..4).map(key).collect();
+        let later: Vec<SigningKey> = (40u8..44).map(key).collect();
+        let set = |ks: &[SigningKey]| -> Vec<(PublicKey, u128)> {
+            ks.iter().map(|k| (pk(k), 1000u128)).collect()
+        };
+        let sel = VrfProposerSelector::new().with_snapshot_schedule(1000, 200);
+        sel.sync_active_set_at(800, set(&later), 1).await;
+        let mut cfg = config();
+        cfg.interval = 50;
+        let g = FinalityGadget::with_switch(
+            Arc::new(CheckpointManager::with_persistence(
+                cfg,
+                dag_with(51).await,
+                Arc::new(MemKv::default()),
+            )),
+            Some(Arc::new(sel)),
+            true,
+        )
+        .with_genesis_committee(set(&genesis));
+        let genesis_pks: Vec<PublicKey> = genesis.iter().map(pk).collect();
+        for h in [50u64, 400, 800] {
+            let c = g.committee_for(h).await.expect("epoch-0 committee");
+            assert_eq!(c.epoch, GENESIS_COMMITTEE_EPOCH, "height {h}");
+            let mut got = c.pubkeys();
+            got.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            let mut want = genesis_pks.clone();
+            want.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            assert_eq!(got, want, "height {h}: the genesis set");
+        }
+        let c = g.committee_for(850).await.expect("S(1) committee");
+        assert_eq!(c.epoch, 800);
+        assert!(c.pubkeys().iter().all(|m| !genesis_pks.contains(m)));
+
+        // The first checkpoint is proposed and this validator's vote signed.
+        let first = genesis.first().expect("genesis key");
+        let out = g
+            .on_buried_checkpoint(50, block_hash(50), Some(first))
+            .await;
+        assert!(out.proposed, "{out:?}");
+        assert!(out.signed_own_vote, "{out:?}");
+    }
+
+    /// Epoch 0 with no ValidatorRegistry (no committee source): the genesis set
+    /// is the only validator set the chain ever has, so it governs every height.
+    /// Without a genesis set either, no committee is derived (as before).
+    #[tokio::test]
+    async fn genesis_committee_without_a_registry_governs_every_height() {
+        let genesis: Vec<SigningKey> = (0u8..4).map(key).collect();
+        let set: Vec<(PublicKey, u128)> = genesis.iter().map(|k| (pk(k), 1000u128)).collect();
+        let mgr = Arc::new(CheckpointManager::new(config(), dag_with(4).await));
+        let bare = FinalityGadget::with_switch(mgr.clone(), None, true);
+        assert_eq!(bare.committee_for(2).await, None);
+        let g = FinalityGadget::with_switch(mgr, None, true).with_genesis_committee(set);
+        for h in [2u64, 850, 1_000_000] {
+            let c = g.committee_for(h).await.expect("genesis committee");
+            assert_eq!(c.epoch, GENESIS_COMMITTEE_EPOCH);
+            assert_eq!(c.len(), 4, "height {h}");
+        }
+        // Zero-stake and duplicate entries never sit on a committee.
+        let mut messy: Vec<(PublicKey, u128)> = genesis.iter().map(|k| (pk(k), 1000u128)).collect();
+        messy.push((pk(&key(9)), 0));
+        if let Some(first) = messy.first().copied() {
+            messy.push(first);
+        }
+        let mgr = Arc::new(CheckpointManager::new(config(), dag_with(4).await));
+        let g = FinalityGadget::with_switch(mgr, None, true).with_genesis_committee(messy);
+        assert_eq!(g.committee_for(2).await.map(|c| c.len()), Some(4));
     }
 
     /// Vote construction binds chain_id, height and block_hash.
@@ -1445,26 +2192,35 @@ mod tests {
     fn vote_construction_binds_chain_height_hash() {
         let k = key(3);
         let h = Hash::new([0x5a; 32]);
-        let v = sign_checkpoint_vote(CHAIN, 12, h, &k);
+        let v = sign_checkpoint_vote(CHAIN, &Hash::default(), 12, h, &tb(12), &k);
         assert_eq!(v.height, 12);
         assert_eq!(v.block_hash, h);
         assert_eq!(v.voter, pk(&k));
-        assert!(verify_vote_signature(&v, CHAIN).is_ok());
-        assert!(verify_vote_signature(&v, 1337).is_err(), "other chain");
+        assert!(verify_vote_signature(&v, CHAIN, &Hash::default()).is_ok());
+        assert!(
+            verify_vote_signature(&v, 1337, &Hash::default()).is_err(),
+            "other chain"
+        );
         let mut wrong_h = v.clone();
         wrong_h.height = 14;
         assert!(
-            verify_vote_signature(&wrong_h, CHAIN).is_err(),
+            verify_vote_signature(&wrong_h, CHAIN, &Hash::default()).is_err(),
             "other height"
         );
         let mut wrong_hash = v.clone();
         wrong_hash.block_hash = Hash::new([0x5b; 32]);
         assert!(
-            verify_vote_signature(&wrong_hash, CHAIN).is_err(),
+            verify_vote_signature(&wrong_hash, CHAIN, &Hash::default()).is_err(),
             "other hash"
         );
         // Byte-identical to signing the canonical message directly.
-        let direct = k.sign(&canonical_vote_message(CHAIN, 12, &h));
+        let direct = k.sign(&canonical_vote_message(
+            CHAIN,
+            &Hash::default(),
+            12,
+            &h,
+            &tb(12),
+        ));
         assert_eq!(v.signature, Signature::new(direct.to_bytes()));
     }
 
@@ -1475,18 +2231,24 @@ mod tests {
         for n in 1u8..=4 {
             let ks = keys(n);
             let g = gadget(&ks, true).await;
-            let seed = Hash::new([7; 32]);
-            let committee = g.committee_for(10, &seed).await.expect("committee");
+            let committee = g.committee_for(10).await.expect("committee");
             assert_eq!(committee.len(), usize::from(n));
             let first = ks.first().expect("first key");
             let out = g
-                .on_buried_checkpoint(10, block_hash(10), &seed, Some(first))
+                .on_buried_checkpoint(10, block_hash(10), Some(first))
                 .await;
             assert!(out.proposed && out.signed_own_vote);
             let mut finalized = out.finalized;
             for k in ks.iter().skip(1) {
                 let res = g
-                    .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k))
+                    .on_inbound_vote(sign_checkpoint_vote(
+                        CHAIN,
+                        &Hash::default(),
+                        10,
+                        block_hash(10),
+                        &tb(10),
+                        k,
+                    ))
                     .await;
                 if matches!(res, InboundOutcome::Finalized { .. }) {
                     finalized = true;
@@ -1508,21 +2270,14 @@ mod tests {
     async fn propose_is_idempotent_and_never_double_signs() {
         let ks = keys(5);
         let g = gadget(&ks, true).await;
-        let seed = Hash::new([1; 32]);
         let k0 = ks.first().expect("key 0");
-        let first = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let first = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert!(first.proposed);
-        let again = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let again = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert_eq!(again.skipped, Some(SkipReason::AlreadyPending));
         assert!(again.outbound.is_empty());
         // A different hash at the same height (deep reorg): no re-propose, no vote.
-        let other = g
-            .on_buried_checkpoint(10, block_hash(11), &seed, Some(k0))
-            .await;
+        let other = g.on_buried_checkpoint(10, block_hash(11), Some(k0)).await;
         assert_eq!(
             other.skipped,
             Some(SkipReason::Conflicting {
@@ -1539,7 +2294,7 @@ mod tests {
         let g = gadget(&ks, true).await;
         let outsider = key(200);
         let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([3; 32]), Some(&outsider))
+            .on_buried_checkpoint(10, block_hash(10), Some(&outsider))
             .await;
         assert!(out.proposed);
         assert!(!out.signed_own_vote);
@@ -1554,7 +2309,14 @@ mod tests {
         let g = gadget(&ks, true).await;
         for k in ks.iter().skip(1) {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(10),
+                    &tb(10),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
@@ -1562,15 +2324,20 @@ mod tests {
         // A re-delivery of a buffered vote is a duplicate, not a second entry.
         let k1 = ks.get(1).expect("key 1");
         let dup = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k1))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                10,
+                block_hash(10),
+                &tb(10),
+                k1,
+            ))
             .await;
         assert!(matches!(dup, InboundOutcome::Rejected(_)));
         assert_eq!(g.early_vote_count().await, 3);
 
         // Propose WITHOUT a signer: the three buffered votes alone reach quorum 3.
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([4; 32]), None)
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), None).await;
         assert!(out.proposed);
         assert_eq!(out.outbound.len(), 3, "each replayed vote relayed once");
         assert!(out.finalized);
@@ -1584,12 +2351,10 @@ mod tests {
     async fn relay_happens_once_per_vote() {
         let ks = keys(7);
         let g = gadget(&ks, true).await;
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([5; 32]), None)
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), None).await;
         assert!(out.proposed);
         let k2 = ks.get(2).expect("key 2");
-        let v = sign_checkpoint_vote(CHAIN, 10, block_hash(10), k2);
+        let v = sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(10), &tb(10), k2);
         let first = g.on_inbound_vote(v.clone()).await;
         assert!(first.relay().is_some(), "first acceptance relays");
         let echo = g.on_inbound_vote(v).await;
@@ -1607,13 +2372,13 @@ mod tests {
         let g = gadget(&ks, true).await;
         let k1 = ks.get(1).expect("key 1");
         // Not a boundary (interval 2).
-        let odd = sign_checkpoint_vote(CHAIN, 11, block_hash(11), k1);
+        let odd = sign_checkpoint_vote(CHAIN, &Hash::default(), 11, block_hash(11), &tb(11), k1);
         assert!(matches!(
             g.on_inbound_vote(odd).await,
             InboundOutcome::Rejected(CheckpointError::NotCheckpointBoundary)
         ));
         // Wrong chain id.
-        let foreign = sign_checkpoint_vote(1337, 10, block_hash(10), k1);
+        let foreign = sign_checkpoint_vote(1337, &Hash::default(), 10, block_hash(10), &tb(10), k1);
         assert!(matches!(
             g.on_inbound_vote(foreign).await,
             InboundOutcome::Rejected(CheckpointError::InvalidSignature(_))
@@ -1623,7 +2388,8 @@ mod tests {
         let far = 20u64
             .saturating_add(EARLY_VOTE_HORIZON_BLOCKS)
             .saturating_add(2);
-        let far_vote = sign_checkpoint_vote(CHAIN, far, block_hash(10), k1);
+        let far_vote =
+            sign_checkpoint_vote(CHAIN, &Hash::default(), far, block_hash(10), &tb(far), k1);
         assert!(matches!(
             g.on_inbound_vote(far_vote).await,
             InboundOutcome::Rejected(_)
@@ -1641,26 +2407,54 @@ mod tests {
         let k1 = ks.get(1).expect("key 1");
         // Many hashes at one height: only the first is held.
         for i in 0u8..20 {
-            let v = sign_checkpoint_vote(CHAIN, 10, Hash::new([i.saturating_add(100); 32]), k1);
+            let v = sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                10,
+                Hash::new([i.saturating_add(100); 32]),
+                &tb(10),
+                k1,
+            );
             let _ = g.on_inbound_vote(v).await;
         }
         assert_eq!(g.early_vote_count().await, 1);
         // Many heights (all within the startup horizon of 256).
         for h in 0u64..120 {
             let height = 12u64.saturating_add(h.saturating_mul(2));
-            let v = sign_checkpoint_vote(CHAIN, height, Hash::new([1; 32]), k1);
+            let v = sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                height,
+                Hash::new([1; 32]),
+                &tb(height),
+                k1,
+            );
             let _ = g.on_inbound_vote(v).await;
         }
         assert_eq!(g.early_vote_count().await, MAX_EARLY_VOTES_PER_VOTER);
         // Another member is unaffected by k1's flood.
         let k2 = ks.get(2).expect("key 2");
-        let v = sign_checkpoint_vote(CHAIN, 200, Hash::new([1; 32]), k2);
+        let v = sign_checkpoint_vote(
+            CHAIN,
+            &Hash::default(),
+            200,
+            Hash::new([1; 32]),
+            &tb(200),
+            k2,
+        );
         assert!(matches!(
             g.on_inbound_vote(v).await,
             InboundOutcome::Buffered
         ));
         // k1's original h=10 vote (its nearest) survived the flood.
-        let dup = sign_checkpoint_vote(CHAIN, 10, Hash::new([100; 32]), k1);
+        let dup = sign_checkpoint_vote(
+            CHAIN,
+            &Hash::default(),
+            10,
+            Hash::new([100; 32]),
+            &tb(10),
+            k1,
+        );
         assert!(matches!(
             g.on_inbound_vote(dup).await,
             InboundOutcome::Rejected(CheckpointError::DuplicateVote(_))
@@ -1689,12 +2483,21 @@ mod tests {
         let g = gadget(&ks, true).await;
         for (i, o) in outsiders(256).iter().enumerate() {
             for v in [
-                sign_checkpoint_vote(CHAIN, 10, block_hash(10), o),
-                sign_checkpoint_vote(CHAIN, 10, Hash::new([0xAB; 32]), o),
+                sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(10), &tb(10), o),
                 sign_checkpoint_vote(
                     CHAIN,
+                    &Hash::default(),
+                    10,
+                    Hash::new([0xAB; 32]),
+                    &tb(10),
+                    o,
+                ),
+                sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
                     12u64.saturating_add(2 * i as u64 % 200),
                     block_hash(12),
+                    &tb(12u64.saturating_add(2 * i as u64 % 200)),
                     o,
                 ),
             ] {
@@ -1711,13 +2514,18 @@ mod tests {
         assert_eq!(g.early_vote_count().await, 0);
         for k in ks.iter().skip(1) {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(10),
+                    &tb(10),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([4; 32]), None)
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), None).await;
         assert!(out.proposed && out.finalized);
         assert_eq!(g.manager().latest_finalized_height().await, 10);
     }
@@ -1734,7 +2542,14 @@ mod tests {
                 .saturating_add(2)
                 .saturating_add(i.saturating_mul(1000));
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, far, block_hash(10), k1))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    far,
+                    block_hash(10),
+                    &tb(far),
+                    k1,
+                ))
                 .await;
             assert!(
                 matches!(res, InboundOutcome::Rejected(_)),
@@ -1744,13 +2559,18 @@ mod tests {
         assert_eq!(g.early_vote_keys().await, 0);
         for k in ks.iter().skip(1) {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(10),
+                    &tb(10),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([4; 32]), None)
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), None).await;
         assert!(out.finalized);
     }
 
@@ -1763,11 +2583,25 @@ mod tests {
         let k1 = ks.get(1).expect("key 1");
         let k2 = ks.get(2).expect("key 2");
         let res = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k1))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                10,
+                block_hash(10),
+                &tb(10),
+                k1,
+            ))
             .await;
         assert!(matches!(res, InboundOutcome::Buffered));
         let res = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 200, block_hash(10), k2))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                200,
+                block_hash(10),
+                &tb(200),
+                k2,
+            ))
             .await;
         assert!(matches!(res, InboundOutcome::Buffered));
         let tip = 10u64
@@ -1776,7 +2610,14 @@ mod tests {
         g.observe_tip(tip).await;
         assert_eq!(g.early_vote_count().await, 1, "only the h=200 vote is live");
         let res = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(10), k2))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                10,
+                block_hash(10),
+                &tb(10),
+                k2,
+            ))
             .await;
         assert!(matches!(res, InboundOutcome::Rejected(_)), "stale on entry");
     }
@@ -1801,7 +2642,14 @@ mod tests {
         let h_unknown = 1002u64;
         for o in outsiders(256).iter() {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, h_unknown, block_hash(1), o))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    h_unknown,
+                    block_hash(1),
+                    &tb(h_unknown),
+                    o,
+                ))
                 .await;
         }
         assert_eq!(
@@ -1813,7 +2661,14 @@ mod tests {
         // Known validators' votes for a snapshot-covered height are unaffected.
         for k in ks.iter().skip(1) {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 998, block_hash(1), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    998,
+                    block_hash(1),
+                    &tb(998),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
@@ -1831,7 +2686,14 @@ mod tests {
         let os = outsiders(6);
         let o0 = os.first().expect("outsider");
         let res = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, h_unknown, block_hash(1), o0))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                h_unknown,
+                block_hash(1),
+                &tb(h_unknown),
+                o0,
+            ))
             .await;
         assert!(matches!(
             res,
@@ -1844,12 +2706,26 @@ mod tests {
         assert_eq!(g.early_vote_count().await, 0);
         let k1 = ks.get(1).expect("key 1");
         let res = g
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 2002, block_hash(1), k1))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                2002,
+                block_hash(1),
+                &tb(2002),
+                k1,
+            ))
             .await;
         assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         for o in &os {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 2002, block_hash(1), o))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    2002,
+                    block_hash(1),
+                    &tb(2002),
+                    o,
+                ))
                 .await;
         }
         assert_eq!(g.unverified_early_vote_count().await, 7);
@@ -1888,18 +2764,39 @@ mod tests {
         let (before, after) = flood.split_at(1000);
         for o in before {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, h, target, o))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    h,
+                    target,
+                    &tb(h),
+                    o,
+                ))
                 .await;
         }
         for k in ks.iter().skip(1) {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, h, target, k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    h,
+                    target,
+                    &tb(h),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
         for o in after {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, h, target, o))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    h,
+                    target,
+                    &tb(h),
+                    o,
+                ))
                 .await;
         }
         assert_eq!(g.unknown_early_vote_count().await, MAX_UNKNOWN_EARLY_VOTES);
@@ -1914,9 +2811,7 @@ mod tests {
         g.observe_tip(991).await;
         assert_eq!(g.unverified_early_vote_count().await, 0);
         assert_eq!(g.early_vote_count().await, 3, "0 outsiders, 3 validators");
-        let out = g
-            .on_buried_checkpoint(h, target, &Hash::new([4; 32]), None)
-            .await;
+        let out = g.on_buried_checkpoint(h, target, None).await;
         assert!(out.proposed && out.finalized, "{out:?}");
         assert_eq!(g.manager().latest_finalized_height().await, h);
     }
@@ -1937,14 +2832,28 @@ mod tests {
         let g = FinalityGadget::with_switch(mgr, Some(sel), true);
         for k in &ks {
             let res = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(1), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(1),
+                    &tb(10),
+                    k,
+                ))
                 .await;
             assert!(matches!(res, InboundOutcome::Buffered), "got {res:?}");
         }
         assert_eq!(g.unknown_early_vote_count().await, 4);
         for o in outsiders(100).iter() {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 10, block_hash(1), o))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(1),
+                    &tb(10),
+                    o,
+                ))
                 .await;
         }
         assert_eq!(g.unknown_early_vote_count().await, MAX_UNKNOWN_EARLY_VOTES);
@@ -1962,13 +2871,25 @@ mod tests {
         let k2 = ks.get(2).expect("k2");
         for (first, second) in [(k0, k1), (k1, k0)] {
             let mut b = EarlyBuffer::default();
-            b.insert(sign_checkpoint_vote(CHAIN, 10, block_hash(1), first), 4, 2)
-                .expect("first fits");
-            b.insert(sign_checkpoint_vote(CHAIN, 10, block_hash(1), second), 4, 2)
-                .expect("second fits");
+            b.insert(
+                sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(1), &tb(10), first),
+                4,
+                2,
+            )
+            .expect("first fits");
+            b.insert(
+                sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(1), &tb(10), second),
+                4,
+                2,
+            )
+            .expect("second fits");
             // Full, both hold 1; a fresh voter (0 held) evicts one of them.
-            b.insert(sign_checkpoint_vote(CHAIN, 10, block_hash(1), k2), 4, 2)
-                .expect("fresh voter evicts the latest arrival");
+            b.insert(
+                sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(1), &tb(10), k2),
+                4,
+                2,
+            )
+            .expect("fresh voter evicts the latest arrival");
             assert_eq!(b.voter_count(&pk(first)), 1, "incumbent kept");
             assert_eq!(b.voter_count(&pk(second)), 0, "latest arrival evicted");
             assert_eq!(b.len(), 2);
@@ -1984,20 +2905,36 @@ mod tests {
         let k1 = ks.get(1).expect("k1");
         let mut b = EarlyBuffer::default();
         for h in [10u64, 12, 14] {
-            b.insert(sign_checkpoint_vote(CHAIN, h, block_hash(1), k0), 8, 4)
-                .expect("k0 fits");
+            b.insert(
+                sign_checkpoint_vote(CHAIN, &Hash::default(), h, block_hash(1), &tb(h), k0),
+                8,
+                4,
+            )
+            .expect("k0 fits");
         }
-        b.insert(sign_checkpoint_vote(CHAIN, 10, block_hash(1), k1), 8, 4)
-            .expect("k1 fits");
+        b.insert(
+            sign_checkpoint_vote(CHAIN, &Hash::default(), 10, block_hash(1), &tb(10), k1),
+            8,
+            4,
+        )
+        .expect("k1 fits");
         // Full (4). k1 (1 held) evicts k0's farthest (14).
-        b.insert(sign_checkpoint_vote(CHAIN, 12, block_hash(1), k1), 8, 4)
-            .expect("k1 evicts k0's farthest");
+        b.insert(
+            sign_checkpoint_vote(CHAIN, &Hash::default(), 12, block_hash(1), &tb(12), k1),
+            8,
+            4,
+        )
+        .expect("k1 evicts k0's farthest");
         assert_eq!(b.len(), 4);
         assert_eq!(b.voter_count(&pk(k0)), 2);
         assert_eq!(b.voter_count(&pk(k1)), 2);
         // Now tied at 2: neither may evict the other.
         assert!(b
-            .insert(sign_checkpoint_vote(CHAIN, 16, block_hash(1), k0), 8, 4)
+            .insert(
+                sign_checkpoint_vote(CHAIN, &Hash::default(), 16, block_hash(1), &tb(16), k0),
+                8,
+                4
+            )
             .is_err());
         assert_eq!(b.len(), 4);
         // Draining a height updates the per-voter index.
@@ -2017,9 +2954,7 @@ mod tests {
         let k0 = ks.first().expect("key 0");
         for h in (10u64..=240).step_by(2) {
             let hash = Hash::new([u8::try_from(h).expect("h < 256").saturating_add(1); 32]);
-            let out = g
-                .on_buried_checkpoint(h, hash, &Hash::new([2; 32]), Some(k0))
-                .await;
+            let out = g.on_buried_checkpoint(h, hash, Some(k0)).await;
             assert!(out.proposed, "h={h}");
         }
         assert!(g.manager().pending_len().await <= MAX_PENDING_CHECKPOINTS);
@@ -2028,19 +2963,32 @@ mod tests {
         // Now a healthy committee finalizes height 30 => everything <= 30 pruned.
         let ks4 = keys(4);
         let g4 = gadget(&ks4, true).await;
-        let seed = Hash::new([6; 32]);
         for h in [26u64, 28, 30] {
             let _ = g4
-                .on_buried_checkpoint(h, block_hash(u8::try_from(h).expect("small")), &seed, None)
+                .on_buried_checkpoint(h, block_hash(u8::try_from(h).expect("small")), None)
                 .await;
         }
         let k1 = ks4.get(1).expect("key 1");
         let _ = g4
-            .on_inbound_vote(sign_checkpoint_vote(CHAIN, 32, block_hash(32), k1))
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                32,
+                block_hash(32),
+                &tb(32),
+                k1,
+            ))
             .await;
         for k in ks4.iter().take(3) {
             let _ = g4
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 30, block_hash(30), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    30,
+                    block_hash(30),
+                    &tb(30),
+                    k,
+                ))
                 .await;
         }
         assert_eq!(g4.manager().latest_finalized_height().await, 30);
@@ -2065,9 +3013,7 @@ mod tests {
         let kv = Arc::new(MemKv::failing());
         let g = gadget_over(&ks, true, kv.clone(), 40).await;
         let k0 = ks.first().expect("key 0");
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([1; 32]), Some(k0))
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert!(out.proposed, "aggregation still proceeds");
         assert!(!out.signed_own_vote);
         assert!(out.outbound.is_empty(), "nothing to broadcast");
@@ -2090,16 +3036,11 @@ mod tests {
         let kv = Arc::new(MemKv::failing());
         let g = gadget_over(&ks, true, kv.clone(), 40).await;
         let k0 = ks.first().expect("key 0");
-        let seed = Hash::new([1; 32]);
-        let first = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let first = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert!(first.proposed && !first.signed_own_vote && first.outbound.is_empty());
         assert!(first.own_vote_retryable, "{:?}", first.sign_refused);
         // Still failing: the repeat report retries, is refused again, stays retryable.
-        let second = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let second = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert_eq!(second.skipped, Some(SkipReason::AlreadyPending));
         assert!(matches!(
             second.sign_refused,
@@ -2109,9 +3050,7 @@ mod tests {
         assert_eq!(g.signed_vote_at(10), None);
         // Storage recovers: the next report casts the vote (durably first).
         kv.fail_writes.store(false, Ordering::SeqCst);
-        let third = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let third = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert_eq!(third.skipped, Some(SkipReason::AlreadyPending));
         assert!(third.signed_own_vote, "{:?}", third.sign_refused);
         assert!(!third.own_vote_retryable);
@@ -2119,9 +3058,7 @@ mod tests {
         assert_eq!(g.signed_vote_at(10), Some(block_hash(10)));
         assert_eq!(g.manager().pending_vote_count(10).await, Some(1));
         // The vote is in: further reports are a plain no-op.
-        let fourth = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let fourth = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert_eq!(fourth.skipped, Some(SkipReason::AlreadyPending));
         assert!(!fourth.signed_own_vote && fourth.outbound.is_empty());
         assert!(fourth.sign_refused.is_none() && !fourth.own_vote_retryable);
@@ -2135,27 +3072,20 @@ mod tests {
         let ks = keys(4);
         let kv = Arc::new(MemKv::default());
         let k0 = ks.first().expect("key 0");
-        let seed = Hash::new([1; 32]);
         {
             let g = gadget_over(&ks, true, kv.clone(), 40).await;
-            let out = g
-                .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-                .await;
+            let out = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
             assert!(out.signed_own_vote);
         }
         let g = gadget_over(&ks, true, kv, 40).await;
         let expected = Some(SignRefusal::Conflicting {
             signed: block_hash(10),
         });
-        let first = g
-            .on_buried_checkpoint(10, block_hash(11), &seed, Some(k0))
-            .await;
+        let first = g.on_buried_checkpoint(10, block_hash(11), Some(k0)).await;
         assert!(first.proposed && !first.signed_own_vote);
         assert_eq!(first.sign_refused, expected);
         assert!(!first.own_vote_retryable);
-        let again = g
-            .on_buried_checkpoint(10, block_hash(11), &seed, Some(k0))
-            .await;
+        let again = g.on_buried_checkpoint(10, block_hash(11), Some(k0)).await;
         assert_eq!(again.skipped, Some(SkipReason::AlreadyPending));
         assert_eq!(again.sign_refused, expected);
         assert!(!again.signed_own_vote && again.outbound.is_empty() && !again.own_vote_retryable);
@@ -2169,9 +3099,7 @@ mod tests {
         let ks = keys(4);
         let mgr = Arc::new(CheckpointManager::new(config(), dag_with(40).await));
         let g = FinalityGadget::with_switch(mgr, Some(selector_with(&ks).await), true);
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([1; 32]), ks.first())
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
         assert!(out.proposed && !out.signed_own_vote && out.outbound.is_empty());
         assert_eq!(out.sign_refused, Some(SignRefusal::NoDurableStore));
     }
@@ -2184,12 +3112,9 @@ mod tests {
         let ks = keys(5);
         let kv = Arc::new(MemKv::default());
         let k0 = ks.first().expect("key 0");
-        let seed = Hash::new([1; 32]);
         let first = {
             let g = gadget_over(&ks, true, kv.clone(), 40).await;
-            let out = g
-                .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-                .await;
+            let out = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
             assert!(out.signed_own_vote);
             assert_eq!(g.signed_vote_at(10), Some(block_hash(10)));
             assert_eq!(
@@ -2203,9 +3128,7 @@ mod tests {
         };
         // "Restart" #1, canonical block at 10 is now a different hash.
         let g = gadget_over(&ks, true, kv.clone(), 40).await;
-        let out = g
-            .on_buried_checkpoint(10, block_hash(11), &seed, Some(k0))
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(11), Some(k0)).await;
         assert!(out.proposed, "fresh manager proposes the new hash");
         assert!(!out.signed_own_vote && out.outbound.is_empty());
         assert_eq!(
@@ -2217,9 +3140,7 @@ mod tests {
         assert_eq!(g.signed_vote_at(10), Some(block_hash(10)), "unchanged");
         // "Restart" #2, back on the original hash: the identical vote again.
         let g = gadget_over(&ks, true, kv, 40).await;
-        let out = g
-            .on_buried_checkpoint(10, block_hash(10), &seed, Some(k0))
-            .await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), Some(k0)).await;
         assert!(out.signed_own_vote);
         let again = out.outbound.first().expect("own vote again");
         assert_eq!(
@@ -2278,22 +3199,23 @@ mod tests {
         let ks = keys(4);
         let kv = Arc::new(MemKv::default());
         let g = gadget_over(&ks, true, kv.clone(), 40).await;
-        let seed = Hash::new([6; 32]);
         let k0 = ks.first().expect("key 0");
         for h in [10u64, 12, 14] {
             let out = g
-                .on_buried_checkpoint(
-                    h,
-                    block_hash(u8::try_from(h).expect("small")),
-                    &seed,
-                    Some(k0),
-                )
+                .on_buried_checkpoint(h, block_hash(u8::try_from(h).expect("small")), Some(k0))
                 .await;
             assert!(out.signed_own_vote, "h={h}");
         }
         for k in ks.iter().skip(1).take(2) {
             let _ = g
-                .on_inbound_vote(sign_checkpoint_vote(CHAIN, 12, block_hash(12), k))
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    12,
+                    block_hash(12),
+                    &tb(12),
+                    k,
+                ))
                 .await;
         }
         assert_eq!(g.manager().latest_finalized_height().await, 12);
@@ -2316,9 +3238,7 @@ mod tests {
         let kv = Arc::new(MemKv::default());
         let g = gadget_over(&ks, false, kv.clone(), 40).await;
         let before = kv.batches.load(Ordering::SeqCst);
-        let _ = g
-            .on_buried_checkpoint(10, block_hash(10), &Hash::new([1; 32]), ks.first())
-            .await;
+        let _ = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
         g.prune().await;
         assert_eq!(kv.batches.load(Ordering::SeqCst), before);
         assert_eq!(kv.keys_with_prefix(SIGNED_VOTE_KEY_PREFIX), 0);
@@ -2341,5 +3261,478 @@ mod tests {
             b"checkpoint_signed:40204:12".to_vec()
         );
         assert!(!signed_vote_key(1, 2).starts_with(b"checkpoint:"));
+    }
+
+    /// Stage 1c: enforcement is separate from voting and OFF for every chain
+    /// and genesis in this release (CV-8: governance flips it after the soak).
+    /// Keyed by genesis now (was: by chain id, with a 40204 entry set false).
+    #[test]
+    fn enforcement_pin_is_off_for_every_chain_in_this_release() {
+        assert!(!checkpoint_enforcement_pinned(40204, &Hash::default()));
+        assert!(!checkpoint_enforcement_pinned(1337, &Hash::new([1; 32])));
+        assert!(!checkpoint_enforcement_pinned(0, &Hash::default()));
+        assert!(CHECKPOINT_ENFORCEMENT_GENESES.is_empty());
+    }
+
+    /// Stage 1c: a halted gadget proposes nothing, signs nothing, writes nothing
+    /// and broadcasts nothing; clearing the halt resumes normal operation.
+    /// the exit latch survives the verifier's `clear`.
+    #[tokio::test]
+    async fn the_exit_latch_is_not_lifted_by_clear() {
+        let stop = SafetyStop::default();
+        assert!(stop.signing_permit().await.is_some());
+        stop.latch_until_exit().await;
+        assert!(stop.signing_permit().await.is_none());
+        stop.engage().await;
+        stop.clear().await;
+        assert!(stop.is_engaged(), "clear lifted the exit latch");
+        assert!(stop.signing_permit().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn halted_gadget_does_nothing_until_cleared() {
+        let ks = keys(4);
+        let kv = Arc::new(MemKv::default());
+        let g = gadget_over(&ks, true, kv.clone(), 40).await;
+        assert!(!g.halted());
+        g.safety_stop().engage().await;
+        assert!(g.halted());
+        let before = kv.batches.load(Ordering::SeqCst);
+        let out = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
+        assert_eq!(out.skipped, Some(SkipReason::Halted));
+        assert!(!out.proposed && !out.signed_own_vote && out.outbound.is_empty());
+        assert_eq!(g.manager().pending_hash(10).await, None, "nothing proposed");
+        assert_eq!(g.signed_vote_at(10), None, "nothing signed");
+        assert_eq!(kv.batches.load(Ordering::SeqCst), before, "nothing written");
+
+        g.safety_stop().clear().await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
+        assert!(out.proposed && out.signed_own_vote, "resumes once cleared");
+        assert_eq!(g.signed_vote_at(10), Some(block_hash(10)));
+    }
+
+    /// PR #323 review (P2): a signer that passed the unlocked halt check and is
+    /// suspended before the signing gate must NOT sign once the safety stop is
+    /// engaged from another task: no durable record, no local vote, no outbound.
+    #[tokio::test]
+    async fn halt_engaged_while_signer_suspended_prevents_signing() {
+        let ks = keys(4);
+        let kv = Arc::new(MemKv::default());
+        let pause = Arc::new(SignPause::default());
+        let g = Arc::new(
+            gadget_over(&ks, true, kv.clone(), 40)
+                .await
+                .with_sign_pause(pause.clone()),
+        );
+        let k0 = ks.first().expect("key 0").clone();
+        let signer = {
+            let g = g.clone();
+            tokio::spawn(async move { g.on_buried_checkpoint(10, block_hash(10), Some(&k0)).await })
+        };
+        // The signer passed every unlocked pre-check and proposed; it is now
+        // paused just before the signing gate.
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.reached.notified())
+            .await
+            .expect("signer reached the pause point");
+        assert_eq!(g.manager().pending_hash(10).await, Some(block_hash(10)));
+        let batches_before = kv.batches.load(Ordering::SeqCst);
+
+        // The verifier engages the stop from another task; it must not wait on
+        // the paused signer (which holds no gate yet).
+        let stop = g.safety_stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::spawn(async move { stop.engage().await }),
+        )
+        .await
+        .expect("engage completes while the signer is suspended")
+        .expect("engage task");
+        assert!(g.halted());
+
+        pause.resume.notify_one();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), signer)
+            .await
+            .expect("signer finishes")
+            .expect("signer task");
+        assert!(!out.signed_own_vote, "no signature after the stop");
+        assert!(out.outbound.is_empty(), "no outbound vote");
+        assert_eq!(out.sign_refused, Some(SignRefusal::Halted));
+        assert_eq!(g.signed_vote_at(10), None, "no durable signing record");
+        assert_eq!(
+            kv.batches.load(Ordering::SeqCst),
+            batches_before,
+            "nothing written"
+        );
+        assert_eq!(g.manager().pending_vote_count(10).await, Some(0));
+    }
+
+    /// Engaging the stop waits for an in-flight signing decision (the gate is
+    /// held), and once it returns no new signing permit is issued.
+    #[tokio::test]
+    async fn engage_waits_for_in_flight_signing_and_blocks_new_permits() {
+        let stop = Arc::new(SafetyStop::default());
+        let permit = stop.signing_permit().await.expect("not engaged");
+        let engaging = {
+            let stop = stop.clone();
+            tokio::spawn(async move { stop.engage().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!engaging.is_finished(), "engage waits for the held gate");
+        assert!(!permit.halted() && !stop.is_engaged());
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_secs(5), engaging)
+            .await
+            .expect("engage completes once the gate is released")
+            .expect("engage task");
+        assert!(stop.is_engaged());
+        assert!(
+            stop.signing_permit().await.is_none(),
+            "no permit while engaged"
+        );
+        stop.clear().await;
+        assert!(
+            stop.signing_permit().await.is_some(),
+            "permits resume after clear"
+        );
+    }
+
+    /// Stage 1c: a finalized certificate survives a restart (a fresh manager over
+    /// the same store reloads it), still verifies, and is what
+    /// `latest_finalized_certificate` returns.
+    #[tokio::test]
+    async fn finalized_certificate_survives_restart_and_verifies() {
+        let ks = keys(4);
+        let kv = Arc::new(MemKv::default());
+        let g = gadget_over(&ks, true, kv.clone(), 40).await;
+        let out = g.on_buried_checkpoint(10, block_hash(10), ks.first()).await;
+        assert!(out.signed_own_vote);
+        for k in ks.iter().skip(1) {
+            let _ = g
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    10,
+                    block_hash(10),
+                    &tb(10),
+                    k,
+                ))
+                .await;
+        }
+        let live = g
+            .manager()
+            .latest_finalized_certificate()
+            .await
+            .expect("finalized live");
+        assert_eq!((live.height, live.block_hash), (10, block_hash(10)));
+        live.verify_certificate(CHAIN, &Hash::default())
+            .expect("live certificate verifies");
+        drop(g);
+
+        let kv_dyn: Arc<dyn KvStore> = kv;
+        let restarted = CheckpointManager::with_persistence(config(), dag_with(40).await, kv_dyn);
+        assert_eq!(restarted.latest_finalized_height().await, 10);
+        let cert = restarted
+            .latest_finalized_certificate()
+            .await
+            .expect("certificate reloaded after restart");
+        assert_eq!((cert.height, cert.block_hash), (10, block_hash(10)));
+        cert.verify_certificate(CHAIN, &Hash::default())
+            .expect("reloaded certificate verifies");
+        assert!(
+            cert.verify_certificate(1337, &Hash::default()).is_err(),
+            "bound to its own chain id"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Finalization retry: a checkpoint that reached quorum but whose
+    // certificate could not be written is retried on the driver's tick, with
+    // capped backoff, even when no further vote arrives.
+    // -----------------------------------------------------------------------
+
+    /// Counts the guard's hooks: `after_finalize` is the publication point.
+    #[derive(Default)]
+    struct CountingGuard {
+        before: std::sync::atomic::AtomicUsize,
+        after: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::checkpoint::FinalizationGuard for CountingGuard {
+        async fn before_finalize(&self, _certificate: &crate::checkpoint::Checkpoint) {
+            self.before.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn after_finalize(&self, _certificate: &crate::checkpoint::Checkpoint) {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A gadget over a store whose certificate writes fail, with checkpoint 4
+    /// pending and quorum (3 of 4) reached through the inbound path: the
+    /// finalization failed and nothing finalized.
+    async fn quorum_with_failed_certificate() -> (FinalityGadget, Arc<MemKv>, Vec<SigningKey>) {
+        let ks = keys(4);
+        let kv = Arc::new(MemKv::default());
+        kv.fail_certs.store(true, Ordering::SeqCst);
+        let g = gadget_over(&ks, true, kv.clone(), 40).await;
+        let committee: Vec<PublicKey> = ks.iter().map(pk).collect();
+        g.manager()
+            .ensure_proposed(4, block_hash(4), Committee::equal_stake(1, committee))
+            .await
+            .expect("propose");
+        for k in ks.iter().take(2) {
+            let out = g
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    4,
+                    block_hash(4),
+                    &tb(4),
+                    k,
+                ))
+                .await;
+            assert!(matches!(out, InboundOutcome::Accepted { .. }), "{out:?}");
+        }
+        let out = g
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                4,
+                block_hash(4),
+                &tb(4),
+                &ks[2],
+            ))
+            .await;
+        assert!(
+            matches!(
+                out,
+                InboundOutcome::FinalizeFailed {
+                    height: 4,
+                    error: CheckpointError::StorageError(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!(g.manager().latest_finalized_height().await, 0);
+        assert_eq!(g.manager().quorum_pending_heights().await, vec![4]);
+        (g, kv, ks)
+    }
+
+    #[test]
+    fn finalize_retry_delay_doubles_to_the_cap() {
+        assert_eq!(finalize_retry_delay(0), FINALIZE_RETRY_BASE);
+        assert_eq!(finalize_retry_delay(1), FINALIZE_RETRY_BASE);
+        assert_eq!(finalize_retry_delay(2), FINALIZE_RETRY_BASE * 2);
+        assert_eq!(finalize_retry_delay(3), FINALIZE_RETRY_BASE * 4);
+        assert_eq!(finalize_retry_delay(5), FINALIZE_RETRY_BASE * 16);
+        assert_eq!(finalize_retry_delay(6), FINALIZE_RETRY_CAP);
+        assert_eq!(finalize_retry_delay(64), FINALIZE_RETRY_CAP);
+        assert_eq!(finalize_retry_delay(u32::MAX), FINALIZE_RETRY_CAP);
+        for f in 0..100u32 {
+            assert!(finalize_retry_delay(f) <= FINALIZE_RETRY_CAP);
+            assert!(finalize_retry_delay(f) <= finalize_retry_delay(f.saturating_add(1)));
+        }
+    }
+
+    /// The store recovers and NO further vote arrives: the next tick after the
+    /// backoff delay finalizes the checkpoint; a tick before it does nothing.
+    #[tokio::test]
+    async fn failed_certificate_write_is_retried_on_the_tick_without_further_votes() {
+        let (g, kv, _ks) = quorum_with_failed_certificate().await;
+        kv.fail_certs.store(false, Ordering::SeqCst);
+
+        let start = Instant::now();
+        let early = g.retry_finalizations(start).await;
+        assert!(
+            early.finalized.is_empty() && early.failed.is_empty(),
+            "{early:?}"
+        );
+        assert_eq!(early.pending, 1, "tracked, waiting for its delay");
+        assert_eq!(g.manager().latest_finalized_height().await, 0);
+
+        let out = g.retry_finalizations(start + FINALIZE_RETRY_BASE).await;
+        assert_eq!(out.finalized, vec![4], "{out:?}");
+        assert_eq!(out.pending, 0);
+        assert_eq!(g.manager().latest_finalized_height().await, 4);
+        assert!(g.manager().is_certificate_persisted(4, &block_hash(4)));
+        let cp = g.manager().get_checkpoint(4).await.expect("finalized");
+        assert_eq!(cp.votes.len(), 3);
+        cp.verify_certificate(CHAIN, &Hash::default())
+            .expect("certificate verifies");
+        assert_eq!(g.manager().pending_len().await, 0, "pruned after finality");
+        assert_eq!(
+            g.finalize_retry_stats(),
+            FinalizeRetryStats {
+                attempts: 1,
+                recovered: 1
+            }
+        );
+
+        // Idempotent: later ticks find nothing to do.
+        let again = g.retry_finalizations(start + FINALIZE_RETRY_CAP * 10).await;
+        assert_eq!(again, FinalizeRetryOutcome::default());
+        assert_eq!(g.finalize_retry_stats().attempts, 1);
+    }
+
+    /// The store never recovers: every retry fails, the checkpoint never
+    /// finalizes, and retries happen only when due — the delay doubles up to
+    /// the cap, so a broken store costs at most one write per cap interval.
+    #[tokio::test]
+    async fn permanent_certificate_failure_backs_off_and_never_finalizes() {
+        let (g, kv, _ks) = quorum_with_failed_certificate().await;
+        let failures_at_quorum = kv.cert_failures.load(Ordering::SeqCst);
+        assert_eq!(failures_at_quorum, 1);
+
+        let mut now = Instant::now() + FINALIZE_RETRY_BASE;
+        let mut failures: u32 = 1;
+        for round in 0..12 {
+            let before = kv.cert_failures.load(Ordering::SeqCst);
+            if round > 0 {
+                // Not due just before the delay (counted from the previous
+                // tick) ends: no write attempted.
+                let idle = g.retry_finalizations(now - Duration::from_millis(1)).await;
+                assert!(idle.failed.is_empty() && idle.finalized.is_empty());
+                assert_eq!(kv.cert_failures.load(Ordering::SeqCst), before);
+            }
+
+            let out = g.retry_finalizations(now).await;
+            assert_eq!(out.failed, vec![4], "{out:?}");
+            assert!(out.finalized.is_empty());
+            assert_eq!(out.pending, 1);
+            assert_eq!(kv.cert_failures.load(Ordering::SeqCst), before + 1);
+            assert_eq!(g.manager().latest_finalized_height().await, 0);
+            assert!(!g.manager().is_certificate_persisted(4, &block_hash(4)));
+            assert_eq!(g.manager().pending_vote_count(4).await, Some(3));
+            failures += 1;
+            now += finalize_retry_delay(failures);
+        }
+        assert_eq!(finalize_retry_delay(failures), FINALIZE_RETRY_CAP);
+        assert_eq!(
+            g.finalize_retry_stats(),
+            FinalizeRetryStats {
+                attempts: 12,
+                recovered: 0
+            }
+        );
+    }
+
+    /// A vote that arrives after the store recovers finalizes the checkpoint
+    /// first; the retry then has nothing to do and the guard publishes once.
+    /// And the other order: the retry finalizes, a later vote is refused.
+    #[tokio::test]
+    async fn retry_and_a_late_vote_never_finalize_twice() {
+        // Late vote first.
+        let (g, kv, ks) = quorum_with_failed_certificate().await;
+        let guard = Arc::new(CountingGuard::default());
+        assert!(g.manager().install_finalization_guard(guard.clone()));
+        kv.fail_certs.store(false, Ordering::SeqCst);
+        let out = g
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                4,
+                block_hash(4),
+                &tb(4),
+                &ks[3],
+            ))
+            .await;
+        assert!(
+            matches!(out, InboundOutcome::Finalized { height: 4, .. }),
+            "{out:?}"
+        );
+        let tick = g
+            .retry_finalizations(Instant::now() + FINALIZE_RETRY_CAP)
+            .await;
+        assert_eq!(tick, FinalizeRetryOutcome::default());
+        assert_eq!(guard.after.load(Ordering::SeqCst), 1, "published once");
+        assert_eq!(g.finalize_retry_stats().attempts, 0);
+
+        // Retry first.
+        let (g, kv, ks) = quorum_with_failed_certificate().await;
+        let guard = Arc::new(CountingGuard::default());
+        assert!(g.manager().install_finalization_guard(guard.clone()));
+        kv.fail_certs.store(false, Ordering::SeqCst);
+        let tick = g
+            .retry_finalizations(Instant::now() + FINALIZE_RETRY_BASE)
+            .await;
+        assert_eq!(tick.finalized, vec![4]);
+        let out = g
+            .on_inbound_vote(sign_checkpoint_vote(
+                CHAIN,
+                &Hash::default(),
+                4,
+                block_hash(4),
+                &tb(4),
+                &ks[3],
+            ))
+            .await;
+        assert!(matches!(out, InboundOutcome::Rejected(_)), "{out:?}");
+        let tick = g
+            .retry_finalizations(Instant::now() + FINALIZE_RETRY_CAP * 4)
+            .await;
+        assert_eq!(tick, FinalizeRetryOutcome::default());
+        assert_eq!(guard.before.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.after.load(Ordering::SeqCst), 1, "published once");
+    }
+
+    /// Concurrent ticks over the same failed checkpoint: exactly one
+    /// finalization, one publication.
+    #[tokio::test]
+    async fn concurrent_retry_ticks_finalize_once() {
+        let (g, kv, _ks) = quorum_with_failed_certificate().await;
+        let guard = Arc::new(CountingGuard::default());
+        assert!(g.manager().install_finalization_guard(guard.clone()));
+        kv.fail_certs.store(false, Ordering::SeqCst);
+        let g = Arc::new(g);
+        let at = Instant::now() + FINALIZE_RETRY_BASE;
+        let a = tokio::spawn({
+            let g = g.clone();
+            async move { g.retry_finalizations(at).await }
+        });
+        let b = tokio::spawn({
+            let g = g.clone();
+            async move { g.retry_finalizations(at).await }
+        });
+        let (a, b) = (a.await.expect("a"), b.await.expect("b"));
+        let total = a.finalized.len() + b.finalized.len();
+        assert_eq!(total, 1, "{a:?} {b:?}");
+        assert!(a.failed.is_empty() && b.failed.is_empty(), "{a:?} {b:?}");
+        assert_eq!(guard.after.load(Ordering::SeqCst), 1);
+        assert_eq!(g.manager().latest_finalized_height().await, 4);
+    }
+
+    /// A checkpoint that leaves the pending set without finalizing (pruned
+    /// below a later finalized height) is no longer retried.
+    #[tokio::test]
+    async fn pruned_checkpoint_is_no_longer_retried() {
+        let (g, kv, ks) = quorum_with_failed_certificate().await;
+        kv.fail_certs.store(false, Ordering::SeqCst);
+        // A later checkpoint finalizes through votes; 4 is pruned below it.
+        let committee: Vec<PublicKey> = ks.iter().map(pk).collect();
+        g.manager()
+            .ensure_proposed(6, block_hash(6), Committee::equal_stake(1, committee))
+            .await
+            .expect("propose 6");
+        for k in ks.iter().take(3) {
+            let _ = g
+                .on_inbound_vote(sign_checkpoint_vote(
+                    CHAIN,
+                    &Hash::default(),
+                    6,
+                    block_hash(6),
+                    &tb(6),
+                    k,
+                ))
+                .await;
+        }
+        assert_eq!(g.manager().latest_finalized_height().await, 6);
+        assert!(g.manager().quorum_pending_heights().await.is_empty());
+        let tick = g
+            .retry_finalizations(Instant::now() + FINALIZE_RETRY_CAP)
+            .await;
+        assert_eq!(tick, FinalizeRetryOutcome::default());
+        assert!(!g.manager().is_certificate_persisted(4, &block_hash(4)));
+        assert_eq!(g.finalize_retry_stats().attempts, 0);
     }
 }

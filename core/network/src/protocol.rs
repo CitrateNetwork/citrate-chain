@@ -2,7 +2,7 @@
 
 // Network protocol definitions
 use crate::learning_messages::LearningMessage;
-use citrate_consensus::types::{Block, BlockHeader, Hash, Transaction};
+use citrate_consensus::types::{Block, BlockHeader, Hash, PublicKey, Signature, Transaction};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -28,9 +28,11 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// 1.1: verifies chain-bound (V2) native transaction signatures (see
-    /// [`Self::NATIVE_TX_V2`]).
-    pub const CURRENT: Self = Self::NATIVE_TX_V2;
+    /// 1.3: answers ancestor sync (see [`Self::ANCESTOR_SYNC`]); 1.2 and
+    /// later understand checkpoint certificate sync (see
+    /// [`Self::CHECKPOINT_CERT_SYNC`]); 1.1 and later also verify chain-bound
+    /// (V2) native transaction signatures (see [`Self::NATIVE_TX_V2`]).
+    pub const CURRENT: Self = Self::ANCESTOR_SYNC;
 
     pub fn is_compatible(&self, other: &Self) -> bool {
         // Major version must match, minor/patch can differ
@@ -53,7 +55,53 @@ impl ProtocolVersion {
     pub fn verifies_native_v2(&self) -> bool {
         self.major == Self::NATIVE_TX_V2.major && self.minor >= Self::NATIVE_TX_V2.minor
     }
+
+    /// The first version whose nodes decode [`NetworkMessage::GetCheckpoint`]
+    /// and [`NetworkMessage::CheckpointCertificate`] (checkpoint finality
+    /// Stage 1b, late-joiner certificate sync). An older node fails to decode
+    /// an unknown message variant and drops the connection, so those two
+    /// messages are only ever sent to peers at or above it (`Peer::send`).
+    /// A minor bump: older nodes still accept this version's handshake.
+    pub const CHECKPOINT_CERT_SYNC: Self = Self {
+        major: 1,
+        minor: 2,
+        patch: 0,
+    };
+
+    /// Whether a peer that advertised this version understands checkpoint
+    /// certificate sync messages.
+    pub fn understands_checkpoint_sync(&self) -> bool {
+        self.major == Self::CHECKPOINT_CERT_SYNC.major
+            && self.minor >= Self::CHECKPOINT_CERT_SYNC.minor
+    }
+
+    /// The first version whose nodes decode and answer
+    /// [`NetworkMessage::GetAncestor`] / [`NetworkMessage::Ancestor`]
+    /// (header-first ancestor sync, ADR-2026-11-17). An older node fails to
+    /// decode an unknown variant and drops the connection, so those two
+    /// messages are only ever sent to peers at or above it (`Peer::send`).
+    /// A minor bump: older nodes still accept this version's handshake, and
+    /// toward them a node keeps using the `GetBlocks` fork-point search.
+    pub const ANCESTOR_SYNC: Self = Self {
+        major: 1,
+        minor: 3,
+        patch: 0,
+    };
+
+    /// Whether a peer that advertised this version answers ancestor sync.
+    pub fn understands_ancestor_sync(&self) -> bool {
+        self.major == Self::ANCESTOR_SYNC.major && self.minor >= Self::ANCESTOR_SYNC.minor
+    }
 }
+
+/// Most hashes a [`NetworkMessage::GetAncestor`] locator carries; a server
+/// reads no more than this many (34 cover a fork 120,000 heights deep).
+pub const MAX_LOCATOR_HASHES: usize = 64;
+
+/// Most headers one [`NetworkMessage::Ancestor`] reply carries. The reply is
+/// one message on the wire, so it also stays under the Noise message budget
+/// (the server stops earlier when the headers would not fit).
+pub const MAX_ANCESTOR_HEADERS: u32 = 128;
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -268,10 +316,13 @@ pub enum NetworkMessage {
         info: Vec<DagBlockInfo>,
     },
 
-    // WP-S.3: BFT checkpoint vote
+    // WP-S.3: BFT checkpoint vote. r1007 vote message v2 (spec 06 §7): the
+    // vote also carries what it certifies about the block (epoch, state root,
+    // accepted root), all of it under the signature.
     CheckpointVote {
         height: u64,
         block_hash: Hash,
+        binding: citrate_consensus::checkpoint::VoteBinding,
         voter_pubkey: Vec<u8>,
         signature: Vec<u8>,
     },
@@ -308,6 +359,63 @@ pub enum NetworkMessage {
     LearningGossip {
         message: LearningMessage,
     },
+
+    // WP-S.3 Stage 1b: late-joiner checkpoint certificate sync
+    // (docs/consensus/CHECKPOINT_FINALITY_WIRING.md §11.10). Appended LAST so
+    // every existing variant keeps its wire discriminant. Sent only to peers
+    // that advertised [`ProtocolVersion::CHECKPOINT_CERT_SYNC`] (`Peer::send`).
+    /// Ask a peer for its highest finalized checkpoint certificate with
+    /// `above < height <= at_or_below` (the requester's finalized height and
+    /// applied tip). A peer with none in range does not answer.
+    GetCheckpoint {
+        above: u64,
+        at_or_below: u64,
+    },
+
+    /// A finalized checkpoint certificate: the `(height, block_hash)` it
+    /// certifies and the committee signatures over it. Carries NO committee:
+    /// the receiver derives the committee itself from its own epoch validator
+    /// snapshot and verifies every signature before using it.
+    CheckpointCertificate {
+        height: u64,
+        block_hash: Hash,
+        /// What every signature certifies about the block (spec 06 §7). The
+        /// receiver compares it with the binding it derives from its own copy
+        /// of the block before it checks a signature.
+        binding: citrate_consensus::checkpoint::VoteBinding,
+        signatures: Vec<CheckpointSignature>,
+    },
+
+    // Header-first ancestor sync (ADR-2026-11-17). Appended LAST so every
+    // existing variant keeps its wire discriminant. Sent only to peers that
+    // advertised [`ProtocolVersion::ANCESTOR_SYNC`] (`Peer::send`).
+    /// Find the most recent common ancestor: `locator` lists hashes of the
+    /// requester's executed chain, newest first, exponentially spaced below
+    /// the tip, ending with its finalized checkpoint and genesis. At most
+    /// [`MAX_LOCATOR_HASHES`] are read.
+    GetAncestor {
+        locator: Vec<Hash>,
+    },
+
+    /// The answer to [`Self::GetAncestor`]: `common` is the highest locator
+    /// entry on the server's executed chain (`None`: none is), `tip` the
+    /// server's applied tip and `tip_blue_work` its header's blue work (claims,
+    /// never trusted), and `headers` up to [`MAX_ANCESTOR_HEADERS`] headers of
+    /// the server's executed chain directly above `common`, ascending.
+    Ancestor {
+        common: Option<(Hash, u64)>,
+        tip: (Hash, u64),
+        tip_blue_work: u128,
+        headers: Vec<BlockHeader>,
+    },
+}
+
+/// One committee member's signature in a [`NetworkMessage::CheckpointCertificate`]:
+/// ed25519 by `voter` over the canonical 173-byte checkpoint vote message (v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSignature {
+    pub voter: PublicKey,
+    pub signature: Signature,
 }
 
 /// Peer address information
@@ -356,12 +464,67 @@ pub enum MessagePriority {
 }
 
 impl NetworkMessage {
+    /// The variant name, for logs and metric labels. Exhaustive on purpose: a
+    /// new variant cannot be added without giving it a label.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "Hello",
+            Self::HelloAck { .. } => "HelloAck",
+            Self::Disconnect { .. } => "Disconnect",
+            Self::Ping { .. } => "Ping",
+            Self::Pong { .. } => "Pong",
+            Self::NewBlock { .. } => "NewBlock",
+            Self::GetBlocks { .. } => "GetBlocks",
+            Self::Blocks { .. } => "Blocks",
+            Self::GetHeaders { .. } => "GetHeaders",
+            Self::Headers { .. } => "Headers",
+            Self::NewTransaction { .. } => "NewTransaction",
+            Self::GetTransactions { .. } => "GetTransactions",
+            Self::Transactions { .. } => "Transactions",
+            Self::ModelAnnounce { .. } => "ModelAnnounce",
+            Self::GetModel { .. } => "GetModel",
+            Self::ModelData { .. } => "ModelData",
+            Self::InferenceRequest { .. } => "InferenceRequest",
+            Self::InferenceResponse { .. } => "InferenceResponse",
+            Self::TrainingJobAnnounce { .. } => "TrainingJobAnnounce",
+            Self::GradientSubmission { .. } => "GradientSubmission",
+            Self::LoraAdapterAnnounce { .. } => "LoraAdapterAnnounce",
+            Self::GetLoraAdapter { .. } => "GetLoraAdapter",
+            Self::WeightSync { .. } => "WeightSync",
+            Self::GetAIState { .. } => "GetAIState",
+            Self::AIStateUpdate { .. } => "AIStateUpdate",
+            Self::GetMempool => "GetMempool",
+            Self::Mempool { .. } => "Mempool",
+            Self::GetBlocksByHeight { .. } => "GetBlocksByHeight",
+            Self::GetState { .. } => "GetState",
+            Self::StateData { .. } => "StateData",
+            Self::GetPeers => "GetPeers",
+            Self::Peers { .. } => "Peers",
+            Self::GetBlueSet { .. } => "GetBlueSet",
+            Self::BlueSet { .. } => "BlueSet",
+            Self::GetDagInfo { .. } => "GetDagInfo",
+            Self::DagInfo { .. } => "DagInfo",
+            Self::CheckpointVote { .. } => "CheckpointVote",
+            Self::RelayRequest { .. } => "RelayRequest",
+            Self::RelayData { .. } => "RelayData",
+            Self::HolePunchRequest { .. } => "HolePunchRequest",
+            Self::HolePunchNotify { .. } => "HolePunchNotify",
+            Self::LearningGossip { .. } => "LearningGossip",
+            Self::GetCheckpoint { .. } => "GetCheckpoint",
+            Self::CheckpointCertificate { .. } => "CheckpointCertificate",
+            Self::GetAncestor { .. } => "GetAncestor",
+            Self::Ancestor { .. } => "Ancestor",
+        }
+    }
+
     /// Get the priority of this message
     pub fn priority(&self) -> MessagePriority {
         match self {
             // Critical priority for handshake and sync
             Self::Hello { .. } | Self::HelloAck { .. } => MessagePriority::Critical,
-            Self::GetBlocks { .. } | Self::GetHeaders { .. } => MessagePriority::Critical,
+            Self::GetBlocks { .. } | Self::GetHeaders { .. } | Self::GetAncestor { .. } => {
+                MessagePriority::Critical
+            }
 
             // High priority for new blocks
             Self::NewBlock { .. } => MessagePriority::High,
@@ -385,6 +548,7 @@ impl NetworkMessage {
             Self::Ping { .. }
                 | Self::GetBlocks { .. }
                 | Self::GetHeaders { .. }
+                | Self::GetAncestor { .. }
                 | Self::GetTransactions { .. }
                 | Self::GetMempool
                 | Self::GetPeers
@@ -393,6 +557,21 @@ impl NetworkMessage {
                 | Self::GetState { .. }
                 | Self::GetBlocksByHeight { .. }
         )
+    }
+
+    /// Whether this is a checkpoint certificate sync message (Stage 1b), which
+    /// only peers at [`ProtocolVersion::CHECKPOINT_CERT_SYNC`] or above decode.
+    pub fn is_checkpoint_sync(&self) -> bool {
+        matches!(
+            self,
+            Self::GetCheckpoint { .. } | Self::CheckpointCertificate { .. }
+        )
+    }
+
+    /// Whether this is an ancestor sync message, which only peers at
+    /// [`ProtocolVersion::ANCESTOR_SYNC`] or above decode.
+    pub fn is_ancestor_sync(&self) -> bool {
+        matches!(self, Self::GetAncestor { .. } | Self::Ancestor { .. })
     }
 
     /// Strip peer-asserted trust from a message deserialized off the wire.

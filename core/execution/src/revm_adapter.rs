@@ -118,6 +118,14 @@ pub struct StateDBAdapter {
     /// executor selects the legacy behaviour below
     /// [`CREATE_NONCE_FIX_ACTIVATION_HEIGHT`](crate::executor::CREATE_NONCE_FIX_ACTIVATION_HEIGHT).
     persist_contract_nonces: bool,
+    /// Exact-created-code rule (see [`crate::exact_code`]). When `true`
+    /// (post-activation, the correct rule), `commit` stores a created
+    /// contract's ORIGINAL code bytes. When `false` (pre-activation legacy),
+    /// it stores REVM's analysed form, which carries 33 trailing zero bytes of
+    /// padding, so historical blocks replay identically. Defaults to `true` so
+    /// new code and tests get the correct rule; the execution entry points
+    /// select it by block height.
+    exact_create_code: bool,
 }
 
 /// Which party owns native value movement during a REVM execution.
@@ -155,6 +163,7 @@ impl StateDBAdapter {
             journal: None,
             value_semantics: ValueSemantics::RevmAuthoritative,
             persist_contract_nonces: true,
+            exact_create_code: true,
         }
     }
 
@@ -172,6 +181,14 @@ impl StateDBAdapter {
     /// `false` reproduces the legacy nonce-drop (pre-activation replay).
     pub fn with_contract_nonce_persistence(mut self, persist: bool) -> Self {
         self.persist_contract_nonces = persist;
+        self
+    }
+
+    /// Select the created-code storage rule for this execution
+    /// (consensus-gated by block height, see [`crate::exact_code`]). `true`
+    /// stores original bytes; `false` reproduces the legacy padded form.
+    pub fn with_exact_create_code(mut self, exact: bool) -> Self {
+        self.exact_create_code = exact;
         self
     }
 
@@ -386,6 +403,26 @@ impl Database for StateDBAdapter {
     }
 }
 
+/// The bytes `commit` stores for an account's code.
+///
+/// REVM analyses the code of a contract created from inside a call before it
+/// reaches `commit`: `Bytecode::bytes()` of that analysed form is the original
+/// code followed by 33 zero bytes of interpreter padding, while
+/// `original_bytes()` is exactly the init code's return data (and is what
+/// REVM's own `code_hash` is computed over). Code loaded from state is raw, so
+/// both accessors agree for it.
+///
+/// `exact` (the exact-created-code rule, [`crate::exact_code`]) selects the
+/// original bytes. Below the activation the legacy padded form is kept so
+/// historical blocks replay to the roots they were produced with.
+fn stored_code_bytes(code: &Bytecode, exact: bool) -> Vec<u8> {
+    if exact {
+        code.original_bytes().to_vec()
+    } else {
+        code.bytes().to_vec()
+    }
+}
+
 impl DatabaseCommit for StateDBAdapter {
     fn commit(
         &mut self,
@@ -484,7 +521,7 @@ impl DatabaseCommit for StateDBAdapter {
             let is_contract = acct_code_hash != KECCAK_EMPTY && acct_code_hash != B256::ZERO;
             if is_contract {
                 if let Some(code) = account.info.code {
-                    let code_bytes = code.bytes().to_vec();
+                    let code_bytes = stored_code_bytes(&code, self.exact_create_code);
                     if !code_bytes.is_empty() {
                         // Sprint P950-A-5 WP-A.5.3: route code writes through
                         // the journal so mid-tx contract deployment (CREATE
@@ -543,6 +580,10 @@ pub struct BlockContext {
     pub prevrandao: [u8; 32],
     /// Recent block hashes for BLOCKHASH opcode (up to 256)
     pub block_hashes: HashMap<u64, [u8; 32]>,
+    /// GASLIMIT opcode. r1007 S3-3b (spec 06 §3.7): ACCEPT_GAS_LIMIT for the
+    /// transactions an accepting block executes. `None` keeps REVM's default
+    /// (simulation, the legacy single-block apply).
+    pub gas_limit: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +849,45 @@ pub fn execute_contract_create_with_context(
     journal_handle: Option<JournalHandle>,
     value_semantics: ValueSemantics,
 ) -> Result<(Address, Vec<u8>, u64, Vec<CitrateLog>), ExecutionError> {
+    execute_contract_create_traced(
+        state_db,
+        deployer,
+        init_code,
+        value,
+        gas_limit,
+        gas_price,
+        chain_id,
+        block_number,
+        block_timestamp,
+        block_ctx,
+        writes_handle,
+        journal_handle,
+        value_semantics,
+        None,
+    )
+}
+
+/// [`execute_contract_create_with_context`] with an optional call tracer
+/// (S3-7, `crate::trace`). `None` builds the EVM exactly as the untraced
+/// entry point always has; `Some` attaches the observe-only inspector (same
+/// instructions, same gas, same result).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_contract_create_traced(
+    state_db: Arc<StateDB>,
+    deployer: Address,
+    init_code: Vec<u8>,
+    value: U256,
+    gas_limit: u64,
+    gas_price: U256,
+    chain_id: u64,
+    block_number: u64,
+    block_timestamp: u64,
+    block_ctx: BlockContext,
+    writes_handle: Option<WriteSetHandle>,
+    journal_handle: Option<JournalHandle>,
+    value_semantics: ValueSemantics,
+    tracer: Option<&crate::trace::CallTraceHandle>,
+) -> Result<(Address, Vec<u8>, u64, Vec<CitrateLog>), ExecutionError> {
     debug!("Executing contract creation with revm");
     debug!("  Deployer: {}", deployer);
     debug!("  Init code size: {} bytes", init_code.len());
@@ -817,7 +897,8 @@ pub fn execute_contract_create_with_context(
     let mut db = StateDBAdapter::new(state_db.clone())
         .with_block_hashes(block_ctx.block_hashes)
         .with_value_semantics(value_semantics)
-        .with_contract_nonce_persistence(crate::executor::persist_contract_nonces_at(block_number));
+        .with_contract_nonce_persistence(crate::executor::persist_contract_nonces_at(block_number))
+        .with_exact_create_code(crate::exact_code::exact_create_code_active(block_number));
     if let Some(h) = writes_handle {
         db = db.with_writes(h);
     }
@@ -828,81 +909,108 @@ pub fn execute_contract_create_with_context(
     // Build EVM with transaction
     let coinbase = block_ctx.coinbase;
     let prevrandao = block_ctx.prevrandao;
+    let block_gas_limit = block_ctx.gas_limit;
     // PBA-R2: consensus activation for the hardened precompile semantics.
     let pba_hardened = crate::activation::pba_hardening_active(block_number);
     // HUP-S7.2: the agent precompile fork (default: not activated).
     let agent_fork = crate::agent_fork::agent_precompiles_active(block_number);
-    let mut evm = Evm::builder()
-        .with_db(&mut db)
-        // WP-B0 (TD-28): expose the pure Citrate precompile families
-        // (verify/compute/learning/x402) to contract code. Without this,
-        // STATICCALLs to e.g. 0x0108 hit an empty account and silently
-        // return success with no data.
-        .append_handler_register_box(Box::new(move |h| {
-            register_citrate_precompiles(h, pba_hardened, agent_fork)
-        }))
-        .modify_cfg_env(|cfg| {
-            cfg.chain_id = chain_id;
-        })
-        // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
-        // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
-        // CANCUN halted with InvalidOpcode, which the executor's
-        // status-bit pattern silently swallowed as Ok(receipt{status:
-        // false, output:vec![]}); eth_call then hex-encoded empty
-        // bytes → "0x" with no JSON-RPC error to surface the bug.
-        // See `.agentile/sprints/active/2026-05-12-dpf-vm-1-dynamic-returns/SPRINT.md`.
-        .with_spec_id(SpecId::CANCUN)
-        .modify_tx_env(|tx| {
-            tx.caller = RevmAddress::from_slice(&deployer.0);
-            tx.transact_to = TransactTo::Create;
-            tx.data = Bytes::from(init_code);
-            tx.value = RevmU256::from_limbs(value.0);
-            tx.gas_limit = gas_limit;
-            // ZERO, deliberately — see `DatabaseCommit::commit`.
-            //
-            // The executor is the sole owner of gas accounting: it deducts
-            // gas upfront and refunds on success. If REVM also charged gas,
-            // committing its balance changes would double-deduct — which is
-            // precisely why Sprint EL-1 dropped balances wholesale, and why
-            // contract-initiated value transfers went missing for so long.
-            //
-            // Zeroing the gas price here is how we say "REVM does no gas
-            // accounting on this chain". Its resulting balance deltas are
-            // then exactly the value movement, which `commit` can apply
-            // wholesale. REVM's affordability precheck degrades to
-            // `balance >= value`, the correct residual test given the
-            // executor already took gas out. `block.basefee` is 0 (never
-            // set), so a zero gas price still validates.
-            //
-            // Known, contained deviation: the GASPRICE opcode returns 0
-            // inside REVM-executed code. No contract deployed on 40204 reads
-            // `tx.gasprice` — verified by grep over `contracts/src`.
-            //
-            // Below the activation height the real gas price is passed
-            // through unchanged. That matters even though pre-activation
-            // balances are discarded: REVM's affordability precheck is
-            // `balance >= gas_limit * gas_price + value`, so zeroing the
-            // price early would let transactions succeed that historically
-            // failed, changing replayed history.
-            tx.gas_price = match value_semantics {
-                ValueSemantics::RevmAuthoritative => RevmU256::ZERO,
-                ValueSemantics::LegacyDropInternal => RevmU256::from_limbs(gas_price.0),
-            };
-            tx.chain_id = Some(chain_id);
-        })
-        .modify_block_env(|block| {
-            block.number = RevmU256::from(block_number);
-            block.timestamp = RevmU256::from(block_timestamp);
-            // WP-X.4: Real coinbase and prevrandao
-            block.coinbase = RevmAddress::from_slice(&coinbase);
-            block.prevrandao = Some(B256::from_slice(&prevrandao));
-        })
-        .build();
-
-    // Execute transaction
-    let result = evm
-        .transact_commit()
-        .map_err(|e| ExecutionError::Reverted(format!("revm execution failed: {:?}", e)))?;
+    // S3-7: one EVM configuration, applied to the untraced builder (the
+    // consensus path, unchanged) or to the traced one (an observe-only
+    // inspector, `crate::trace`).
+    macro_rules! citrate_evm_config {
+        ($builder:expr) => {
+            $builder
+                .modify_cfg_env(|cfg| {
+                    cfg.chain_id = chain_id;
+                })
+                // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
+                // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
+                // CANCUN halted with InvalidOpcode, which the executor's
+                // status-bit pattern silently swallowed as Ok(receipt{status:
+                // false, output:vec![]}); eth_call then hex-encoded empty
+                // bytes → "0x" with no JSON-RPC error to surface the bug.
+                // See `.agentile/sprints/active/2026-05-12-dpf-vm-1-dynamic-returns/SPRINT.md`.
+                .with_spec_id(SpecId::CANCUN)
+                .modify_tx_env(|tx| {
+                    tx.caller = RevmAddress::from_slice(&deployer.0);
+                    tx.transact_to = TransactTo::Create;
+                    tx.data = Bytes::from(init_code);
+                    tx.value = RevmU256::from_limbs(value.0);
+                    tx.gas_limit = gas_limit;
+                    // ZERO, deliberately — see `DatabaseCommit::commit`.
+                    //
+                    // The executor is the sole owner of gas accounting: it deducts
+                    // gas upfront and refunds on success. If REVM also charged gas,
+                    // committing its balance changes would double-deduct — which is
+                    // precisely why Sprint EL-1 dropped balances wholesale, and why
+                    // contract-initiated value transfers went missing for so long.
+                    //
+                    // Zeroing the gas price here is how we say "REVM does no gas
+                    // accounting on this chain". Its resulting balance deltas are
+                    // then exactly the value movement, which `commit` can apply
+                    // wholesale. REVM's affordability precheck degrades to
+                    // `balance >= value`, the correct residual test given the
+                    // executor already took gas out. `block.basefee` is 0 (never
+                    // set), so a zero gas price still validates.
+                    //
+                    // Known, contained deviation: the GASPRICE opcode returns 0
+                    // inside REVM-executed code. No contract deployed on 40204 reads
+                    // `tx.gasprice` — verified by grep over `contracts/src`.
+                    //
+                    // Below the activation height the real gas price is passed
+                    // through unchanged. That matters even though pre-activation
+                    // balances are discarded: REVM's affordability precheck is
+                    // `balance >= gas_limit * gas_price + value`, so zeroing the
+                    // price early would let transactions succeed that historically
+                    // failed, changing replayed history.
+                    tx.gas_price = match value_semantics {
+                        ValueSemantics::RevmAuthoritative => RevmU256::ZERO,
+                        ValueSemantics::LegacyDropInternal => RevmU256::from_limbs(gas_price.0),
+                    };
+                    tx.chain_id = Some(chain_id);
+                })
+                .modify_block_env(|block| {
+                    block.number = RevmU256::from(block_number);
+                    block.timestamp = RevmU256::from(block_timestamp);
+                    // WP-X.4: Real coinbase and prevrandao
+                    block.coinbase = RevmAddress::from_slice(&coinbase);
+                    block.prevrandao = Some(B256::from_slice(&prevrandao));
+                    // r1007 S3-3b (spec 06 §3.7): GASLIMIT inside an accepted
+                    // mergeset is ACCEPT_GAS_LIMIT.
+                    if let Some(limit) = block_gas_limit {
+                        block.gas_limit = RevmU256::from(limit);
+                    }
+                })
+        };
+    }
+    let result = match tracer {
+        None => {
+            let mut evm = citrate_evm_config!(Evm::builder()
+                .with_db(&mut db)
+                // WP-B0 (TD-28): expose the pure Citrate precompile families
+                // (verify/compute/learning/x402) to contract code. Without this,
+                // STATICCALLs to e.g. 0x0108 hit an empty account and silently
+                // return success with no data.
+                .append_handler_register_box(Box::new(move |h| {
+                    register_citrate_precompiles(h, pba_hardened, agent_fork)
+                })))
+            .build();
+            evm.transact_commit()
+        }
+        Some(handle) => {
+            let mut recorder = handle.lock();
+            let mut evm = citrate_evm_config!(Evm::builder()
+                .with_db(&mut db)
+                .with_external_context(&mut *recorder)
+                .append_handler_register(revm::inspector_handle_register)
+                .append_handler_register_box(Box::new(move |h| {
+                    register_citrate_precompiles(h, pba_hardened, agent_fork)
+                })))
+            .build();
+            evm.transact_commit()
+        }
+    }
+    .map_err(|e| ExecutionError::Reverted(format!("revm execution failed: {:?}", e)))?;
 
     match result {
         ExecutionResult::Success {
@@ -1023,6 +1131,49 @@ pub fn execute_contract_call_with_context(
     state_store: Option<Arc<dyn crate::executor::StateStoreTrait>>,
     value_semantics: ValueSemantics,
 ) -> Result<(Vec<u8>, u64, Vec<CitrateLog>), ExecutionError> {
+    execute_contract_call_traced(
+        state_db,
+        caller,
+        contract,
+        calldata,
+        value,
+        gas_limit,
+        gas_price,
+        chain_id,
+        block_number,
+        block_timestamp,
+        block_ctx,
+        writes_handle,
+        journal_handle,
+        state_store,
+        value_semantics,
+        None,
+    )
+}
+
+/// [`execute_contract_call_with_context`] with an optional call tracer
+/// (S3-7, `crate::trace`). `None` builds the EVM exactly as the untraced
+/// entry point always has; `Some` attaches the observe-only inspector (same
+/// instructions, same gas, same result).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_contract_call_traced(
+    state_db: Arc<StateDB>,
+    caller: Address,
+    contract: Address,
+    calldata: Vec<u8>,
+    value: U256,
+    gas_limit: u64,
+    gas_price: U256,
+    chain_id: u64,
+    block_number: u64,
+    block_timestamp: u64,
+    block_ctx: BlockContext,
+    writes_handle: Option<WriteSetHandle>,
+    journal_handle: Option<JournalHandle>,
+    state_store: Option<Arc<dyn crate::executor::StateStoreTrait>>,
+    value_semantics: ValueSemantics,
+    tracer: Option<&crate::trace::CallTraceHandle>,
+) -> Result<(Vec<u8>, u64, Vec<CitrateLog>), ExecutionError> {
     debug!("Executing contract call with revm");
     debug!("  Caller: {}", caller);
     debug!("  Contract: {}", contract);
@@ -1032,7 +1183,8 @@ pub fn execute_contract_call_with_context(
     let mut db = StateDBAdapter::new(state_db)
         .with_block_hashes(block_ctx.block_hashes)
         .with_value_semantics(value_semantics)
-        .with_contract_nonce_persistence(crate::executor::persist_contract_nonces_at(block_number));
+        .with_contract_nonce_persistence(crate::executor::persist_contract_nonces_at(block_number))
+        .with_exact_create_code(crate::exact_code::exact_create_code_active(block_number));
     if let Some(h) = writes_handle {
         db = db.with_writes(h);
     }
@@ -1046,81 +1198,108 @@ pub fn execute_contract_call_with_context(
     // Build EVM with transaction
     let coinbase = block_ctx.coinbase;
     let prevrandao = block_ctx.prevrandao;
+    let block_gas_limit = block_ctx.gas_limit;
     // PBA-R2: consensus activation for the hardened precompile semantics.
     let pba_hardened = crate::activation::pba_hardening_active(block_number);
     // HUP-S7.2: the agent precompile fork (default: not activated).
     let agent_fork = crate::agent_fork::agent_precompiles_active(block_number);
-    let mut evm = Evm::builder()
-        .with_db(&mut db)
-        // WP-B0 (TD-28): expose the pure Citrate precompile families
-        // (verify/compute/learning/x402) to contract code. Without this,
-        // STATICCALLs to e.g. 0x0108 hit an empty account and silently
-        // return success with no data.
-        .append_handler_register_box(Box::new(move |h| {
-            register_citrate_precompiles(h, pba_hardened, agent_fork)
-        }))
-        .modify_cfg_env(|cfg| {
-            cfg.chain_id = chain_id;
-        })
-        // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
-        // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
-        // CANCUN halted with InvalidOpcode, which the executor's
-        // status-bit pattern silently swallowed as Ok(receipt{status:
-        // false, output:vec![]}); eth_call then hex-encoded empty
-        // bytes → "0x" with no JSON-RPC error to surface the bug.
-        // See `.agentile/sprints/active/2026-05-12-dpf-vm-1-dynamic-returns/SPRINT.md`.
-        .with_spec_id(SpecId::CANCUN)
-        .modify_tx_env(|tx| {
-            tx.caller = RevmAddress::from_slice(&caller.0);
-            tx.transact_to = TransactTo::Call(RevmAddress::from_slice(&contract.0));
-            tx.data = Bytes::from(calldata);
-            tx.value = RevmU256::from_limbs(value.0);
-            tx.gas_limit = gas_limit;
-            // ZERO, deliberately — see `DatabaseCommit::commit`.
-            //
-            // The executor is the sole owner of gas accounting: it deducts
-            // gas upfront and refunds on success. If REVM also charged gas,
-            // committing its balance changes would double-deduct — which is
-            // precisely why Sprint EL-1 dropped balances wholesale, and why
-            // contract-initiated value transfers went missing for so long.
-            //
-            // Zeroing the gas price here is how we say "REVM does no gas
-            // accounting on this chain". Its resulting balance deltas are
-            // then exactly the value movement, which `commit` can apply
-            // wholesale. REVM's affordability precheck degrades to
-            // `balance >= value`, the correct residual test given the
-            // executor already took gas out. `block.basefee` is 0 (never
-            // set), so a zero gas price still validates.
-            //
-            // Known, contained deviation: the GASPRICE opcode returns 0
-            // inside REVM-executed code. No contract deployed on 40204 reads
-            // `tx.gasprice` — verified by grep over `contracts/src`.
-            //
-            // Below the activation height the real gas price is passed
-            // through unchanged. That matters even though pre-activation
-            // balances are discarded: REVM's affordability precheck is
-            // `balance >= gas_limit * gas_price + value`, so zeroing the
-            // price early would let transactions succeed that historically
-            // failed, changing replayed history.
-            tx.gas_price = match value_semantics {
-                ValueSemantics::RevmAuthoritative => RevmU256::ZERO,
-                ValueSemantics::LegacyDropInternal => RevmU256::from_limbs(gas_price.0),
-            };
-            tx.chain_id = Some(chain_id);
-        })
-        .modify_block_env(|block| {
-            block.number = RevmU256::from(block_number);
-            block.timestamp = RevmU256::from(block_timestamp);
-            // WP-X.4: Real coinbase and prevrandao
-            block.coinbase = RevmAddress::from_slice(&coinbase);
-            block.prevrandao = Some(B256::from_slice(&prevrandao));
-        })
-        .build();
-
-    // Execute transaction
-    let result = evm
-        .transact_commit()
-        .map_err(|e| ExecutionError::Reverted(format!("revm execution failed: {:?}", e)))?;
+    // S3-7: one EVM configuration, applied to the untraced builder (the
+    // consensus path, unchanged) or to the traced one (an observe-only
+    // inspector, `crate::trace`).
+    macro_rules! citrate_evm_config {
+        ($builder:expr) => {
+            $builder
+                .modify_cfg_env(|cfg| {
+                    cfg.chain_id = chain_id;
+                })
+                // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
+                // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
+                // CANCUN halted with InvalidOpcode, which the executor's
+                // status-bit pattern silently swallowed as Ok(receipt{status:
+                // false, output:vec![]}); eth_call then hex-encoded empty
+                // bytes → "0x" with no JSON-RPC error to surface the bug.
+                // See `.agentile/sprints/active/2026-05-12-dpf-vm-1-dynamic-returns/SPRINT.md`.
+                .with_spec_id(SpecId::CANCUN)
+                .modify_tx_env(|tx| {
+                    tx.caller = RevmAddress::from_slice(&caller.0);
+                    tx.transact_to = TransactTo::Call(RevmAddress::from_slice(&contract.0));
+                    tx.data = Bytes::from(calldata);
+                    tx.value = RevmU256::from_limbs(value.0);
+                    tx.gas_limit = gas_limit;
+                    // ZERO, deliberately — see `DatabaseCommit::commit`.
+                    //
+                    // The executor is the sole owner of gas accounting: it deducts
+                    // gas upfront and refunds on success. If REVM also charged gas,
+                    // committing its balance changes would double-deduct — which is
+                    // precisely why Sprint EL-1 dropped balances wholesale, and why
+                    // contract-initiated value transfers went missing for so long.
+                    //
+                    // Zeroing the gas price here is how we say "REVM does no gas
+                    // accounting on this chain". Its resulting balance deltas are
+                    // then exactly the value movement, which `commit` can apply
+                    // wholesale. REVM's affordability precheck degrades to
+                    // `balance >= value`, the correct residual test given the
+                    // executor already took gas out. `block.basefee` is 0 (never
+                    // set), so a zero gas price still validates.
+                    //
+                    // Known, contained deviation: the GASPRICE opcode returns 0
+                    // inside REVM-executed code. No contract deployed on 40204 reads
+                    // `tx.gasprice` — verified by grep over `contracts/src`.
+                    //
+                    // Below the activation height the real gas price is passed
+                    // through unchanged. That matters even though pre-activation
+                    // balances are discarded: REVM's affordability precheck is
+                    // `balance >= gas_limit * gas_price + value`, so zeroing the
+                    // price early would let transactions succeed that historically
+                    // failed, changing replayed history.
+                    tx.gas_price = match value_semantics {
+                        ValueSemantics::RevmAuthoritative => RevmU256::ZERO,
+                        ValueSemantics::LegacyDropInternal => RevmU256::from_limbs(gas_price.0),
+                    };
+                    tx.chain_id = Some(chain_id);
+                })
+                .modify_block_env(|block| {
+                    block.number = RevmU256::from(block_number);
+                    block.timestamp = RevmU256::from(block_timestamp);
+                    // WP-X.4: Real coinbase and prevrandao
+                    block.coinbase = RevmAddress::from_slice(&coinbase);
+                    block.prevrandao = Some(B256::from_slice(&prevrandao));
+                    // r1007 S3-3b (spec 06 §3.7): GASLIMIT inside an accepted
+                    // mergeset is ACCEPT_GAS_LIMIT.
+                    if let Some(limit) = block_gas_limit {
+                        block.gas_limit = RevmU256::from(limit);
+                    }
+                })
+        };
+    }
+    let result = match tracer {
+        None => {
+            let mut evm = citrate_evm_config!(Evm::builder()
+                .with_db(&mut db)
+                // WP-B0 (TD-28): expose the pure Citrate precompile families
+                // (verify/compute/learning/x402) to contract code. Without this,
+                // STATICCALLs to e.g. 0x0108 hit an empty account and silently
+                // return success with no data.
+                .append_handler_register_box(Box::new(move |h| {
+                    register_citrate_precompiles(h, pba_hardened, agent_fork)
+                })))
+            .build();
+            evm.transact_commit()
+        }
+        Some(handle) => {
+            let mut recorder = handle.lock();
+            let mut evm = citrate_evm_config!(Evm::builder()
+                .with_db(&mut db)
+                .with_external_context(&mut *recorder)
+                .append_handler_register(revm::inspector_handle_register)
+                .append_handler_register_box(Box::new(move |h| {
+                    register_citrate_precompiles(h, pba_hardened, agent_fork)
+                })))
+            .build();
+            evm.transact_commit()
+        }
+    }
+    .map_err(|e| ExecutionError::Reverted(format!("revm execution failed: {:?}", e)))?;
 
     match result {
         ExecutionResult::Success {
@@ -1318,6 +1497,7 @@ mod tests {
             coinbase: [0x42; 20],
             prevrandao: [0xBE; 32],
             block_hashes: HashMap::new(),
+            gas_limit: None,
         };
 
         // Minimal init code: PUSH1 0x00 PUSH1 0x00 RETURN (deploys empty contract)
@@ -1367,6 +1547,7 @@ mod tests {
             coinbase: [0x42; 20],
             prevrandao: [0xBE; 32],
             block_hashes,
+            gas_limit: None,
         };
 
         let result = execute_contract_call_with_context(
@@ -1431,6 +1612,7 @@ mod tests {
             coinbase: [0x42; 20],
             prevrandao: vrf_output,
             block_hashes: HashMap::new(),
+            gas_limit: None,
         };
 
         let (output, _gas, _logs) = execute_contract_call_with_context(
@@ -2121,5 +2303,124 @@ mod tests {
         assert_eq!(right_align_32(&long), want);
         let exact: [u8; 32] = [9; 32];
         assert_eq!(right_align_32(&exact), exact);
+    }
+
+    // ---- Exact-created-code rule (crate::exact_code) ----
+
+    fn analysed(code: &[u8]) -> Bytecode {
+        revm::interpreter::analysis::to_analysed(Bytecode::new_raw(Bytes::from(code.to_vec())))
+    }
+
+    #[test]
+    fn stored_code_bytes_exact_is_the_original_and_legacy_is_padded() {
+        let original = vec![0x60u8, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, 0x7f, 0xaa];
+        let code = analysed(&original);
+        assert_eq!(stored_code_bytes(&code, true), original);
+        let legacy = stored_code_bytes(&code, false);
+        assert_eq!(legacy.len(), original.len() + 33, "revm pads analysed code");
+        assert_eq!(&legacy[..original.len()], &original[..]);
+        assert!(legacy[original.len()..].iter().all(|b| *b == 0));
+        // revm's own code hash is over the original bytes.
+        assert_eq!(code.hash_slow(), revm::primitives::keccak256(&original));
+        // Raw code (as loaded from state) is the same under both rules.
+        let raw = Bytecode::new_raw(Bytes::from(original.clone()));
+        assert_eq!(stored_code_bytes(&raw, true), original);
+        assert_eq!(stored_code_bytes(&raw, false), original);
+    }
+
+    fn created_commit(
+        addr: RevmAddress,
+        code: Bytecode,
+    ) -> revm::primitives::HashMap<RevmAddress, revm::primitives::Account> {
+        let mut changes = revm::primitives::HashMap::default();
+        changes.insert(
+            addr,
+            revm::primitives::Account {
+                info: AccountInfo {
+                    balance: RevmU256::ZERO,
+                    nonce: 1,
+                    code_hash: code.hash_slow(),
+                    code: Some(code),
+                },
+                storage: Default::default(),
+                status: revm::primitives::AccountStatus::Touched
+                    | revm::primitives::AccountStatus::Created,
+            },
+        );
+        changes
+    }
+
+    #[test]
+    fn commit_stores_created_code_by_rule_directly_and_through_the_journal() {
+        let original = vec![0x5bu8, 0x60, 0x01, 0x00];
+        let addr = Address([0xC1; 20]);
+        let raddr = RevmAddress::from_slice(&addr.0);
+        for exact in [true, false] {
+            let expect_len = if exact { 4 } else { 4 + 33 };
+
+            // Direct to state_db.
+            let sdb = Arc::new(StateDB::new());
+            let mut db = StateDBAdapter::new(sdb.clone()).with_exact_create_code(exact);
+            db.commit(created_commit(raddr, analysed(&original)));
+            let h = sdb.accounts.get_code_hash(&addr);
+            let stored = sdb.get_code(&h).expect("code stored");
+            assert_eq!(stored.len(), expect_len, "direct, exact={exact}");
+            assert_eq!(h.as_bytes(), &revm::primitives::keccak256(&stored).0);
+
+            // Through the per-tx journal (the block execution path).
+            let journal: JournalHandle = Arc::new(Mutex::new(crate::mvcc::ScratchJournal::new()));
+            let sdb = Arc::new(StateDB::new());
+            let mut db = StateDBAdapter::new(sdb)
+                .with_journal(journal.clone())
+                .with_exact_create_code(exact);
+            db.commit(created_commit(raddr, analysed(&original)));
+            let j = journal.lock();
+            let pending = j
+                .iter_writes()
+                .find(|(a, _)| **a == addr)
+                .and_then(|(_, p)| p.new_code.clone())
+                .expect("journal holds the code");
+            assert_eq!(pending.len(), expect_len, "journal, exact={exact}");
+        }
+    }
+
+    /// Tripwire: the commit path reads a `Bytecode`'s bytes in exactly one
+    /// place, `stored_code_bytes`, so no second accessor can store the
+    /// analysed (padded) form ungated.
+    fn ungated_bytecode_reads(src: &str) -> Vec<String> {
+        let body = match src.find("fn stored_code_bytes(") {
+            Some(start) => {
+                let end = src[start..]
+                    .find("\n}\n")
+                    .map(|e| start + e)
+                    .unwrap_or(src.len());
+                format!("{}{}", &src[..start], &src[end..])
+            }
+            None => src.to_string(),
+        };
+        let prod = body.split("#[cfg(test)]").next().unwrap_or_default();
+        prod.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| {
+                [
+                    "code.bytes()",
+                    ".bytes_slice()",
+                    ".bytecode()",
+                    "code.original_bytes()",
+                ]
+                .iter()
+                .any(|p| l.contains(p))
+            })
+            .map(|l| l.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn tripwire_commit_reads_code_bytes_only_through_the_gate() {
+        let hits = ungated_bytecode_reads(include_str!("revm_adapter.rs"));
+        assert!(hits.is_empty(), "ungated Bytecode byte reads: {hits:?}");
+        // Negative control: a commit path that reads the bytes directly.
+        let planted = "fn commit() {\n    let code_bytes = code.bytes().to_vec();\n}\n";
+        assert_eq!(ungated_bytecode_reads(planted).len(), 1);
     }
 }

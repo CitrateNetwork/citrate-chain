@@ -503,6 +503,13 @@ pub struct RpcConfig {
     /// configured trusted proxy answers loopback `Host`s only (DNS-rebinding
     /// defence); every other deployment keeps accepting any `Host`.
     pub allowed_hosts: Vec<String>,
+    /// chain#425 operator opt-out: serve account-state reads whose block tag
+    /// names a canonical block at most this many blocks from the executed head
+    /// (below it, or stored above it) from the head's state. `0` (default) is
+    /// strict: only the executed head. For a private deploy node that runs
+    /// Foundry fork-mode scripts; never on a public RPC. Clamped to
+    /// `state_tag::MAX_RECENT_STATE_TAGS`.
+    pub serve_recent_state_tags: u64,
 }
 
 /// PBA-L1a-023: the `Host` allowlist the HTTP RPC server enforces, or `None`
@@ -553,6 +560,7 @@ impl Default for RpcConfig {
             rate_limit: RateLimitConfig::default(),
             allow_eth_send_transaction: false, // Secure default: reject unsigned tx
             allowed_hosts: Vec::new(),
+            serve_recent_state_tags: 0, // strict (chain#425)
         }
     }
 }
@@ -639,10 +647,11 @@ impl RpcServer {
         // NEVER registered on a public bind, so the override cannot be reached over the
         // public RPC. Setting it resumes production one round; the gate auto-clears it.
         catchup_override: Option<Arc<std::sync::atomic::AtomicBool>>,
-        // BFT-finalized height source (the canonical applicator's `finalized_height`
-        // handle). Backs the `finalized`/`safe` RPC block tags. When None, the tags
+        // Source of the `finalized`/`safe` RPC block tags: a height handle (the
+        // canonical applicator's `finalized_height`), or verified (height, hash)
+        // pairs resolved by hash (finality enforcement ON). When None, the tags
         // resolve to genesis (block 0) — the documented pre-checkpoint behaviour.
-        finalized_height: Option<Arc<std::sync::atomic::AtomicU64>>,
+        finalized: Option<crate::finalized_tag::FinalizedTagSource>,
         // UI truth contract §9: the node's build + consensus identity (version, git
         // sha, consensus/activation fingerprints, running GhostDAG params). Backs
         // web3_clientVersion, citrate_nodeIdentity and citrate_getDagStats. When
@@ -668,7 +677,7 @@ impl RpcServer {
 
         // Register Ethereum-compatible RPC methods
         // WP-I.3: Pass pause_flag so emergency methods are actually registered
-        eth_rpc::register_eth_methods_with_finality(
+        eth_rpc::register_eth_methods_with_options(
             &mut io_handler,
             storage.clone(),
             mempool.clone(),
@@ -676,7 +685,12 @@ impl RpcServer {
             chain_id,
             filter_registry,
             pause_flag,
-            finalized_height.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            finalized.unwrap_or_default(),
+            eth_rpc::EthRpcOptions {
+                state_tags: crate::state_tag::StateTagPolicy::from_config(
+                    config.serve_recent_state_tags,
+                ),
+            },
         );
 
         // Truthful eth_syncing OVERRIDE (last registration wins): report progress
@@ -684,6 +698,7 @@ impl RpcServer {
         // network height the sync driver has seen, so a stalled follower reads as
         // "syncing", not a bare "false". Falls back to the register_eth_methods stub
         // behaviour (false) when no sync signal is wired or we are at the tip.
+        let sync_highest_for_identity = sync_highest.clone();
         {
             let storage_syncing = storage.clone();
             io_handler.add_sync_method("eth_syncing", move |_params: jsonrpc_core::Params| {
@@ -1406,11 +1421,12 @@ impl RpcServer {
 
         // web3_clientVersion, citrate_nodeIdentity and citrate_getDagStats: the
         // node's real build + consensus identity (crate::node_rpc).
-        node_rpc::register_node_methods(
+        node_rpc::register_node_methods_with_sync(
             &mut io_handler,
             storage.clone(),
             chain_id,
             node_identity.map(Arc::new),
+            sync_highest_for_identity,
         );
 
         // eth_chainId (compatibility)
@@ -2164,25 +2180,21 @@ impl RpcServer {
             }
         });
 
-        // net_peerInfo: detailed peer info (id, addr, direction)
+        // net_peerInfo: per-peer id, addr, direction, state, and the last-known
+        // head (height + tip hash) the sync scoring reads (S3-7, core#605).
+        // Data source: PeerManager → PeerInfo (see NetworkApi::get_peer_info).
         let peers_info_mgr = peer_manager.clone();
         io_handler.add_sync_method("net_peerInfo", move |_params: Params| {
             rpc_request("net_peerInfo");
-            let peers = peers_info_mgr.get_all_peers();
-            let mut arr = Vec::new();
-            for p in peers {
-                let info = block_on(p.info.read());
-                let dir = match info.direction {
-                    citrate_network::peer::Direction::Inbound => "inbound",
-                    citrate_network::peer::Direction::Outbound => "outbound",
-                };
-                arr.push(serde_json::json!({
-                    "id": info.id.to_string(),
-                    "addr": info.addr.to_string(),
-                    "direction": dir,
-                }));
+            let api = NetworkApi::new(peers_info_mgr.clone(), chain_id);
+            match block_on(api.get_peer_info()) {
+                Ok(arr) => Ok(Value::Array(arr)),
+                Err(e) => Err(jsonrpc_core::Error {
+                    code: jsonrpc_core::ErrorCode::InternalError,
+                    message: format!("peer info unavailable: {e}"),
+                    data: None,
+                }),
             }
-            Ok(Value::Array(arr))
         });
 
         // citrate_getModel
@@ -2835,6 +2847,17 @@ impl RpcServer {
 
     /// Spawn the RPC server on a dedicated OS thread and return a CloseHandle and JoinHandle.
     /// If startup fails (e.g., port already in use), returns an error instead of panicking.
+    /// Register `citrate_getFinalityStatus` (spec 06 §5.5) over the view the
+    /// node's finality driver publishes into `cell` (data source:
+    /// `CheckpointManager`, see [`crate::finality_status`]).
+    pub fn with_finality_status(
+        mut self,
+        cell: Arc<crate::finality_status::FinalityStatusCell>,
+    ) -> Self {
+        crate::finality_status::register_finality_status(&mut self.io_handler, cell);
+        self
+    }
+
     pub fn spawn(self) -> Result<(CloseHandle, std::thread::JoinHandle<()>)> {
         let listen_addr = self.config.listen_addr;
         let threads = self.config.threads;
@@ -3187,6 +3210,33 @@ mod tests {
                 .contains("operator_token required"),
             "T0-07: unauthenticated pending dump must fail closed: {}",
             v
+        );
+    }
+
+    #[test]
+    fn test_verify_contract_stays_operator_only() {
+        // `citrate contract verify` now uses the explorer's public API; the node's
+        // verifyContract method stays an operator tool and refuses calls without the token.
+        let _lock = OPERATOR_ENV_GUARD.lock().expect("operator env guard");
+        let _env = EnvGuard::set("CITRATE_OPERATOR_TOKEN", "verify-op-token");
+        let (rpc, _temp_dir) = rpc_with_mempool(relaxed_mempool());
+
+        let req = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"citrate_verifyContract",
+            "params":{"address":"0x5fbdb2315678afecb367f032d99f2f9fc9a2f74b","runtime_bytecode":"0x00"}
+        })
+        .to_string();
+        let resp = futures::executor::block_on(rpc.io_handler.handle_request(&req))
+            .expect("verifyContract answers");
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("JSON-RPC response");
+
+        assert_eq!(v["error"]["code"], -32001, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("operator_token required"),
+            "verifyContract without the operator token must be refused: {v}"
         );
     }
 

@@ -15,6 +15,7 @@
 )]
 // citrate/core/consensus/src/lib.rs
 
+pub mod acceptance;
 pub mod block_sidecars;
 pub mod chain_selection;
 pub mod checkpoint;
@@ -23,14 +24,17 @@ pub mod crypto;
 pub mod dag_store;
 pub mod ecvrf;
 pub mod finality;
+pub mod genesis_params;
 pub mod ghostdag;
 pub mod hardening;
 pub mod native_sig;
 pub mod ordering;
+pub mod slots;
 pub mod tip_selection;
 pub mod tx_auth;
 pub mod types;
 pub mod vrf;
+pub mod vrf_encoding;
 
 pub use chain_selection::{ChainSelectionError, ChainSelector, ChainState, ReorgEvent};
 pub use checkpoint::{CheckpointConfig, CheckpointError, CheckpointManager, CheckpointVote};
@@ -38,7 +42,10 @@ pub use dag_store::{DagStats, DagStore, DagStoreError, KvStore};
 pub use ecvrf::{EcvrfError, EcvrfProof};
 pub use finality::{FinalityConfig, FinalityError, FinalityEvent, FinalityStatus, FinalityTracker};
 pub use ghostdag::{GhostDag, GhostDagError};
-pub use ordering::{OrderedBlockRange, OrderingError, TotalOrdering, TransactionRef};
+pub use ordering::{
+    consensus_ordered_mergeset, OrderedBlockRange, OrderedMember, OrderingError, TotalOrdering,
+    TransactionRef,
+};
 pub use tip_selection::{ParentSelector, SelectionStrategy, TipSelectionError, TipSelector};
 pub use types::*;
 pub use vrf::{LeaderElection, Validator, VrfError, VrfProposerSelector};

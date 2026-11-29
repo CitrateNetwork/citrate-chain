@@ -30,6 +30,7 @@ lru = "0.17"
 parking_lot = "0.12"
 dashmap = "5.5"
 hex = "0.4"
+libc = "0.2"  # fcntl lock probe on the RocksDB LOCK file (signed_votes::ensure_unlocked)
 num_cpus = "1.16"
 primitive-types = "0.12"
 ethereum-types = "0.14"
@@ -46,7 +47,7 @@ zeroize = { version = "1.7", features = ["derive"] }  # Secure memory zeroing + 
 argon2 = "0.5"                  # Real Argon2id password-based key derivation
 
 # Compression
-zstd = "0.13"                   # Zstandard compression for IPFS storage
+zstd = "0.14"                   # Zstandard compression for IPFS storage
 
 # IPFS daemon management
 dirs = "5.0"                    # Platform-specific directories

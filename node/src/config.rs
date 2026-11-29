@@ -32,6 +32,54 @@ pub struct NodeConfig {
     /// Checkpoint configuration (WP-W.2)
     #[serde(default)]
     pub checkpoint: CheckpointNodeConfig,
+
+    /// Automatic recovery from a dead branch (ADR-2026-11-03 CV-7c).
+    #[serde(default)]
+    pub recovery: RecoveryConfig,
+}
+
+/// `[recovery]`: the guarded automatic cold resync (node/src/cold_resync.rs).
+///
+/// A node whose applied tip is held on a dead branch (the dead-branch marker,
+/// CV-7b) for `cold_resync_after_secs` moves its chain database aside (never
+/// deleted; the node identity keys stay) and resyncs from genesis via peers,
+/// at most once per `cold_resync_min_interval_hours`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryConfig {
+    /// Allow the automatic cold resync. `false` leaves a wedged node wedged
+    /// (it still stops serving and sealing on the dead branch and reports
+    /// `syncState: wedged`) for an operator to resync by hand.
+    #[serde(default = "default_cold_resync")]
+    pub cold_resync: bool,
+    /// Minimum time between two automatic cold resyncs of this data dir.
+    #[serde(default = "default_cold_resync_min_interval_hours")]
+    pub cold_resync_min_interval_hours: u64,
+    /// How long the node must have been wedged before it resyncs.
+    #[serde(default = "default_cold_resync_after_secs")]
+    pub cold_resync_after_secs: u64,
+}
+
+fn default_cold_resync() -> bool {
+    true
+}
+
+fn default_cold_resync_min_interval_hours() -> u64 {
+    6
+}
+
+fn default_cold_resync_after_secs() -> u64 {
+    900
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            cold_resync: default_cold_resync(),
+            cold_resync_min_interval_hours: default_cold_resync_min_interval_hours(),
+            cold_resync_after_secs: default_cold_resync_after_secs(),
+        }
+    }
 }
 
 /// VRF configuration for proposer election verification.
@@ -70,7 +118,10 @@ pub struct CheckpointNodeConfig {
     #[serde(default = "default_checkpoint_interval")]
     pub interval: u64,
 
-    /// Committee size.
+    /// Committee size. Accepted for file compatibility and IGNORED: the node
+    /// runs the consensus constant `CHECKPOINT_COMMITTEE_SIZE` (a differing
+    /// value is logged at start-up), since nodes that disagree on it derive
+    /// different committees (`finality_driver::node_checkpoint_config`).
     #[serde(default = "default_committee_size")]
     pub committee_size: usize,
 
@@ -94,7 +145,7 @@ fn default_checkpoint_interval() -> u64 {
 }
 
 fn default_committee_size() -> usize {
-    100
+    citrate_consensus::checkpoint::CHECKPOINT_COMMITTEE_SIZE
 }
 
 fn default_quorum_threshold() -> usize {
@@ -238,6 +289,66 @@ pub struct ChainConfig {
     #[serde(default)]
     pub agent_precompiles_height: Option<u64>,
 
+    /// Exact-created-code activation height (`citrate_execution::exact_code`):
+    /// from this height a contract created by CREATE/CREATE2 from inside a
+    /// call is stored with its original code bytes instead of the padded form.
+    ///
+    /// A CONSENSUS PARAMETER. Absent (the default, and every shipped profile)
+    /// = not activated, byte-identical to the previous binary. A new genesis
+    /// (reroll or rehearsal profile) sets 0. Never set it on a node that
+    /// follows a chain produced without it. `CITRATE_EXACT_CREATE_CODE_HEIGHT`
+    /// overrides it.
+    #[serde(default)]
+    pub exact_create_code_height: Option<u64>,
+    /// Canonical ECVRF proof encoding activation height
+    /// (`citrate_consensus::vrf_encoding`): from this height a block's ECVRF
+    /// proof must carry its curve points in canonical compressed form.
+    ///
+    /// A CONSENSUS PARAMETER. Absent = not activated. On a release network
+    /// (40204) only the release pin sets it (unscheduled in this release): a
+    /// value here, or `CITRATE_VRF_CANONICAL_ENCODING_HEIGHT`, refuses to start
+    /// unless it equals the pin. Dev profiles set `0` (active from genesis).
+    #[serde(default)]
+    pub vrf_canonical_encoding_height: Option<u64>,
+    /// Supply-accounting hardening fork activation height
+    /// (`citrate_execution::supply_hardening`): from this height model-access
+    /// and provider fees move through the per-transaction journal, and the
+    /// block reward's bonus arms are computed from executed receipts, halved
+    /// with the base subsidy and capped at it.
+    ///
+    /// A CONSENSUS PARAMETER. Absent (the default, and every shipped profile)
+    /// = not activated. On a release network (40204) only the release pin
+    /// sets it: a value here, or `CITRATE_SUPPLY_HARDENING_HEIGHT`, refuses to
+    /// start unless it equals the pin. Local dev chains may set it.
+    #[serde(default)]
+    pub supply_hardening_height: Option<u64>,
+
+    /// Storage-root hardening fork activation height
+    /// (`citrate_execution::storage_root_hardening`): for the post-state of a
+    /// block at or after this height a contract's `storage_root` is a function
+    /// of its slot set only, and restart hydration restores every persisted
+    /// storage record byte for byte.
+    ///
+    /// A CONSENSUS PARAMETER. Absent (the default, and every shipped profile)
+    /// = not activated. On a release network (40204) only the release pin
+    /// sets it: a value here, or `CITRATE_STORAGE_ROOT_HARDENING_HEIGHT`,
+    /// refuses to start unless it equals the pin. A new genesis sets `0`
+    /// (active from block 1).
+    #[serde(default)]
+    pub storage_root_hardening_height: Option<u64>,
+
+    /// Standard, incremental MPT state root activation height
+    /// (`citrate_execution::mpt_state_root`, ADR-2026-11-03 CV-14): for the
+    /// post-state of a block at or after this height the state root is the
+    /// standard Ethereum secure-trie root. It changes every root value, so it
+    /// is a genesis rule (r1007).
+    ///
+    /// A CONSENSUS PARAMETER. Absent (the default, and every shipped profile)
+    /// = not activated. On a release genesis only its compiled entry sets it
+    /// (r1005, r1006: never). A new genesis sets `0` (active from block 1).
+    #[serde(default)]
+    pub mpt_state_root_height: Option<u64>,
+
     /// A local development chain. The activation height compiled into the
     /// release for this chain id (`citrate_consensus::hardening::
     /// PINNED_ACTIVATIONS`) is not applied, so dev profiles keep choosing
@@ -317,6 +428,16 @@ pub struct RpcConfig {
     /// names when RPC is loopback-bound and not proxied; any Host otherwise.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+
+    /// chain#425 operator opt-out (default 0 = strict). When N > 0, an account
+    /// state read (eth_call, eth_estimateGas, eth_getBalance, eth_getCode,
+    /// eth_getStorageAt, eth_getTransactionCount) whose block tag names a
+    /// canonical block at most N blocks from the executed head is answered from
+    /// the head's state, so Foundry fork-mode scripts that pin reads to the block
+    /// they started at keep working. Only for a private deploy node; the public
+    /// RPC stays strict. See docs/ops/RPC_STATE_BLOCK_TAGS.md.
+    #[serde(default)]
+    pub serve_recent_state_tags: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +490,11 @@ impl Default for NodeConfig {
                 genesis_profile: None,
                 pba_hardening_height: None,
                 agent_precompiles_height: None,
+                exact_create_code_height: None,
+                vrf_canonical_encoding_height: None,
+                supply_hardening_height: None,
+                storage_root_hardening_height: None,
+                mpt_state_root_height: None,
                 dev_profile: false,
             },
             network: NetworkConfig {
@@ -387,6 +513,7 @@ impl Default for NodeConfig {
                 rest_api_key: None,
                 trusted_proxies: vec![],
                 allowed_hosts: vec![],
+                serve_recent_state_tags: 0, // strict (chain#425)
             },
             storage: StorageConfig {
                 data_dir: dirs::home_dir()
@@ -410,6 +537,7 @@ impl Default for NodeConfig {
             validator: ValidatorConfig::default(),
             vrf: VrfConfig::default(),
             checkpoint: CheckpointNodeConfig::default(),
+            recovery: RecoveryConfig::default(),
         }
     }
 }
@@ -420,6 +548,18 @@ impl NodeConfig {
     pub fn validate(&self) -> Result<(), String> {
         // Validate validator configuration (fail-closed in production)
         self.validator.validate()?;
+        // Spec 06 G11 (fed#465): the pruning-point walk reads pruned DAG
+        // headers from the chain store, so a pruning chain store must keep at
+        // least PRUNING_DEPTH chain-block headers below the applied tip.
+        let depth = citrate_consensus::ghostdag::PRUNING_DEPTH;
+        if self.storage.pruning && self.storage.keep_blocks < depth {
+            return Err(format!(
+                "[storage] keep_blocks = {} with pruning on is below PRUNING_DEPTH ({depth}): \
+                 the G11 pruning-point walk reads chain-store headers that deep, so this node \
+                 could refuse valid blocks. Set keep_blocks >= {depth} or pruning = false",
+                self.storage.keep_blocks
+            ));
+        }
         Ok(())
     }
 
@@ -436,6 +576,8 @@ impl NodeConfig {
         config.chain.genesis_profile = Some("default".to_string());
         // PBA-R2: dev profile enforces the hardened validity rules from genesis.
         config.chain.pba_hardening_height = Some(0);
+        // Canonical ECVRF proof encoding from genesis on dev profiles.
+        config.chain.vrf_canonical_encoding_height = Some(0);
         config.chain.dev_profile = true;
         config.mining.enabled = true;
         config.mining.target_block_time = 2; // Fast blocks for testing
@@ -484,6 +626,28 @@ mod tests {
         let c: CheckpointNodeConfig =
             toml::from_str("interval = 2\nvote_depth = 5").expect("vote_depth override");
         assert_eq!(c.vote_depth, 5);
+    }
+
+    /// fed#465 (06 G11 storage dependency): the pruning-point walk falls back
+    /// to chain-store headers, so a node that prunes its chain store must keep
+    /// at least PRUNING_DEPTH (10,000) headers. Below that it can refuse valid
+    /// blocks, so the node refuses the configuration at start-up.
+    #[test]
+    fn chain_store_pruning_below_pruning_depth_is_refused() {
+        let depth = citrate_consensus::ghostdag::PRUNING_DEPTH;
+        let mut c = NodeConfig::default();
+        c.storage.pruning = true;
+        c.storage.keep_blocks = depth - 1;
+        let e = c.validate().expect_err("keep_blocks below PRUNING_DEPTH");
+        assert!(e.contains("keep_blocks") && e.contains("10000"), "{e}");
+        c.storage.keep_blocks = depth;
+        c.validate().expect("keep_blocks = PRUNING_DEPTH is enough");
+        c.storage.keep_blocks = 100_000;
+        c.validate().expect("the default");
+        // Not pruning: the chain store keeps everything, whatever keep_blocks says.
+        c.storage.pruning = false;
+        c.storage.keep_blocks = 1_000;
+        c.validate().expect("pruning off");
     }
 
     #[test]
@@ -742,8 +906,8 @@ mod tests {
         let start = main.find("async fn start_node(").expect("start_node");
         let body = &main[start..];
         let init = body
-            .find("citrate_consensus::hardening::init_pba_hardening_for_chain(")
-            .expect("start_node must publish via init_pba_hardening_for_chain");
+            .find("citrate_consensus::hardening::init_pba_hardening_for_genesis(")
+            .expect("start_node must publish via init_pba_hardening_for_genesis (the chain pin unless the loaded genesis has its own)");
         // The pin-unaware resolver would skip the release pin.
         assert!(!body.contains("hardening::init_pba_hardening_height("));
         // The chain id the pin keys on is checked against CITRATE_CHAIN_ID first.
@@ -770,37 +934,9 @@ mod tests {
         );
     }
 
-    /// HUP-S7.2: the agent precompile fork height is published through its one
-    /// resolver before any execution or consensus component exists, there is
-    /// no second publication path, and no shipped profile schedules it.
-    #[test]
-    fn agent_fork_is_published_first_and_unset_in_every_shipped_profile() {
-        let main = include_str!("main.rs");
-        let start = main.find("async fn start_node(").expect("start_node");
-        let body = &main[start..];
-        let init = body
-            .find("citrate_execution::agent_fork::init_for_chain(")
-            .expect("start_node must publish the agent fork height");
-        for ctor in [
-            "GhostDag::new(",
-            "Executor::with_storage_and_chain_id(",
-            "ConsensusManifest::for_height(",
-        ] {
-            let at = body
-                .find(ctor)
-                .unwrap_or_else(|| panic!("{ctor} in start_node"));
-            assert!(
-                init < at,
-                "agent fork height must be published before {ctor}"
-            );
-        }
-        assert!(
-            !main.contains("set_agent_precompiles_height("),
-            "one publication path"
-        );
-        assert_eq!(NodeConfig::default().chain.agent_precompiles_height, None);
-        assert_eq!(NodeConfig::devnet().chain.agent_precompiles_height, None);
-        for (name, text) in [
+    /// Every node profile shipped in the repository, with its path.
+    fn shipped_profiles() -> [(&'static str, &'static str); 14] {
+        [
             (
                 "node/config/devnet.toml",
                 include_str!("../config/devnet.toml"),
@@ -857,10 +993,424 @@ mod tests {
                 "testnet-config.toml",
                 include_str!("../../testnet-config.toml"),
             ),
+        ]
+    }
+
+    /// The exact-created-code height is published through its one resolver
+    /// before any execution or consensus component exists, and no shipped
+    /// profile schedules it.
+    #[test]
+    fn exact_code_is_published_first_and_unset_in_every_shipped_profile() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        let init = body
+            .find("citrate_execution::exact_code::init_for_genesis(")
+            .expect("start_node must publish the exact-created-code height");
+        for ctor in [
+            "GhostDag::new(",
+            "Executor::with_storage_and_chain_id(",
+            "ConsensusManifest::for_node(",
         ] {
+            let at = body
+                .find(ctor)
+                .unwrap_or_else(|| panic!("{ctor} in start_node"));
+            assert!(
+                init < at,
+                "exact-created-code height must be published before {ctor}"
+            );
+        }
+        assert!(
+            !main.contains("set_exact_create_code_height("),
+            "one publication path"
+        );
+        assert_eq!(NodeConfig::default().chain.exact_create_code_height, None);
+        assert_eq!(NodeConfig::devnet().chain.exact_create_code_height, None);
+        for (name, text) in shipped_profiles() {
+            assert!(
+                !text.contains("exact_create_code_height"),
+                "{name} must not schedule the exact-created-code rule"
+            );
+        }
+        let base = include_str!("../config/devnet.toml");
+        let with = base.replacen("[chain]", "[chain]\nexact_create_code_height = 0", 1);
+        let cfg: NodeConfig = toml::from_str(&with).expect("key parses");
+        assert_eq!(cfg.chain.exact_create_code_height, Some(0));
+    }
+
+    /// HUP-S7.2: the agent precompile fork height is published through its one
+    /// resolver before any execution or consensus component exists, there is
+    /// no second publication path, and no shipped profile schedules it.
+    #[test]
+    fn agent_fork_is_published_first_and_unset_in_every_shipped_profile() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        let init = body
+            .find("citrate_execution::agent_fork::init_for_chain(")
+            .expect("start_node must publish the agent fork height");
+        for ctor in [
+            "GhostDag::new(",
+            "Executor::with_storage_and_chain_id(",
+            "ConsensusManifest::for_node(",
+        ] {
+            let at = body
+                .find(ctor)
+                .unwrap_or_else(|| panic!("{ctor} in start_node"));
+            assert!(
+                init < at,
+                "agent fork height must be published before {ctor}"
+            );
+        }
+        assert!(
+            !main.contains("set_agent_precompiles_height("),
+            "one publication path"
+        );
+        assert_eq!(NodeConfig::default().chain.agent_precompiles_height, None);
+        assert_eq!(NodeConfig::devnet().chain.agent_precompiles_height, None);
+        for (name, text) in shipped_profiles() {
             assert!(
                 !text.contains("agent_precompiles_height"),
                 "{name} must not schedule the agent precompile fork"
+            );
+        }
+    }
+
+    /// The supply hardening fork height is published through its one resolver
+    /// before any execution component exists, there is no second publication
+    /// path, no shipped profile schedules it, and the key parses.
+    #[test]
+    fn supply_hardening_is_published_first_and_unset_in_every_shipped_profile() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        let init = body
+            .find("citrate_execution::supply_hardening::init_for_genesis(")
+            .expect("start_node must publish the supply hardening height");
+        for ctor in [
+            "GhostDag::new(",
+            "Executor::with_storage_and_chain_id(",
+            "ConsensusManifest::for_node(",
+        ] {
+            let at = body
+                .find(ctor)
+                .unwrap_or_else(|| panic!("{ctor} in start_node"));
+            assert!(init < at, "supply hardening height published before {ctor}");
+        }
+        assert!(
+            !main.contains("set_supply_hardening_height("),
+            "one publication path"
+        );
+        assert_eq!(NodeConfig::default().chain.supply_hardening_height, None);
+        assert_eq!(NodeConfig::devnet().chain.supply_hardening_height, None);
+        for (name, text) in [
+            (
+                "node/config/devnet.toml",
+                include_str!("../config/devnet.toml"),
+            ),
+            (
+                "node/config/mainnet.toml",
+                include_str!("../config/mainnet.toml"),
+            ),
+            (
+                "node/config/testnet.toml",
+                include_str!("../config/testnet.toml"),
+            ),
+            (
+                "node/config/testnet-beta.toml",
+                include_str!("../config/testnet-beta.toml"),
+            ),
+            (
+                "node/config/team-testnet.toml",
+                include_str!("../config/team-testnet.toml"),
+            ),
+            (
+                "devnet-config.toml",
+                include_str!("../../devnet-config.toml"),
+            ),
+            (
+                "testnet-config.toml",
+                include_str!("../../testnet-config.toml"),
+            ),
+        ] {
+            assert!(
+                !text.contains("supply_hardening_height"),
+                "{name} must not schedule the supply hardening fork"
+            );
+        }
+        let base = include_str!("../config/devnet.toml");
+        let with = base.replacen("[chain]", "[chain]\nsupply_hardening_height = 12", 1);
+        let cfg: NodeConfig = toml::from_str(&with).expect("key parses");
+        assert_eq!(cfg.chain.supply_hardening_height, Some(12));
+    }
+
+    /// The storage-root hardening height is published through its one resolver
+    /// before state is hydrated or any execution component exists, there is no
+    /// second publication path, no shipped profile schedules it, and the key
+    /// parses (including `0` for a new genesis).
+    #[test]
+    fn storage_root_hardening_is_published_first_and_unset_in_every_shipped_profile() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        assert!(
+            include_str!("boot_state.rs").contains("storage.state.get_all_storage()"),
+            "hydrate_state_db reads the stored slots"
+        );
+        let init = body
+            .find("citrate_execution::storage_root_hardening::init_for_genesis(")
+            .expect("start_node must publish the storage root hardening height");
+        for marker in [
+            "GhostDag::new(",
+            "Executor::with_storage_and_chain_id(",
+            "ConsensusManifest::for_node(",
+            // Hydration moved into boot_state::hydrate_state_db (S1-5);
+            // start_node's call to it is the hydration point.
+            "boot_state::hydrate_state_db(",
+        ] {
+            let at = body
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} in start_node"));
+            assert!(
+                init < at,
+                "storage root hardening height published before {marker}"
+            );
+        }
+        assert!(
+            !main.contains("set_storage_root_hardening_height("),
+            "one publication path"
+        );
+        assert_eq!(
+            NodeConfig::default().chain.storage_root_hardening_height,
+            None
+        );
+        assert_eq!(
+            NodeConfig::devnet().chain.storage_root_hardening_height,
+            None
+        );
+        for (name, text) in [
+            (
+                "node/config/devnet.toml",
+                include_str!("../config/devnet.toml"),
+            ),
+            (
+                "node/config/mainnet.toml",
+                include_str!("../config/mainnet.toml"),
+            ),
+            (
+                "node/config/testnet.toml",
+                include_str!("../config/testnet.toml"),
+            ),
+            (
+                "node/config/testnet-beta.toml",
+                include_str!("../config/testnet-beta.toml"),
+            ),
+            (
+                "node/config/team-testnet.toml",
+                include_str!("../config/team-testnet.toml"),
+            ),
+            (
+                "devnet-config.toml",
+                include_str!("../../devnet-config.toml"),
+            ),
+            (
+                "testnet-config.toml",
+                include_str!("../../testnet-config.toml"),
+            ),
+        ] {
+            assert!(
+                !text.contains("storage_root_hardening_height"),
+                "{name} must not schedule the storage root hardening fork"
+            );
+        }
+        let base = include_str!("../config/devnet.toml");
+        let with = base.replacen("[chain]", "[chain]\nstorage_root_hardening_height = 0", 1);
+        let cfg: NodeConfig = toml::from_str(&with).expect("key parses");
+        assert_eq!(cfg.chain.storage_root_hardening_height, Some(0));
+    }
+
+    /// CV-14: the MPT state root height is published in start_node before any
+    /// state is hydrated or rooted, from one publication path, and no shipped
+    /// profile schedules it (it is an r1007 genesis rule: the r1007 genesis
+    /// entry, or `mpt_state_root_height = 0` on a new devnet, sets it).
+    #[test]
+    fn mpt_state_root_is_published_first_and_unset_in_every_shipped_profile() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        let init = body
+            .find("citrate_execution::mpt_state_root::init_for_genesis(")
+            .expect("start_node must publish the MPT state root height");
+        for marker in [
+            "GhostDag::new(",
+            "Executor::with_storage_and_chain_id(",
+            "ConsensusManifest::for_node(",
+            "boot_state::hydrate_state_db(",
+        ] {
+            let at = body
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} in start_node"));
+            assert!(init < at, "MPT state root height published before {marker}");
+        }
+        assert!(
+            !main.contains("set_mpt_state_root_height("),
+            "one publication path"
+        );
+        assert_eq!(NodeConfig::default().chain.mpt_state_root_height, None);
+        assert_eq!(NodeConfig::devnet().chain.mpt_state_root_height, None);
+        for (name, text) in [
+            (
+                "node/config/devnet.toml",
+                include_str!("../config/devnet.toml"),
+            ),
+            (
+                "node/config/mainnet.toml",
+                include_str!("../config/mainnet.toml"),
+            ),
+            (
+                "node/config/testnet.toml",
+                include_str!("../config/testnet.toml"),
+            ),
+            (
+                "node/config/testnet-beta.toml",
+                include_str!("../config/testnet-beta.toml"),
+            ),
+            (
+                "node/config/team-testnet.toml",
+                include_str!("../config/team-testnet.toml"),
+            ),
+            (
+                "devnet-config.toml",
+                include_str!("../../devnet-config.toml"),
+            ),
+            (
+                "testnet-config.toml",
+                include_str!("../../testnet-config.toml"),
+            ),
+        ] {
+            assert!(
+                !text.contains("mpt_state_root_height"),
+                "{name} must not schedule the MPT state root"
+            );
+        }
+        let base = include_str!("../config/devnet.toml");
+        let with = base.replacen("[chain]", "[chain]\nmpt_state_root_height = 0", 1);
+        let cfg: NodeConfig = toml::from_str(&with).expect("key parses");
+        assert_eq!(cfg.chain.mpt_state_root_height, Some(0));
+    }
+
+    /// r1007 genesis rule (CV-14, lead decision 2026-11-09): activation 0 roots
+    /// block 0 itself under the MPT rule, so the rule must be published before
+    /// a genesis is BUILT, not only before start_node hydrates. Every function
+    /// in main.rs that builds a genesis publishes it first (through
+    /// `publish_mpt_rule_for_genesis_build`, which resolves it for the genesis
+    /// the build is meant to produce).
+    #[test]
+    fn every_genesis_build_publishes_the_mpt_rule_first() {
+        let main = include_str!("main.rs");
+        let mut builds = 0;
+        for needle in [
+            "initialize_genesis_state(",
+            "initialize_genesis_state_with_profile(",
+        ] {
+            for (at, _) in main.match_indices(needle) {
+                // Skip the `use` line and the helper's own definition.
+                let line_start = main[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line = &main[line_start..at];
+                if line.trim_start().starts_with("use ") || line.contains("fn ") {
+                    continue;
+                }
+                let fn_start = main[..at].rfind("fn ").expect("inside a function");
+                let before = &main[fn_start..at];
+                assert!(
+                    before.contains("publish_mpt_rule_for_genesis_build(")
+                        || before.contains("citrate_execution::mpt_state_root::init_for_genesis("),
+                    "the genesis build at byte {at} of main.rs does not publish the MPT \
+                         state root rule first"
+                );
+                builds += 1;
+            }
+        }
+        // init_chain, ensure_genesis_block (node_main and run_devnet both build
+        // through it since chain#490) and the canonical-recovery scratch build.
+        assert!(builds >= 3, "found {builds} genesis builds in main.rs");
+    }
+
+    /// The canonical VRF encoding height is published in start_node before
+    /// the DAG store (which captures it through its selector) is built, from
+    /// one publication path. Release profiles leave it to the release pin;
+    /// the dev profiles schedule it from genesis.
+    #[test]
+    fn vrf_encoding_is_published_first_and_only_dev_profiles_set_it() {
+        let main = include_str!("main.rs");
+        let start = main.find("async fn start_node(").expect("start_node");
+        let body = &main[start..];
+        let init = body
+            .find("citrate_consensus::vrf_encoding::init_for_genesis(")
+            .expect("start_node must publish the canonical VRF encoding height");
+        for ctor in ["DagStore::", "ConsensusManifest::for_node("] {
+            let at = body
+                .find(ctor)
+                .unwrap_or_else(|| panic!("{ctor} in start_node"));
+            assert!(
+                init < at,
+                "VRF encoding height must be published before {ctor}"
+            );
+        }
+        assert!(
+            !main.contains("set_vrf_canonical_encoding_height("),
+            "one publication path"
+        );
+        assert_eq!(
+            NodeConfig::default().chain.vrf_canonical_encoding_height,
+            None
+        );
+        assert_eq!(
+            NodeConfig::devnet().chain.vrf_canonical_encoding_height,
+            Some(0)
+        );
+        for (name, text) in [
+            (
+                "node/config/mainnet.toml",
+                include_str!("../config/mainnet.toml"),
+            ),
+            (
+                "node/config/testnet.toml",
+                include_str!("../config/testnet.toml"),
+            ),
+            (
+                "node/config/testnet-beta.toml",
+                include_str!("../config/testnet-beta.toml"),
+            ),
+            (
+                "node/config/team-testnet.toml",
+                include_str!("../config/team-testnet.toml"),
+            ),
+            (
+                "testnet-config.toml",
+                include_str!("../../testnet-config.toml"),
+            ),
+        ] {
+            assert!(
+                !text.contains("vrf_canonical_encoding_height"),
+                "{name} must not set the canonical VRF encoding height"
+            );
+        }
+        for (name, text) in [
+            (
+                "node/config/devnet.toml",
+                include_str!("../config/devnet.toml"),
+            ),
+            (
+                "devnet-config.toml",
+                include_str!("../../devnet-config.toml"),
+            ),
+        ] {
+            let cfg: NodeConfig = toml::from_str(text).expect("dev profile parses");
+            assert_eq!(
+                cfg.chain.vrf_canonical_encoding_height,
+                Some(0),
+                "{name} schedules canonical VRF encoding from genesis"
             );
         }
     }

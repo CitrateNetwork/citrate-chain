@@ -107,6 +107,7 @@ mod tests {
             committee_size: 100,
             quorum_threshold: 67,
             chain_id: 40204,
+            genesis_hash: Hash::default(),
             vote_depth: 3,
         };
         let sel = VrfProposerSelector::new().with_snapshot_schedule(1000, 999);
@@ -122,6 +123,43 @@ mod tests {
         )
     }
 
+    /// `kv_put_durable` on the production store is a synced (fsync'd) RocksDB
+    /// write; a plain `kv_put` is not. The finalized checkpoint certificate is
+    /// written with the former (follow-up to #335).
+    #[test]
+    fn kv_put_durable_is_a_synced_rocksdb_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(RocksDB::open(dir.path()).expect("open rocksdb"));
+        let kv = RocksDbKvStore::new(db.clone());
+        let before = db.write_batch_sync_count();
+        kv.kv_put(
+            citrate_consensus::dag_store::cf::DAG_METADATA,
+            b"plain",
+            b"1",
+        )
+        .expect("plain put");
+        assert_eq!(db.write_batch_sync_count(), before, "kv_put is not synced");
+        kv.kv_put_durable(
+            citrate_consensus::dag_store::cf::DAG_METADATA,
+            b"checkpoint:4",
+            b"cert",
+        )
+        .expect("durable put");
+        assert_eq!(
+            db.write_batch_sync_count(),
+            before + 1,
+            "kv_put_durable commits with sync = true"
+        );
+        assert_eq!(
+            kv.kv_get(
+                citrate_consensus::dag_store::cf::DAG_METADATA,
+                b"checkpoint:4"
+            )
+            .expect("read"),
+            Some(b"cert".to_vec())
+        );
+    }
+
     /// PR #321 P2 on the production store: the signing decision is committed with
     /// a synced (fsync'd) RocksDB write before the vote is emitted, survives a
     /// close/reopen of the database, and blocks a different hash at that height.
@@ -132,13 +170,10 @@ mod tests {
             .map(|i| Ed25519SigningKey::from_bytes(&[i; 32]))
             .collect();
         let me = keys.first().expect("validator key");
-        let seed = hash(0x77);
         {
             let (g, db) = boot(dir.path(), &keys).await;
             let syncs_before = db.write_batch_sync_count();
-            let out = g
-                .on_buried_checkpoint(10, hash(0xA0), &seed, Some(me))
-                .await;
+            let out = g.on_buried_checkpoint(10, hash(0xA0), Some(me)).await;
             assert!(out.signed_own_vote);
             assert!(
                 db.write_batch_sync_count() > syncs_before,
@@ -148,9 +183,7 @@ mod tests {
         // Restart: the DB is closed and reopened; the canonical block at 10 is B.
         let (g, _db) = boot(dir.path(), &keys).await;
         assert_eq!(g.signed_vote_at(10), Some(hash(0xA0)));
-        let out = g
-            .on_buried_checkpoint(10, hash(0xB0), &seed, Some(me))
-            .await;
+        let out = g.on_buried_checkpoint(10, hash(0xB0), Some(me)).await;
         assert!(!out.signed_own_vote && out.outbound.is_empty());
         assert_eq!(
             out.sign_refused,

@@ -73,6 +73,7 @@ pub mod block_propagation;
 pub mod bootnode;
 pub mod discovery;
 pub mod gossip;
+pub mod inbound;
 pub mod learning_messages;
 pub mod nat;
 pub mod noise;
@@ -80,6 +81,7 @@ pub mod peer;
 pub mod protocol;
 pub mod relay;
 pub mod sync;
+pub mod sync_pipeline;
 pub mod transaction_gossip;
 pub mod transport;
 pub mod types;
@@ -88,14 +90,16 @@ pub use ai_handler::{AINetworkHandler, NetworkInferenceExecutor, NetworkInferenc
 pub use block_propagation::BlockPropagation;
 pub use bootnode::{resolve_bootnode, split_bootnode};
 pub use discovery::{Discovery, DiscoveryConfig};
-pub use gossip::{CheckpointLearningData, GossipConfig, GossipProtocol, LearningDedup};
+pub use gossip::{
+    BlockGossip, CheckpointLearningData, GossipConfig, GossipProtocol, LearningDedup,
+};
 pub use learning_messages::{
     AdapterOffer, BelnapConfidence, LearningEmbedding, LearningMessage, PerformanceProfile,
 };
 pub use nat::{NatInfo, NatType};
 pub use noise::NoiseKeypair;
 pub use peer::{Peer, PeerId, PeerInfo, PeerManager, PeerManagerConfig};
-pub use protocol::{ModelMetadata, NetworkMessage, Protocol, ProtocolVersion};
+pub use protocol::{CheckpointSignature, ModelMetadata, NetworkMessage, Protocol, ProtocolVersion};
 pub use relay::{RelayError, RelayService};
 pub use sync::{SyncConfig, SyncManager, SyncState};
 pub use transaction_gossip::{GossipConfig as TxGossipConfig, TransactionGossip};

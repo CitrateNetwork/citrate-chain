@@ -1,10 +1,13 @@
 // citrate/core/execution/src/state/state_db.rs
 
 // State database managing all state
+use crate::state::mpt::{Mpt, EMPTY_ROOT};
+use crate::state::mpt_state::{account_trie_key, encode_account, storage_trie_key};
 use crate::state::{AccountManager, Trie};
 use crate::types::{Address, ExecutionError, JobId, ModelId, ModelState, TrainingJob};
 use citrate_consensus::types::Hash;
 use dashmap::{DashMap, DashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info};
 
@@ -16,8 +19,15 @@ pub struct StateDB {
     /// Account manager
     pub accounts: Arc<AccountManager>,
 
-    /// Storage tries for each account
-    storage_tries: Arc<DashMap<Address, Trie>>,
+    /// Storage tries for each account, copy-on-write: a `StateSnapshot` holds
+    /// another reference to each trie instead of a deep copy, and a write after
+    /// a snapshot copies only the one trie it touches (`Arc::make_mut`). The
+    /// reorg ring keeps 100 snapshots, so this is what keeps its cost
+    /// proportional to what changed rather than 100x the contract state. The
+    /// copy itself is O(1) in the contract's slots (the slot set is a
+    /// persistent map, `crate::state::slot_map`), and the write copies one
+    /// O(log n) path: see [`write_trie`].
+    storage_tries: Arc<DashMap<Address, Arc<Trie>>>,
 
     /// Contract code storage
     code_storage: Arc<DashMap<Hash, Vec<u8>>>,
@@ -28,8 +38,9 @@ pub struct StateDB {
     /// Training jobs
     training_jobs: Arc<DashMap<JobId, TrainingJob>>,
 
-    /// Global state trie
-    state_trie: Arc<parking_lot::RwLock<Trie>>,
+    /// Global state trie (rebuilt whole by `calculate_state_root`; shared, not
+    /// copied, by snapshots).
+    state_trie: Arc<parking_lot::RwLock<Arc<Trie>>>,
 
     /// C6 fix: Track dirty storage slots for persistence.
     /// Stores (address, key) pairs that have been modified since last commit.
@@ -41,6 +52,87 @@ pub struct StateDB {
     /// re-apply a branch in-memory (`apply_block_no_persist`) with NO durable
     /// writes — an aborted reorg that deployed a contract leaves nothing on disk.
     dirty_code: Arc<DashSet<Hash>>,
+
+    /// Height of the block whose post-state this db holds. It selects the
+    /// storage-root rule (`crate::storage_root_hardening`) for
+    /// [`Self::calculate_state_root`]. Set by block reward settlement (the one
+    /// step the producer, block import and trusted replay all run, after
+    /// execution and before the root), by restart hydration to the applied tip,
+    /// and carried by snapshots so a revert restores it. `0` (genesis) until
+    /// then.
+    root_height: AtomicU64,
+
+    /// Bumped on every change to `models` or `training_jobs` (and on every
+    /// restore). Never decreases, so an equal value read twice from the same
+    /// db means neither registry changed in between: the undo record of a
+    /// block that touches neither needs no model/job comparison.
+    model_job_generation: AtomicU64,
+
+    /// CV-14: the standard secure account MPT, folded incrementally from
+    /// `AccountManager::take_root_touched` (see `Self::mpt_state_root`). Shared,
+    /// not copied, by snapshots (its nodes are immutable).
+    account_mpt: Arc<parking_lot::Mutex<Mpt>>,
+
+    /// Accounts folded since the trie nodes were last handed to the node store,
+    /// and whether a restore made every trie a candidate (see
+    /// `Self::persist_trie_nodes`).
+    unpersisted: Arc<parking_lot::Mutex<(std::collections::HashSet<Address>, bool)>>,
+
+    /// Accounts re-encoded into the account MPT so far (a cost counter: a
+    /// restart that reuses persisted trie nodes folds none).
+    folded_accounts: Arc<AtomicU64>,
+}
+
+/// The sink [`StateDB::persist_trie_nodes`] hands a state's new trie nodes to,
+/// with its root.
+pub type TrieNodeWriter<'a> =
+    dyn FnMut(&StateRoot, &[crate::state::mpt::TrieNodeRecord]) -> anyhow::Result<()> + 'a;
+
+/// Which state-root function applies to a post-state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootRule {
+    /// The legacy structural root; `canonical` = storage roots from the slot set
+    /// (`crate::storage_root_hardening`).
+    Legacy { canonical: bool },
+    /// The standard MPT root (`crate::mpt_state_root`, CV-14).
+    Mpt,
+}
+
+/// What [`StateDB::reuse_persisted_trie`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrieReuse {
+    /// Accounts whose leaves were checked against the resident state.
+    pub accounts: usize,
+    /// Storage tries loaded from the node store and installed.
+    pub storage_tries: usize,
+}
+
+/// A slot proof (`eth_getProof` `storageProof` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageProof {
+    /// The slot key as stored (32 bytes for an EVM slot).
+    pub key: Vec<u8>,
+    /// The resident value (`None`: absent).
+    pub value: Option<Vec<u8>>,
+    /// RLP of the storage-trie nodes on keccak256(key)'s path, root first.
+    pub proof: Vec<Vec<u8>>,
+}
+
+/// An account proof against the MPT state root (`eth_getProof`).
+/// Data source: the node's incremental account and storage MPTs in this
+/// `StateDB` (the same tries the block's committed state root is the root of).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateProof {
+    pub state_root: StateRoot,
+    pub address: Address,
+    /// RLP of the account-trie nodes on keccak256(address)'s path, root first.
+    pub account_proof: Vec<Vec<u8>>,
+    /// The account leaf (`None`: absent or empty). Its encoding is
+    /// `crate::state::mpt_state::encode_account`.
+    pub account_leaf: Option<Vec<u8>>,
+    /// The account's storage root (`EMPTY_ROOT` when it holds no slot).
+    pub storage_hash: [u8; 32],
+    pub storage: Vec<StorageProof>,
 }
 
 impl StateDB {
@@ -51,9 +143,14 @@ impl StateDB {
             code_storage: Arc::new(DashMap::new()),
             models: Arc::new(DashMap::new()),
             training_jobs: Arc::new(DashMap::new()),
-            state_trie: Arc::new(parking_lot::RwLock::new(Trie::new())),
+            state_trie: Arc::new(parking_lot::RwLock::new(Arc::new(Trie::new()))),
             dirty_storage: Arc::new(DashSet::new()),
             dirty_code: Arc::new(DashSet::new()),
+            root_height: AtomicU64::new(0),
+            model_job_generation: AtomicU64::new(0),
+            account_mpt: Arc::new(parking_lot::Mutex::new(Mpt::new())),
+            unpersisted: Arc::new(parking_lot::Mutex::new((Default::default(), true))),
+            folded_accounts: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -71,9 +168,14 @@ impl StateDB {
             code_storage: self.code_storage.clone(),
             models: Arc::new(DashMap::new()),
             training_jobs: Arc::new(DashMap::new()),
-            state_trie: Arc::new(parking_lot::RwLock::new(Trie::new())),
+            state_trie: Arc::new(parking_lot::RwLock::new(Arc::new(Trie::new()))),
             dirty_storage: Arc::new(DashSet::new()),
             dirty_code: Arc::new(DashSet::new()),
+            root_height: AtomicU64::new(0),
+            model_job_generation: AtomicU64::new(0),
+            account_mpt: Arc::new(parking_lot::Mutex::new(Mpt::new())),
+            unpersisted: Arc::new(parking_lot::Mutex::new((Default::default(), true))),
+            folded_accounts: Arc::new(AtomicU64::new(0)),
         };
         iso.restore(self.snapshot());
         iso
@@ -103,16 +205,75 @@ impl StateDB {
     /// SRP-S3b diagnostic: recompute an account's storage_root FRESH from its resident
     /// storage trie (what `calculate_state_root` folds), or `None` if no trie is resident.
     pub fn get_storage_root_recomputed(&self, address: &Address) -> Option<Hash> {
-        self.storage_tries.get(address).map(|t| t.root_hash())
+        let rule = self.root_rule(
+            crate::storage_root_hardening::storage_root_hardening_height(),
+            self.root_height(),
+        );
+        self.storage_root_with_rule(address, rule)
+    }
+
+    /// An account's storage_root under an explicit activation and height (the
+    /// fold [`Self::calculate_state_root_with`] uses), or `None` if no trie is
+    /// resident.
+    pub fn storage_root_with(
+        &self,
+        activation: Option<u64>,
+        height: u64,
+        address: &Address,
+    ) -> Option<Hash> {
+        self.storage_root_with_rule(address, self.root_rule(activation, height))
+    }
+
+    fn storage_root_with_rule(&self, address: &Address, rule: RootRule) -> Option<Hash> {
+        self.storage_tries
+            .get(address)
+            .map(|t| Self::storage_root_of(&t, rule))
+    }
+
+    /// The storage root of one trie: the MPT root under the MPT rule; else a
+    /// function of its slot set from the hardening height, the legacy
+    /// structural hash below it.
+    fn storage_root_of(trie: &Trie, rule: RootRule) -> Hash {
+        match rule {
+            RootRule::Mpt => Hash::new(trie.mpt_root()),
+            RootRule::Legacy { canonical: true } => trie.root_hash(),
+            RootRule::Legacy { canonical: false } => trie.legacy_root_hash(),
+        }
+    }
+
+    /// The root rule for the post-state of the block at `height`, under the
+    /// storage-root hardening `activation` and the process-wide MPT activation.
+    fn root_rule(&self, activation: Option<u64>, height: u64) -> RootRule {
+        if crate::mpt_state_root::mpt_state_root_active(height) {
+            RootRule::Mpt
+        } else {
+            RootRule::Legacy {
+                canonical: crate::storage_root_hardening::active_at(activation, height),
+            }
+        }
+    }
+
+    /// Record the height of the block whose post-state this db now holds.
+    pub fn set_root_height(&self, height: u64) {
+        self.root_height.store(height, Ordering::SeqCst);
+    }
+
+    /// The height of the block whose post-state this db holds (see
+    /// `root_height`).
+    pub fn root_height(&self) -> u64 {
+        self.root_height.load(Ordering::SeqCst)
     }
 
     /// Set storage value
     pub fn set_storage(&self, address: Address, key: Vec<u8>, value: Vec<u8>) {
         self.dirty_storage.insert((address, key.clone()));
-        self.storage_tries
+        let mut trie = self
+            .storage_tries
             .entry(address)
-            .or_default()
-            .insert(key, value);
+            .or_insert_with(|| Arc::new(Trie::for_current_rule()));
+        write_trie(trie.value_mut()).insert(key, value);
+        drop(trie);
+        self.accounts.mark_root_touched(address);
     }
 
     /// PIL-13b: warm the in-memory storage cache from the persistent
@@ -121,18 +282,23 @@ impl StateDB {
     /// it would create a no-op flush at next commit. Used by the REVM
     /// Database adapter to hydrate cold-cache misses for view calls.
     pub fn cache_storage(&self, address: Address, key: Vec<u8>, value: Vec<u8>) {
-        self.storage_tries
+        let mut trie = self
+            .storage_tries
             .entry(address)
-            .or_default()
-            .insert(key, value);
+            .or_insert_with(|| Arc::new(Trie::for_current_rule()));
+        write_trie(trie.value_mut()).insert(key, value);
+        drop(trie);
+        // Not dirty (the store has it), but the root must still see it.
+        self.accounts.mark_root_touched(address);
     }
 
     /// Delete storage value
     pub fn delete_storage(&self, address: Address, key: &[u8]) {
         self.dirty_storage.insert((address, key.to_vec()));
         if let Some(mut trie) = self.storage_tries.get_mut(&address) {
-            trie.remove(key);
+            write_trie(trie.value_mut()).remove(key);
         }
+        self.accounts.mark_root_touched(address);
     }
 
     /// Get all dirty storage slots and clear dirty tracking
@@ -178,6 +344,7 @@ impl StateDB {
         }
 
         self.models.insert(model_id, model);
+        self.bump_model_job_generation();
         info!("Registered model: {:?}", model_id);
         Ok(())
     }
@@ -194,6 +361,7 @@ impl StateDB {
         }
 
         self.models.insert(model_id, model);
+        self.bump_model_job_generation();
         Ok(())
     }
 
@@ -213,6 +381,7 @@ impl StateDB {
         }
 
         self.training_jobs.insert(job_id, job);
+        self.bump_model_job_generation();
         info!("Created training job: {:?}", job_id);
         Ok(())
     }
@@ -233,7 +402,61 @@ impl StateDB {
         }
 
         self.training_jobs.insert(job_id, job);
+        self.bump_model_job_generation();
         Ok(())
+    }
+
+    /// Apply a model-registry entry recorded in a committed tx journal.
+    ///
+    /// Insert-or-replace: the executor already checked existence against the
+    /// journal-first view when the tx ran, and the MVCC check guarantees no
+    /// other committed tx changed the entry since. Only the journal drain calls
+    /// this; inside a tx, write through the journal.
+    pub(crate) fn apply_journaled_model(&self, model_id: ModelId, model: ModelState) {
+        self.models.insert(model_id, model);
+        self.bump_model_job_generation();
+    }
+
+    /// Apply a training-job entry recorded in a committed tx journal
+    /// (see [`Self::apply_journaled_model`]).
+    pub(crate) fn apply_journaled_job(&self, job_id: JobId, job: TrainingJob) {
+        self.training_jobs.insert(job_id, job);
+        self.bump_model_job_generation();
+    }
+
+    fn bump_model_job_generation(&self) {
+        self.model_job_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The model/job change counter (see the field). Pair it with a
+    /// [`Self::snapshot`] taken at the same moment and pass both to
+    /// [`Self::model_job_pre_images`].
+    pub fn model_job_generation(&self) -> u64 {
+        self.model_job_generation.load(Ordering::SeqCst)
+    }
+
+    /// The model and training-job pre-images, in `prev`, of every entry that
+    /// differs now (`None`: absent in `prev`). `prev` must be a snapshot of
+    /// this db taken when [`Self::model_job_generation`] read `generation`;
+    /// when it still reads the same, neither registry changed and the answer
+    /// is empty without comparing anything.
+    pub fn model_job_pre_images(
+        &self,
+        prev: &StateSnapshot,
+        generation: u64,
+    ) -> crate::executor::ModelJobUndo {
+        if self.model_job_generation() == generation {
+            return crate::executor::ModelJobUndo::default();
+        }
+        let jobs: Vec<(JobId, TrainingJob)> = self
+            .training_jobs
+            .iter()
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect();
+        crate::executor::ModelJobUndo {
+            models: pre_images_by_encoding(&prev.models, &self.all_models()),
+            jobs: pre_images_by_encoding(&prev.training_jobs, &jobs),
+        }
     }
 
     /// Calculate state root.
@@ -268,8 +491,36 @@ impl StateDB {
     ///    marks the same accounts dirty per block), so the accumulated trie —
     ///    and its root — is identical across the fleet (see
     ///    `state_root_is_operation_order_independent`).
+    ///
+    /// The storage-root rule follows the process-wide storage-root hardening
+    /// height and this db's [`Self::root_height`]; see
+    /// [`Self::calculate_state_root_with`].
     pub fn calculate_state_root(&self) -> StateRoot {
-        let mut state_trie = self.state_trie.write();
+        self.calculate_state_root_at(self.root_height())
+    }
+
+    /// The state root of the post-state of the block at `height`, under the
+    /// process-wide storage-root hardening height.
+    pub fn calculate_state_root_at(&self, height: u64) -> StateRoot {
+        self.calculate_state_root_with(
+            crate::storage_root_hardening::storage_root_hardening_height(),
+            height,
+        )
+    }
+
+    /// The state root under an explicit storage-root hardening `activation`,
+    /// for the post-state of the block at `height`. At and after the activation
+    /// each account's `storage_root` is a function of its slot set only; below
+    /// it (and with no activation) it is the legacy structural hash, so every
+    /// historical root is reproduced byte for byte.
+    pub fn calculate_state_root_with(&self, activation: Option<u64>, height: u64) -> StateRoot {
+        // CV-14: from the MPT activation, the standard incremental root.
+        let rule = self.root_rule(activation, height);
+        if rule == RootRule::Mpt {
+            return self.mpt_state_root();
+        }
+        let mut state_trie_slot = self.state_trie.write();
+        let mut state_trie = Trie::new();
 
         // SRP (ADR-2026-07-21-state-root-purity, Decision §1+§2): the consensus root MUST
         // be a PURE FUNCTION of committed state — identical whether a node produced,
@@ -288,7 +539,6 @@ impl StateDB {
         // class). The resident map is never evicted; a restarted node fully hydrates it
         // first (WP-2.2). Deterministic address-sorted insertion preserves the PR-#88
         // order-independence invariant.
-        *state_trie = Trie::new();
 
         let mut all = self.accounts.all_accounts();
         all.sort_unstable_by_key(|a| a.0 .0);
@@ -298,7 +548,7 @@ impl StateDB {
             // trie — for EVERY account, not just dirty ones — so a slot change via any
             // path is reflected. (Recomputes identically each call → idempotent.)
             if let Some(storage_trie) = self.storage_tries.get(&address) {
-                account.storage_root = storage_trie.root_hash();
+                account.storage_root = Self::storage_root_of(&storage_trie, rule);
                 // Keep the resident account consistent with what we hash.
                 self.accounts.set_account(address, account.clone());
             }
@@ -325,7 +575,320 @@ impl StateDB {
             state_trie.insert(address.0.to_vec(), encoded);
         }
 
-        state_trie.root_hash()
+        // Rebuilt by inserts only, so the structural hash is already a function
+        // of the account set.
+        let root = state_trie.legacy_root_hash();
+        *state_trie_slot = Arc::new(state_trie);
+        root
+    }
+
+    /// CV-14 (a)+(b): the standard secure MPT state root, computed
+    /// incrementally.
+    ///
+    /// PURITY (ADR-2026-07-21-state-root-purity keeps its intent: the root
+    /// commits to the committed state and to nothing else). The account trie
+    /// is NOT rebuilt from the resident set every call. Instead:
+    ///
+    ///   * every change to a resident account or to its storage, by any path
+    ///     (writes, non-dirtying loads and read-throughs, restores, undo
+    ///     pre-images), records the address in `AccountManager::root_touched`,
+    ///     and every storage-trie change records the slot key in that trie;
+    ///   * this fold re-encodes exactly those accounts (with their storage
+    ///     roots, themselves caught up the same way) and updates their paths;
+    ///   * so between folds, every address not recorded has a leaf equal to the
+    ///     encoding of its resident entry, and after the fold all of them do.
+    ///
+    /// The MPT has one shape per key/value set and each node's cached hash is a
+    /// function of that node alone, so the result equals the from-scratch root
+    /// of the same state ([`Self::reference_state_root`]) whatever was cached,
+    /// in whatever order the changes came (`incremental_root_equals_from_scratch`,
+    /// `root_is_pure_function_of_state`). Cost: O(changed keys x depth).
+    pub fn mpt_state_root(&self) -> StateRoot {
+        let mut trie = self.account_mpt.lock();
+        let touched = self.accounts.take_root_touched();
+        if touched.is_empty() {
+            return Hash::new(trie.root_hash());
+        }
+        for address in &touched {
+            let key = account_trie_key(&address.0);
+            let storage_root = self
+                .storage_tries
+                .get(address)
+                .map(|t| t.mpt_root())
+                .unwrap_or(EMPTY_ROOT);
+            match self.committed_account(address) {
+                None => trie.remove(&key),
+                Some(account) => {
+                    // Keep the resident account consistent with what is hashed
+                    // (`Hash::default()` is how the executor spells "no storage").
+                    let folded = if storage_root == EMPTY_ROOT {
+                        Hash::default()
+                    } else {
+                        Hash::new(storage_root)
+                    };
+                    self.accounts.set_folded_storage_root(*address, folded);
+                    match encode_account(&account, &storage_root) {
+                        Some(leaf) => trie.insert(&key, &leaf),
+                        None => trie.remove(&key),
+                    }
+                }
+            }
+        }
+        self.folded_accounts
+            .fetch_add(touched.len() as u64, Ordering::Relaxed);
+        self.unpersisted.lock().0.extend(touched);
+        let root = Hash::new(trie.root_hash());
+        drop(trie);
+        // Debug builds (every test, every debug devnet) check the incremental
+        // root against the from-scratch reference on every fold: a change that
+        // reached the state without reaching `root_touched` fails here, at the
+        // block that made it.
+        #[cfg(debug_assertions)]
+        {
+            let reference = self.reference_state_root();
+            debug_assert_eq!(
+                root, reference,
+                "CV-14: incremental MPT root != from-scratch reference (a state change bypassed root_touched)"
+            );
+        }
+        root
+    }
+
+    /// Accounts re-encoded into the account MPT since this db was created.
+    pub fn mpt_folded_accounts(&self) -> u64 {
+        self.folded_accounts.load(Ordering::Relaxed)
+    }
+
+    /// The account the MPT state root commits for `address`: its resident
+    /// entry, or, for an address that holds storage but has no resident entry
+    /// (the governance precompile writes its slots without creating one), the
+    /// default account holding those slots. `None`: nothing to commit.
+    /// Spec: docs/consensus/STATE_ROOT_MPT.md §3.
+    fn committed_account(&self, address: &Address) -> Option<crate::types::AccountState> {
+        self.accounts.get_resident(address).or_else(|| {
+            self.storage_tries
+                .contains_key(address)
+                .then(crate::types::AccountState::default)
+        })
+    }
+
+    /// Every (address, account) [`Self::committed_account`] names: the resident
+    /// accounts plus the storage-only addresses.
+    fn committed_accounts(&self) -> Vec<(Address, crate::types::AccountState)> {
+        let mut all = self.accounts.all_accounts();
+        let resident: std::collections::HashSet<Address> = all.iter().map(|(a, _)| *a).collect();
+        for entry in self.storage_tries.iter() {
+            if !resident.contains(entry.key()) {
+                all.push((*entry.key(), crate::types::AccountState::default()));
+            }
+        }
+        all
+    }
+
+    /// The MPT state root of the resident state computed FROM SCRATCH: every
+    /// committed account (resident, or storage-only) and slot re-encoded and
+    /// the whole trie built in one pass (`mpt::root_from_sorted`), with no cache, no incremental trie and
+    /// no side effect. The reference [`Self::mpt_state_root`] is tested and
+    /// replayed against (tools/replay-ref).
+    pub fn reference_state_root(&self) -> StateRoot {
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = self
+            .committed_accounts()
+            .into_iter()
+            .filter_map(|(address, account)| {
+                let storage_root = self
+                    .storage_tries
+                    .get(&address)
+                    .map(|t| t.reference_mpt_root())
+                    .unwrap_or(EMPTY_ROOT);
+                encode_account(&account, &storage_root)
+                    .map(|leaf| (account_trie_key(&address.0).to_vec(), leaf))
+            })
+            .collect();
+        Hash::new(crate::state::mpt::root_from_sorted(entries))
+    }
+
+    /// The from-scratch reference for [`Self::calculate_state_root_with`]: the
+    /// MPT reference under the MPT rule; the legacy root (already rebuilt from
+    /// scratch every call) below it.
+    pub fn reference_state_root_with(&self, activation: Option<u64>, height: u64) -> StateRoot {
+        match self.root_rule(activation, height) {
+            RootRule::Mpt => self.reference_state_root(),
+            RootRule::Legacy { .. } => self.calculate_state_root_with(activation, height),
+        }
+    }
+
+    /// Whether this db's post-state is rooted by the MPT rule.
+    pub fn mpt_rule_active(&self) -> bool {
+        crate::mpt_state_root::mpt_state_root_active(self.root_height())
+    }
+
+    /// The `eth_getProof` proof of `address` and its slots `keys` against the
+    /// current MPT state root. Data source: this db's incremental account and
+    /// storage MPTs. An error when the MPT rule is not active for this
+    /// post-state (the legacy root has no proofs).
+    pub fn get_proof(&self, address: &Address, keys: &[Vec<u8>]) -> Result<StateProof, String> {
+        if !self.mpt_rule_active() {
+            return Err(format!(
+                "state proofs need the MPT state root (CV-14); it is not active at height {}",
+                self.root_height()
+            ));
+        }
+        let state_root = self.mpt_state_root();
+        let account_trie = self.account_mpt.lock().clone();
+        let account_key = account_trie_key(&address.0);
+        let storage = self
+            .storage_tries
+            .get(address)
+            .map(|t| t.mpt())
+            .unwrap_or_default();
+        Ok(StateProof {
+            state_root,
+            address: *address,
+            account_proof: account_trie.proof(&account_key),
+            account_leaf: account_trie.get(&account_key).map(<[u8]>::to_vec),
+            storage_hash: storage.root_hash(),
+            storage: keys
+                .iter()
+                .map(|k| StorageProof {
+                    key: k.clone(),
+                    value: self.get_storage(address, k),
+                    proof: storage.proof(&storage_trie_key(k)),
+                })
+                .collect(),
+        })
+    }
+
+    /// Hand every trie node of the current MPT state that the node store does
+    /// not have yet to `write` (with the state root), then record them as
+    /// persisted. Returns (root, nodes written). Under the legacy rule there
+    /// is nothing to persist.
+    ///
+    /// The node store is a cache: a node it lacks (a failed write, a crash, a
+    /// prune) makes a restart rebuild the trie from state
+    /// ([`Self::reuse_persisted_trie`] fails over), never changes a root.
+    pub fn persist_trie_nodes(
+        &self,
+        write: &mut TrieNodeWriter<'_>,
+    ) -> anyhow::Result<(StateRoot, usize)> {
+        let root = self.mpt_state_root();
+        let account = self.account_mpt.lock().clone();
+        let (addresses, all) = {
+            let mut u = self.unpersisted.lock();
+            (std::mem::take(&mut u.0), std::mem::replace(&mut u.1, false))
+        };
+        let storage: Vec<Mpt> = if all {
+            self.storage_tries.iter().map(|t| t.value().mpt()).collect()
+        } else {
+            addresses
+                .iter()
+                .filter_map(|a| self.storage_tries.get(a).map(|t| t.mpt()))
+                .collect()
+        };
+        let mut nodes = Vec::new();
+        account.collect_unpersisted(&mut nodes);
+        for m in &storage {
+            m.collect_unpersisted(&mut nodes);
+        }
+        nodes.sort_unstable_by_key(|a| a.0);
+        nodes.dedup_by(|a, b| a.0 == b.0);
+        if let Err(e) = write(&root, &nodes) {
+            // Keep them candidates for the next attempt.
+            let mut u = self.unpersisted.lock();
+            u.0.extend(addresses);
+            u.1 |= all;
+            return Err(e);
+        }
+        account.mark_persisted();
+        for m in &storage {
+            m.mark_persisted();
+        }
+        Ok((root, nodes.len()))
+    }
+
+    /// Restart: reuse the persisted trie with root `root` (from `source`, RLP
+    /// by node hash) instead of rebuilding it from the hydrated state.
+    ///
+    /// Every node is checked as it loads (hash, canonical encoding and shape),
+    /// and every leaf against the hydrated resident state: each account leaf
+    /// must be the encoding of its resident account, each storage trie must
+    /// hold exactly the resident slots, and every resident account without a
+    /// leaf must be empty. Only then is the trie installed. On any difference
+    /// nothing in the account trie changes and the error says why; the next
+    /// root is then built from the resident state as on a cold start. Either
+    /// way the root is the same function of the state (purity), the store only
+    /// saves the rebuild.
+    pub fn reuse_persisted_trie(
+        &self,
+        root: &StateRoot,
+        source: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    ) -> Result<TrieReuse, String> {
+        use std::collections::HashMap;
+        let account_trie = Mpt::load(root.as_bytes(), source).map_err(|e| e.to_string())?;
+        let mut by_key: HashMap<[u8; 32], (Address, crate::types::AccountState)> = self
+            .committed_accounts()
+            .into_iter()
+            .map(|(a, s)| (account_trie_key(&a.0), (a, s)))
+            .collect();
+        let mut reuse = TrieReuse {
+            accounts: 0,
+            storage_tries: 0,
+        };
+        let mut folded: Vec<(Address, Hash)> = Vec::new();
+        for (key, leaf) in account_trie.entries() {
+            let key = <[u8; 32]>::try_from(key.as_slice())
+                .map_err(|_| "an account-trie key that is not 32 bytes".to_string())?;
+            let (address, account) = by_key
+                .remove(&key)
+                .ok_or_else(|| format!("a leaf 0x{} for no resident account", hex::encode(key)))?;
+            let storage_root = crate::state::mpt_state::account_leaf_storage_root(&leaf)
+                .ok_or_else(|| format!("account {address}: malformed leaf"))?;
+            let installed = match self.storage_tries.get(&address) {
+                Some(t) => {
+                    let m = Mpt::load(&storage_root, source).map_err(|e| e.to_string())?;
+                    t.install_mpt_if_matches(m)
+                }
+                None => storage_root == EMPTY_ROOT,
+            };
+            if !installed {
+                return Err(format!("account {address}: storage differs from its trie"));
+            }
+            if storage_root != EMPTY_ROOT {
+                reuse.storage_tries = reuse.storage_tries.saturating_add(1);
+            }
+            if encode_account(&account, &storage_root).as_deref() != Some(leaf.as_slice()) {
+                return Err(format!(
+                    "account {address}: resident state differs from its leaf"
+                ));
+            }
+            folded.push((
+                address,
+                if storage_root == EMPTY_ROOT {
+                    Hash::default()
+                } else {
+                    Hash::new(storage_root)
+                },
+            ));
+            reuse.accounts = reuse.accounts.saturating_add(1);
+        }
+        // Resident accounts with no leaf must be empty (absent from the trie).
+        for (address, account) in by_key.values() {
+            let empty_storage = match self.storage_tries.get(address) {
+                Some(t) => t.install_mpt_if_matches(Mpt::new()),
+                None => true,
+            };
+            if !empty_storage || encode_account(account, &EMPTY_ROOT).is_some() {
+                return Err(format!("account {address}: resident but not in the trie"));
+            }
+        }
+        let mut trie = self.account_mpt.lock();
+        *trie = account_trie;
+        let _ = self.accounts.take_root_touched();
+        for (address, sr) in folded {
+            self.accounts.set_folded_storage_root(address, sr);
+        }
+        // Everything installed came from the store.
+        *self.unpersisted.lock() = (Default::default(), false);
+        Ok(reuse)
     }
 
     /// SRP-S4 diagnostic — an INJECTIVE full-state fingerprint that DISTINGUISHES two
@@ -338,13 +901,17 @@ impl StateDB {
     /// diff two nodes at a wedge height. DIAGNOSTIC ONLY — never a consensus value.
     pub fn full_state_fingerprint(&self) -> Hash {
         use sha3::{Digest, Keccak256};
+        let rule = self.root_rule(
+            crate::storage_root_hardening::storage_root_hardening_height(),
+            self.root_height(),
+        );
         let mut all = self.accounts.all_accounts();
         all.sort_unstable_by_key(|a| a.0 .0);
         let mut h = Keccak256::new();
         for (address, mut account) in all {
             let slots: Vec<(Vec<u8>, Vec<u8>)> = match self.storage_tries.get(&address) {
                 Some(t) => {
-                    account.storage_root = t.root_hash();
+                    account.storage_root = Self::storage_root_of(&t, rule);
                     let mut s: Vec<(Vec<u8>, Vec<u8>)> = t.entries_map().into_iter().collect();
                     s.sort();
                     s
@@ -372,14 +939,18 @@ impl StateDB {
     /// SRP-S4 diagnostic — per-account lines for the injective fingerprint above, so a
     /// diff of two nodes' dumps at a wedge height NAMES the diverging account/slot-count.
     pub fn full_state_digest_lines(&self) -> Vec<String> {
+        let rule = self.root_rule(
+            crate::storage_root_hardening::storage_root_hardening_height(),
+            self.root_height(),
+        );
         let mut all = self.accounts.all_accounts();
         all.sort_unstable_by_key(|a| a.0 .0);
         all.into_iter()
             .map(|(address, mut account)| {
                 let nslots = match self.storage_tries.get(&address) {
                     Some(t) => {
-                        account.storage_root = t.root_hash();
-                        t.entries_map().len()
+                        account.storage_root = Self::storage_root_of(&t, rule);
+                        t.len()
                     }
                     None => 0,
                 };
@@ -439,6 +1010,8 @@ impl StateDB {
                 .collect(),
             dirty_code: self.dirty_code.iter().map(|h| *h).collect(),
             state_trie: self.state_trie.read().clone(),
+            root_height: self.root_height(),
+            account_mpt: self.account_mpt.lock().clone(),
         }
     }
 
@@ -467,6 +1040,12 @@ impl StateDB {
 
         // Restore the accumulating account trie (see StateSnapshot::state_trie).
         *self.state_trie.write() = snapshot.state_trie;
+        self.set_root_height(snapshot.root_height);
+        // CV-14: the account MPT the snapshot's accounts were folded into, with
+        // the snapshot's root-touched set (restored by `accounts.restore`).
+        *self.account_mpt.lock() = snapshot.account_mpt;
+        // The restored tries may hold nodes never handed to the store.
+        self.unpersisted.lock().1 = true;
 
         // Restore models
         self.models.clear();
@@ -479,6 +1058,7 @@ impl StateDB {
         for (id, job) in snapshot.training_jobs {
             self.training_jobs.insert(id, job);
         }
+        self.bump_model_job_generation();
 
         debug!("State restored from snapshot");
     }
@@ -498,6 +1078,13 @@ impl Default for StateDB {
     }
 }
 
+/// An account's value before a change (`None`: absent).
+pub type AccountPreImage = (Address, Option<crate::types::AccountState>);
+
+/// A storage slot's value before a change: `(address, slot key, value)`
+/// (`None`: absent).
+pub type StoragePreImage = (Address, Vec<u8>, Option<Vec<u8>>);
+
 /// State snapshot for rollback.
 ///
 /// `Clone` supports the execute-on-receive reorg snapshot ring
@@ -507,7 +1094,8 @@ impl Default for StateDB {
 #[derive(Clone)]
 pub struct StateSnapshot {
     accounts: crate::state::account::AccountSnapshot,
-    storage_tries: Vec<(Address, Trie)>,
+    /// Shared with the live `StateDB` (copy-on-write; see `StateDB::storage_tries`).
+    storage_tries: Vec<(Address, Arc<Trie>)>,
     models: Vec<(ModelId, ModelState)>,
     training_jobs: Vec<(JobId, TrainingJob)>,
     dirty_storage: Vec<(Address, Vec<u8>)>,
@@ -519,13 +1107,163 @@ pub struct StateSnapshot {
     /// rebuilt from scratch), so a snapshot that omitted it left the trie polluted after
     /// a restore — a rejected apply_block would then still report the (uncommitted)
     /// candidate root. Capturing + restoring it makes revert byte-exact.
-    state_trie: Trie,
+    state_trie: Arc<Trie>,
+    /// `StateDB::root_height` at snapshot time, so a revert also restores the
+    /// storage-root rule of the restored state.
+    root_height: u64,
+    /// CV-14: the account MPT at snapshot time (shared nodes, O(1) to hold).
+    /// Together with the accounts' root-touched set it is consistent with the
+    /// snapshot's accounts: restoring both restores the incremental root.
+    account_mpt: Mpt,
 }
 
 impl StateSnapshot {
     /// All captured accounts (address → state). For reorg store reconciliation.
     pub fn account_entries(&self) -> &[(Address, crate::types::AccountState)] {
         self.accounts.entries()
+    }
+
+    /// The pre-images, in `prev`, of every account and storage slot whose
+    /// value differs in `self`: applying them to `self` with
+    /// [`Self::with_pre_images`] gives `prev`'s accounts and storage. `None`
+    /// means the key is absent in `prev`. Storage tries `self` still shares
+    /// with `prev` (the same `Arc`: copy-on-write leaves an unchanged trie
+    /// shared while `prev` holds it) are skipped without being read.
+    pub fn pre_images_since(
+        &self,
+        prev: &StateSnapshot,
+    ) -> (Vec<AccountPreImage>, Vec<StoragePreImage>) {
+        use std::collections::HashMap;
+        let before: HashMap<&Address, &crate::types::AccountState> =
+            prev.account_entries().iter().map(|(a, s)| (a, s)).collect();
+        let after: HashMap<&Address, &crate::types::AccountState> =
+            self.account_entries().iter().map(|(a, s)| (a, s)).collect();
+        let mut accounts = Vec::new();
+        for (addr, state) in &after {
+            let old = before.get(addr).copied();
+            if old != Some(*state) {
+                accounts.push((**addr, old.cloned()));
+            }
+        }
+        for (addr, state) in &before {
+            if !after.contains_key(addr) {
+                accounts.push((**addr, Some((*state).clone())));
+            }
+        }
+
+        let before_tries: HashMap<&Address, &Arc<Trie>> =
+            prev.storage_tries.iter().map(|(a, t)| (a, t)).collect();
+        let after_tries: HashMap<&Address, &Arc<Trie>> =
+            self.storage_tries.iter().map(|(a, t)| (a, t)).collect();
+        let mut storage = Vec::new();
+        for (addr, trie) in &after_tries {
+            let old = before_tries.get(addr).copied();
+            if old.is_some_and(|o| Arc::ptr_eq(o, trie)) {
+                continue;
+            }
+            // Only the slots that differ are visited: the two versions share
+            // every other node of the slot map.
+            match old {
+                Some(o) => o.diff_slots(trie, |key, was, _now| {
+                    storage.push((**addr, key.to_vec(), was.map(<[u8]>::to_vec)));
+                }),
+                None => trie.for_each_slot(|key, _| storage.push((**addr, key.to_vec(), None))),
+            }
+        }
+        for (addr, trie) in &before_tries {
+            if !after_tries.contains_key(addr) {
+                trie.for_each_slot(|key, value| {
+                    storage.push((**addr, key.to_vec(), Some(value.to_vec())));
+                });
+            }
+        }
+        (accounts, storage)
+    }
+
+    /// The pre-images, in `prev`, of every model and training job that differs
+    /// in `self` (compared by their encoding; `None`: absent in `prev`).
+    pub fn model_job_pre_images_since(
+        &self,
+        prev: &StateSnapshot,
+    ) -> crate::executor::ModelJobUndo {
+        crate::executor::ModelJobUndo {
+            models: pre_images_by_encoding(&prev.models, &self.models),
+            jobs: pre_images_by_encoding(&prev.training_jobs, &self.training_jobs),
+        }
+    }
+
+    /// This snapshot with model and training-job pre-images applied (`Some`
+    /// is written, `None` removes the entry).
+    pub fn with_model_job_pre_images(mut self, undo: &crate::executor::ModelJobUndo) -> Self {
+        self.models = apply_pre_images(std::mem::take(&mut self.models), &undo.models);
+        self.training_jobs = apply_pre_images(std::mem::take(&mut self.training_jobs), &undo.jobs);
+        self
+    }
+
+    /// This snapshot with `accounts` and `storage` pre-images applied (a
+    /// `Some` value is written, `None` removes the key; a contract left with
+    /// no slots keeps no trie, as a node hydrated from the store has none),
+    /// nothing dirty, and `root_height` as given. Models, training jobs and
+    /// shared tries are carried over unchanged. The inverse of
+    /// [`Self::pre_images_since`] for accounts and storage.
+    pub fn with_pre_images(
+        &self,
+        accounts: &[AccountPreImage],
+        storage: &[StoragePreImage],
+        root_height: u64,
+    ) -> StateSnapshot {
+        use std::collections::{HashMap, HashSet};
+        let mut account_map: HashMap<Address, crate::types::AccountState> =
+            self.account_entries().iter().cloned().collect();
+        for (addr, state) in accounts {
+            match state {
+                Some(s) => {
+                    account_map.insert(*addr, s.clone());
+                }
+                None => {
+                    account_map.remove(addr);
+                }
+            }
+        }
+        let mut tries: HashMap<Address, Arc<Trie>> = self.storage_tries.iter().cloned().collect();
+        let mut shrunk: HashSet<Address> = HashSet::new();
+        // CV-14: every account the pre-images change, or whose storage they
+        // change, must be re-folded into the (shared) account MPT.
+        let mut root_touched: HashSet<Address> =
+            self.accounts.root_touched().iter().copied().collect();
+        root_touched.extend(accounts.iter().map(|(a, _)| *a));
+        root_touched.extend(storage.iter().map(|(a, _, _)| *a));
+        for (addr, key, value) in storage {
+            let trie = tries
+                .entry(*addr)
+                .or_insert_with(|| Arc::new(Trie::for_current_rule()));
+            match value {
+                Some(v) => write_trie(trie).insert(key.clone(), v.clone()),
+                None => {
+                    write_trie(trie).remove(key);
+                    shrunk.insert(*addr);
+                }
+            }
+        }
+        for addr in shrunk {
+            if tries.get(&addr).is_some_and(|t| t.is_empty()) {
+                tries.remove(&addr);
+            }
+        }
+        StateSnapshot {
+            accounts: crate::state::account::AccountSnapshot::from_entries(
+                account_map.into_iter().collect(),
+                root_touched.into_iter().collect(),
+            ),
+            storage_tries: tries.into_iter().collect(),
+            models: self.models.clone(),
+            training_jobs: self.training_jobs.clone(),
+            dirty_storage: Vec::new(),
+            dirty_code: Vec::new(),
+            state_trie: self.state_trie.clone(),
+            root_height,
+            account_mpt: self.account_mpt.clone(),
+        }
     }
 
     /// All captured contract storage as address → (slot key → value). Enumerated
@@ -538,6 +1276,64 @@ impl StateSnapshot {
             .map(|(addr, trie)| (*addr, trie.entries_map()))
             .collect()
     }
+}
+
+/// A storage trie made writable: copied if a snapshot shares it (O(1) in its
+/// slots, see `Trie`'s `Clone`), and without its legacy tree once no legacy
+/// root is reachable in this process (`crate::mpt_state_root::legacy_root_reachable`:
+/// the MPT rule from genesis), so no old-format tree is maintained under it.
+fn write_trie(trie: &mut Arc<Trie>) -> &mut Trie {
+    let t = Arc::make_mut(trie);
+    if t.has_legacy_tree() && !crate::mpt_state_root::legacy_root_reachable() {
+        t.drop_legacy();
+    }
+    t
+}
+
+/// The entries of `before` that differ in `after` (by encoding), with their
+/// `before` value; `None` for entries `after` added.
+fn pre_images_by_encoding<K, V>(before: &[(K, V)], after: &[(K, V)]) -> Vec<(K, Option<V>)>
+where
+    K: Copy + Eq + std::hash::Hash,
+    V: Clone + serde::Serialize,
+{
+    use std::collections::HashMap;
+    let enc = |v: &V| bincode::serialize(v).ok();
+    let was: HashMap<K, &V> = before.iter().map(|(k, v)| (*k, v)).collect();
+    let now: HashMap<K, &V> = after.iter().map(|(k, v)| (*k, v)).collect();
+    let mut out = Vec::new();
+    for (k, v) in &now {
+        match was.get(k) {
+            Some(old) if enc(old).is_some() && enc(old) == enc(v) => {}
+            old => out.push((*k, old.map(|o| (*o).clone()))),
+        }
+    }
+    for (k, v) in &was {
+        if !now.contains_key(k) {
+            out.push((*k, Some((*v).clone())));
+        }
+    }
+    out
+}
+
+/// `entries` with `pre_images` applied: `Some` is written, `None` removed.
+fn apply_pre_images<K, V>(entries: Vec<(K, V)>, pre_images: &[(K, Option<V>)]) -> Vec<(K, V)>
+where
+    K: Copy + Eq + std::hash::Hash,
+    V: Clone,
+{
+    let mut map: std::collections::HashMap<K, V> = entries.into_iter().collect();
+    for (k, v) in pre_images {
+        match v {
+            Some(v) => {
+                map.insert(*k, v.clone());
+            }
+            None => {
+                map.remove(k);
+            }
+        }
+    }
+    map.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -597,6 +1393,112 @@ mod tests {
 
         assert_eq!(db.get_code(&code_hash), Some(code));
         assert_eq!(db.accounts.get_code_hash(&addr), code_hash);
+    }
+
+    /// A block's model/job pre-images, from the db and a snapshot taken with
+    /// its generation: empty when neither registry changed (no comparison),
+    /// otherwise exactly the entries that changed, with their earlier value.
+    /// A restore counts as a change.
+    #[test]
+    fn model_job_pre_images_track_every_registry_change() {
+        use crate::types::{ModelMetadata, UsageStats};
+        let model = |version: u32| ModelState {
+            owner: Address([1; 20]),
+            model_hash: Hash::new([0x77; 32]),
+            version,
+            metadata: ModelMetadata::default(),
+            access_policy: crate::types::AccessPolicy::Public,
+            usage_stats: UsageStats::default(),
+        };
+        let (m1, m2) = (ModelId(Hash::new([1; 32])), ModelId(Hash::new([2; 32])));
+        let db = StateDB::new();
+        db.register_model(m1, model(1)).expect("register");
+        let gen = db.model_job_generation();
+        let before = db.snapshot();
+        db.accounts.set_balance(Address([9; 20]), U256::from(5));
+        assert_eq!(
+            db.model_job_pre_images(&before, gen),
+            crate::executor::ModelJobUndo::default(),
+            "no registry change: empty"
+        );
+        db.update_model(m1, model(2)).expect("update");
+        db.register_model(m2, model(1)).expect("register");
+        let undo = db.model_job_pre_images(&before, gen);
+        let mut got: Vec<(ModelId, Option<u32>)> = undo
+            .models
+            .iter()
+            .map(|(id, m)| (*id, m.as_ref().map(|m| m.version)))
+            .collect();
+        got.sort_by_key(|(id, _)| id.0);
+        assert_eq!(got, vec![(m1, Some(1)), (m2, None)]);
+        assert!(undo.jobs.is_empty());
+        // Applied back, the pre-images give the earlier registry.
+        let back = db.snapshot().with_model_job_pre_images(&undo);
+        let restored = StateDB::new();
+        restored.restore(back);
+        assert_eq!(restored.get_model(&m1).map(|m| m.version), Some(1));
+        assert!(restored.get_model(&m2).is_none());
+        // A restore moves the generation: a stale pairing never reads "unchanged".
+        let gen2 = db.model_job_generation();
+        db.restore(before.clone());
+        assert_ne!(db.model_job_generation(), gen2);
+    }
+
+    /// The pre-images of a change, applied back, give the earlier state: the
+    /// same accounts, the same slots, the same root. A trie the change never
+    /// touched is not read.
+    #[test]
+    fn pre_images_since_and_with_pre_images_are_inverse() {
+        let db = StateDB::new();
+        let (a, b, c, d) = (
+            Address([1; 20]),
+            Address([2; 20]),
+            Address([3; 20]),
+            Address([4; 20]),
+        );
+        db.accounts.set_balance(a, U256::from(1000));
+        db.accounts.set_balance(b, U256::from(7));
+        db.set_storage(a, b"k1".to_vec(), b"v1".to_vec());
+        db.set_storage(a, b"k2".to_vec(), b"v2".to_vec());
+        db.set_storage(d, b"same".to_vec(), b"untouched".to_vec());
+        let prev_root = db.calculate_state_root();
+        let prev = db.snapshot();
+
+        db.accounts.set_balance(a, U256::from(900)); // changed
+        db.accounts.set_balance(c, U256::from(100)); // created
+        db.set_storage(a, b"k1".to_vec(), b"v1b".to_vec()); // slot changed
+        db.delete_storage(a, b"k2"); // slot removed
+        db.set_storage(c, b"n".to_vec(), b"new".to_vec()); // new contract storage
+        db.set_root_height(9);
+        let _ = db.calculate_state_root();
+        let cur = db.snapshot();
+
+        let (accounts, storage) = cur.pre_images_since(&prev);
+        assert!(
+            storage.iter().all(|(addr, _, _)| *addr != d),
+            "a shared, untouched trie is skipped: {storage:?}"
+        );
+        assert!(
+            accounts.contains(&(c, None)),
+            "a created account reverts to absent"
+        );
+        assert!(storage.contains(&(a, b"k2".to_vec(), Some(b"v2".to_vec()))));
+        assert!(storage.contains(&(c, b"n".to_vec(), None)));
+
+        let back = cur.with_pre_images(&accounts, &storage, prev.root_height);
+        let restored = StateDB::new();
+        restored.restore(back);
+        assert_eq!(restored.calculate_state_root(), prev_root);
+        assert_eq!(restored.accounts.get_balance(&a), U256::from(1000));
+        assert!(!restored.accounts.exists(&c));
+        assert_eq!(restored.get_storage(&a, b"k1"), Some(b"v1".to_vec()));
+        assert_eq!(restored.get_storage(&a, b"k2"), Some(b"v2".to_vec()));
+        assert_eq!(restored.get_storage(&c, b"n"), None);
+        assert!(
+            !restored.storage_tries.contains_key(&c),
+            "a contract left with no slots keeps no trie, as after hydration"
+        );
+        assert_eq!(restored.root_height(), prev.root_height);
     }
 
     #[test]

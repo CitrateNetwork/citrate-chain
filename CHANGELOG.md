@@ -2,6 +2,68 @@
 
 All notable changes in this PR are documented here. This follows a Keep‑a‑Changelog‑style summary grouped by impact. Please add an entry in every substantive PR going forward.
 
+## Unreleased
+
+### Fixed (node, storage)
+- **A node with more SST files than its open-file limit no longer crash-loops at start.** A node
+  launched from a macOS GUI app inherits a soft `RLIMIT_NOFILE` of 256, and RocksDB's default
+  `max_open_files = -1` opened every table file at `DB::Open`. A chain database past about 250
+  SSTs therefore failed every start with `While open a file for random read: …sst: Too many open
+  files`. Two changes fix this:
+  - `main` now raises the soft limit first, toward 65536. It stays within the hard limit and, on
+    macOS, within `kern.maxfilesperproc`, falling back to `OPEN_MAX`. The before and after values
+    are logged, and a refused raise never fails start-up.
+  - Every RocksDB open (read-write and read-only) bounds its LRU table cache from the limit in
+    effect. A quarter of the limit, at least 128 descriptors, is kept for sockets, logs and
+    pipes. The rest is split across the 2 databases the node can hold open at once, then clamped
+    to 64..8192 per database.
+  - New override: `CITRATE_ROCKSDB_MAX_OPEN_FILES`.
+
+### Changed (sync, node)
+- **Pipelined, peer-parallel block download for catch-up sync (#477).** A node more than 64
+  heights behind keeps up to 8 `GetBlocks` windows in flight across every connected peer it may
+  ask (at most 4 to one), anchored on that peer's own headers, and sends the next one when an
+  answer arrives instead of on the 2 s tick. Windows ask for up to 512 blocks; a peer's
+  timeout is `clamp(4 x p95 latency, 3 s, 30 s)`, and a window it fails goes to another peer.
+  Out-of-order answers wait in a bounded reorder buffer, so admission still sees blocks in
+  height order. Near the tip the existing tick driver is unchanged. No wire change.
+- **`Blocks` replies carry up to 1 MiB** (was 60 KiB), split into Noise-sized messages as since
+  #476. `Headers` and finality-certificate replies keep the 60 KiB single-message budget. A
+  requester that asks for 32 blocks still gets at most 32.
+- The sync tick no longer re-requests the same 64 headers every 2 s; headers are asked only
+  while a peer's header window is shorter than the pipeline's lookahead.
+
+### Changed (breaking, CLI)
+- `citrate contract verify` submits to CitrateScan's Etherscan-compatible API
+  (`--explorer-url`, default `https://explorer.citrate.ai/api`) instead of the node's
+  operator-only `citrate_verifyContract` method. Input is a forge/hardhat build-info, a hardhat
+  artifact, a standard JSON input, or one source file; `--watch` polls `checkverifystatus`.
+- **Removed flags:** `--runtime-bytecode` and `--runtime-bytecode-file`. They only fed the node
+  method; the explorer recompiles the source. Scripts passing them now fail at argument parsing.
+- `contract verify-get` (and `verify --get`) read the explorer's `getsourcecode`, not the node.
+- **Removed short flags that clashed (#448).** Several subcommand short flags reused the global
+  `-c` (`--config`), `-r` (`--rpc`) or `-v` (`--verbose`), or each other. Debug builds panicked
+  at startup; in release builds `contract deploy|call -a <account>` was read as the constructor
+  or method arguments. The long flags are unchanged; use them instead:
+  - `contract deploy`, `contract call`: `-a` (was both `--args` and `--account`) and `-v`
+    (`--value`) are gone. `-a` now fails at argument parsing.
+  - `contract verify`: `-c` (`--compiler`) is gone; `-c` is the global `--config`.
+  - `model deploy`: `-v` (`--version`) is gone; `-v` is the global `--verbose`.
+  - `advanced monitor` `-c` (`--count`), `advanced benchmark` `-c` (`--concurrency`) and
+    `advanced model-stats` `-r` (`--range`) are gone; `-c` and `-r` are the global flags.
+  - A unit test runs clap's `debug_assert` over the whole command tree, so a new clash fails CI.
+
+### Added
+- `contract verify` flags `--api-key`, `--constructor-args`, `--creation-tx`, `--chain-id`
+  (sends Etherscan v2 `chainid` only when given), `--watch`, `--poll-interval-ms`,
+  `--watch-timeout-secs`; single-file `--runs`, `--evm-version`, `--library`.
+- `contract verify-status <guid>` (with `--chain-id`, `--watch`).
+
+### Fixed
+- `contract verify`: explorer answers that come back as `HTTP <status>` or as a non-envelope
+  body are scrubbed of the API key (raw and percent-encoded) before they reach an error message,
+  like transport errors already were (#445 review follow-up).
+
 ## v0.4.0 — 2026-04-22
 
 Phase A (parallel execution), Phase B (genesis hardening), Phase C (GUI polish) all closed. First release where the executor layer is no longer the serialization bottleneck.
