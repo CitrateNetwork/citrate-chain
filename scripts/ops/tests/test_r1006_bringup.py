@@ -15,14 +15,29 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_guard  # noqa: E402  (fed #467 round 3: no ops test may reach a fleet host)
+
+
+def setUpModule():
+    fleet_guard.install()
+
+
+def tearDownModule():
+    fleet_guard.uninstall()
+
+
 OPS = REPO / "scripts" / "ops"
 BRINGUP = OPS / "r1006_bringup.sh"
 AGENT = OPS / "r1006" / "host_agent.sh"
@@ -87,8 +102,10 @@ class Env:
         (self.state / "build.json").write_text(json.dumps({"sha": "0" * 40, "sha256": s256, "fingerprint": "0x",
                                                            "arch": "test", "built_on": "test", "from_main": False,
                                                            "r1006_genesis": R1006_TEST}))
+        # R1006_WATCHDOG_CTL: a path that does not exist, so no test ever reaches a height
+        # watchdog installed on the machine running the tests; a test that wants one sets it.
         self.env = dict(os.environ, HOME=str(self.tmp), TMPDIR=str(self.tmp), CANARY="CANARY-7f3a9c",
-                        PYTHONDONTWRITEBYTECODE="1")
+                        PYTHONDONTWRITEBYTECODE="1", R1006_WATCHDOG_CTL=str(self.tmp / "no-watchdog-ctl"))
         # A repo tree the orchestrator runs from: the real scripts, plus the committed r1006
         # genesis pin (core/consensus/src/hardening.rs) and address book this test controls.
         self.repo = self.tmp / "repo"
@@ -177,7 +194,8 @@ class Env:
         return Path(self.hosts[i - 1]["root"])
 
     def agent(self, host: int, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        e = dict(self.env, R1006_ROOT=self.hosts[host - 1]["root"], R1006_SERVICE="proc", R1006_RUN_AS="", **(env or {}))
+        e = dict(self.env, R1006_ROOT=self.hosts[host - 1]["root"], R1006_SERVICE="proc", R1006_RUN_AS="")
+        e.update(env or {})
         return subprocess.run(["bash", str(AGENT), *args], capture_output=True, text=True, env=e, timeout=120,
                               stdin=subprocess.DEVNULL)
 
@@ -821,16 +839,27 @@ def _unshare_ok() -> bool:
         return False
 
 
-@unittest.skipUnless(_unshare_ok(), "needs unprivileged user + network namespaces")
+# The namespace-sandboxed classes skip on a host that cannot create an unprivileged user
+# namespace (macOS, or Ubuntu's AppArmor userns restriction left on). CI enables user
+# namespaces and sets CITRATE_REQUIRE_USERNS=1: there they always run, and a runner that
+# cannot create the namespace fails them instead of skipping them silently.
+USERNS = _unshare_ok() or os.environ.get("CITRATE_REQUIRE_USERNS") == "1"
+USERNS_WHY = "needs unprivileged user + network namespaces (CI sets CITRATE_REQUIRE_USERNS=1)"
+
+
+@unittest.skipUnless(USERNS, USERNS_WHY)
 class StartGateMiningOnlyOnTheR1006Genesis(unittest.TestCase):
     """keys -> genesis-fill -> distribute -> start --mining on, each host a fake node in
     its own network namespace (inside one user + net + pid namespace: nothing reaches the
     host's network). Mining is switched on only after EVERY host's block 0 is verified."""
 
     def _fleet(self, n: int, wrong_after_distribute: dict[int, str], after_start: str = "",
-               fill_extra: str = "", pre_start=None) -> tuple[Env, subprocess.CompletedProcess]:
-        """after_start / pre_start: shell snippets (a str, or a function of the Env)."""
+               fill_extra: str = "", pre_start=None,
+               inv_extra: dict[str, dict] | None = None) -> tuple[Env, subprocess.CompletedProcess]:
+        """after_start / pre_start: shell snippets (a str, or a function of the Env).
+        inv_extra: extra inventory fields per host name (e.g. serve_recent_state_tags)."""
         env = Env(n)
+        (env.tmp / "inv_extra.json").write_text(json.dumps(inv_extra or {}))
         if callable(after_start):
             after_start = after_start(env)
         pre_start = pre_start(env) if callable(pre_start) else (pre_start or "")
@@ -849,6 +878,9 @@ import json, sys
 inv, tmp, pids = sys.argv[1], sys.argv[2], sys.argv[3:]
 hosts = [{{"name": f"p{{i}}", "region": "lo", "ip": f"10.206.0.{{i}}", "root": f"{{tmp}}/h{{i}}", "netns_pid": p}}
          for i, p in enumerate(pids, 1)]
+extra = json.load(open(f"{{tmp}}/inv_extra.json"))
+for h in hosts:
+    h.update(extra.get(h["name"], {{}}))
 json.dump({{"schema": "r1006-inventory/1", "transport": "local", "build_host": {{"name": "none", "ip": "127.0.0.1"}},
            "hosts": hosts}}, open(inv, "w"))
 PY
@@ -905,6 +937,7 @@ exit $rc
     FAKE_FORGE = r"""#!/bin/sh
 log="$(dirname "$0")/forge.calls"
 echo "GENESIS_CHAIN=${GENESIS_CHAIN-<unset>} GENESIS_ALLOC=${GENESIS_ALLOC-<unset>} ADDRESS_BOOK=${ADDRESS_BOOK-<unset>}" >>"$log"
+echo "$*" >>"$(dirname "$0")/forge.args"
 readable() { case "$1" in addresses/*) [ -f "$1" ] ;; *) echo "vm.readFile: the path $1 is not allowed to be accessed for read operations"; exit 1 ;; esac; }
 readable "$ADDRESS_BOOK" || { echo "no such book $ADDRESS_BOOK"; exit 1; }
 th=0 floor=0
@@ -943,7 +976,8 @@ exit $rc
         modes = ("ok", "th1rc0", "nocode1", "nofloor", "rc1")
         smoke = "\n".join(f'FAKE_FORGE_MODE={m} FORGE={fake} B smoke --min-height 0 --gate-minutes 1 '
                           f'--skip code,orangeseed,logs >"{d}/smoke-{m}.out" 2>&1' for m in modes)
-        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book")
+        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book",
+                             inv_extra={"p1": {"serve_recent_state_tags": 64}})
         try:
             out = {m: (d / f"smoke-{m}.out").read_text() for m in modes}
             self.assertIn("PASS  admins (genesis-chain mode): FACTORY-ADMIN, DEPLOYER-ADMIN, NO-CODE, TIMELOCK-HOLDERS, "
@@ -976,7 +1010,8 @@ exit $rc
                     f"json.dump(d,open(p,\"w\"))' \"{e.state}/genesis/fill-result.json\"")
             return (f'{drop}\nFORGE={fake} B smoke --min-height 0 --gate-minutes 1 --skip code,orangeseed,logs '
                     f'>"{d}/smoke.out" 2>&1')
-        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book")
+        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book",
+                             inv_extra={"p1": {"serve_recent_state_tags": 64}})
         try:
             out = (d / "smoke.out").read_text()
             self.assertIn("FAIL  admins (genesis-chain mode)", out, out[-2500:])
@@ -984,6 +1019,125 @@ exit $rc
         finally:
             env.close()
             shutil.rmtree(d)
+
+    def test_smoke_forge_reads_use_the_operator_host_and_the_log_window_is_reported(self):
+        """Since chain#425 a node refuses a state read pinned to a block that is no longer
+        its executed head, and forge pins every read to the block it started at. So smoke
+        runs forge only against the host whose inventory entry sets
+        serve_recent_state_tags (distribute writes it into that host's [rpc] section, and
+        only that host's), never blindly the first tunnel; with no such host the admins
+        check fails naming the key, without running forge. The log window (--logs-since,
+        default the recorded start) is printed in the log check's PASS/FAIL line."""
+        d = Path(tempfile.mkdtemp(prefix="dgx-r1006o."))
+        fake = d / "forge"
+        fake.write_text(self.FAKE_FORGE)
+        fake.chmod(0o755)
+        common = "--min-height 0 --gate-minutes 1 --skip code,orangeseed"
+        def smoke(e: Env) -> str:
+            undesignate = ("python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); "
+                           "[h.pop(\"serve_recent_state_tags\", None) for h in d[\"hosts\"]]; "
+                           f"json.dump(d,open(p,\"w\"))' \"{e.inv}\"")
+            return "\n".join([
+                f'FORGE={fake} B smoke {common} >"{d}/smoke-p2.out" 2>&1',
+                f'FORGE={fake} B smoke {common} --only p1 >"{d}/smoke-only-p1.out" 2>&1',
+                f'FORGE={fake} B smoke {common} --logs-since 1234567890 >"{d}/smoke-since.out" 2>&1',
+                f'B smoke {common} --logs-since 12x >"{d}/smoke-badsince.out" 2>&1; echo $? >"{d}/badsince.rc"',
+                f'cp "{e.host_root(1)}/etc/citrate/node.toml" "{d}/p1.toml"',
+                f'cp "{e.host_root(2)}/etc/citrate/node.toml" "{d}/p2.toml"',
+                undesignate,
+                f'mv "{d}/forge.args" "{d}/forge.args.designated" 2>/dev/null',
+                f'FORGE={fake} B smoke {common} >"{d}/smoke-none.out" 2>&1',
+            ])
+        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book",
+                             inv_extra={"p2": {"serve_recent_state_tags": 64}})
+        try:
+            p2_url = "--rpc-url http://127.0.0.1:18546"
+            out = {k: (d / f"smoke-{k}.out").read_text() for k in ("p2", "only-p1", "since", "none")}
+            # distribute: the window is in the designated host's node.toml only
+            self.assertRegex((d / "p2.toml").read_text(), r"(?m)^serve_recent_state_tags = 64$")
+            self.assertNotIn("serve_recent_state_tags", (d / "p1.toml").read_text())
+            # smoke: forge goes to p2's tunnel (the second, not urls[0]), also with --only p1
+            args = (d / "forge.args.designated").read_text().splitlines() if (d / "forge.args.designated").exists() else []
+            self.assertEqual(len(args), 3, args)
+            for a in args:
+                self.assertIn(p2_url, a)
+            self.assertIn("PASS  admins (genesis-chain mode)", out["p2"], out["p2"][-2500:])
+            self.assertIn("PASS  admins (genesis-chain mode)", out["only-p1"], out["only-p1"][-2500:])
+            self.assertIn("via p2", out["p2"])
+            # no designated host: a clear failure naming the key, and forge is not run
+            self.assertFalse((d / "forge.args").exists(), "forge ran with no operator host")
+            self.assertRegex(out["none"], r"FAIL  admins.*serve_recent_state_tags")
+            # the log window is printed in the log check's line
+            started = (env.state / "started_at").read_text().strip()
+            self.assertRegex(out["p2"], rf"(PASS|FAIL)  .*CONFLICT / fork.*epoch {started}, from the start record")
+            self.assertRegex(out["since"], r"(PASS|FAIL)  .*CONFLICT / fork.*epoch 1234567890, from --logs-since")
+            self.assertEqual((d / "badsince.rc").read_text().strip(), "2", (d / "smoke-badsince.out").read_text())
+        finally:
+            env.close()
+            shutil.rmtree(d)
+
+    def test_smoke_pins_forge_below_the_head_and_a_failed_log_read_fails_the_scan(self):
+        """admins: forge is pinned (--fork-block-number) R1006_ADMINS_PIN_BACK (10) blocks below
+        the operator host's head, so a one-block sibling reorg of the head cannot take away the
+        state forge reads. logs: a host whose log cannot be read fails the scan (and smoke goes
+        on to its other checks), never counting as 0 matches."""
+        d = Path(tempfile.mkdtemp(prefix="dgx-r1006p."))
+        fake = d / "forge"
+        fake.write_text(self.FAKE_FORGE)
+        fake.chmod(0o755)
+        common = "--min-height 0 --gate-minutes 1 --skip code,orangeseed"
+        def smoke(e: Env) -> str:
+            return "\n".join([
+                f'printf 0x64 >"{e.host_root(1)}/fake-head"; printf 0x64 >"{e.host_root(2)}/fake-head"',
+                f'FORGE={fake} B smoke {common} >"{d}/smoke-pin.out" 2>&1',
+                f'rm -f "{e.host_root(2)}/var/log/citrate-node.log"',
+                f'FORGE={fake} B smoke {common} >"{d}/smoke-nolog.out" 2>&1; echo $? >"{d}/nolog.rc"',
+            ])
+        env, r = self._fleet(2, {}, after_start=smoke, fill_extra=" --address-book",
+                             inv_extra={"p1": {"serve_recent_state_tags": 64}})
+        try:
+            pin = (d / "smoke-pin.out").read_text()
+            self.assertIn("PASS  admins (genesis-chain mode)", pin, pin[-2500:])
+            args = (d / "forge.args").read_text().splitlines()
+            self.assertTrue(args, "forge ran")
+            self.assertIn("--fork-block-number 90", args[0], args)
+            nolog = (d / "smoke-nolog.out").read_text()
+            self.assertRegex(nolog, r"FAIL  .*log", nolog[-2500:])
+            self.assertNotRegex(nolog, r"PASS  no CONFLICT / fork lines", nolog[-2500:])
+            self.assertIn("finality:", nolog, "smoke went on past the failed scan: " + nolog[-2500:])
+            self.assertEqual((d / "nolog.rc").read_text().strip(), "1", nolog[-2500:])
+        finally:
+            env.close()
+            shutil.rmtree(d)
+
+    def test_start_rearms_the_height_watchdog_after_a_successful_start(self):
+        """stop pauses an installed height watchdog for 12 h; a successful start re-arms it on
+        every host it started (citrate-watchdog-ctl.sh resume), after its gates passed."""
+        def pre(e: Env) -> str:
+            shim = e.tmp / "wdshim"
+            shim.mkdir()
+            (shim / "citrate-watchdog-ctl.sh").write_text(
+                f'#!/bin/sh\necho "ctl $* root=$R1006_ROOT t=$(date +%s.%N)" >>"{e.tmp}/wd.calls"\n'
+                'echo "watchdog resumed and armed"\n')
+            (shim / "systemctl").write_text('#!/bin/sh\ncase "$*" in *is-enabled*citrate-height-watchdog.timer*) exit 0 ;; esac\n'
+                                            'exit 1\n')
+            for f in ("citrate-watchdog-ctl.sh", "systemctl"):
+                (shim / f).chmod(0o755)
+            return f'export PATH="{shim}:$PATH" R1006_WATCHDOG_CTL=citrate-watchdog-ctl.sh'
+        env, r = self._fleet(2, {}, pre_start=pre)
+        try:
+            self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+            calls = (env.tmp / "wd.calls").read_text().splitlines() if (env.tmp / "wd.calls").exists() else []
+            resumes = [c for c in calls if c.startswith("ctl resume")]
+            self.assertEqual(len(resumes), 2, calls)
+            for i in (1, 2):
+                self.assertTrue(any(f"root={env.host_root(i)} " in c for c in resumes), (i, resumes))
+            last_mining_on = max(t for i in (1, 2) for (m, _, t) in self.starts(env, i) if m)
+            first_resume = min(float(c.rsplit("t=", 1)[1]) for c in resumes)
+            self.assertGreater(first_resume, last_mining_on, "re-armed only after every host was started")
+            self.assertIn("re-armed", r.stdout)
+        finally:
+            env.close()
 
     def test_start_refuses_a_host_binary_older_than_min_chain_rev_before_any_start(self):
         """Pre-join guard: every host's installed binary must report a clean build rev that
@@ -1251,6 +1405,102 @@ class AgentTest(unittest.TestCase):
         r = self.env.agent(1, "logs-scan", "0")
         self.assertIn("matches 1", r.stdout, r.stdout)
 
+    def test_log_scan_exempts_healthy_startup_recovery_notices(self):
+        # A healthy multi-producer start logs these info lines while each node's applied tip
+        # catches up with fork choice (node/src/canonical_apply.rs, node/src/main.rs). They
+        # name the fork-choice head, not a fork: exempt. A recovery that abandons more than
+        # R1006_MAX_RECOVERY_ABANDON (default 100) applied blocks still counts.
+        log = self.root / "var/log/citrate-node.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        a, b, c = "0x" + "aa" * 32, "0x" + "bb" * 32, "0x" + "cc" * 32
+        outranks = ("INFO citrate::canonical_apply: canonical recovery: fork-choice head {b} outranks the applied tip "
+                    "{a} @ 50; fork point {c} @ 48 ({n} applied block(s) abandoned)\n")
+        log.write_text(
+            f"INFO citrate::canonical_apply: canonical recovery: converged to fork-choice head {b} @ 51\n"
+            + outranks.format(a=a, b=b, c=c, n=2)
+            + f"INFO citrate: canonical recovery: applied tip {a} @ 40 is behind the fork-choice head {b} @ 60 on the "
+              "same chain; the drain advances it (no rebuild)\n"
+            + f"INFO citrate::canonical_apply: periodic drain: fork-choice head {b} extends the applied chain beyond "
+              f"the forward cap; stepped toward it via {c}: Applied\n")
+        r = self.env.agent(1, "logs-scan", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("matches 0", r.stdout, r.stdout)
+        self.assertIn("recovery_reorgs 1", r.stdout, r.stdout)
+        with log.open("a") as f:
+            f.write(outranks.format(a=a, b=b, c=c, n=500))
+            f.write(f"WARN citrate::canonical_apply: canonical recovery: applied tip {a} @ 50 is NOT the fork-choice "
+                    f"head {b} \u2014 rebuilding state from genesis (same-height-sibling wedge remediation)\n")
+        r = self.env.agent(1, "logs-scan", "0")
+        self.assertIn("matches 2", r.stdout, r.stdout)
+
+    def test_log_scan_fails_refused_rebuilds_and_consensus_alarms(self):
+        # Neither line need name a fork or a conflict, and neither is ever exempt, even when
+        # it also carries an exempt phrase.
+        log = self.root / "var/log/citrate-node.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("INFO block 12 imported\n")
+        r = self.env.agent(1, "logs-scan", "0")
+        self.assertIn("matches 0", r.stdout, r.stdout)
+        for line in ("WARN citrate::canonical_apply: canonical recovery: NOT rebuilding from genesis toward 0xab "
+                     "(applied tip 0xcd @ 3): the head is not heavier. The applied tip is kept and sync continues forward.",
+                     "WARN citrate::canonical_apply: CONSENSUS ALARM (I4/CHAIN-B-A002): refusing spine rebuild to head "
+                     "0xab \u2014 it does not descend from the finalized block 0xcd @ 9 (applied tip 0xef @ 12). A deep "
+                     "reorg below finality was blocked; NOT self-healing.",
+                     "WARN CONSENSUS ALARM: runtime reorg: spine rebuild converged to the fork-choice head"):
+            with self.subTest(line=line[:60]):
+                log.write_text("INFO block 12 imported\n" + line + "\n")
+                r = self.env.agent(1, "logs-scan", "0")
+                self.assertIn("matches 1", r.stdout, r.stdout)
+                self.assertIn("hard_fails 1", r.stdout, r.stdout)
+
+    def test_log_scan_read_error_fails_the_scan(self):
+        # A log the scan cannot read is a failed scan, never "0 matches".
+        log = self.root / "var/log/citrate-node.log"
+        log.unlink(missing_ok=True)
+        r = self.env.agent(1, "logs-scan", "0")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("matches 0", r.stdout)
+        shim = self.env.tmp / "jshim"
+        shim.mkdir()
+        (shim / "journalctl").write_text("#!/bin/sh\necho 'Failed to open journal' >&2\nexit 1\n")
+        (shim / "journalctl").chmod(0o755)
+        r = self.env.agent(1, "logs-scan", "0", env={"R1006_SERVICE": "systemd", "PATH": f"{shim}:{os.environ['PATH']}"})
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("matches 0", r.stdout)
+        (shim / "journalctl").write_text("#!/bin/sh\necho 'INFO block 1 imported'\n")
+        r = self.env.agent(1, "logs-scan", "0", env={"R1006_SERVICE": "systemd", "PATH": f"{shim}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("matches 0", r.stdout)
+
+    def test_watchdog_rearm_resumes_an_installed_watchdog_and_is_a_noop_without_one(self):
+        # `stop` pauses the height watchdog for 12 h; `watchdog-rearm` (the end of a
+        # successful start) resumes it where one is installed (ctl on PATH + timer enabled).
+        shim = self.env.tmp / "wdshim"
+        shim.mkdir()
+        calls = self.env.tmp / "wd.calls"
+        (shim / "citrate-watchdog-ctl.sh").write_text(f'#!/bin/sh\necho "ctl $*" >>"{calls}"\n'
+                                                      '[ "${FAKE_WD_RC:-0}" = 0 ] || exit "$FAKE_WD_RC"\n'
+                                                      'echo "watchdog resumed and armed"\n')
+        (shim / "systemctl").write_text(f'#!/bin/sh\necho "systemctl $*" >>"{calls}"\n'
+                                        'case "$*" in *is-enabled*citrate-height-watchdog.timer*) exit 0 ;; esac\nexit 1\n')
+        for f in ("citrate-watchdog-ctl.sh", "systemctl"):
+            (shim / f).chmod(0o755)
+        path = f"{shim}:{os.environ['PATH']}"
+        r = self.env.agent(1, "watchdog-rearm", env={"PATH": path, "R1006_WATCHDOG_CTL": "citrate-watchdog-ctl.sh"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ctl resume", calls.read_text())
+        self.assertIn("re-armed", r.stdout)
+        # a resume that fails (e.g. the host is contained) fails the command
+        r = self.env.agent(1, "watchdog-rearm", env={"PATH": path, "R1006_WATCHDOG_CTL": "citrate-watchdog-ctl.sh",
+                                                     "FAKE_WD_RC": "1"})
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        # no watchdog installed: nothing to do, rc 0, and no resume
+        calls.unlink()
+        r = self.env.agent(1, "watchdog-rearm", env={"PATH": path})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no height watchdog", r.stdout)
+        self.assertNotIn("ctl", calls.read_text() if calls.exists() else "")
+
     def test_generated_config_has_no_contribution_recorder(self):
         tool = (REPO / "scripts/producers/gen_node_config.py").read_text().lower()
         self.assertNotIn("contribution", tool)
@@ -1339,6 +1589,69 @@ class RenderProfileTest(unittest.TestCase):
         self.assertIn("not ready", r.stderr)
 
 
+class OperatorEndpoint(unittest.TestCase):
+    """[rpc] serve_recent_state_tags: one designated operator host (inventory field), whose
+    tunnel smoke uses for forge; every other host stays strict (chain#425)."""
+
+    def test_committed_inventory_designates_only_prod1_at_1024(self):
+        got = [(h["name"], h["serve_recent_state_tags"]) for h in PINNED_INV["hosts"] if "serve_recent_state_tags" in h]
+        self.assertEqual(got, [("citrate-prod-1", 1024)])
+
+    def test_guard_checks_the_window_value(self):
+        import guard
+        base = {"transport": "local", "hosts": [{"name": "p1", "ip": "10.0.0.1"}, {"name": "p2", "ip": "10.0.0.2"}]}
+        for v in (0, 1, 64, 1024):
+            with self.subTest(ok=v):
+                inv = json.loads(json.dumps(base))
+                inv["hosts"][1]["serve_recent_state_tags"] = v
+                self.assertEqual(guard.check_inventory(inv), [])
+        for v in (1025, -1, True, "64", 1.5, None, 10**30):
+            with self.subTest(bad=v):
+                inv = json.loads(json.dumps(base))
+                inv["hosts"][1]["serve_recent_state_tags"] = v
+                probs = guard.check_inventory(inv)
+                self.assertTrue(any("serve_recent_state_tags" in p for p in probs), probs)
+
+    def test_render_profile_sets_the_window_only_when_asked(self):
+        rp = RenderProfileTest("test_consistent_fill")
+        rp.setUp()
+        prof = render_profile.render(rp.template, rp.prod, rp.fill, "p1")
+        self.assertNotIn("rpc", prof)
+        prof = render_profile.render(rp.template, rp.prod, rp.fill, "p1", serve_recent_state_tags=0)
+        self.assertNotIn("rpc", prof)
+        prof = render_profile.render(rp.template, rp.prod, rp.fill, "p1", serve_recent_state_tags=64)
+        self.assertEqual(prof["rpc"], {"serve_recent_state_tags": 64})
+        for bad in (1025, -1, True):
+            with self.subTest(bad=bad), self.assertRaises(render_profile.RenderError):
+                render_profile.render(rp.template, rp.prod, rp.fill, "p1", serve_recent_state_tags=bad)
+
+    def test_smoke_dry_run_names_the_operator_endpoint_and_the_log_window(self):
+        env = Env(2)
+        try:
+            r = env.run("smoke", "--dry-run")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("serve_recent_state_tags", r.stdout)
+            self.assertIn("no inventory host sets", r.stdout)
+            self.assertIn("since the start record", r.stdout)
+            inv = json.loads(env.inv.read_text())
+            inv["hosts"][1]["serve_recent_state_tags"] = 64
+            env.inv.write_text(json.dumps(inv))
+            r = env.run("smoke", "--dry-run", "--logs-since", "1234567890")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("forge via p2 (serve_recent_state_tags = 64)", r.stdout)
+            self.assertIn("epoch 1234567890, from --logs-since", r.stdout)
+            for bad in ("12x", "", "-5"):
+                with self.subTest(logs_since=bad):
+                    r = env.run("smoke", "--dry-run", "--logs-since", bad)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            inv["hosts"][1]["serve_recent_state_tags"] = 4096
+            env.inv.write_text(json.dumps(inv))
+            r = env.run("smoke", "--dry-run")
+            self.assertEqual(r.returncode, 2, "an out-of-range window is refused before any step")
+        finally:
+            env.close()
+
+
 class DryRunTest(unittest.TestCase):
     def test_every_step_dry_runs_without_touching_a_host(self):
         env = Env(2)
@@ -1387,6 +1700,129 @@ class BuildRevRunsAsNodeUser(unittest.TestCase):
             self.assertIn("runuser -u citrate -- ", calls)
             self.assertIn("node uid-switched=citrate consensus --json", calls)
             self.assertNotIn("uid-switched=no", calls)
+
+@unittest.skipUnless(USERNS, USERNS_WHY)
+class LocalDevnetOrchestration(unittest.TestCase):
+    """scripts/ops/r1006/local_devnet.sh next to a fake r1006_bringup.sh that records its
+    arguments (and fails a step on request), so the devnet's own option handling, step
+    sequencing and lifetime are tested without a build. It runs in its own unprivileged
+    user + net + pid namespace like the real rehearsal; nothing reaches the host network."""
+
+    FAKE_BRINGUP = """#!/usr/bin/env bash
+echo "$*" >>"$FAKE_BRINGUP_LOG"
+step="$1"
+rc_var="FAKE_RC_${step//-/_}"
+exit "${!rc_var:-0}"
+"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="dgx-r1006d."))
+        (self.tmp / "ops/r1006").mkdir(parents=True)
+        shutil.copy(OPS / "r1006/local_devnet.sh", self.tmp / "ops/r1006/local_devnet.sh")
+        (self.tmp / "ops/r1006_bringup.sh").write_text(self.FAKE_BRINGUP)
+        self.work = self.tmp / "work"
+        (self.work / "state").mkdir(parents=True)
+        self.log = self.tmp / "bringup.calls"
+        self.env = dict(os.environ, HOME=str(self.tmp), TMPDIR=str(self.tmp), FAKE_BRINGUP_LOG=str(self.log))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def devnet(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(self.tmp / "ops/r1006/local_devnet.sh"), "--nodes", "2", "--work",
+                               str(self.work), *args], capture_output=True, text=True, timeout=120,
+                              env=dict(self.env, **(env or {})), stdin=subprocess.DEVNULL)
+
+    def calls(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_min_chain_rev_reaches_start_inside_the_namespace(self):
+        sha = "56cc2bc80439c350dd9eca8817f173c1986096e6"
+        r = self.devnet("--steps", "start", "--min-chain-rev", sha)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        start = [c for c in self.calls() if c.startswith("start ")]
+        self.assertEqual(len(start), 1, self.calls())
+        self.assertIn(f"--min-chain-rev {sha}", start[0])
+
+    def test_a_failed_step_stops_the_run(self):
+        r = self.devnet("--steps", "start smoke status", env={"FAKE_RC_start": "1"})
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        steps = [c.split()[0] for c in self.calls()]
+        self.assertEqual(steps, ["start"], self.calls())
+        # wipe-keys-refused passes when the bring-up refuses (rc != 0), and fails when it does not
+        self.log.unlink()
+        r = self.devnet("--steps", "wipe-keys-refused status", env={"FAKE_RC_wipe": "2"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c.split()[0] for c in self.calls()], ["wipe", "status"], self.calls())
+        self.log.unlink()
+        r = self.devnet("--steps", "wipe-keys-refused status")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c.split()[0] for c in self.calls()], ["wipe"], self.calls())
+
+    def test_keep_holds_the_devnet_until_it_is_signalled(self):
+        p = subprocess.Popen(["bash", str(self.tmp / "ops/r1006/local_devnet.sh"), "--nodes", "2", "--work",
+                              str(self.work), "--steps", "status", "--keep"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, env=self.env, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        try:
+            seen = ""
+            deadline = time.time() + 60
+            while "devnet: kept" not in seen and time.time() < deadline:
+                if p.poll() is not None:
+                    seen += p.stdout.read()
+                    break
+                ready, _, _ = select.select([p.stdout], [], [], 1)
+                if ready:
+                    seen += p.stdout.readline()
+            self.assertIn("devnet: kept", seen, seen)
+            time.sleep(1.5)
+            self.assertIsNone(p.poll(), "the devnet ended although --keep was given: " + seen)
+            # SIGTERM to the process group, as a terminal's Ctrl-C reaches it (SIGINT): the
+            # namespace's PID 1 ends, and the devnet with it.
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=20)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+        r = self.devnet("--steps", "status")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("devnet: kept", r.stdout)
+
+    def test_the_rehearsal_stand_in_fill_warns_that_it_halts_at_activation(self):
+        r = self.devnet("--steps", "genesis-fill")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout + r.stderr, r"WARNING.*stand-in.*halts? at")
+        self.assertIn("rehearsal_fill.py", self.calls()[0])
+        self.log.unlink()
+        r = self.devnet("--steps", "genesis-fill", "--fill-cmd", "python3 real_fill.py {producers} {stakes} {out}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("stand-in", r.stdout + r.stderr)
+        self.assertIn("real_fill.py", self.calls()[0])
+
+
+class RehearsalFillWarns(unittest.TestCase):
+    def test_stand_in_says_it_halts_at_the_activation_height(self):
+        with tempfile.TemporaryDirectory(prefix="dgx-r1006w.") as td:
+            t = Path(td)
+            ident = good_identity(1)
+            (t / "p.json").write_text(json.dumps({"producers": [ident]}))
+            (t / "s.json").write_text(json.dumps({"stakes": {ident["staker_address"]: {"stake_wei": "1"}}}))
+            r = subprocess.run([sys.executable, str(FILL_FIXTURE), "--producers", str(t / "p.json"), "--stakes",
+                                str(t / "s.json"), "--out", str(t / "out"), "--genesis-hash", R1006_TEST,
+                                "--registry", REG_TEST], capture_output=True, text=True, cwd=td)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stderr, r"WARNING.*halts at block 1000")
+            self.assertIn("fill_producers.py", r.stderr)
+
+
+class CommittedMinChainRev(unittest.TestCase):
+    def test_the_reviewed_floor_is_committed(self):
+        f = OPS / "r1006" / "min_chain_rev"
+        self.assertTrue(f.is_file(), "scripts/ops/r1006/min_chain_rev is committed")
+        lines = [l.strip() for l in f.read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+        self.assertEqual(lines, ["56cc2bc80439c350dd9eca8817f173c1986096e6"])
+
 
 if __name__ == "__main__":
     unittest.main()

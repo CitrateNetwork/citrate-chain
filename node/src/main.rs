@@ -31,18 +31,21 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod adapters;
 mod admission;
 mod artifact;
 mod block_serve;
+mod boot_state;
 pub mod bundled_model;
 mod canonical_apply;
+mod cold_resync;
 mod commands;
 mod config;
 mod consensus_manifest;
+mod dead_branch;
 
 // PBA-L1a-003: consensus-affecting cargo features are fixed to the crate's
 // DEFAULT feature set on every node build.
@@ -66,36 +69,56 @@ compile_error!(
      network. Enabling it requires a scheduled fleet-wide activation, not a build flag \
      (PBA-L1a-003)."
 );
+mod ancestor_sync;
 mod contribution_recorder;
 mod dag_prune;
 #[cfg(test)]
 mod finality_adversarial_tests;
 mod finality_driver;
 mod finality_floor;
+mod finality_sync;
+#[cfg(test)]
+mod g11_test_seal;
 mod genesis;
+mod gossip_hold;
 mod hardening_rejoin;
 mod host_identity;
 mod inference;
 pub mod logging;
 mod memory_bounds;
+mod mergeset;
+#[cfg(test)]
+mod mergeset_tests;
 pub mod metrics;
 mod model_manager;
 mod model_verifier;
 mod network_inference;
+mod panic_hook;
 mod persistent_dag;
 mod producer;
 mod registration_proof;
 mod registry_sync;
 mod rollback;
+mod serve_plane;
+#[cfg(test)]
+mod serve_plane_tests;
+mod shutdown;
+mod slot_stats;
+#[cfg(test)]
+mod split_heal_tests;
 mod startup_guards;
 mod sync_peer;
+mod sync_recovery;
+mod sync_rejoin;
 mod timing;
+#[cfg(test)]
+mod tx_inclusion_tests;
 
 use citrate_consensus::dag_store::DagStore;
 use citrate_consensus::ghostdag::GhostDag;
 use citrate_consensus::types::GhostDagParams;
 use config::NodeConfig;
-use genesis::{initialize_genesis_state, initialize_genesis_state_with_profile, GenesisConfig};
+use genesis::{initialize_genesis_state, GenesisConfig};
 use producer::BlockProducer;
 
 /// The canonical public testnet config, embedded at compile time so a fresh
@@ -310,6 +333,13 @@ enum Commands {
         staker: Option<String>,
     },
 
+    /// Delete every disqualified-from-chain root mark (spec 06 §3.10) from
+    /// this node's DAG store. Run it with the node stopped. Safe: a block that
+    /// is still bad is disqualified again when the applied chain reaches it and
+    /// its commitments fail again; marks a local fault wrote (state corruption)
+    /// are gone. Prints the number of marks removed.
+    ClearDisqualified,
+
     /// Roll this node's stored chain back to a height. Run it with the node
     /// stopped. Removes every block above --to-height and any other block at
     /// it, keeps --keep there, and refuses the removed branch from peers from
@@ -381,7 +411,7 @@ enum Commands {
 
     /// Smart contract deployment and interaction
     #[command(subcommand)]
-    Contract(citrate_cli::commands::contract::ContractCommands),
+    Contract(Box<citrate_cli::commands::contract::ContractCommands>),
 
     /// Network and node operations
     #[command(subcommand)]
@@ -467,8 +497,24 @@ fn resolve_config_path(cli_config: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // The open-file limit before anything opens a file: a node launched from a
+    // macOS GUI app inherits a soft RLIMIT_NOFILE of 256, below the SST count of
+    // a synced chain database. Raised toward 65536 within the hard limit and
+    // kern.maxfilesperproc; never fails start-up (fd_limit.rs). Logged in
+    // node_main once logging is up.
+    citrate_storage::fd_limit::raise_nofile_limit();
+    // The panic hook next, before the runtime and its worker threads exist, so
+    // every panic in any task leaves a timestamped PANIC line in the node log
+    // (panic_hook.rs; it logs and runs the default hook, it does not abort).
+    panic_hook::install();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(node_main())
+}
+
+async fn node_main() -> Result<()> {
     // Initialize structured logging
     // Uses LOG_FORMAT env var (json, pretty, compact) and RUST_LOG for levels
     let log_config = logging::LogConfig::from_env();
@@ -491,6 +537,9 @@ async fn main() -> Result<()> {
             None
         }
     };
+
+    // The open-file limit `main` raised: before and after, and any refusal.
+    citrate_storage::fd_limit::raise_nofile_limit().log();
 
     let cli = Cli::parse();
 
@@ -576,10 +625,8 @@ async fn main() -> Result<()> {
                     .and_then(|st| st.blocks.get_block_by_height(0).ok().flatten())
                     .map(|h| *h.as_bytes())
             });
-            let cmd_genesis: Option<[u8; 32]> = from_data_dir.or_else(|| {
-                (profile.as_deref() == Some(genesis::R1006_PROFILE))
-                    .then_some(citrate_consensus::hardening::R1006_GENESIS)
-            });
+            let cmd_genesis: Option<[u8; 32]> =
+                from_data_dir.or_else(|| genesis::compiled_genesis_for_profile(profile.as_deref()));
             let g = cmd_genesis.as_ref();
             // Publish every height exactly as start_node does, then report the ONE
             // manifest a node reports (ConsensusManifest::for_node).
@@ -611,6 +658,14 @@ async fn main() -> Result<()> {
                 storage_root_configured,
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
+            citrate_execution::mpt_state_root::init_for_genesis(
+                chain_id,
+                g,
+                file_cfg
+                    .as_ref()
+                    .and_then(|c| c.chain.mpt_state_root_height),
+            )
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
             let manifest = consensus_manifest::ConsensusManifest::for_node(profile.as_deref(), g);
             // The activation heights compiled into this release (a node on a
             // pinned chain runs that height; see the start-up banner for the
@@ -628,6 +683,13 @@ async fn main() -> Result<()> {
                         serde_json::Value::String(format!(
                             "0x{}",
                             hex::encode(citrate_consensus::hardening::R1006_GENESIS)
+                        )),
+                    );
+                    obj.insert(
+                        "r1007_genesis".into(),
+                        serde_json::Value::String(format!(
+                            "0x{}",
+                            hex::encode(citrate_consensus::hardening::R1007_GENESIS)
                         )),
                     );
                 }
@@ -652,6 +714,34 @@ async fn main() -> Result<()> {
         }
         Some(Commands::GenesisInfo) => {
             show_genesis_info()?;
+            return Ok(());
+        }
+        Some(Commands::ClearDisqualified) => {
+            let data_dir = match cli.data_dir.clone() {
+                Some(d) => d,
+                None => {
+                    let path = resolve_config_path(cli.config.clone()).ok_or_else(|| {
+                        anyhow::anyhow!("no node config found; pass --config or --data-dir")
+                    })?;
+                    NodeConfig::from_file(&path)?.storage.data_dir
+                }
+            };
+            // Opening the data directory fails while the node runs (RocksDB LOCK).
+            let storage = StorageManager::with_config(
+                &data_dir,
+                StorageConfig {
+                    pruning: PruningConfig {
+                        auto_prune: false,
+                        ..PruningConfig::default()
+                    },
+                    encryption: at_rest_encryption_from_env()?,
+                },
+            )?;
+            let removed = clear_disqualified_marks(&storage)?;
+            println!(
+                "removed {removed} disqualified-from-chain mark(s) from {}",
+                data_dir.display()
+            );
             return Ok(());
         }
         Some(Commands::Rollback {
@@ -729,7 +819,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Contract(cmd)) => {
             let config = citrate_cli::config::Config::load(None, cli.rpc_addr.as_deref())?;
-            citrate_cli::commands::contract::execute(cmd, &config).await?;
+            citrate_cli::commands::contract::execute(*cmd, &config).await?;
             return Ok(());
         }
         Some(Commands::Network(cmd)) => {
@@ -855,111 +945,10 @@ async fn main() -> Result<()> {
         return Err(anyhow::anyhow!("{}", e));
     }
 
-    // Initialize chain if genesis block doesn't exist in storage
-    // C1 fix: Check for genesis block existence, not directory existence.
-    // Pre-created dirs or partial state no longer bypass genesis init.
-    std::fs::create_dir_all(&config.storage.data_dir)?;
-
-    // If a storage-at-rest key is supplied (CITRATE_STORAGE_KEY, from the parent
-    // process's OS keyring), the probe MUST open the DB with the same encryption
-    // config as the live `start_node` storage below — otherwise the genesis
-    // probe would open a plaintext handle over an encrypted DB (or vice-versa)
-    // and the mismatch guard in `open_encrypted` would reject it.
-    let probe_encryption = at_rest_encryption_from_env()?;
-    let probe_storage = Arc::new(StorageManager::with_config(
-        &config.storage.data_dir,
-        StorageConfig {
-            pruning: PruningConfig::default(),
-            encryption: probe_encryption,
-        },
-    )?);
-
-    let has_genesis = probe_storage
-        .blocks
-        .get_block_by_height(0)
-        .ok()
-        .flatten()
-        .and_then(|hash| probe_storage.blocks.get_block(&hash).ok().flatten())
-        .is_some();
-
-    if !has_genesis {
-        info!("No genesis block found, initializing genesis...");
-
-        let state_db = Arc::new(StateDB::new());
-        let executor = Arc::new(Executor::with_storage_and_chain_id(
-            state_db,
-            Some(probe_storage.state.clone()),
-            config.chain.chain_id,
-        ));
-
-        let genesis_config = genesis::GenesisConfig {
-            chain_id: config.chain.chain_id,
-            ..Default::default()
-        };
-
-        let genesis_profile = config.chain.genesis_profile.as_deref();
-        if genesis_profile == Some(genesis::R1006_PROFILE) {
-            genesis::check_r1006_bootable(genesis::r1006_rehearsal_from_env())?;
-        }
-        genesis::initialize_genesis_state_with_profile(
-            probe_storage,
-            executor,
-            &genesis_config,
-            genesis_profile,
-        )
-        .await?;
-        info!(
-            "Genesis state initialized for chain ID {}",
-            config.chain.chain_id
-        );
-    } else {
-        // WP-K.6: Verify state root consistency before proceeding.
-        // If persisted state diverges from genesis, the node would run with corrupted state.
-        info!("Genesis block found in storage, verifying state root...");
-        let genesis_block = probe_storage
-            .blocks
-            .get_block_by_height(0)
-            .ok()
-            .flatten()
-            .and_then(|hash| probe_storage.blocks.get_block(&hash).ok().flatten())
-            .ok_or_else(|| anyhow::anyhow!("Genesis block must exist (checked above)"))?;
-
-        let persisted_root = probe_storage
-            .state
-            .get_state_root(&genesis_block.header.block_hash)
-            .ok()
-            .flatten();
-
-        match persisted_root {
-            Some(root) if root != genesis_block.state_root => {
-                if config.validator.production_mode && !cli.force_start {
-                    error!(
-                        "FATAL: State root mismatch! Persisted: {}, Expected: {}",
-                        root, genesis_block.state_root
-                    );
-                    error!("Use --force-start to override (data may be corrupted)");
-                    return Err(anyhow::anyhow!("State root mismatch on startup"));
-                } else {
-                    warn!(
-                        "State root mismatch (devnet mode, continuing): Persisted: {}, Expected: {}",
-                        root, genesis_block.state_root
-                    );
-                }
-            }
-            Some(root) => {
-                info!("State root verified: {}", root);
-            }
-            None => {
-                // No persisted state root entry for genesis (pre-K.6 data) — skip check
-                info!("No persisted state root for genesis block (pre-K.6 data), skipping verification");
-            }
-        }
-
-        drop(probe_storage);
-    }
-
-    // Start node
-    start_node(config).await
+    // Start node: the chain database is prepared (a pending cold resync carried
+    // out, genesis written or loaded) and checked before anything else opens it.
+    let prepared = boot_chain_database(&config, cli.force_start).await?;
+    start_node(config, prepared).await
 }
 
 async fn handle_model_command(command: ModelCommands, data_dir: Option<PathBuf>) -> Result<()> {
@@ -1132,6 +1121,112 @@ async fn handle_model_command(command: ModelCommands, data_dir: Option<PathBuf>)
     Ok(())
 }
 
+/// Whether `storage` holds a genesis: a block indexed at height 0 whose body
+/// is stored. Source: `BlockStore::get_block_by_height(0)`, `BlockStore::get_block`.
+fn stored_genesis_present(storage: &StorageManager) -> bool {
+    storage
+        .blocks
+        .get_block_by_height(0)
+        .ok()
+        .flatten()
+        .and_then(|hash| storage.blocks.get_block(&hash).ok().flatten())
+        .is_some()
+}
+
+/// Writes block 0 (and its world state) into `storage` when it holds none: a
+/// fresh data dir, or the empty chain database a cold resync leaves behind
+/// (`cold_resync::apply_pending`). Returns whether a genesis was built.
+///
+/// Every component that binds the genesis (the handshake, gossip, checkpoint
+/// votes, the DAG store, the genesis-pinned rules) reads block 0 from the chain
+/// store, so this runs before any of them is built. Before this, the cold resync
+/// moved the database aside inside `start_node` after `main` had built genesis,
+/// and the node started with no block 0: it handshook with the zero genesis
+/// hash, every peer refused it ("network mismatch"), and it sat isolated at
+/// height 0 until restarted.
+async fn ensure_genesis_block(
+    storage: Arc<StorageManager>,
+    chain_id: u64,
+    genesis_profile: Option<&str>,
+    mpt_state_root_height: Option<u64>,
+) -> Result<bool> {
+    if stored_genesis_present(&storage) {
+        return Ok(false);
+    }
+    info!("No genesis block found, initializing genesis...");
+    let state_db = Arc::new(StateDB::new());
+    let executor = Arc::new(Executor::with_storage_and_chain_id(
+        state_db,
+        Some(storage.state.clone()),
+        chain_id,
+    ));
+    let genesis_config = genesis::GenesisConfig {
+        chain_id,
+        ..Default::default()
+    };
+    // r1007 is built from the r1006 ceremony state, so it is bootable exactly when r1006 is.
+    if genesis_profile == Some(genesis::R1006_PROFILE)
+        || genesis_profile == Some(genesis::R1007_PROFILE)
+    {
+        genesis::check_r1006_bootable(genesis::r1006_rehearsal_from_env())?;
+    }
+    publish_mpt_rule_for_genesis_build(chain_id, genesis_profile, mpt_state_root_height)?;
+    genesis::initialize_genesis_state_with_profile(
+        storage,
+        executor,
+        &genesis_config,
+        genesis_profile,
+    )
+    .await?;
+    info!("Genesis state initialized for chain ID {}", chain_id);
+    Ok(true)
+}
+
+/// The genesis hash a component binds (handshake, gossip, checkpoint votes, DAG
+/// store), read from the chain store. Refuses a missing block 0 and the zero
+/// hash: a node that binds the zero genesis is refused by every peer and votes
+/// nothing the network can verify. Source: `BlockStore::get_block_by_height(0)`.
+///
+/// Always called after [`prepare_chain_database`] (run by `node_main` and
+/// `run_devnet` before `start_node`), which has written or loaded block 0.
+fn bound_genesis_hash(storage: &StorageManager) -> Result<citrate_consensus::types::Hash> {
+    match storage.blocks.get_block_by_height(0) {
+        Ok(Some(g)) if g != citrate_consensus::types::Hash::default() => Ok(g),
+        Ok(Some(_)) => Err(anyhow::anyhow!(
+            "genesis at height 0 is the zero hash; refusing to start the network with it"
+        )),
+        Ok(None) => Err(anyhow::anyhow!(
+            "no genesis block at height 0 in the chain database; refusing to start the network \
+             with the zero genesis hash"
+        )),
+        Err(e) => Err(anyhow::anyhow!("genesis at height 0 unreadable: {e}")),
+    }
+}
+
+/// CV-14, r1007 genesis rule (lead decision 2026-11-09): activation 0 roots
+/// block 0 itself under the MPT state root, so the rule is published before a
+/// genesis is BUILT. It is resolved exactly as start_node resolves it, for the
+/// block 0 the build is meant to produce: the profile's compiled genesis when
+/// this release pins one (`genesis::compiled_genesis_for_profile`), else an
+/// unknown genesis (the env or config value decides; on a release chain id with
+/// no genesis known a per-node height is refused). start_node then re-resolves
+/// for the block 0 it loads and publishes the same value.
+fn publish_mpt_rule_for_genesis_build(
+    chain_id: u64,
+    profile: Option<&str>,
+    configured: Option<u64>,
+) -> Result<()> {
+    let genesis = genesis::compiled_genesis_for_profile(profile);
+    let (height, source) =
+        citrate_execution::mpt_state_root::init_for_genesis(chain_id, genesis.as_ref(), configured)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+    match height {
+        Some(h) => info!("Genesis build: MPT state root active from height {h} (source: {source})"),
+        None => info!("Genesis build: MPT state root not scheduled (source: {source})"),
+    }
+    Ok(())
+}
+
 async fn init_chain(chain_id: u64) -> Result<()> {
     info!("Initializing new chain with ID {}", chain_id);
 
@@ -1155,6 +1250,7 @@ async fn init_chain(chain_id: u64) -> Result<()> {
         ..Default::default()
     };
 
+    publish_mpt_rule_for_genesis_build(chain_id, None, None)?;
     let genesis_hash = initialize_genesis_state(storage.clone(), executor, &genesis_config).await?;
 
     info!(
@@ -1193,51 +1289,13 @@ async fn run_devnet(
             .map_err(|e| anyhow::anyhow!("Invalid RPC address: {}", e))?;
     }
 
-    // Initialize chain if needed.
-    // An existing but empty temp dir should still bootstrap genesis.
+    // Initialize chain if needed (an existing but empty dir still bootstraps
+    // genesis), after any pending cold resync, as node_main does.
     std::fs::create_dir_all(&config.storage.data_dir)?;
-    {
-        let storage = Arc::new(StorageManager::new(
-            &config.storage.data_dir,
-            PruningConfig::default(),
-        )?);
-
-        let has_genesis = storage
-            .blocks
-            .get_block_by_height(0)
-            .ok()
-            .flatten()
-            .and_then(|hash| storage.blocks.get_block(&hash).ok().flatten())
-            .is_some();
-
-        if !has_genesis {
-            let state_db = Arc::new(StateDB::new());
-            let executor = Arc::new(Executor::with_storage_and_chain_id(
-                state_db,
-                Some(storage.state.clone()),
-                config.chain.chain_id,
-            ));
-
-            let genesis_config = GenesisConfig {
-                chain_id: config.chain.chain_id,
-                ..Default::default()
-            };
-
-            initialize_genesis_state_with_profile(
-                storage,
-                executor,
-                &genesis_config,
-                Some("default"),
-            )
-            .await?;
-            info!("Devnet chain initialized");
-        } else {
-            info!("Existing devnet genesis found, reusing initialized chain");
-        }
-    }
+    let prepared = prepare_chain_database(&config).await?;
 
     // Start node with devnet config
-    start_node(config).await
+    start_node(config, prepared).await
 }
 
 fn generate_keypair(use_ed25519: bool) {
@@ -1538,18 +1596,156 @@ fn parse_storage_key_hex(hex_str: &str, source: &str) -> Result<zeroize::Zeroizi
     Ok(key)
 }
 
-async fn start_node(config: NodeConfig) -> Result<()> {
-    info!("Starting Citrate node...");
+/// `node_main`'s chain-database step: [`prepare_chain_database`] first (a
+/// pending or interrupted cold resync is carried out before anything opens the
+/// chain database), then the WP-K.6 genesis state-root check on the prepared
+/// database.
+///
+/// Before this, `node_main` opened the chain database (and built genesis into
+/// an empty one) BEFORE the resync ran. After a crash in the resync's `Moving`
+/// phase that either opened a half-moved RocksDB (the start failed every time:
+/// a crash loop) or, with every file already moved but the journal still at
+/// `Moving`, built a fresh genesis database that the resumed move then renamed
+/// over the moved-aside one, so the signed-vote carry read the new genesis
+/// database instead of the old chain.
+async fn boot_chain_database(config: &NodeConfig, force_start: bool) -> Result<PreparedChainDb> {
+    std::fs::create_dir_all(&config.storage.data_dir)?;
+    let prepared = prepare_chain_database(config).await?;
+    // If a storage-at-rest key is supplied (CITRATE_STORAGE_KEY, from the parent
+    // process's OS keyring), the probe MUST open the DB with the same encryption
+    // config as the live `start_node` storage, or the mismatch guard in
+    // `open_encrypted` would reject it.
+    let probe_storage = StorageManager::with_config(
+        &config.storage.data_dir,
+        StorageConfig {
+            pruning: PruningConfig::default(),
+            encryption: prepared.storage_encryption.clone(),
+        },
+    )?;
+    verify_genesis_state_root(
+        &probe_storage,
+        config.validator.production_mode,
+        force_start,
+    )?;
+    drop(probe_storage);
+    Ok(prepared)
+}
+
+/// WP-K.6: the persisted state root of block 0 must match the block's header
+/// (a node would otherwise run on corrupted state). Production refuses a
+/// mismatch unless `--force-start`; a devnet warns. Source: `CF_HEADERS` /
+/// `CF_BLOCKS` block 0 and `StateStore::get_state_root`.
+fn verify_genesis_state_root(
+    storage: &StorageManager,
+    production_mode: bool,
+    force_start: bool,
+) -> Result<()> {
+    info!("Genesis block found in storage, verifying state root...");
+    let genesis_block = storage
+        .blocks
+        .get_block_by_height(0)
+        .ok()
+        .flatten()
+        .and_then(|hash| storage.blocks.get_block(&hash).ok().flatten())
+        .ok_or_else(|| anyhow::anyhow!("Genesis block must exist (prepare_chain_database)"))?;
+    let persisted_root = storage
+        .state
+        .get_state_root(&genesis_block.header.block_hash)
+        .ok()
+        .flatten();
+    match persisted_root {
+        Some(root) if root != genesis_block.state_root => {
+            if production_mode && !force_start {
+                error!(
+                    "FATAL: State root mismatch! Persisted: {}, Expected: {}",
+                    root, genesis_block.state_root
+                );
+                error!("Use --force-start to override (data may be corrupted)");
+                return Err(anyhow::anyhow!("State root mismatch on startup"));
+            }
+            warn!(
+                "State root mismatch (devnet mode, continuing): Persisted: {}, Expected: {}",
+                root, genesis_block.state_root
+            );
+        }
+        Some(root) => info!("State root verified: {}", root),
+        None => {
+            // No persisted state root entry for genesis (pre-K.6 data) — skip check
+            info!(
+                "No persisted state root for genesis block (pre-K.6 data), skipping verification"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What [`prepare_chain_database`] hands the rest of `start_node`.
+struct PreparedChainDb {
+    /// Block 0 of the chain database `start_node` opens next: the genesis every
+    /// genesis-pinned rule and every genesis-bound component is resolved for.
+    running_genesis: Option<[u8; 32]>,
+    storage_encryption: Option<EncryptionAtRestConfig>,
+    recovery_policy: cold_resync::Policy,
+    resync_binding: citrate_storage::signed_votes::Binding,
+}
+
+/// Start-up, before any component exists: carry out a pending cold resync
+/// (move the chain database aside), then make sure the chain database holds
+/// block 0 (write it into the empty database a resync leaves), then read block 0.
+/// The order is the point: a genesis read before the move, or a move with no
+/// genesis written after it, leaves the node bound to the zero genesis.
+async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> {
+    // Create storage. When CITRATE_STORAGE_KEY is set the data dir is opened
+    // encrypted-at-rest (AES-256-GCM per value) with the raw key from the parent
+    // process's OS keyring; absent, the default plaintext path is used.
+    let storage_encryption = at_rest_encryption_from_env()?;
+    // CV-7c: a cold resync the previous process requested (it was held on a
+    // dead branch it could not switch from) moves the chain database aside
+    // here, first, before anything reads it; genesis is then written into the
+    // empty database below and the node syncs from genesis via its peers.
+    let recovery_policy = cold_resync::Policy::from(&config.recovery);
+    // the resync reads the moved database's signed-vote record
+    // with this node's storage key, and binds the carry file to this chain,
+    // genesis and validator.
+    let resync_binding = citrate_storage::signed_votes::Binding {
+        chain_id: Some(config.chain.chain_id),
+        genesis: config
+            .chain
+            .genesis_hash
+            .as_deref()
+            .and_then(citrate_storage::signed_votes::Binding::normalize),
+        validator: citrate_storage::signed_votes::Binding::normalize(&config.mining.coinbase),
+    };
+    cold_resync::apply_pending(
+        &config.storage.data_dir,
+        recovery_policy,
+        &cold_resync::Carry {
+            encryption: storage_encryption.clone(),
+            binding: resync_binding.clone(),
+        },
+    )?;
     // Rules compiled for THIS chain's block 0 (keyed by genesis hash, not chain id: r1005
     // and r1006 share 40204). Read before any consensus or execution component exists.
+    // Block 0 is written first when the store has none (the empty database a cold
+    // resync leaves), so every component below binds the real genesis, never zero.
     let running_genesis: Option<[u8; 32]> = {
-        let probe = StorageManager::with_config(
+        let probe = Arc::new(StorageManager::with_config(
             &config.storage.data_dir,
             StorageConfig {
                 pruning: PruningConfig::default(),
-                encryption: at_rest_encryption_from_env()?,
+                encryption: storage_encryption.clone(),
             },
-        )?;
+        )?);
+        if ensure_genesis_block(
+            probe.clone(),
+            config.chain.chain_id,
+            config.chain.genesis_profile.as_deref(),
+            config.chain.mpt_state_root_height,
+        )
+        .await?
+        {
+            info!("Genesis written at start-up (empty chain database)");
+        }
         let g = probe
             .blocks
             .get_block_by_height(0)
@@ -1559,6 +1755,25 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         drop(probe);
         g
     };
+    Ok(PreparedChainDb {
+        running_genesis,
+        storage_encryption,
+        recovery_policy,
+        resync_binding,
+    })
+}
+
+/// Runs the node on a chain database [`prepare_chain_database`] prepared (the
+/// callers, `node_main` and `run_devnet`, run it before anything else opens the
+/// database).
+async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()> {
+    info!("Starting Citrate node...");
+    let PreparedChainDb {
+        running_genesis,
+        storage_encryption,
+        recovery_policy,
+        resync_binding,
+    } = prepared;
     let genesis_acts = running_genesis
         .and_then(|g| citrate_consensus::hardening::rules_for_genesis(config.chain.chain_id, &g));
     genesis::r1006_boot_guard(
@@ -1569,6 +1784,31 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid r1006 genesis: {e}"))?,
         genesis::r1006_rehearsal_from_env(),
     )?;
+    genesis::r1007_boot_guard(
+        config.chain.chain_id,
+        config.chain.genesis_profile.as_deref(),
+        running_genesis.as_ref(),
+        &citrate_economics::r1007::readiness()
+            .map_err(|e| anyhow::anyhow!("invalid r1007 genesis: {e}"))?,
+        genesis::r1006_rehearsal_from_env(),
+    )?;
+    // r1007 (S3-6): the chain parameters compiled for this block 0; the node's
+    // [checkpoint] section may only repeat them. Data source: GENESIS_CHAIN_PARAMS.
+    let genesis_params = running_genesis.and_then(|g| {
+        citrate_consensus::genesis_params::chain_params_for_genesis(config.chain.chain_id, &g)
+    });
+    genesis::check_checkpoint_params(genesis_params.as_ref(), &config.checkpoint)?;
+    if let Some(p) = &genesis_params {
+        info!("Genesis chain parameters: {}", p.render());
+    }
+    // fed#535: the slot length and chain-params fingerprint, one greppable line.
+    info!(
+        "{}",
+        slot_config_line(
+            config.mining.target_block_time,
+            genesis_params.as_ref().map(|p| p.render()).as_deref()
+        )
+    );
     let on_demand = producer::check_mine_on_demand(
         std::env::var(producer::MINE_ON_DEMAND_ENV).ok().as_deref(),
         config.chain.genesis_profile.as_deref(),
@@ -1697,6 +1937,24 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             storage_root_source
         ),
     }
+    // CV-14: the standard, incremental MPT state root (an r1007 genesis rule),
+    // published before state is hydrated and before any root is computed.
+    let (mpt_root_height, mpt_root_source) = citrate_execution::mpt_state_root::init_for_genesis(
+        config.chain.chain_id,
+        running_genesis.as_ref(),
+        config.chain.mpt_state_root_height,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))?;
+    match mpt_root_height {
+        Some(h) => info!(
+            "MPT state root ACTIVE from height {} (source: {})",
+            h, mpt_root_source
+        ),
+        None => info!(
+            "MPT state root not scheduled (source: {}); legacy state root",
+            mpt_root_source
+        ),
+    }
 
     info!("Chain ID: {}", config.chain.chain_id);
     info!("Data directory: {:?}", config.storage.data_dir);
@@ -1789,10 +2047,8 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         }
     });
 
-    // Create storage. When CITRATE_STORAGE_KEY is set the data dir is opened
-    // encrypted-at-rest (AES-256-GCM per value) with the raw key from the parent
-    // process's OS keyring; absent, the default plaintext path is used.
-    let storage_encryption = at_rest_encryption_from_env()?;
+    // Create storage (the cold resync above already moved a dead branch's
+    // database aside and wrote genesis into the empty one).
     let storage = Arc::new(StorageManager::with_config(
         &config.storage.data_dir,
         StorageConfig {
@@ -1806,6 +2062,21 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             encryption: storage_encryption,
         },
     )?);
+    // a voting validator's signed-vote record carried across that
+    // resync goes back into the new database now, before anything that can
+    // sign is built. A record that cannot be imported stops the start.
+    cold_resync::import_carried_votes_bound(&storage, &config.storage.data_dir, &resync_binding)?;
+    // The genesis every component below binds: the block 0 written or loaded at
+    // the top of start_node, the one the genesis-pinned rules were resolved for.
+    // Never the zero hash (a node bound to it is refused by every peer).
+    let stored_genesis = bound_genesis_hash(&storage)?;
+    if running_genesis != Some(*stored_genesis.as_bytes()) {
+        anyhow::bail!(
+            "genesis changed during start-up (rules resolved for {:?}, chain database holds {})",
+            running_genesis.map(hex::encode),
+            stored_genesis
+        );
+    }
 
     // A release network's genesis only runs under that network's chain id: the
     // genesis block does not commit to the chain id, so otherwise a node could
@@ -1876,154 +2147,10 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         storage.db.clone(),
     ));
 
-    // Load existing state from storage into memory
-    info!("Loading state from storage...");
-    match storage.state.get_all_accounts() {
-        Ok(accounts) => {
-            info!(
-                "Found {} accounts in storage, loading into memory...",
-                accounts.len()
-            );
-            for (address, account) in accounts {
-                debug!(
-                    "Loaded account: 0x{} with balance {}",
-                    hex::encode(address.0),
-                    account.balance
-                );
-                state_db.accounts.load_account(address, account);
-            }
-            info!("State loaded successfully");
-        }
-        Err(e) => {
-            warn!("Failed to load accounts from storage: {}", e);
-        }
-    }
-
-    // The applied tip = the block whose committed state the store holds. Fall back to
-    // the latest block only when no applied-tip pointer exists (pre-S3b stores / fresh
-    // genesis), preserving the prior behavior for those.
-    let (boot_tip_hash, boot_tip_height) = storage
-        .blocks
-        .get_applied_tip()
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            let h = storage.blocks.get_latest_height().unwrap_or(0);
-            let hash = storage
-                .blocks
-                .get_block_by_height(h)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            (hash, h)
-        });
-
-    // C6 fix: Also load contract storage slots from persistent storage.
-    // From the storage-root hardening height (the next block this node executes)
-    // every persisted record is restored byte for byte; below it the legacy view
-    // (32-byte keys, values cut or padded to 32 bytes) is kept, so a restarted
-    // node rebuilds exactly the state it rebuilt before.
-    let full_hydration = citrate_execution::storage_root_hardening::active_at(
-        citrate_execution::storage_root_hardening::storage_root_hardening_height(),
-        boot_tip_height.saturating_add(1),
-    );
-    match storage.state.get_all_storage() {
-        Ok(records) => {
-            let storage_slots = boot_storage_view(
-                records,
-                citrate_execution::storage_root_hardening::storage_root_hardening_height(),
-                boot_tip_height,
-            );
-            info!(
-                "Found {} storage slots in storage, loading into memory ({} hydration)...",
-                storage_slots.len(),
-                if full_hydration { "full" } else { "legacy" }
-            );
-            for ((address, storage_key), storage_value) in storage_slots {
-                state_db.set_storage(
-                    address,
-                    storage_key.as_bytes().to_vec(),
-                    storage_value.as_bytes().to_vec(),
-                );
-            }
-            // Clear dirty flags since these are loaded from storage, not new writes
-            let _ = state_db.take_dirty_storage();
-            info!("Storage slots loaded successfully");
-        }
-        Err(e) => {
-            // Starting without contract storage would execute and root against
-            // a state this node never committed. Refuse instead.
-            error!("Failed to load storage slots from storage: {}", e);
-            return Err(anyhow::anyhow!(
-                "refusing to start: contract storage could not be hydrated: {e}"
-            ));
-        }
-    }
-
-    // SRP-S3b: verify the hydrated in-memory root reproduces the committed root of the
-    // APPLIED TIP — the block whose post-execution state the durable store reflects — NOT
-    // the latest stored block. A node legitimately stores blocks AHEAD of what it has
-    // applied (execute-on-receive downloads then drains; the producer persists the block
-    // before atomically advancing state+tip). Comparing against the latest BLOCK would
-    // false-positive whenever blocks lead the applied tip; the applied-tip pointer and the
-    // durable state are advanced ATOMICALLY (persist_state_changes_with_tip), so they must
-    // always agree — a mismatch means a genuinely corrupt/divergent reconstruction.
-    {
-        let (tip_hash, tip_height) = (boot_tip_hash, boot_tip_height);
-        // The hydrated state is the post-state of the applied tip: root it under
-        // that height's storage-root rule.
-        state_db.set_root_height(tip_height);
-        let memory_root = state_db.calculate_state_root();
-        if tip_height > 0 && tip_hash != citrate_consensus::types::Hash::default() {
-            let committed_root = storage
-                .state
-                .get_state_root(&tip_hash)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    storage
-                        .blocks
-                        .get_block(&tip_hash)
-                        .ok()
-                        .flatten()
-                        .map(|b| b.state_root)
-                });
-            match committed_root {
-                Some(root) if root != citrate_consensus::types::Hash::default() => {
-                    if memory_root == root {
-                        info!(
-                            "State root verification PASSED (applied tip height {}, root={})",
-                            tip_height,
-                            hex::encode(&memory_root.as_bytes()[..8])
-                        );
-                    } else {
-                        // SRP-S3: a node whose hydrated root does NOT reproduce the applied
-                        // tip's committed root MUST NOT start — it would seal/verify against
-                        // a divergent root and fork the fleet. HARD-FAIL (safe local stop),
-                        // never warn-and-continue. See ADR-2026-07-21-restart-produce-purity.
-                        error!("SRP-S3 BOOT HALT: state root MISMATCH at applied tip height {}: memory={} committed={} — refusing to start (a node that cannot reconstruct the committed root would fork the fleet)",
-                            tip_height,
-                            hex::encode(memory_root.as_bytes()),
-                            hex::encode(root.as_bytes()));
-                        return Err(anyhow::anyhow!(
-                            "SRP-S3 boot halt: hydrated state root {} != committed root {} at applied tip height {}",
-                            hex::encode(memory_root.as_bytes()),
-                            hex::encode(root.as_bytes()),
-                            tip_height
-                        ));
-                    }
-                }
-                _ => {
-                    debug!(
-                        "No committed state root for applied tip height {} — skipping verification",
-                        tip_height
-                    );
-                }
-            }
-        }
-        // Clear dirty flags from state root calculation
-        state_db.accounts.clear_dirty();
-    }
+    // Load existing state from storage into memory and verify it against the
+    // applied tip's committed root (boot_state.rs; the split-heal harness's
+    // disk-reload restart runs the same function).
+    boot_state::hydrate_state_db(&storage, &state_db)?;
 
     // MCP + inference service
     let mcp = Arc::new(citrate_mcp::MCPService::new(storage.clone()));
@@ -2168,6 +2295,10 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 exec.get_nonce(&citrate_execution::address_utils::normalize_address(pk))
             })
         })
+        // r1007 (spec 06 D6): the window counts from the sender's run included on
+        // the applied chain but not yet executed, so a steady sender is not
+        // refused while its txs wait one block for acceptance. Same bound (16).
+        .with_included_nonce_reader(crate::mergeset::included_nonce_reader(storage.clone()))
         // PBA-N9 (security#134): reject a transaction on every ingress path when the
         // sender's committed balance cannot cover it together with its already-pooled
         // transactions. Without this the pool admits unfunded floods that evict honest
@@ -2273,13 +2404,7 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // On the r1006 genesis with its producer set filled, the registry and the activation
     // height are compiled into the genesis profile (genesis::resolve_validator_registry);
     // the env may only repeat them. On any other chain the env decides, as before.
-    let compiled_validator_set =
-        if running_genesis == Some(citrate_consensus::hardening::R1006_GENESIS) {
-            citrate_economics::r1006::validator_set_binding()
-                .map_err(|e| anyhow::anyhow!("invalid r1006 genesis: {e}"))?
-        } else {
-            None
-        };
+    let compiled_validator_set = genesis::compiled_validator_set(running_genesis.as_ref())?;
     let validator_registry: Option<([u8; 20], u64)> = genesis::resolve_validator_registry(
         compiled_validator_set,
         std::env::var("CITRATE_VALIDATOR_REGISTRY").ok().as_deref(),
@@ -2347,27 +2472,35 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // PIL-42's genesis DAG seed moved into `BlockAdmission::seed_genesis` (see
     // SYNC-S1 D2 below) so that every chain-store/DAG-store consistency concern
     // lives in one module under one set of rules.
-    let shared_ghostdag = Arc::new(GhostDag::new(
-        GhostDagParams::default(),
-        shared_dag_store.clone(),
-    ));
+    // G11: the pruning-point walk reads headers DAG pruning dropped from the
+    // chain store (a late or side-branch block inside the undo window).
+    let shared_ghostdag = Arc::new(
+        GhostDag::new(GhostDagParams::default(), shared_dag_store.clone())
+            .with_ancestry_headers(Arc::new(dag_prune::ChainStoreHeaders(storage.clone()))),
+    );
 
     // WP-W.1: Create CheckpointManager for BFT finality vote handling
     let checkpoint_manager = {
-        use citrate_consensus::checkpoint::{CheckpointConfig, CheckpointManager};
+        use citrate_consensus::checkpoint::CheckpointManager;
         // Stage 0 checkpoint finality: build the consensus CheckpointConfig from the
         // node's `[checkpoint]` config instead of `default()`, and bind `chain_id`
         // to the node's chain config (NOT a hardcoded 40204) so a devnet (e.g. 1337)
         // signs/verifies vote messages for its own chain. `quorum_threshold` is
         // carried through for reference, but finalization derives the effective
         // quorum `floor(2n/3)+1` from the actual committee size (see checkpoint.rs).
-        let cp_config = CheckpointConfig {
-            interval: config.checkpoint.interval,
-            committee_size: config.checkpoint.committee_size,
-            quorum_threshold: config.checkpoint.quorum_threshold,
-            chain_id: config.chain.chain_id,
-            vote_depth: config.checkpoint.vote_depth,
-        };
+        // r1007 (spec 06 §1.2, §7): the checkpoint interval and the committee
+        // size are compiled consensus constants (the interval is aligned with
+        // the G11 pruning point; a per-node committee size would let nodes
+        // derive different committees); differing `[checkpoint]` values are
+        // ignored with a warning. Votes bind the genesis this node loaded
+        // (r1006 and r1007 share chain id 40204).
+        // Refuses the zero genesis rather than signing votes no peer verifies.
+        let genesis_hash = bound_genesis_hash(&storage)?;
+        let cp_config = finality_driver::node_checkpoint_config(
+            &config.checkpoint,
+            config.chain.chain_id,
+            genesis_hash,
+        );
         let kv = Arc::new(persistent_dag::RocksDbKvStore::new(storage.db.clone()));
         Arc::new(CheckpointManager::with_persistence(
             cp_config,
@@ -2377,16 +2510,23 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     };
 
     // WP-S.3 Stage 1a: the checkpoint-finality producer path (propose / sign /
-    // broadcast / early-vote buffer / relay). Switched by the COMPILED pin for this
-    // chain (`checkpoint_gadget::CHECKPOINT_VOTING_PINS`, OFF for every chain in this
-    // release) — never by env or config. Committee source: the shared epoch-snapshot
+    // broadcast / early-vote buffer / relay). r1007 (ADR CV-8): ON from genesis in
+    // this build (`checkpoint_gadget::CHECKPOINT_VOTING_FROM_GENESIS`, no pin) —
+    // never by env or config. Committee source: the shared epoch-snapshot
     // proposer selector (`validator_selector`, filled by registry_sync from
     // `ValidatorRegistry.activeSet()` at each S(E)); `None` when no registry is
-    // configured, in which case no committee can be derived and nothing is proposed.
-    let finality_gadget = Arc::new(citrate_consensus::checkpoint_gadget::FinalityGadget::new(
+    // configured, in which case only the genesis validator set can form a committee.
+    // Epoch 0: checkpoints no registry snapshot governs (at or below S(1) = 800, or
+    // every height on a chain without a registry) draw their committee from the
+    // genesis validator set compiled with this node's block 0 (spec 06 §7): the
+    // genesis the checkpoint manager read above (on a fresh database the
+    // start-up probe ran before block 0 existed).
+    let checkpoint_genesis = *checkpoint_manager.config().genesis_hash.as_bytes();
+    let finality_gadget = Arc::new(finality_driver::node_finality_gadget(
         checkpoint_manager.clone(),
         validator_selector.clone(),
-    ));
+        Some(&checkpoint_genesis),
+    )?);
     let finality_voting_on = finality_gadget.enabled();
     // Finalized height as VERIFIED by the Stage 1c floor verifier while the
     // producer path runs; only ever advances to a certificate whose (height,
@@ -2400,6 +2540,14 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // by hash); stays `None` without a canonical applicator (tags then resolve
     // to genesis).
     let mut finality_rpc_handle: Option<citrate_api::FinalizedTagSource> = None;
+    // `citrate_getFinalityStatus` (spec 06 §5.5): the finality driver publishes
+    // the CheckpointManager's finalized and pending checkpoints here each pass;
+    // until it runs, the method reports `published: false`.
+    let finality_status = Arc::new(citrate_api::finality_status::FinalityStatusCell::default());
+    // WP-S.3 Stage 1b (spec §11.10): late-joiner checkpoint certificate sync.
+    // `None` in Legacy mode (voting pin OFF, every chain in this release) and
+    // without a canonical applicator: nothing is requested, served or accepted.
+    let mut certificate_sync: Option<Arc<finality_sync::CertificateSync>> = None;
 
     // EXECUTE-ON-RECEIVE (step 2): the fast-path applier. Active under v2 headers
     // (CITRATE_BLOCK_V2) — the flag that makes a block's state_root reproducible by a
@@ -2421,7 +2569,13 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             // depth + finalized floor guard reverts inside the applicator.
             let mut app_builder =
                 canonical_apply::CanonicalApplicator::new(executor.clone(), storage.clone())
-                    .with_fork_choice(shared_ghostdag.clone());
+                    .with_fork_choice(shared_ghostdag.clone())
+                    // Never rebuild from genesis once the DAG store is pruned.
+                    .with_dag_prune_floor(shared_dag_store.clone())
+                    // A reorg returns the abandoned blocks' still-valid txs to
+                    // the pool (a tx in a block that lost the slot is otherwise
+                    // executed by no one).
+                    .with_mempool(mempool.clone());
             // VALIDATOR-S1 (step 5): attach the registry snapshot-sync so a node
             // that RECEIVES or REORGS to a snapshot block S(E) rebuilds its
             // proposer selector from the registry — not only the producer.
@@ -2480,13 +2634,23 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             // RPC tags frozen, CHECKPOINT FINALITY SAFETY STOP alarm + metrics).
             // Same compiled voting pin and chain id as `finality_gadget` (whose
             // manager was built with `config.chain.chain_id`).
-            let floor_mode = finality_floor::FloorMode::for_chain(config.chain.chain_id);
+            let floor_mode = finality_floor::FloorMode::for_genesis(
+                config.chain.chain_id,
+                &checkpoint_manager.config().genesis_hash,
+            );
             let floor_verifier = Arc::new(finality_floor::FloorVerifier::new(
                 floor_mode,
                 checkpoint_manager.clone(),
                 app.clone(),
                 finality_gadget.safety_stop(),
                 finality_observed.clone(),
+                // Every certificate (boot, poll, finalization, peer sync) is
+                // verified against the committee derived HERE (the height's epoch
+                // snapshot, rehydrated above, or the genesis set; its epoch seed).
+                finality_floor::CertificateCommittees::new(
+                    finality_gadget.clone(),
+                    storage.clone(),
+                ),
             ));
             // Enforced only (no-op in Legacy / Observed): installed before the
             // boot check and before the driver / vote handler can finalize.
@@ -2496,6 +2660,16 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             // halts finality before it does anything else.
             let _ = floor_verifier.boot_check().await;
             finality_rpc_handle = Some(floor_verifier.rpc_finalized_handle());
+            // Stage 1b: peer certificates are verified against this node's own
+            // epoch committee and chain, then handed to this floor verifier.
+            // Enforced: installed only with the guard above in place, so a
+            // synced certificate goes through the same finalization path.
+            certificate_sync = finality_sync::CertificateSync::new(
+                finality_gadget.clone(),
+                app.clone(),
+                floor_verifier.clone(),
+            )
+            .map(Arc::new);
             let _ = floor_verifier.spawn();
             Some(app)
         } else {
@@ -2525,6 +2699,24 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // block 1 against a zero selected-parent and orphans it.
     block_admission.seed_genesis().await;
 
+    // CV-7c: a node held on a dead branch (the applicator's dead-branch
+    // marker) for `[recovery] cold_resync_after_secs` requests a guarded cold
+    // resync and exits for the supervisor to restart it (cold_resync.rs).
+    // "votes" means THIS node signs checkpoint votes (finality on
+    // and a consensus identity), not merely that finality is on; such a node
+    // resyncs with its signed-vote record carried (cold_resync.rs).
+    if let Some(app) = canonical_applicator.clone() {
+        cold_resync::spawn_monitor(
+            app,
+            storage.clone(),
+            Some(finality_gadget.clone()),
+            config.storage.data_dir.clone(),
+            recovery_policy,
+            cold_resync::signs_checkpoint_votes(finality_voting_on, &config.mining.coinbase),
+            resync_binding.clone(),
+        );
+    }
+
     // A database that followed a branch the release's canonical checkpoints
     // exclude stays on it: admission refuses the network's blocks above it.
     // Say so plainly; the fix is to move the chain data aside and resync.
@@ -2546,6 +2738,8 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // (MS-BOUND, ghostdag::MERGE_SCORE_WINDOW), so pruning no longer breaks them.
     dag_prune::spawn(storage.clone(), shared_dag_store.clone());
     memory_bounds::spawn_report(storage.clone(), shared_dag_store.clone());
+    // r1007 CV-4b: slot statistics for the S1 sortition decision (measure only).
+    slot_stats::spawn(storage.clone(), shared_dag_store.clone());
 
     // D2.4: repair partial admissions already on disk. Any node that ran a
     // pre-D2 binary can be carrying a chain-store hole with the block sitting
@@ -2642,6 +2836,10 @@ async fn start_node(config: NodeConfig) -> Result<()> {
     // claims for sync-target purposes) and never derived from `PeerInfo.head_height` or
     // `SyncManager.target_height`. Updated at both block-receive sites below.
     let attested_network_head = producer::AttestedNetworkHead::new();
+    // Set once by the sync tick when initial sync since start has completed
+    // (`sync_recovery::initial_sync_complete`); the producer gate waits for it.
+    let initial_sync_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let node_started_at = std::time::Instant::now();
 
     // Start P2P listener and connect to bootstrap nodes
     {
@@ -2650,30 +2848,68 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         // applied chain; advertising the stored max makes it look caught up to
         // peers (which then pick it as a sync source and it serves them nothing)
         // and mis-drives fork choice. The applied tip is our true synced head.
-        let (head_hash, head_height) = storage
-            .blocks
-            .get_applied_tip()
-            .ok()
-            .flatten()
+        // CV-7b: a node held on a dead branch advertises its fork point, not
+        // the dead tip (cold_resync::advertised_head).
+        let (head_hash, head_height) = cold_resync::advertised_head(&storage)
             .unwrap_or((citrate_consensus::types::Hash::default(), 0));
         max_seen_height.fetch_max(head_height, std::sync::atomic::Ordering::Relaxed);
-        let genesis_hash = storage
-            .blocks
-            .get_block_by_height(0)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // The handshake, gossip and DAG store bind this; never the zero hash
+        // (every peer refuses that handshake: "network mismatch").
+        let genesis_hash = bound_genesis_hash(&storage)?;
         // SECREM-A001: bind the shared DAG store to this chain's canonical
         // genesis identity BEFORE any network block is admitted, so a block
         // merely shaped like genesis (parentless, arbitrary height) cannot
         // bypass the admission gates.
         shared_dag_store.set_configured_genesis(genesis_hash);
+        // r1007 G9 (#184): bind the slot origin (the genesis timestamp) from
+        // the same block. A DAG store that holds neither genesis nor the
+        // origin key (an in-memory store over a pruned chain) could otherwise
+        // slot-check nothing, and a store whose origin disagrees with this
+        // genesis would mis-slot every block: refuse to start.
+        if genesis_hash != citrate_consensus::types::Hash::default() {
+            match storage.blocks.get_block(&genesis_hash) {
+                Ok(Some(genesis)) => shared_dag_store
+                    .set_slot_origin(&genesis.header)
+                    .map_err(|e| anyhow::anyhow!("G9 slot origin: {e}"))?,
+                Ok(None) => warn!(
+                    "G9: genesis {genesis_hash} is indexed at height 0 but its block is not                      stored; the slot origin comes from the DAG store alone"
+                ),
+                Err(e) => return Err(anyhow::anyhow!("G9: read genesis {genesis_hash}: {e}")),
+            }
+        }
         let network_id: u32 = config.chain.chain_id as u32;
 
         // Incoming message channel (log-only for now)
         let (in_tx, mut in_rx) =
             tokio::sync::mpsc::channel::<(PeerId, citrate_network::NetworkMessage)>(512);
+        // r1007 G9 ingress: gossip holds early blocks and this weak handle
+        // feeds them back into the queue once due (`gossip_hold`). Weak, so
+        // the queue still closes when the peer manager drops its sender.
+        let held_release_tx = in_tx.downgrade();
         peer_manager.set_incoming(in_tx).await;
+        // ADR CV-6 (planset H3): history serving has its own lane and task.
+        // GetBlocks/GetHeaders never enter the consensus queue above and are
+        // answered from storage off this loop, under per-peer and global
+        // budgets (`serve_plane.rs`).
+        let (serve_tx, serve_rx) =
+            tokio::sync::mpsc::channel(citrate_network::inbound::SERVE_LANE_CAPACITY);
+        peer_manager.set_serve_sink(serve_tx).await;
+        let serve_task = serve_plane::spawn(storage.clone(), peer_manager.clone(), serve_rx);
+        // The serving task is the node's only answer to peers' history
+        // requests; like the message loop (#146), it may not die quietly.
+        tokio::spawn(async move {
+            let reason = match serve_task.await {
+                Err(e) if e.is_panic() => format!("PANICKED ({})", e),
+                Err(e) => format!("was cancelled ({})", e),
+                Ok(()) => "exited (serve lane closed)".to_string(),
+            };
+            tracing::error!(
+                "FATAL: the history serving task {} — this node can no longer answer \
+                 peers' GetBlocks/GetHeaders. Exiting so the supervisor restarts it.",
+                reason
+            );
+            std::process::exit(1);
+        });
         let pm_for_rx = peer_manager.clone();
         let storage_for_handler = storage.clone();
         // Peers still sending pre-activation-format blocks at or after the
@@ -2686,12 +2922,13 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         // path that forgot to call it.
         // SAME-HEIGHT-SIBLING WEDGE RECOVERY (2026-08-06; chain 40204 halted at
         // 90,998 then 91,109). Before the periodic drain or the producer starts,
-        // converge a node whose persisted applied tip is a NON-canonical sibling. A
-        // plain restart cannot self-heal this — `CanonicalApplicator::new` seeds the
-        // reorg ring with only the tip's snapshot, so `reorg_to(head)` can never
-        // reach the fork point. `recover_to_head` rebuilds the executor from genesis
-        // and re-applies the canonical chain from the node's OWN stored blocks
-        // (repopulating the ring so the reorg at each fork converges). Atomic + a
+        // converge a node whose persisted applied tip is a NON-canonical sibling.
+        // `CanonicalApplicator::new` rebuilds the reorg ring for the last
+        // MAX_REORG_DEPTH heights from the store's undo records, so a fork point
+        // inside it is reverted in place (`recover_automatic` reorgs; the durable
+        // tip never goes below the fork point). Below the ring, `recover_automatic`
+        // rebuilds the executor from genesis and re-applies the canonical chain from
+        // the node's OWN stored blocks (refused on a pruned DAG store). Atomic + a
         // no-op on a healthy node (tip already == fork-choice head).
         if let Some(app) = canonical_applicator.clone() {
             // Reconstruct the genesis world-state deterministically via the same
@@ -2756,6 +2993,7 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 // a few times in case an early fork-choice view was still partial.
                 let ghostdag_rec = shared_ghostdag.clone();
                 let latest_stored = storage.blocks.get_latest_height().unwrap_or(0);
+                let storage_rec = storage.clone();
                 tokio::spawn(async move {
                     let mut aborted = 0u32;
                     for _ in 0..600u32 {
@@ -2769,6 +3007,14 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         // rebuild toward a partially-loaded head.
                         let head_h = ghostdag_rec.get_block_height(&head).await.unwrap_or(0);
                         if head_h < latest_stored {
+                            continue;
+                        }
+                        // RC-10: GhostDAG admits a block, so fork choice can name
+                        // it, a moment before its header is written. Wait for the
+                        // head to be stored before the same-chain and rebuild
+                        // checks, which read it from the block store. A read error
+                        // is not "stored".
+                        if !storage_rec.blocks.has_block(&head).unwrap_or(false) {
                             continue;
                         }
                         let cur = app.applied_tip().await;
@@ -2789,8 +3035,11 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                             );
                             return;
                         }
+                        // `recover_automatic`: only toward a strictly heavier
+                        // head, never below a pruned DAG floor, and only toward
+                        // the head checked here.
                         match app
-                            .recover_to_head(genesis_snapshot.clone(), genesis_hash)
+                            .recover_automatic(genesis_snapshot.clone(), genesis_hash, head)
                             .await
                         {
                             Ok(true) => {
@@ -2834,8 +3083,16 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 // more pass, not a back-to-back burst competing with the
                 // producer for the advance lock.
                 let mut interval = timing::cadence_interval(std::time::Duration::from_secs(1));
+                // Admission wakes this task for every stored block
+                // (`request_drain`); it is the node's only executor of
+                // received blocks, so the P2P message loop never waits on
+                // execution. Wakes during a pass coalesce into one more pass.
+                let wake = app.drain_wake();
                 loop {
-                    interval.tick().await;
+                    tokio::select! {
+                        _ = interval.tick() => {}
+                        _ = wake.notified() => {}
+                    }
                     app.drive_drain().await;
                 }
             });
@@ -2848,6 +3105,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             peer_manager.clone(),
         ));
         let gossip_for_rx = gossip.clone();
+        // r1007 G9 ingress ("hold, rather than reject"): early blocks gossip
+        // held go back through the NewBlock arm below once their slot is due.
+        gossip_hold::spawn_release(gossip.clone(), held_release_tx);
         // Sync manager (basic integration)
         // WEDGE #85: judge sync completion against THIS node's applied chain, not
         // the height of the last block handed to us. Without this a node with a
@@ -2903,9 +3163,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 let mut interval = timing::cadence_interval(std::time::Duration::from_secs(1));
                 loop {
                     interval.tick().await;
-                    if let Ok(Some((hash, height))) = storage_head.blocks.get_applied_tip() {
+                    if let Some((hash, height)) = cold_resync::advertised_head(&storage_head) {
                         let mut g = advertised_head.write().await;
-                        if g.0 != height {
+                        if *g != (height, hash) {
                             *g = (height, hash);
                         }
                     }
@@ -3015,6 +3275,38 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         // the tick task alone only ever observes failures, which is how a peer
         // could accumulate penalties it had no way to shed.
         let sync_peers = Arc::new(tokio::sync::Mutex::new(sync_peer::SyncPeerSelector::new()));
+        // sync_rejoin.rs: the GetBlocks anchor policy (applied tip, or a search
+        // for the fork point when this node is on a side branch). Shared with
+        // the message handler, which judges the answers.
+        let rejoin = Arc::new(parking_lot::Mutex::new(sync_rejoin::RejoinTracker::new()));
+        let rejoin_for_rx = rejoin.clone();
+        // ancestor_sync.rs: header-first ancestor sync (protocol 1.3). Shared
+        // with the message handler, which feeds it `Ancestor` replies, body
+        // answers and deferred-block evidence.
+        let ancestor = Arc::new(parking_lot::Mutex::new(ancestor_sync::AncestorSync::new()));
+        let ancestor_for_rx = ancestor.clone();
+        // dead_branch.rs: evidence that this node's applied branch is dead
+        // (header-verified TooDeeps from several peers, a finalized
+        // certificate for a block not on our chain, our branch stopped). When
+        // it all holds the dead-branch marker is recorded and the guarded
+        // cold resync (cold_resync.rs) recovers the node.
+        let dead_branch = Arc::new(parking_lot::Mutex::new(dead_branch::DeadBranch::new()));
+        let dead_branch_for_rx = dead_branch.clone();
+        let app_for_dead_branch_rx = canonical_applicator.clone();
+        // The reorg floor (finalized checkpoint) the episodes never fetch below.
+        let finalized_for_sync: Option<Arc<std::sync::atomic::AtomicU64>> = canonical_applicator
+            .as_ref()
+            .map(|a| a.finalized_height_handle());
+        let finalized_for_rx = finalized_for_sync.clone();
+        // sync_peer.rs: deferred-gossip height claims per delivering peer;
+        // only corroborated heights are network-height evidence. The tick
+        // keeps its connected set current.
+        let deferred_heights = Arc::new(parking_lot::Mutex::new(sync_peer::DeferredHeights::new()));
+        let deferred_for_rx = deferred_heights.clone();
+        // sync_recovery.rs: hold back re-asking the applied-tip anchor while
+        // admission is ahead of apply (its last answer held nothing new).
+        let tip_reask = Arc::new(parking_lot::Mutex::new(sync_recovery::TipReask::new()));
+        let tip_reask_for_rx = tip_reask.clone();
 
         // Periodic sync tick: request headers/blocks and check timeouts
         let pm_for_sync = pm_for_rx.clone();
@@ -3022,6 +3314,21 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         let storage_for_sync = storage.clone();
         let max_seen_for_sync = max_seen_height.clone();
         let sync_peers_for_loop = sync_peers.clone();
+        let rejoin_for_loop = rejoin.clone();
+        let ancestor_for_loop = ancestor.clone();
+        let admission_for_loop = block_admission.clone();
+        let dead_branch_for_loop = dead_branch.clone();
+        let app_for_dead_branch = canonical_applicator.clone();
+        let manager_for_dead_branch = checkpoint_manager.clone();
+        let own_coinbase = dead_branch::own_coinbase(&config.mining.coinbase);
+        let dead_branch_enabled = recovery_policy.enabled;
+        let deferred_for_loop = deferred_heights.clone();
+        let tip_reask_for_loop = tip_reask.clone();
+        let initial_sync_for_sync = initial_sync_done.clone();
+        // A node with bootstrap nodes is joining a network: on an empty chain it
+        // is never caught up before it hears a peer (sync_recovery).
+        let expects_peers = !config.network.bootstrap_nodes.is_empty();
+        let attested_for_sync = attested_network_head.clone();
         tokio::spawn(async move {
             // #150: `attempt_counts` (an unpruned HashMap keyed by every anchor
             // ever timed out — also a slow leak) and `pending_retries` are gone
@@ -3031,6 +3338,15 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             let mut rotate_idx: u64 = 0;
             // #155: last peer we logged choosing, so SYNCPEER only fires on change.
             let mut last_logged_choice: Option<String> = None;
+            // Split healing: rate limits on pulls from same-height peers whose
+            // tip we do not hold (sync_peer.rs, sync_rejoin.rs).
+            let mut split_gate = sync_peer::SplitPullGate::new();
+            // #477: the SYNCPIPE progress line, at most once per window.
+            let mut pipe_log_at = std::time::Instant::now();
+            let mut pipe_log_delivered: u64 = 0;
+            // dead_branch.rs: the last incomplete-evidence state logged.
+            let dead_branch_logged: parking_lot::Mutex<Option<dead_branch::Missing>> =
+                parking_lot::Mutex::new(None);
             // #310: Skip — a slow sync round must not be followed by a burst
             // of back-to-back block requests to peers.
             let mut interval = timing::cadence_interval(std::time::Duration::from_secs(2));
@@ -3048,15 +3364,34 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 )> = Vec::new();
                 let mut best_h: u64 = 0;
                 let mut best_hash = citrate_consensus::types::Hash::new([0u8; 32]);
+                let mut split_candidates: Vec<sync_peer::SplitCandidate> = Vec::new();
+                let mut heard_peers: usize = 0;
+                let mut reported_heads: Vec<(String, u64, std::time::Instant)> = Vec::new();
                 for p in pm_for_sync.get_all_peers() {
                     let info = p.info.read().await;
                     if info.state != citrate_network::peer::PeerState::Connected {
                         continue;
                     }
+                    if sync_recovery::peer_head_heard(&info.head_hash) {
+                        heard_peers = heard_peers.saturating_add(1);
+                    }
                     if info.head_height > best_h {
                         best_h = info.head_height;
                         best_hash = info.head_hash;
                     }
+                    split_candidates.push(sync_peer::SplitCandidate {
+                        id: info.id.0.clone(),
+                        head_height: info.head_height,
+                        head_hash: info.head_hash,
+                    });
+                    // the head the peer reported for itself, which
+                    // gossip cannot inflate, ranks a far-behind peer last
+                    // (noted below, after the peer locks are released).
+                    reported_heads.push((
+                        info.id.0.clone(),
+                        info.reported_head_height,
+                        info.reported_at,
+                    ));
                     connected_peers.push((
                         sync_peer::SyncCandidate {
                             id: info.id.0.clone(),
@@ -3064,6 +3399,18 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         },
                         p.clone(),
                     ));
+                }
+                deferred_for_loop
+                    .lock()
+                    .set_connected(connected_peers.iter().map(|(c, _)| c.id.clone()));
+                {
+                    let mut sel = sync_peers_for_loop.lock().await;
+                    // 0: no report yet (a genesis peer says nothing either).
+                    // Timed when reported: the handshake, then each sync
+                    // request the peer sends (serve_plane); the newest wins.
+                    for (id, h, at) in reported_heads.iter().filter(|(_, h, _)| *h > 0) {
+                        sel.note_reported_head_at(id, *h, *at);
+                    }
                 }
                 // Drive the sync target off the MAX of the best connected-peer head
                 // and the max height we have evidence for ANYWHERE (gossip / a
@@ -3099,6 +3446,27 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 if target > 0 {
                     sync_for_loop.set_target(target).await;
                 }
+                // One-time initial-sync condition for the producer gate. Only
+                // peers whose head this node has heard count (R2 early seal).
+                if !initial_sync_for_sync.load(std::sync::atomic::Ordering::Relaxed)
+                    && sync_recovery::initial_sync_complete(
+                        applied_height,
+                        target,
+                        heard_peers,
+                        node_started_at.elapsed(),
+                        expects_peers,
+                    )
+                {
+                    initial_sync_for_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(
+                        "Initial sync complete (applied={} target={} peers={} heard={}); block \
+                         production may start",
+                        applied_height,
+                        target,
+                        connected_peers.len(),
+                        heard_peers
+                    );
+                }
                 // Choose a peer to pull from — see node/src/sync_peer.rs for the
                 // policy and the two live wedges it closes. In short: only peers
                 // whose advertised head is ABOVE our applied tip are candidates
@@ -3107,10 +3475,59 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 // ever vetoing the last one that could actually serve us.
                 let candidates: Vec<sync_peer::SyncCandidate> =
                     connected_peers.iter().map(|(c, _)| c.clone()).collect();
+                //
+                // sync_rejoin.rs `choose_source`: a running fork-point search
+                // stays on the peer it started against; with no peer ahead, a
+                // peer at or near our height whose tip we do not hold is pulled
+                // (split healing), bounded by `split_gate`. Fetching only:
+                // whether the applied tip moves stays with canonical_apply.
+                // Storage is read before the selector lock is taken.
+                let applied_tip_now = storage_for_sync
+                    .blocks
+                    .get_applied_tip()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| (citrate_consensus::types::Hash::new([0u8; 32]), 0));
+                // A read error counts as held: no pull on a guess.
+                let held_heads: std::collections::HashSet<citrate_consensus::types::Hash> =
+                    split_candidates
+                        .iter()
+                        .map(|c| c.head_hash)
+                        .filter(|h| storage_for_sync.blocks.has_block(h).unwrap_or(true))
+                        .collect();
+                // CV-5: the producer gate cannot reconcile with a branch it hears;
+                // start a fork-point search against a peer whose head we lack.
+                if attested_for_sync.take_resync_request() {
+                    if let Some(t) = sync_rejoin::start_resync(
+                        &mut rejoin_for_loop.lock(),
+                        &split_candidates,
+                        applied_tip_now,
+                        |h| held_heads.contains(h),
+                    ) {
+                        tracing::warn!("SYNCREJOIN {:?}: resync asked by the producer gate", t);
+                    }
+                }
                 let chosen_id = {
                     let sel = sync_peers_for_loop.lock().await;
-                    sel.select(&candidates, applied_height)
-                        .map(|c| c.id.clone())
+                    let (source, transition) = sync_rejoin::choose_source(
+                        &mut rejoin_for_loop.lock(),
+                        &sel,
+                        &mut split_gate,
+                        &candidates,
+                        &split_candidates,
+                        applied_tip_now,
+                        |h| held_heads.contains(h),
+                        std::time::Instant::now(),
+                    );
+                    if let Some(t) = transition {
+                        tracing::info!(
+                            "SYNCREJOIN {:?} (source={:?} applied={})",
+                            t,
+                            source,
+                            applied_tip_now.1
+                        );
+                    }
+                    source.peer().map(str::to_string)
                 };
                 // #155: log WHICH PEER WE ARE PULLING FROM — but only when it
                 // CHANGES.
@@ -3151,32 +3568,160 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     }
                     last_logged_choice = chosen_id.clone();
                 }
-                let request_peer: Option<Arc<citrate_network::peer::Peer>> =
-                    if let Some(id) = chosen_id {
-                        connected_peers
-                            .iter()
-                            .find(|(c, _)| c.id == id)
-                            .map(|(_, p)| p.clone())
-                    } else if applied_height < target {
-                        // We have EVIDENCE we are behind (a gossiped block, a Hello,
-                        // a rejected far-ahead block) but no connected peer admits to
-                        // a head above ours — their advertisements are stale or were
-                        // never updated. Rotate across all connected peers so we keep
-                        // asking rather than parking idle; rotation (not a fixed pick)
-                        // so we don't spin forever on one that only serves a side
-                        // branch.
-                        if connected_peers.is_empty() {
-                            None
-                        } else {
-                            let i = (rotate_idx as usize)
-                                .checked_rem(connected_peers.len())
-                                .unwrap_or(0);
-                            rotate_idx = rotate_idx.wrapping_add(1);
-                            connected_peers.get(i).map(|p| p.1.clone())
+                // #477: pipelined, peer-parallel block download. While the
+                // target is more than `engage_gap` heights above the applied
+                // tip (and no fork-point search runs) the pipeline keeps up to
+                // 8 windows in flight across every peer that may be asked,
+                // each anchored on that peer's own headers, and issues the next
+                // one as each answer arrives (`pipeline_on_answer` in the
+                // receive loop); this tick is its backstop and timeout clock.
+                // The single applied-tip request below then stands down.
+                let pipeline_peers: Vec<(
+                    citrate_network::sync_pipeline::PipelinePeer,
+                    Arc<citrate_network::peer::Peer>,
+                )> = connected_peers
+                    .iter()
+                    .map(|(c, p)| {
+                        (
+                            citrate_network::sync_pipeline::PipelinePeer {
+                                id: citrate_network::PeerId::new(c.id.clone()),
+                                head_height: c.head_height,
+                                admissible: sync_peer::pipeline_peer_admissible(c, applied_height),
+                            },
+                            p.clone(),
+                        )
+                    })
+                    .collect();
+                // ancestor_sync.rs: header-first ancestor sync. On evidence of a
+                // branch this node lacks (a deferred block, or a target above
+                // the applied tip), find the common ancestor with a 1.3 peer
+                // whose head we do not hold, verify that branch's headers and
+                // claimed work, and fetch its bodies from the fork point up.
+                // The pipeline and the tick's own request stand aside only while
+                // a body request is in flight to a peer whose earlier body
+                // answer in the same episode had a block admitted
+                // (`AncestorSync::owns_sync`).
+                let ancestor_owns = {
+                    let handles: Vec<Arc<citrate_network::peer::Peer>> =
+                        connected_peers.iter().map(|(_, p)| p.clone()).collect();
+                    let cands = ancestor_sync::candidates(&handles, &admission_for_loop).await;
+                    let finalized = finalized_for_sync
+                        .as_ref()
+                        .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                        .unwrap_or(0);
+                    let ended = ancestor_sync::run_tick(
+                        &ancestor_for_loop,
+                        &storage_for_sync,
+                        &admission_for_loop,
+                        &sync_for_loop,
+                        &cands,
+                        finalized,
+                        applied_height < target,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    if let Some(o) = &ended {
+                        let peer = ancestor_for_loop.lock().last_peer().map(str::to_string);
+                        if let Some(peer) = peer {
+                            dead_branch_for_loop.lock().note_outcome(
+                                &peer,
+                                o,
+                                std::time::Instant::now(),
+                            );
                         }
-                    } else {
+                    }
+                    if let Some(app) = &app_for_dead_branch {
+                        let _ = dead_branch::run_tick(
+                            &dead_branch_for_loop,
+                            app,
+                            &storage_for_sync,
+                            &manager_for_dead_branch,
+                            &ancestor_for_loop,
+                            &handles,
+                            finalized,
+                            own_coinbase.as_ref(),
+                            dead_branch_enabled,
+                            &dead_branch_logged,
+                            std::time::Instant::now(),
+                            dead_branch::wall_secs(),
+                        )
+                        .await;
+                    }
+                    ancestor_for_loop.lock().owns_sync()
+                };
+                let following_tip = rejoin_for_loop.lock().is_following_tip() && !ancestor_owns;
+                let pipeline_round = sync_for_loop
+                    .pipeline_tick(applied_tip_now, pipeline_peers, following_tip)
+                    .await;
+                let pipelined = sync_for_loop.pipeline_active();
+                if pipe_log_at.elapsed() >= std::time::Duration::from_secs(10) {
+                    let st = sync_for_loop.pipeline_stats();
+                    if pipelined || st.windows_in_flight > 0 {
+                        let secs = pipe_log_at.elapsed().as_secs().max(1);
+                        let fresh = st.delivered_blocks.saturating_sub(pipe_log_delivered);
+                        let peers_line: Vec<String> = sync_for_loop
+                            .pipeline_peer_figures()
+                            .iter()
+                            .map(|f| {
+                                format!(
+                                    "{}:{}w/{}bps/{}ms{}",
+                                    f.id.0.get(..14).unwrap_or(&f.id.0),
+                                    f.in_flight,
+                                    f.blocks_per_sec,
+                                    f.timeout_ms,
+                                    if f.excluded { "/excluded" } else { "" }
+                                )
+                            })
+                            .collect();
+                        tracing::info!(
+                            "SYNCPIPE applied={} target={} frontier={} in_flight={} held={} ({} KiB) \
+                             blocks/s={} timeouts={} reassigned={} contradictions={} peers=[{}]",
+                            applied_height,
+                            target,
+                            st.frontier,
+                            st.windows_in_flight,
+                            st.buffered_blocks,
+                            st.buffered_bytes / 1024,
+                            fresh.checked_div(secs).unwrap_or(0),
+                            st.timeouts,
+                            st.reassigned,
+                            st.contradictions,
+                            peers_line.join(" ")
+                        );
+                    }
+                    pipe_log_delivered = st.delivered_blocks;
+                    pipe_log_at = std::time::Instant::now();
+                }
+                // ancestor_sync.rs: while `owns_sync` (a body request in flight
+                // to a peer that already delivered an admitted block in this
+                // episode), the tick asks nothing itself.
+                let request_peer: Option<Arc<citrate_network::peer::Peer>> = if ancestor_owns {
+                    None
+                } else if let Some(id) = chosen_id {
+                    connected_peers
+                        .iter()
+                        .find(|(c, _)| c.id == id)
+                        .map(|(_, p)| p.clone())
+                } else if applied_height < target {
+                    // We have EVIDENCE we are behind (a gossiped block, a Hello,
+                    // a rejected far-ahead block) but no connected peer admits to
+                    // a head above ours — their advertisements are stale or were
+                    // never updated. Rotate across all connected peers so we keep
+                    // asking rather than parking idle; rotation (not a fixed pick)
+                    // so we don't spin forever on one that only serves a side
+                    // branch.
+                    if connected_peers.is_empty() {
                         None
-                    };
+                    } else {
+                        let i = (rotate_idx as usize)
+                            .checked_rem(connected_peers.len())
+                            .unwrap_or(0);
+                        rotate_idx = rotate_idx.wrapping_add(1);
+                        connected_peers.get(i).map(|p| p.1.clone())
+                    }
+                } else {
+                    None
+                };
                 if let Some(peer) = request_peer {
                     let _ = best_hash; // anchor uses the applied tip, not best_hash
                                        // Anchor every request on our current PERSISTED tip so sync
@@ -3202,14 +3747,33 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                        // producer's tip. The applied tip is the last block we truly
                                        // extended state with, so requesting ITS children is the gap
                                        // we actually need. Genesis sentinel when nothing is applied.
-                    let (start_from, start_height) = storage_for_sync
+                    let applied_tip = storage_for_sync
                         .blocks
                         .get_applied_tip()
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| (citrate_consensus::types::Hash::new([0u8; 32]), 0));
-                    // Request next headers and blocks from our last known point only if not saturated
-                    let (ph, pb) = sync_for_loop.pending_counts().await;
+                    // sync_rejoin.rs: the BLOCK anchor is the applied tip unless
+                    // answers to it show this node is on a branch the network
+                    // does not extend; then it walks down to the fork point and
+                    // follows the heavier branch up. Headers are the pipeline's
+                    // (#477).
+                    // "Behind" for the tracker: the clamped sync target this
+                    // tick pulls toward (advertised heads included), not only
+                    // gossip evidence.
+                    rejoin_for_loop
+                        .lock()
+                        .note_sync_target(target, applied_tip.1);
+                    let (block_from, block_height) =
+                        rejoin_for_loop.lock().anchor(applied_tip, |h| {
+                            sync_rejoin::anchor_at_height(&storage_for_sync, h)
+                        });
+                    // Request next blocks from our last known point only if not
+                    // saturated. #477: headers are asked by the pipeline, and
+                    // only while a peer's header window is short of its
+                    // lookahead (the tick used to re-ask the same 64 headers
+                    // every 2 s, one wasted round trip per tick).
+                    let (_ph, pb) = sync_for_loop.pending_counts().await;
                     // #151: a request that FAILS TO SEND must count against this peer.
                     //
                     // Both calls below were `let _ = ...`. A failed send records no
@@ -3234,21 +3798,50 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     // the penalty box acts on. That feeds the EXISTING escalation rather
                     // than adding a second policy that could disagree with it.
                     let mut send_failed = false;
-                    if ph < 8
-                        && sync_for_loop
-                            .request_headers(&peer, start_from)
-                            .await
-                            .is_err()
-                    {
-                        send_failed = true;
-                    }
-                    if pb < 8
-                        && sync_for_loop
-                            .request_blocks(&peer, start_from, start_height)
-                            .await
-                            .is_err()
-                    {
-                        send_failed = true;
+                    // Admission ahead of apply: the last answer to this same
+                    // applied-tip anchor held nothing new, so asking again
+                    // re-imports the same range (rcBLUE-2 (g)). Skip until the
+                    // tip moves; it is not a silent peer, so nothing is noted.
+                    let held_tip = tip_reask_for_loop.lock().hold(
+                        block_from,
+                        applied_tip.0,
+                        std::time::Instant::now(),
+                    );
+                    if !pipelined && pb < sync_recovery::TICK_PENDING_GATE && !held_tip {
+                        // Only a request that was actually SENT is recorded as
+                        // asked (Ok(false): anchor already pending, or the
+                        // in-flight cap; nothing went on the wire).
+                        let sent = sync_for_loop
+                            .request_blocks(&peer, block_from, block_height)
+                            .await;
+                        if sent.is_err() {
+                            send_failed = true;
+                        } else if matches!(sent, Ok(false)) {
+                            // Not re-sent (its anchor is still pending): a round
+                            // without an answer for a pinned search too.
+                            let pid = peer.info.read().await.id.clone();
+                            let gave_up = rejoin_for_loop.lock().note_unsent(&pid.0);
+                            if let Some(t) = gave_up {
+                                tracing::info!("SYNCREJOIN {:?} (re-sends to a silent peer)", t);
+                                sync_peers_for_loop.lock().await.record_give_up(&pid.0);
+                            }
+                        } else if matches!(sent, Ok(true)) {
+                            let pid = peer.info.read().await.id.clone();
+                            let gave_up = rejoin_for_loop
+                                .lock()
+                                .note_asked(&pid.0, (block_from, block_height));
+                            if let Some(t) = gave_up {
+                                tracing::info!(
+                                    "SYNCREJOIN {:?} (no matching answer to {} requests)",
+                                    t,
+                                    sync_rejoin::MAX_UNANSWERED
+                                );
+                                // Ask a different useful peer next (sync_peer.rs).
+                                if matches!(t, sync_rejoin::Transition::GaveUp { .. }) {
+                                    sync_peers_for_loop.lock().await.record_give_up(&pid.0);
+                                }
+                            }
+                        }
                     }
                     if send_failed {
                         let pid = peer.info.read().await.id.clone();
@@ -3301,7 +3894,19 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 // the good one, plus an `attempt_counts` map that was never pruned.
                 //
                 // Timeouts still do their real job below: they penalize the peer.
-                for (_h, pid) in sync_for_loop.check_timeouts().await {
+                // #477: the pipeline's adaptive timeouts are charged the same way.
+                let mut timed_out: Vec<citrate_network::PeerId> = sync_for_loop
+                    .check_timeouts()
+                    .await
+                    .into_iter()
+                    .map(|(_, pid)| pid)
+                    .collect();
+                for pid in pipeline_round.timed_out {
+                    if !timed_out.contains(&pid) {
+                        timed_out.push(pid);
+                    }
+                }
+                for pid in timed_out {
                     // Penalize the peer that timed out. This DE-PREFERS it as a
                     // sync source; it can never veto the last peer able to serve
                     // us (sync_peer.rs invariant I2).
@@ -3324,16 +3929,25 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     // sole source, and never recovered). Only prune when another peer
                     // can take over; otherwise keep retrying against the one we have.
                     let (total_peers, _, _) = pm_for_sync.get_peer_counts().await;
-                    if pf >= 5 && total_peers > 1 && pm_for_sync.get_peer(&pid).is_some() {
+                    let mapped = pm_for_sync.get_peer(&pid).is_some();
+                    if sync_peer::drop_after_timeouts(
+                        pf,
+                        total_peers,
+                        mapped,
+                        pm_for_sync.last_inbound_age(&pid),
+                    ) {
                         pm_for_sync.remove_peer(&pid).await;
                         sync_peers_for_loop.lock().await.reset(&pid.0);
                         tracing::warn!(
                             "Dropped peer {} after repeated sync timeouts (will re-handshake)",
                             pid.0
                         );
-                    } else if pf >= 5 {
+                    } else if pf >= sync_peer::DROP_AFTER_TIMEOUTS && (total_peers <= 1 || !mapped)
+                    {
                         // Sole peer: reset the counter so we keep trying it rather
-                        // than freezing after 5 timeouts.
+                        // than freezing after 5 timeouts. A peer kept because it is
+                        // still talking keeps its count, so it stays de-preferred
+                        // until it answers.
                         sync_peers_for_loop.lock().await.reset(&pid.0);
                     }
                 }
@@ -3376,6 +3990,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         // takes exactly the old submit_vote -> finalize path, or (switch ON) also
         // buffers early votes and returns accepted votes for one re-gossip.
         let finality_gadget_for_net = finality_gadget.clone();
+        // WP-S.3 Stage 1b: serves / accepts checkpoint certificates (`None`:
+        // compiled off, the two sync messages are ignored).
+        let certificate_sync_for_net = certificate_sync.clone();
         // #85: the success half of the sync-peer accounting (invariant I3) —
         // the tick task can only ever observe timeouts, so the peer that
         // actually answers has to be credited from the receive side.
@@ -3403,6 +4020,15 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             // the contract-deploy region). Bounded to cap memory if a parent never
             // arrives; the sync loop independently re-requests missing parents.
             let mut orphan_blocks: Vec<citrate_consensus::types::Block> = Vec::new();
+            // sync_rejoin.rs: bound on SYNCREJOIN info lines.
+            let mut rejoin_log = sync_rejoin::RejoinLogBudget::new();
+            // sync_recovery.rs: missing-parent walks, one per peer, each with a
+            // budget that refills, under a node-wide budget and in-flight cap.
+            let mut parent_walks = sync_recovery::ParentWalks::new(
+                std::time::Instant::now(),
+                sync_for_rx.request_timeout(),
+            );
+
             while let Some((pid, msg)) = in_rx.recv().await {
                 // #149 liveness heartbeat. Bumped BEFORE the message is handled,
                 // so a loop that is stuck inside a handler stops advancing this
@@ -3466,21 +4092,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         }
                         // Requests are driven by periodic sync loop
                     }
-                    NetworkMessage::GetBlocks { from, count, .. } => {
-                        tracing::info!("Received GetBlocks request from peer {} for {} blocks starting from {:?}",
-                                     pid.0, count, from);
-                        // NET-2 (SECREM-01): `count` is attacker-supplied —
-                        // serve through the clamped, tip-bounded path only.
-                        let blocks = block_serve::serve_blocks(&storage_for_handler, &from, count);
-
-                        tracing::info!("Sending {} blocks to peer {}", blocks.len(), pid.0);
-                        let _ = pm_for_rx
-                            .send_to_peers(
-                                std::slice::from_ref(&pid),
-                                &NetworkMessage::Blocks { blocks },
-                            )
-                            .await;
-                    }
+                    // GetBlocks / GetHeaders: routed to the serving lane by
+                    // `forward_incoming` (ADR CV-6) and answered by
+                    // `serve_plane`, never on this loop.
                     NetworkMessage::GetPeers => {
                         // Serve a small list of peers from discovery
                         let peers = discovery.get_peers_for_exchange().await;
@@ -3494,30 +4108,63 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     NetworkMessage::Peers { peers } => {
                         discovery.handle_peer_exchange(peers).await;
                     }
-                    NetworkMessage::GetHeaders { from, count } => {
-                        tracing::info!(
-                            "Received GetHeaders request from peer {} starting {:?} count {}",
-                            pid.0,
-                            from,
-                            count
-                        );
-                        // NET-1 (SECREM-01 Critical): the previous inline
-                        // loop ran `while headers.len() < count` with no tip
-                        // bound and no break on missing heights — one packet
-                        // with a large `count` spun to u64::MAX storage
-                        // reads. All serving now goes through the clamped,
-                        // tip-bounded, gap-breaking path.
-                        let headers =
-                            block_serve::serve_headers(&storage_for_handler, &from, count);
-                        let _ = pm_for_rx
-                            .send_to_peers(
-                                std::slice::from_ref(&pid),
-                                &NetworkMessage::Headers { headers },
-                            )
-                            .await;
-                    }
                     NetworkMessage::Headers { headers } => {
                         let _ = sync_for_rx.handle_headers(&pid, headers).await;
+                        // #477: new anchors open the next windows now.
+                        let applied_tip = storage_for_handler
+                            .blocks
+                            .get_applied_tip()
+                            .ok()
+                            .flatten()
+                            .unwrap_or((citrate_consensus::types::Hash::default(), 0));
+                        let round = sync_for_rx.pipeline_on_answer(applied_tip).await;
+                        if !round.timed_out.is_empty() {
+                            let mut sel = sync_peers_for_rx.lock().await;
+                            for p in &round.timed_out {
+                                sel.record_timeout(&p.0);
+                            }
+                        }
+                    }
+                    // ancestor_sync.rs: the answer to this node's GetAncestor.
+                    // (GetAncestor itself is a serve request: `forward_incoming`
+                    // routes it to the serving plane, ADR CV-6.)
+                    NetworkMessage::Ancestor {
+                        common,
+                        tip,
+                        tip_blue_work,
+                        headers,
+                    } => {
+                        let finalized = finalized_for_rx
+                            .as_ref()
+                            .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                            .unwrap_or(0);
+                        let ended = ancestor_sync::on_reply(
+                            &ancestor_for_rx,
+                            &storage_for_handler,
+                            finalized,
+                            &pid.0,
+                            common,
+                            tip,
+                            tip_blue_work,
+                            &headers,
+                            std::time::Instant::now(),
+                        );
+                        if let Some(o) = &ended {
+                            dead_branch_for_rx.lock().note_outcome(
+                                &pid.0,
+                                o,
+                                std::time::Instant::now(),
+                            );
+                        }
+                        // The episode's next round goes out now, not on the tick.
+                        ancestor_sync::send_next(
+                            &ancestor_for_rx,
+                            &admission_for_net,
+                            &sync_for_rx,
+                            pm_for_rx.get_peer(&pid),
+                            std::time::Instant::now(),
+                        )
+                        .await;
                     }
                     NetworkMessage::GetTransactions { hashes } => {
                         let mut txs = Vec::new();
@@ -3582,18 +4229,21 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         // the serve-quality classifier (gap = target - applied).
                         // Keep this peer's advertised head FRESH from its gossip.
                         // PeerInfo.head_height is seeded once at the transport
-                        // handshake and never refreshed afterward, so the sync target
-                        // (driven from the best peer's head in the 2s tick) froze at
-                        // the handshake value — a follower then stopped one
-                        // growth-window short of a still-producing tip and never
-                        // closed the gap. A gossiped block proves the peer is at least
-                        // at that height, so bump it.
-                        if let Some(p) = pm_for_rx.get_peer(&pid) {
-                            let mut info = p.info.write().await;
-                            if block.header.height > info.head_height {
-                                info.head_height = block.header.height;
-                                info.head_hash = block.header.block_hash;
-                            }
+                        // handshake, so the sync target (driven from the best
+                        // peer's head in the 2s tick) froze at the handshake value
+                        // and a follower stopped one growth-window short of a
+                        // still-producing tip. A gossiped block raises the head, but
+                        // (r1007 fleet split, 2026-11-17) only once it is VERIFIED
+                        // (this node admitted or already holds it) or, for a block
+                        // that defers, up to the height other peers corroborate
+                        // (`sync_peer::gossip_raises_head`). It used to run here,
+                        // on the raw block before any validation, so one packet
+                        // inflated a peer's head and steered peer selection.
+                        let held_already = admission_for_net
+                            .is_fully_admitted(&block.header.block_hash)
+                            .await;
+                        if held_already {
+                            sync_peer::raise_gossip_head(pm_for_rx.get_peer(&pid), &block).await;
                         }
                         // SYNC-S1 / D2: gossip runs its own validation (structure,
                         // signature, peer scoring, relay) and then hands the block to the
@@ -3605,12 +4255,19 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         // interrupted earlier attempt looked complete and its missing DAG
                         // write was never made. Duplicate-suppression now requires
                         // presence in BOTH stores (see admission.rs, rule R1).
-                        if !admission_for_net
-                            .is_fully_admitted(&block.header.block_hash)
-                            .await
-                        {
+                        if !held_already {
                             match gossip_for_rx.handle_new_block(block.clone(), &pid).await {
-                                Ok(_) => {
+                                // r1007 G9 ingress: an early block is held by
+                                // gossip, not admitted; `gossip_hold` re-delivers
+                                // it here once its slot is inside the drift.
+                                Ok(
+                                    citrate_network::BlockGossip::Held
+                                    | citrate_network::BlockGossip::HoldFull,
+                                ) => {}
+                                Ok(
+                                    citrate_network::BlockGossip::Relayed
+                                    | citrate_network::BlockGossip::AlreadyRelayed,
+                                ) => {
                                     // PBA-L1b-006: gossip validation proves only a
                                     // self-consistent, self-signed header — any key
                                     // can sign height u64::MAX. The height becomes
@@ -3623,6 +4280,11 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                                 &max_seen_for_rx,
                                                 block.header.height,
                                             );
+                                            sync_peer::raise_gossip_head(
+                                                pm_for_rx.get_peer(&pid),
+                                                &block,
+                                            )
+                                            .await;
                                             // F2: an admitted block is signed + genesis-linked;
                                             // record it as an attested candidate (re-checks
                                             // signature + parent ancestry itself). The producer
@@ -3639,25 +4301,57 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                             );
                                             }
                                         }
-                                        admission::AdmitOutcome::AlreadyAdmitted => {}
+                                        admission::AdmitOutcome::AlreadyAdmitted => {
+                                            sync_peer::raise_gossip_head(
+                                                pm_for_rx.get_peer(&pid),
+                                                &block,
+                                            )
+                                            .await;
+                                        }
                                         admission::AdmitOutcome::Deferred { missing_parent } => {
+                                            // Heard-but-unadmitted signed block: "behind"
+                                            // evidence for the producer gate (counted only
+                                            // from known proposers, see observe_deferred).
+                                            attested_for_rx.observe_deferred(&block);
                                             // A block we can't admit because its parent is
-                                            // missing is still PROOF the network is at least
-                                            // at block.height. Rejecting it is correct, but
-                                            // dropping that height signal is what stalled a
-                                            // far-behind follower — record it so the sync tick
-                                            // pulls the gap forward instead of parking.
-                                            sync_peer::record_unverified_height(
-                                                &max_seen_for_rx,
+                                            // missing says the network MAY be at least at
+                                            // block.height: dropping that signal stalled a
+                                            // far-behind follower, so it is recorded. But a
+                                            // self-signed header proves nothing (any key signs
+                                            // any height): r1007 fleet split, it counts once
+                                            // DEFERRED_HEIGHT_CORROBORATION distinct peers
+                                            // reach it (`sync_peer::DeferredHeights`), clamped.
+                                            let applied_for_claim = storage_for_handler
+                                                .blocks
+                                                .get_applied_tip()
+                                                .ok()
+                                                .flatten()
+                                                .map(|(_, h)| h)
+                                                .unwrap_or(0);
+                                            let corroborated = deferred_for_rx.lock().record(
+                                                &pid.0,
                                                 block.header.height,
-                                                storage_for_handler
-                                                    .blocks
-                                                    .get_applied_tip()
-                                                    .ok()
-                                                    .flatten()
-                                                    .map(|(_, h)| h)
-                                                    .unwrap_or(0),
+                                                std::time::Instant::now(),
                                             );
+                                            if let Some(h) = corroborated {
+                                                sync_peer::record_unverified_height(
+                                                    &max_seen_for_rx,
+                                                    h,
+                                                    applied_for_claim,
+                                                );
+                                            }
+                                            sync_peer::raise_deferred_head(
+                                                pm_for_rx.get_peer(&pid),
+                                                &block,
+                                                corroborated,
+                                                applied_for_claim,
+                                            )
+                                            .await;
+                                            // ancestor_sync.rs: evidence of a branch this
+                                            // node lacks.
+                                            ancestor_for_rx
+                                                .lock()
+                                                .note_deferred(&pid.0, std::time::Instant::now());
                                             tracing::debug!(
                                             "Deferred gossiped block {} @ {} from {}: missing parent {}",
                                             hex::encode(&block.header.block_hash.as_bytes()[..8]),
@@ -3727,24 +4421,37 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                                 block.header.height.saturating_sub(applied_now),
                                                 applied_now
                                             );
-                                            } else if let Some(peer) = pm_for_rx.get_peer(&pid) {
-                                                if let Err(e) = sync_for_rx
-                                                    .request_blocks(
-                                                        &peer,
-                                                        missing_parent,
-                                                        // The selected parent sits exactly one
-                                                        // height below the block that deferred.
-                                                        block.header.height.saturating_sub(1),
-                                                    )
-                                                    .await
-                                                {
-                                                    tracing::debug!(
-                                                    "SYNC-S3: ancestry request to {} for {} failed: {}",
-                                                    pid,
-                                                    hex::encode(&missing_parent.as_bytes()[..8]),
-                                                    e
+                                            } else {
+                                                // Starts (or resumes) this peer's missing-parent
+                                                // walk, within its budget (sync_recovery.rs).
+                                                let now = std::time::Instant::now();
+                                                let step = parent_walks.begin(
+                                                    &pid.0,
+                                                    missing_parent,
+                                                    // The selected parent sits exactly one
+                                                    // height below the block that deferred.
+                                                    block.header.height.saturating_sub(1),
+                                                    applied_now,
+                                                    now,
                                                 );
-                                                }
+                                                // The step, then any stuck parents due
+                                                // a fetch by their own hash.
+                                                sync_recovery::run_step(
+                                                    &mut parent_walks,
+                                                    &pm_for_rx,
+                                                    &sync_for_rx,
+                                                    &pid.0,
+                                                    step,
+                                                    applied_now,
+                                                    |p| {
+                                                        storage_for_handler
+                                                            .blocks
+                                                            .has_block(p)
+                                                            .unwrap_or(false)
+                                                    },
+                                                    now,
+                                                )
+                                                .await;
                                             }
                                         }
                                         admission::AdmitOutcome::Rejected(why) => {
@@ -3784,12 +4491,43 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                 b,
                             );
                         }
-                        // WP-H.4: handle_blocks now validates each block
-                        let _ = sync_for_rx.handle_blocks(&pid, blocks).await;
+                        // sync_rejoin.rs: the answer's hashes as received (only
+                        // for "was it empty"); matching uses the validated set.
+                        let answer_hashes: Vec<citrate_consensus::types::Hash> =
+                            blocks.iter().map(|b| b.header.block_hash).collect();
+                        // WP-H.4: handle_blocks now validates each block.
+                        // #477: an answer to a pipeline window is held in the
+                        // pipeline until the windows below it have arrived;
+                        // the drain below then holds blocks contiguous above
+                        // the applied tip, from any window, in height order.
+                        let handled = sync_for_rx.handle_blocks(&pid, blocks).await;
+                        let receipt = handled.unwrap_or_default();
                         // WP-H.5: Drain validated blocks and persist to chain store.
                         // Without this, synced blocks live only in SyncManager memory
                         // and are never integrated into the DAG.
                         let mut pending = sync_for_rx.drain_validated_blocks().await;
+                        let answer_top = pending.iter().map(|b| b.header.height).max();
+                        // sync_rejoin.rs: the highest validated block served, held or not.
+                        let answer_highest = pending
+                            .iter()
+                            .max_by_key(|b| b.header.height)
+                            .map(|b| (b.header.block_hash, b.header.height));
+                        // sync_rejoin.rs: is this the asked peer's answer to the
+                        // anchor the sync tick asked for? Judged on the blocks that
+                        // passed validation (their hashes recompute).
+                        let verified_hashes: std::collections::HashSet<
+                            citrate_consensus::types::Hash,
+                        > = pending.iter().map(|b| b.header.block_hash).collect();
+                        // A pipeline answer is not the tick's applied-tip answer.
+                        let answers_rejoin = if receipt.pipelined {
+                            None
+                        } else {
+                            rejoin_for_rx.lock().take_answer(
+                                &pid.0,
+                                &answer_hashes,
+                                &verified_hashes,
+                            )
+                        };
                         // #85 (deep bulk-sync wedge): admit in topological
                         // (height-ascending) order — every parent (selected OR
                         // merge) has strictly lower height than its child, and the
@@ -3826,79 +4564,99 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         // #153: how much of this response was genuinely NEW. A
                         // response that admits nothing is not service, however
                         // well-formed it was — see the credit call after the loop.
-                        let mut newly_admitted: usize = 0;
-                        let mut highest_admitted: u64 = 0;
-                        loop {
-                            let mut progressed = false;
-                            let mut deferred: Vec<citrate_consensus::types::Block> = Vec::new();
-                            for block in std::mem::take(&mut pending) {
-                                // SYNC-S1 / D2: one call, idempotent and
-                                // crash-safe. The pre-D2 body open-coded
-                                // store_block -> add_block -> put_block and
-                                // began with `if has_block(chain) { continue }`
-                                // — a chain-store-only check that skipped a
-                                // block whose DAG half was already written,
-                                // and whose `Err(BlockExists) => {}` arm then
-                                // dropped the block without ever reaching
-                                // put_block. An OOM kill between those two
-                                // writes therefore froze the applied tip
-                                // permanently (boot-3 @ 10944). Presence is
-                                // now established per-store inside `admit`.
-                                match admission_for_net.admit(&block).await {
-                                    admission::AdmitOutcome::Admitted { completed_partial } => {
-                                        progressed = true;
-                                        // #153: this block was NEW. Only this arm
-                                        // counts — `AlreadyAdmitted` is a block we
-                                        // already had, which is exactly what a peer
-                                        // at our own height serves back forever.
-                                        newly_admitted = newly_admitted.saturating_add(1);
-                                        if block.header.height > highest_admitted {
-                                            highest_admitted = block.header.height;
-                                        }
-                                        // F2: record the signed, genesis-linked synced block
-                                        // as an attested candidate (see the H1 note above).
-                                        attested_for_rx.observe(&storage_for_handler, &block);
-                                        if completed_partial {
-                                            // D4a: admission.rs already warns (budgeted); a
-                                            // per-block warn here doubled the storm.
-                                            tracing::debug!(
-                                                "Completed a partial admission of synced block {} @ {}",
-                                                hex::encode(&block.header.block_hash.as_bytes()[..8]),
-                                                block.header.height
-                                            );
-                                        }
-                                    }
-                                    // Fully present already: no progress, but
-                                    // not an orphan either — drop it from the
-                                    // fixpoint set.
-                                    admission::AdmitOutcome::AlreadyAdmitted => {}
-                                    // Parent not admitted yet — DEFER, never
-                                    // drop. A parent riding a later batch can
-                                    // still unblock this child.
-                                    admission::AdmitOutcome::Deferred { missing_parent } => {
-                                        tracing::debug!(
-                                            "Deferred synced block {} @ {}: missing parent {}",
-                                            hex::encode(&block.header.block_hash.as_bytes()[..8]),
-                                            block.header.height,
-                                            hex::encode(&missing_parent.as_bytes()[..8])
-                                        );
-                                        deferred.push(block);
-                                    }
-                                    admission::AdmitOutcome::Rejected(why) => {
-                                        tracing::warn!(
-                                            "Rejected inconsistent synced block {} @ {}: {}",
-                                            hex::encode(&block.header.block_hash.as_bytes()[..8]),
-                                            block.header.height,
-                                            why
-                                        );
-                                    }
+                        // SYNC-S1 / D2: `admit` is the one idempotent, crash-safe
+                        // path; the fixpoint loop around it is shared with the sync
+                        // tests (`BlockAdmission::admit_to_fixpoint`).
+                        let fixpoint = admission_for_net
+                            .admit_to_fixpoint(pending, |block, completed_partial| {
+                                // F2: record the signed, genesis-linked synced block
+                                // as an attested candidate (see the H1 note above).
+                                attested_for_rx.observe(&storage_for_handler, block);
+                                if completed_partial {
+                                    // D4a: admission.rs already warns (budgeted); a
+                                    // per-block warn here doubled the storm.
+                                    tracing::debug!(
+                                        "Completed a partial admission of synced block {} @ {}",
+                                        hex::encode(&block.header.block_hash.as_bytes()[..8]),
+                                        block.header.height
+                                    );
                                 }
+                            })
+                            .await;
+                        let newly_admitted = fixpoint.newly_admitted;
+                        let fixpoint_highest = fixpoint.highest_admitted;
+                        let highest_admitted = fixpoint_highest.map(|(_, h)| h).unwrap_or(0);
+                        // Blocks of THIS answer still waiting for a parent: the
+                        // signal that we are on a branch the peer's chain does not
+                        // extend (see sync_rejoin.rs).
+                        let deferred_from_answer = fixpoint
+                            .deferred
+                            .iter()
+                            .filter(|b| verified_hashes.contains(&b.header.block_hash))
+                            .count();
+                        // ancestor_sync.rs: a deferred block is evidence of a branch
+                        // this node lacks; a body answer moves the running episode.
+                        {
+                            let admitted =
+                                ancestor_sync::admitted_front(&ancestor_for_rx, &admission_for_net)
+                                    .await;
+                            let now = std::time::Instant::now();
+                            let mut anc = ancestor_for_rx.lock();
+                            if deferred_from_answer > 0 {
+                                anc.note_deferred(&pid.0, now);
                             }
-                            pending = deferred;
-                            if !progressed {
-                                break;
+                            if let Some(o) =
+                                anc.on_blocks(&pid.0, &answer_hashes, now, |h| admitted.contains(h))
+                            {
+                                ancestor_sync::log_outcome(&pid.0, &o);
+                                dead_branch_for_rx.lock().note_outcome(&pid.0, &o, now);
                             }
                         }
+                        ancestor_sync::send_next(
+                            &ancestor_for_rx,
+                            &admission_for_net,
+                            &sync_for_rx,
+                            pm_for_rx.get_peer(&pid),
+                            std::time::Instant::now(),
+                        )
+                        .await;
+                        // sync_recovery.rs: the lowest block of THIS answer still
+                        // deferred, followed down the buffered orphans, and the
+                        // parent it lacks (the walk's next step).
+                        let lowest_deferred = {
+                            let from_answer: Vec<&citrate_consensus::types::Block> = fixpoint
+                                .deferred
+                                .iter()
+                                .filter(|b| verified_hashes.contains(&b.header.block_hash))
+                                .collect();
+                            sync_recovery::lowest_deferred(&from_answer, &fixpoint)
+                        };
+                        // Who delivered each block of THIS answer that is now
+                        // waiting on a parent: a later by-hash fetch of that
+                        // parent goes to them (sync_recovery.rs).
+                        {
+                            let now = std::time::Instant::now();
+                            for b in fixpoint
+                                .deferred
+                                .iter()
+                                .filter(|b| verified_hashes.contains(&b.header.block_hash))
+                            {
+                                if let Some((_, parent)) =
+                                    fixpoint.waiting_on.get(&b.header.block_hash)
+                                {
+                                    parent_walks.note_buffered(*parent, &pid.0, now);
+                                }
+                            }
+                        }
+                        // The missing parents at the bottom of the orphan buffer
+                        // (counted per re-deferral; a repeated one is fetched by
+                        // hash), from what the fixpoint pass recorded.
+                        let stuck_roots = if reprocessed_orphans {
+                            sync_recovery::deferred_roots(&fixpoint)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut pending = fixpoint.deferred;
                         // Buffer unresolved orphans for the next Blocks batch (their
                         // parents are still en route). CHAIN-B-A005: bound the
                         // buffer by BOTH count and serialized bytes, de-duplicated
@@ -3936,13 +4694,12 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         // us. Judging it absolutely is what produced two successive
                         // dead bands; the gap is the yardstick.
                         {
-                            let applied_now = storage_for_handler
+                            let (applied_hash_now, applied_now) = storage_for_handler
                                 .blocks
                                 .get_applied_tip()
                                 .ok()
                                 .flatten()
-                                .map(|(_, h)| h)
-                                .unwrap_or(0);
+                                .unwrap_or((citrate_consensus::types::Hash::default(), 0));
                             let target = max_seen_for_rx.load(std::sync::atomic::Ordering::Relaxed);
                             let gap = target.saturating_sub(applied_now);
                             // #156: did our own applied tip pass the anchor we
@@ -3951,16 +4708,123 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                             // rpc-1 serving a full 32/32 at 0.66s was scored
                             // Barren 191 times and driven to the -8 floor for
                             // answering exactly what we asked.
-                            let stale_anchor = sync_for_rx.last_block_anchor_height() < applied_now;
+                            // An EMPTY answer is never stale: on a sealing node the tip
+                            // moves between request and answer, and calling "the peer has
+                            // nothing for my anchor" Redundant hid that signal.
+                            // Admission ahead of apply (rcBLUE-2 (g)): every block it
+                            // served above the applied tip is already held. The peer
+                            // answered what was asked; score it Redundant, and hold
+                            // the tick off re-asking that anchor.
+                            let held_ahead = sync_recovery::answer_is_held_ahead(
+                                answer_top,
+                                newly_admitted,
+                                deferred_from_answer,
+                                applied_now,
+                            );
+                            if !receipt.pipelined {
+                                tip_reask_for_rx.lock().note_answer(
+                                    applied_hash_now,
+                                    held_ahead,
+                                    std::time::Instant::now(),
+                                );
+                            }
+                            // A pipeline answer is judged on what it carried
+                            // that was new to the pipeline (its blocks may be
+                            // held, not admitted, until the window below
+                            // arrives); one that only repeated blocks already
+                            // received is not the peer's fault.
+                            let stale_anchor = if receipt.pipelined {
+                                receipt.new_blocks == 0 && receipt.received > 0
+                            } else {
+                                sync_recovery::answer_anchor_was_stale(
+                                    sync_for_rx.last_block_anchor_height(),
+                                    applied_now,
+                                    answer_hashes.len(),
+                                ) || held_ahead
+                            };
+                            // Missing-parent recovery continues by hash, within this
+                            // peer's walk budget (sync_recovery.rs).
+                            {
+                                let now = std::time::Instant::now();
+                                let step = parent_walks.next(
+                                    &pid.0,
+                                    sync_recovery::WalkAnswer {
+                                        lowest_deferred,
+                                        admitted: newly_admitted,
+                                        orphans_remaining: !orphan_blocks.is_empty(),
+                                        applied: applied_now,
+                                    },
+                                    now,
+                                );
+                                parent_walks.note_stuck(&stuck_roots, &pid.0, now);
+                                sync_recovery::run_step(
+                                    &mut parent_walks,
+                                    &pm_for_rx,
+                                    &sync_for_rx,
+                                    &pid.0,
+                                    step,
+                                    applied_now,
+                                    |p| storage_for_handler.blocks.has_block(p).unwrap_or(false),
+                                    now,
+                                )
+                                .await;
+                            }
+                            // sync_rejoin.rs: steer the next anchor on this answer.
+                            let mut search_gave_up = false;
+                            if let Some(anchor_height) = answers_rejoin {
+                                let answer = sync_rejoin::classify_answer(
+                                    answer_hashes.is_empty(),
+                                    newly_admitted,
+                                    fixpoint_highest,
+                                    deferred_from_answer,
+                                    answer_highest,
+                                );
+                                let transition =
+                                    rejoin_for_rx
+                                        .lock()
+                                        .on_answer(answer, gap > 0, anchor_height);
+                                search_gave_up = matches!(
+                                    transition,
+                                    Some(sync_rejoin::Transition::GaveUp { .. })
+                                );
+                                if let Some(t) = transition {
+                                    // Bounded: a budget of lines per window,
+                                    // the rest counted (see RejoinLogBudget).
+                                    if let Some(suppressed) =
+                                        rejoin_log.allow(std::time::Instant::now())
+                                    {
+                                        tracing::info!(
+                                            "SYNCREJOIN {:?} (peer={} anchor={} applied={} gap={} suppressed_before={})",
+                                            t,
+                                            pid.0.get(..14).unwrap_or(&pid.0),
+                                            anchor_height,
+                                            applied_now,
+                                            gap,
+                                            suppressed
+                                        );
+                                    }
+                                }
+                            }
                             let mut sel = sync_peers_for_rx.lock().await;
+                            let (served_new, batch) = if receipt.pipelined {
+                                (receipt.new_blocks, receipt.received.max(1))
+                            } else {
+                                (newly_admitted, 32) // SyncConfig::block_batch_size
+                            };
                             let quality = sel.record_serve(
                                 &pid.0,
-                                newly_admitted,
+                                served_new,
                                 highest_admitted,
                                 gap,
-                                32, // SyncConfig::block_batch_size
+                                batch,
                                 stale_anchor,
                             );
+                            // A search that gave up on this peer's answers: ask a
+                            // different useful peer next (after the serve credit,
+                            // which clears timeout counts).
+                            if search_gave_up {
+                                sel.record_give_up(&pid.0);
+                            }
                             // #155: INFO, not debug. This is the only external
                             // evidence of how the selector is scoring peers, and
                             // having it at `debug!` meant it never appeared under
@@ -3991,6 +4855,21 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                     gap,
                                     sel.score(&pid.0)
                                 );
+                            }
+                        }
+                        // #477: issue on answer. The next window goes out now,
+                        // not on the next 2 s tick.
+                        let applied_tip = storage_for_handler
+                            .blocks
+                            .get_applied_tip()
+                            .ok()
+                            .flatten()
+                            .unwrap_or((citrate_consensus::types::Hash::default(), 0));
+                        let round = sync_for_rx.pipeline_on_answer(applied_tip).await;
+                        if !round.timed_out.is_empty() {
+                            let mut sel = sync_peers_for_rx.lock().await;
+                            for p in &round.timed_out {
+                                sel.record_timeout(&p.0);
                             }
                         }
                     }
@@ -4043,6 +4922,7 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     NetworkMessage::CheckpointVote {
                         height,
                         block_hash,
+                        binding,
                         voter_pubkey,
                         signature,
                     } => {
@@ -4064,6 +4944,7 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                         let vote = CheckpointVote {
                             height,
                             block_hash,
+                            binding,
                             voter: PublicKey::new(voter_bytes),
                             signature: Signature::new(sig_bytes),
                         };
@@ -4123,6 +5004,93 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                                 std::slice::from_ref(relay),
                             )
                             .await;
+                        }
+                    }
+                    // WP-S.3 Stage 1b (spec §11.10): a peer asks for a finalized
+                    // checkpoint certificate. Rate-limited per peer and size-bounded
+                    // inside `serve`; no answer when compiled off or none in range.
+                    NetworkMessage::GetCheckpoint { above, at_or_below } => {
+                        if let Some(cs) = &certificate_sync_for_net {
+                            if let Some(resp) = cs.serve(&pid.0, above, at_or_below).await {
+                                let _ = pm_for_rx
+                                    .send_to_peers(std::slice::from_ref(&pid), &resp)
+                                    .await;
+                            }
+                        }
+                    }
+                    // Stage 1b: only the answer to this node's outstanding request
+                    // is used; it is verified (epoch committee, quorum, signatures,
+                    // (height, hash) on this node's chain) off the message loop.
+                    // dead_branch.rs: the answer to this node's request for a
+                    // TooDeep peer's latest certificate (any height above ours)
+                    // is judged as evidence and never installed. An answer above
+                    // our applied tip cannot be the late-joiner sync's (it asks
+                    // at or below the tip).
+                    NetworkMessage::CheckpointCertificate {
+                        height,
+                        block_hash,
+                        binding,
+                        signatures,
+                    } => {
+                        let now = std::time::Instant::now();
+                        let applied_now = app_for_dead_branch_rx
+                            .as_ref()
+                            .map(|a| {
+                                a.applied_height_handle()
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                            })
+                            .unwrap_or(u64::MAX);
+                        let probe = height > applied_now
+                            && dead_branch_for_rx.lock().accept_probe_answer(&pid.0, now);
+                        let synced = !probe
+                            && match &certificate_sync_for_net {
+                                Some(cs) => cs.accept_response(&pid.0).await,
+                                None => false,
+                            };
+                        let probe = probe
+                            || (!synced
+                                && dead_branch_for_rx.lock().accept_probe_answer(&pid.0, now));
+                        if synced {
+                            if let Some(cs) = certificate_sync_for_net.clone() {
+                                let peer = pid.0.clone();
+                                tokio::spawn(async move {
+                                    let _ = cs
+                                        .process(&peer, height, block_hash, binding, signatures)
+                                        .await;
+                                });
+                            }
+                        } else if let (true, Some(app)) = (probe, app_for_dead_branch_rx.clone()) {
+                            let gadget = finality_gadget_for_net.clone();
+                            let evidence = dead_branch_for_rx.clone();
+                            let peer = pid.0.clone();
+                            tokio::spawn(async move {
+                                let judged = finality_sync::judge_foreign_certificate(
+                                    &gadget,
+                                    &app,
+                                    height,
+                                    block_hash,
+                                    binding,
+                                    &signatures,
+                                )
+                                .await;
+                                tracing::info!(
+                                    "DEADBRANCH certificate {} @ {} from {}: {:?}",
+                                    block_hash,
+                                    height,
+                                    peer,
+                                    judged
+                                );
+                                evidence.lock().note_certificate(
+                                    &peer,
+                                    &judged,
+                                    std::time::Instant::now(),
+                                );
+                            });
+                        } else {
+                            tracing::debug!(
+                                "Checkpoint certificate from peer {} not requested; ignored",
+                                pid.0
+                            );
                         }
                     }
                     _ => {
@@ -4208,6 +5176,10 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                 interval.tick().await;
                 let processed = msgs_processed.load(std::sync::atomic::Ordering::Relaxed);
                 let drops = pm_for_stall.inbound_drops();
+                metrics::record_inbound_drops(&pm_for_stall.inbound_drops_by_kind());
+                // Serving-lane drops: reported, but not a stall signal (the
+                // consensus loop is not behind when history serving is).
+                metrics::record_serve_drops(&pm_for_stall.serve_drops_by_kind());
                 let shed_this_window = drops.saturating_sub(last_drops);
                 let starved = shed_this_window > 0 && processed == last_processed;
                 last_processed = processed;
@@ -4310,6 +5282,8 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             allow_eth_send_transaction: config.rpc.allow_eth_send_transaction,
             // PBA-L1a-023: Host allowlist (DNS-rebinding defence).
             allowed_hosts: config.rpc.allowed_hosts.clone(),
+            // chain#425: operator opt-out for pinned recent state tags (0 = strict).
+            serve_recent_state_tags: config.rpc.serve_recent_state_tags,
             rate_limit: citrate_api::rate_limit::RateLimitConfig {
                 operator_token,
                 api_key,
@@ -4368,7 +5342,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     ghostdag_params: Some(shared_ghostdag.params().clone()),
                 }
             }),
-        );
+        )
+        // ADR CV-8 / spec 06 §5.5: the real checkpoint state, for the explorer.
+        .with_finality_status(finality_status.clone());
 
         // PIL-12: spawn the Ethereum-compatible subscription server next
         // to the RPC server. Until this commit, main.rs constructed
@@ -4415,11 +5391,15 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             match rpc_server.spawn() {
                 Ok((close_handle, join_handle)) => {
                     info!("RPC server started");
-                    // Keep server alive
-                    tokio::signal::ctrl_c().await.ok();
-                    // Signal server to close and join its OS thread
-                    close_handle.close();
+                    // Keep server alive until SIGINT or SIGTERM (CORE-053).
+                    shutdown::shutdown_signal().await.ok();
+                    // Close the server and join its OS thread, both on a
+                    // blocking thread: `close` drops the server's own tokio
+                    // runtime, which panics inside an async context ("Cannot
+                    // drop a runtime in a context where blocking is not
+                    // allowed"; G4 2026-11-11, every SIGTERM shutdown).
                     tokio::task::spawn_blocking(move || {
+                        close_handle.close();
                         let _ = join_handle.join();
                     })
                     .await
@@ -4491,7 +5471,18 @@ async fn start_node(config: NodeConfig) -> Result<()> {
                     storage.clone(),
                     peer_manager.clone(),
                     proposer_signing_key.clone(),
+                    finality_status.clone(),
+                    finality_floor::FloorMode::for_genesis(
+                        config.chain.chain_id,
+                        &checkpoint_manager.config().genesis_hash,
+                    ),
                 );
+                // Stage 1b: fetch finalized certificates from peers so a node that
+                // joined late or restarted behind gets its floor without waiting
+                // to take part in a live quorum.
+                if let Some(cs) = &certificate_sync {
+                    finality_sync::spawn_requester(cs.clone(), peer_manager.clone());
+                }
             }
             None => warn!(
                 "checkpoint finality: producer path ON but execute-on-receive is disabled — \
@@ -4607,7 +5598,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         // execute→persist never races the receive-path applier, and each sealed block
         // advances the applied tip. Present iff execute-on-receive (v2) is enabled.
         if let Some(app) = &canonical_applicator {
-            producer_instance = producer_instance.with_applied_tip_lock(app.advance_lock());
+            // RC-6: and advance the applied tip to fork choice's head under that lock
+            // before each build (the drain task may be one pass behind).
+            producer_instance = producer_instance.with_applicator(app.clone());
             // #126 (producer catch-up gate): refuse to seal while this node is rebuilding
             // its applied state from genesis or has not yet hydrated its DAG after a
             // restart, so a lagging/replaying node never forks the fleet by sealing on a
@@ -4617,6 +5610,9 @@ async fn start_node(config: NodeConfig) -> Result<()> {
             // its peers — measured only from validly-signed, chain-descending peer heads
             // (`attested_network_head`), never a self-reported Hello height / sync target.
             producer_instance = producer_instance.with_network_height_gate(&attested_network_head);
+            // Refuse to seal until initial sync since start has completed (set by the
+            // sync tick; see `sync_recovery::initial_sync_complete`).
+            producer_instance = producer_instance.with_initial_sync_gate(initial_sync_done.clone());
             // VERIFY-255-F2-M1: share the catch-up override with the gate so the loopback
             // admin RPC (`citrate_producerCatchupResume`) can resume a latched producer. The
             // gate consumes it (auto-clears) on the next resume.
@@ -4640,16 +5636,118 @@ async fn start_node(config: NodeConfig) -> Result<()> {
         );
     }
 
-    // Wait for shutdown signal
-    tokio::signal::ctrl_c().await?;
-    info!("Shutting down...");
+    // Wait for shutdown signal: SIGINT or SIGTERM (systemd stop), CORE-053.
+    let signal = shutdown::shutdown_signal().await?;
+    info!("Shutting down ({signal})...");
 
-    // Wait for RPC to shut down
-    if let Some(handle) = rpc_handle {
-        handle.abort();
+    // Wait for the RPC task to close its server (it waits on the same signal),
+    // bounded so a stuck server cannot hold the process; then abort it.
+    if let Some(mut handle) = rpc_handle {
+        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
+            .await
+            .is_err()
+        {
+            warn!("RPC server did not close within 10 s of the shutdown signal; aborting it");
+            handle.abort();
+        }
     }
 
     Ok(())
+}
+
+/// The one start-up line the devnet judge greps (fed#535): the slot length
+/// consensus runs with, the configured `[mining] target_block_time`, the
+/// production period that becomes on the slot grid (this producer seals every
+/// `production_period_secs`; a cadence, not a consensus value), and the
+/// chain-params fingerprint (SHA-256 of `GenesisChainParams::render()` for a
+/// genesis that compiles chain params, `none` otherwise). Stable `key=value`
+/// fields after a fixed tag.
+fn slot_config_line(target_block_time: u64, params_render: Option<&str>) -> String {
+    use sha2::Digest;
+    let fp = match params_render {
+        Some(r) => format!("0x{}", hex::encode(sha2::Sha256::digest(r.as_bytes()))),
+        None => "none".to_string(),
+    };
+    format!(
+        "SLOT_CONFIG slot_secs={} target_block_time={} production_period_secs={} chain_params_fp={}",
+        citrate_consensus::slots::SLOT_DURATION_SECS,
+        target_block_time,
+        crate::timing::production_period_secs(target_block_time),
+        fp
+    )
+}
+
+#[cfg(test)]
+mod slot_config_line_tests {
+    use super::slot_config_line;
+
+    /// fed#535: one stable, greppable line; the fingerprint follows the
+    /// parameters; main logs it at start-up.
+    #[test]
+    fn the_slot_config_line_is_stable_and_logged_at_startup() {
+        let r = citrate_consensus::genesis_params::R1007_CHAIN_PARAMS.render();
+        let line = slot_config_line(1, Some(&r));
+        assert!(
+            line.starts_with(
+                "SLOT_CONFIG slot_secs=1 target_block_time=1 production_period_secs=1 \
+                 chain_params_fp=0x"
+            ),
+            "{line}"
+        );
+        assert_eq!(line, slot_config_line(1, Some(&r)), "stable");
+        assert_eq!(line.split_whitespace().count(), 5, "{line}");
+        assert_ne!(
+            line,
+            slot_config_line(1, Some("other")),
+            "moves with the parameters"
+        );
+        assert_eq!(
+            slot_config_line(2, None),
+            "SLOT_CONFIG slot_secs=1 target_block_time=2 production_period_secs=2 chain_params_fp=none"
+        );
+        // The producer seals every ceil(target_block_time / slot) slots on the
+        // slot grid (timing::production_period_secs): the slot is consensus,
+        // target_block_time only this producer's cadence on it.
+        assert!(slot_config_line(3, None).contains(" production_period_secs=3 "));
+        assert!(slot_config_line(0, None).contains(" production_period_secs=1 "));
+        assert!(include_str!("main.rs")
+            .contains("info!(\n        \"{}\",\n        slot_config_line(\n            config.mining.target_block_time,"));
+    }
+}
+
+/// The `clear-disqualified` command's store step: every root mark in the DAG
+/// metadata of `storage` (spec 06 §3.10).
+fn clear_disqualified_marks(storage: &StorageManager) -> anyhow::Result<usize> {
+    let kv = Arc::new(persistent_dag::RocksDbKvStore::new(storage.db.clone()));
+    let dag = DagStore::persistent_with_strict_vrf(kv, false)
+        .map_err(|e| anyhow::anyhow!("open the DAG store: {e}"))?;
+    dag.clear_disqualified_marks()
+        .map_err(|e| anyhow::anyhow!("clear the disqualified marks: {e}"))
+}
+
+#[cfg(test)]
+mod clear_disqualified_tests {
+    use super::*;
+
+    /// fed#533 (4): the operator command removes every root mark from a
+    /// node's store, and the CLI parses it.
+    #[test]
+    fn clear_disqualified_removes_the_marks_of_a_node_store() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = StorageManager::new(dir.path(), PruningConfig::default()).expect("storage");
+        {
+            let kv = Arc::new(persistent_dag::RocksDbKvStore::new(storage.db.clone()));
+            let dag = DagStore::persistent_with_strict_vrf(kv, false).expect("dag");
+            dag.mark_disqualified_root(&citrate_consensus::types::Hash::new([7; 32]));
+            dag.mark_disqualified_root(&citrate_consensus::types::Hash::new([8; 32]));
+            assert_eq!(dag.stored_disqualified_roots(), 2);
+        }
+        assert_eq!(clear_disqualified_marks(&storage).expect("clear"), 2);
+        assert_eq!(clear_disqualified_marks(&storage).expect("again"), 0);
+        let cli = Cli::try_parse_from(["citrate", "--data-dir", "/tmp/x", "clear-disqualified"])
+            .expect("parses");
+        assert!(matches!(cli.command, Some(Commands::ClearDisqualified)));
+    }
 }
 
 /// The storage records a node restarted at applied tip `tip_height` loads into
@@ -5145,5 +6243,506 @@ mod mempool_size_tests {
             mempool_max_size_from(Some("25000")),
             producer::MAX_BLOCK_CANDIDATES
         );
+    }
+}
+
+/// 0.5.6 cold-resync isolation (2026-11-22): the post-resync start-up order. A
+/// node that cold-resynced started on an empty chain database with no block 0
+/// (main built genesis before start_node moved the database aside), bound the
+/// zero genesis in its handshake, gossip and checkpoint votes, and was refused
+/// by every peer ("network mismatch") until restarted. These run the real
+/// start-up step (`prepare_chain_database`) on a data dir. They build the
+/// r1007 genesis, which publishes process-wide rules, so each runs in a child
+/// process (as genesis.rs does).
+#[cfg(test)]
+mod genesis_order_tests {
+    use super::*;
+    use citrate_consensus::hardening::R1007_GENESIS;
+    use citrate_consensus::types::Hash;
+
+    const CHILD_ENV: &str = "CITRATE_GENESIS_ORDER_CHILD";
+
+    fn child(test: &str) {
+        let exe = std::env::current_exe().expect("exe");
+        let out = std::process::Command::new(exe)
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+            .env_remove(STORAGE_KEY_FILE_ENV)
+            .env_remove("CITRATE_STORAGE_KEY")
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child {test} failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn in_child() -> bool {
+        std::env::var(CHILD_ENV).is_ok()
+    }
+
+    /// A member node's config: the r1007 network, this data dir.
+    fn r1007_config(data_dir: &std::path::Path) -> NodeConfig {
+        let mut c = NodeConfig::default();
+        c.chain.chain_id = 40204;
+        c.chain.genesis_profile = Some(genesis::R1007_PROFILE.to_string());
+        c.storage.data_dir = data_dir.to_path_buf();
+        c
+    }
+
+    fn open(data_dir: &std::path::Path) -> StorageManager {
+        StorageManager::new(data_dir, PruningConfig::default()).expect("open chain database")
+    }
+
+    fn resync_request() -> cold_resync::ResyncRequest {
+        cold_resync::ResyncRequest {
+            requested_unix: 1,
+            dead_tip: "0x01".into(),
+            dead_tip_height: 120_000,
+            fork_height: 100_000,
+            fork_depth: 20_000,
+            head: "0x02".into(),
+            head_height: 140_000,
+            reason: "test".into(),
+            carry_signed_votes: false,
+        }
+    }
+
+    struct Wire {
+        pm: Arc<citrate_network::PeerManager>,
+        transport: citrate_network::NetworkTransport,
+        id: citrate_network::PeerId,
+    }
+
+    /// A Noise transport bound to `genesis` on the r1007 network id, as
+    /// start_node builds it (`network_id` = chain id).
+    fn wire(genesis: Hash) -> Wire {
+        let keypair = citrate_network::NoiseKeypair::generate().expect("noise keypair");
+        let id = keypair.derive_peer_id();
+        let pm = Arc::new(citrate_network::PeerManager::new(
+            citrate_network::PeerManagerConfig::default(),
+        ));
+        let params = citrate_network::transport::HandshakeParams {
+            network_id: 40204,
+            genesis_hash: genesis,
+            head: Arc::new(tokio::sync::RwLock::new((0, genesis))),
+        };
+        let transport = citrate_network::NetworkTransport::new(pm.clone(), id.clone(), params)
+            .with_noise(keypair);
+        Wire { pm, transport, id }
+    }
+
+    /// Whether `client` completes a handshake with `server` within 5 s.
+    async fn handshakes(server: &Wire, client: &Wire) -> bool {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        server.transport.start_listener(addr).await.expect("listen");
+        if client.transport.connect_to(addr).await.is_err() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if server.pm.get_peer(&client.id).is_some() && client.pm.get_peer(&server.id).is_some()
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// RED on 7fb483e2: the start after a cold resync binds the real genesis.
+    /// The data dir holds a chain (built as main builds it) and a resync
+    /// request; the start-up step moves it aside, and the empty database must
+    /// then hold the r1007 block 0 and the step must return it, so the
+    /// handshake, gossip, checkpoint votes and DAG store bind R1007_GENESIS,
+    /// never the zero hash. The node then handshakes with an r1007 bootnode; a
+    /// node bound to the zero genesis (the bug) is refused.
+    #[test]
+    fn a_cold_resync_start_binds_the_real_genesis_and_handshakes() {
+        child("genesis_order_tests::cold_resync_child");
+    }
+
+    #[test]
+    fn cold_resync_child() {
+        if !in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path();
+        let config = r1007_config(data);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            // The chain the node ran before: block 0 as main() builds it, and a
+            // marker that only the old database holds.
+            {
+                let s = Arc::new(open(data));
+                assert!(ensure_genesis_block(
+                    s.clone(),
+                    40204,
+                    config.chain.genesis_profile.as_deref(),
+                    None
+                )
+                .await
+                .expect("genesis builds"));
+                s.db.put_cf("metadata", b"probe", b"old chain")
+                    .expect("probe");
+                s.db.flush().expect("flush");
+            }
+            // The dead-branch monitor asked for a resync; the supervisor restarts.
+            cold_resync::request(data, &resync_request()).expect("request");
+            // As main() does: the old database still holds genesis, so main builds nothing.
+            assert!(stored_genesis_present(&open(data)));
+
+            let prepared = prepare_chain_database(&config)
+                .await
+                .expect("start-up step");
+            // The database moved aside: the old chain is gone from the data dir.
+            assert!(data.join(cold_resync::ASIDE_DIR).exists(), "moved aside");
+            let storage = open(data);
+            assert_eq!(
+                storage.db.get_cf("metadata", b"probe").expect("read"),
+                None,
+                "the old chain database was moved aside"
+            );
+            // The empty database holds the real block 0, and the step returns it.
+            let bound = bound_genesis_hash(&storage).expect("block 0 bound after the resync");
+            assert_eq!(*bound.as_bytes(), R1007_GENESIS);
+            assert_ne!(bound, Hash::default());
+            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            drop(storage);
+
+            // The handshake start_node builds from that genesis is accepted by a
+            // bootnode on R1007_GENESIS.
+            let bootnode = wire(Hash::new(R1007_GENESIS));
+            let node = wire(bound);
+            assert!(
+                handshakes(&bootnode, &node).await,
+                "the resynced node handshakes with the bootnode"
+            );
+            // The bug: a node bound to the zero genesis is refused (network mismatch).
+            let bootnode = wire(Hash::new(R1007_GENESIS));
+            let isolated = wire(Hash::default());
+            assert!(
+                !handshakes(&bootnode, &isolated).await,
+                "a zero-genesis handshake must be refused"
+            );
+        });
+    }
+
+    /// A fresh install (empty data dir, no resync): the start-up step builds
+    /// the r1007 block 0 and returns it; a second start reuses it.
+    #[test]
+    fn a_fresh_install_start_binds_the_real_genesis() {
+        child("genesis_order_tests::fresh_install_child");
+    }
+
+    #[test]
+    fn fresh_install_child() {
+        if !in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = r1007_config(dir.path());
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let prepared = prepare_chain_database(&config)
+                .await
+                .expect("start-up step");
+            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(
+                *bound_genesis_hash(&open(dir.path()))
+                    .expect("block 0")
+                    .as_bytes(),
+                R1007_GENESIS
+            );
+            let again = prepare_chain_database(&config).await.expect("restart");
+            assert_eq!(again.running_genesis, Some(R1007_GENESIS));
+            assert!(!dir.path().join(cold_resync::ASIDE_DIR).exists());
+        });
+    }
+
+    /// The bound genesis refuses a database with no block 0 rather than
+    /// returning the zero hash.
+    #[test]
+    fn the_bound_genesis_is_never_the_zero_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let e = bound_genesis_hash(&open(dir.path())).expect_err("no block 0");
+        assert!(e.to_string().contains("zero genesis"), "{e}");
+    }
+
+    /// Tripwire: every genesis-bound component in start_node reads block 0
+    /// through `bound_genesis_hash`, after `prepare_chain_database`, and the
+    /// initial-sync condition is told whether the node expects peers.
+    #[test]
+    fn start_node_binds_genesis_through_the_checked_read() {
+        let main = include_str!("main.rs");
+        let start = main
+            .find("async fn start_node(config: NodeConfig, prepared: PreparedChainDb)")
+            .expect("start_node takes the prepared chain database");
+        // node_main and run_devnet prepare the chain database (the resync
+        // first) before anything opens it, then hand it to start_node.
+        let node_main = main.find("async fn node_main()").expect("node_main");
+        let boot = main
+            .find("let prepared = boot_chain_database(&config, cli.force_start).await?;")
+            .expect("node_main prepares the chain database");
+        let devnet = main.find("async fn run_devnet(").expect("run_devnet");
+        let devnet_prepare = main[devnet..]
+            .find("let prepared = prepare_chain_database(&config).await?;")
+            .expect("run_devnet prepares the chain database");
+        // After the subcommands (which return), nothing opens the chain
+        // database before the boot step.
+        let node_start = main[node_main..]
+            .find("startup_guards::check_rpc_exposure(")
+            .map(|i| node_main + i)
+            .expect("node_main's start path");
+        assert!(node_start < boot);
+        assert!(main[node_start..boot].find("StorageManager::").is_none());
+        assert!(main[devnet..devnet + devnet_prepare]
+            .find("StorageManager::")
+            .is_none());
+        assert_eq!(
+            main.matches(concat!("start_node(config, prepared)", ".await"))
+                .count(),
+            2
+        );
+        assert!(!main.contains(concat!("genesis not readable", " at start-up")));
+        assert!(
+            main.matches(concat!("bound_genesis_hash(&storage)", "?"))
+                .count()
+                >= 3
+        );
+        assert!(main.contains("expects_peers,\n"));
+        // Inside prepare_chain_database the resync runs before genesis is ensured.
+        let apply = main
+            .find("cold_resync::apply_pending(\n        &config.storage.data_dir,")
+            .expect("apply_pending");
+        let ensure = main
+            .find("        if ensure_genesis_block(\n            probe.clone(),")
+            .expect("ensure in the start-up step");
+        assert!(apply < ensure && ensure < start);
+    }
+
+    /// The previous process crashed in the resync's `Moving` phase with the
+    /// chain database HALF moved (the journal says `Moving`, some files are in
+    /// the aside dir, some still in the data dir). RED on cc381059: node_main
+    /// opened the half-moved RocksDB before the resync ran and failed on every
+    /// start. The next start now completes the move and boots on a fresh genesis.
+    #[test]
+    fn a_crash_mid_move_with_a_half_moved_database_completes_the_move() {
+        child("genesis_order_tests::half_moved_child");
+    }
+
+    /// The chain DB of an r1007 node with a signed vote, a resync requested,
+    /// and the journal written at `Moving` (as `apply_pending` does before the
+    /// first file moves). Returns the aside dir.
+    async fn seed_chain_and_journal(
+        data: &std::path::Path,
+        config: &NodeConfig,
+    ) -> std::path::PathBuf {
+        {
+            let s = Arc::new(open(data));
+            assert!(ensure_genesis_block(
+                s.clone(),
+                40204,
+                config.chain.genesis_profile.as_deref(),
+                None
+            )
+            .await
+            .expect("genesis builds"));
+            s.db.put_cf("metadata", b"probe", b"old chain")
+                .expect("probe");
+            citrate_storage::signed_votes::import(
+                &s.db,
+                &[(
+                    citrate_consensus::checkpoint_gadget::signed_vote_key(40204, 93_050),
+                    vec![7u8; 32],
+                )],
+            )
+            .expect("seed vote");
+            s.db.flush().expect("flush");
+        }
+        cold_resync::request(data, &resync_request()).expect("request");
+        let aside = data.join(cold_resync::ASIDE_DIR).join("10000");
+        std::fs::create_dir_all(&aside).expect("aside");
+        let journal = serde_json::json!({
+            "aside": aside.display().to_string(),
+            "phase": "Moving",
+            "expected": null,
+        });
+        std::fs::write(
+            data.join(cold_resync::JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("journal json"),
+        )
+        .expect("journal");
+        aside
+    }
+
+    /// Chain-database files in `data`, sorted (the cold_resync move set).
+    fn chain_files(data: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(data)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| {
+                matches!(n.as_str(), "CURRENT" | "IDENTITY" | "LOCK" | "LOG")
+                    || n.starts_with("MANIFEST-")
+                    || n.starts_with("OPTIONS-")
+                    || n.ends_with(".sst")
+                    || n.ends_with(".log")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The old chain in `aside`: its marker, and the signed vote it held.
+    fn assert_aside_is_the_old_chain(aside: &std::path::Path) {
+        let old = open(aside);
+        assert_eq!(
+            old.db.get_cf("metadata", b"probe").expect("read"),
+            Some(b"old chain".to_vec()),
+            "the moved-aside database must be the old chain"
+        );
+    }
+
+    #[test]
+    fn half_moved_child() {
+        if !in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path();
+        let config = r1007_config(data);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let aside = seed_chain_and_journal(data, &config).await;
+            // The crash: CURRENT, IDENTITY and the MANIFEST already moved, the rest not.
+            let files = chain_files(data);
+            for name in files.iter().filter(|n| {
+                matches!(n.as_str(), "CURRENT" | "IDENTITY") || n.starts_with("MANIFEST-")
+            }) {
+                std::fs::rename(data.join(name), aside.join(name)).expect("partial move");
+            }
+            assert!(!chain_files(data).is_empty(), "the fixture is half moved");
+            let prepared = boot_chain_database(&config, false)
+                .await
+                .expect("the next start completes the move and boots");
+            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            let fresh = open(data);
+            assert_eq!(fresh.db.get_cf("metadata", b"probe").expect("read"), None);
+            assert_eq!(
+                *bound_genesis_hash(&fresh).expect("block 0").as_bytes(),
+                R1007_GENESIS
+            );
+            drop(fresh);
+            assert_aside_is_the_old_chain(&aside);
+        });
+    }
+
+    /// The previous process crashed after every chain file moved but before
+    /// the journal advanced past `Moving`. RED on cc381059: node_main found no
+    /// database, built a fresh genesis one, and the resumed move renamed those
+    /// files over the moved-aside database (CURRENT, IDENTITY, MANIFEST-*), so
+    /// the signed-vote carry read the new genesis database, not the old chain.
+    /// Now the resume moves nothing over the aside copy and the carry holds the
+    /// old chain's vote.
+    #[test]
+    fn a_crash_after_the_move_before_the_journal_never_overwrites_the_aside_copy() {
+        child("genesis_order_tests::fully_moved_child");
+    }
+
+    #[test]
+    fn fully_moved_child() {
+        if !in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path();
+        let config = r1007_config(data);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let aside = seed_chain_and_journal(data, &config).await;
+            for name in chain_files(data) {
+                std::fs::rename(data.join(&name), aside.join(&name)).expect("full move");
+            }
+            let aside_before = chain_files(&aside);
+            let prepared = boot_chain_database(&config, false)
+                .await
+                .expect("the next start finishes the resync");
+            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(
+                chain_files(&aside),
+                aside_before,
+                "nothing moved over the aside copy"
+            );
+            assert_aside_is_the_old_chain(&aside);
+            // The carry holds the old chain's vote, and imports into the new database.
+            let storage = open(data);
+            cold_resync::import_carried_votes_bound(&storage, data, &prepared.resync_binding)
+                .expect("import the carried record");
+            let held = citrate_storage::signed_votes::summarize(
+                &citrate_storage::signed_votes::export(&storage.db).expect("export"),
+            )
+            .expect("summary");
+            assert_eq!(held.votes, 1, "the old chain's signed vote was carried");
+            assert_eq!(held.vote_heights, Some((93_050, 93_050)));
+        });
+    }
+
+    /// node_main on a fresh install and on a normal (uninterrupted) cold resync:
+    /// unchanged, block 0 is the r1007 genesis and the old chain is kept aside.
+    #[test]
+    fn node_main_boot_is_unchanged_for_fresh_installs_and_normal_resyncs() {
+        child("genesis_order_tests::boot_unchanged_child");
+    }
+
+    #[test]
+    fn boot_unchanged_child() {
+        if !in_child() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = r1007_config(dir.path());
+            let p = boot_chain_database(&config, false)
+                .await
+                .expect("fresh install");
+            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+            let p = boot_chain_database(&config, false).await.expect("restart");
+            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path();
+            let config = r1007_config(data);
+            boot_chain_database(&config, false)
+                .await
+                .expect("first start");
+            open(data)
+                .db
+                .put_cf("metadata", b"probe", b"old chain")
+                .expect("probe");
+            cold_resync::request(data, &resync_request()).expect("request");
+            let p = boot_chain_database(&config, false)
+                .await
+                .expect("resync start");
+            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(
+                open(data).db.get_cf("metadata", b"probe").expect("read"),
+                None
+            );
+            let asides: Vec<_> = std::fs::read_dir(data.join(cold_resync::ASIDE_DIR))
+                .expect("aside dir")
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(asides.len(), 1);
+            assert_aside_is_the_old_chain(&asides[0].path());
+        });
     }
 }

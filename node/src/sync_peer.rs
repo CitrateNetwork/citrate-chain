@@ -50,7 +50,10 @@
 // THE INVARIANTS
 //
 //   I1. Only a peer whose advertised head is ABOVE our applied height is a
-//       candidate. Nothing else can move us forward.
+//       candidate. Nothing else can move us forward. (A peer at our height
+//       on a sibling branch is not a forward source either; pulling its
+//       branch so fork choice can merge it is split healing, a separate and
+//       rate-limited path: `SplitPullGate` below and `sync_rejoin::choose_source`.)
 //   I2. The failure count is a PREFERENCE among useful peers, never a veto on
 //       all of them. If penalties would empty a non-empty useful set, the set is
 //       used anyway. Being behind is present-tense evidence; a stale timeout is
@@ -126,6 +129,9 @@
 )]
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use citrate_consensus::types::Hash;
 
 /// How far above our applied tip a gossiped block may be and still trigger
 /// SYNC-S3 depth-1 ancestry recovery.
@@ -165,6 +171,37 @@ pub fn should_attempt_ancestry_recovery(block_height: u64, applied_height: u64) 
 /// This is a preference, not a ban — see I2 and [`SyncPeerSelector::select`].
 pub const DEPREFER_AT_FAILURES: u32 = 3;
 
+/// Sync-request timeouts after which the sync driver drops a peer so it
+/// re-handshakes (main.rs).
+pub const DROP_AFTER_TIMEOUTS: u32 = 5;
+
+/// A peer that delivered any message within this long has a working connection,
+/// whatever its sync timeouts say. Equal to the sync request timeout
+/// (`SyncConfig::request_timeout`), so a peer is dropped only after a request
+/// timed out with nothing at all heard from it since the request went out.
+pub const HEARD_RECENTLY: Duration = Duration::from_secs(30);
+
+/// Whether the sync driver should drop `peer` after a sync timeout. `failures`
+/// is its timeout count, `total_peers` the connected count, `still_mapped`
+/// whether the peer is still in the peer map, and `last_inbound_age` how long
+/// ago the node last received any message from it (`None`: never).
+///
+/// Never drops the only peer: that strands a fresh node with zero peers.
+/// Never drops a peer heard from within [`HEARD_RECENTLY`]: its timeouts mean a
+/// request or an answer was shed under load (often in this node's own inbound
+/// queue, r1006 2026-11-01), and a re-handshake costs its block gossip while
+/// fixing nothing. Its timeouts still de-prefer it as a sync source. The drop is
+/// for connections that deliver nothing (#149, #151).
+pub fn drop_after_timeouts(
+    failures: u32,
+    total_peers: usize,
+    still_mapped: bool,
+    last_inbound_age: Option<Duration>,
+) -> bool {
+    let talking = last_inbound_age.is_some_and(|age| age < HEARD_RECENTLY);
+    failures >= DROP_AFTER_TIMEOUTS && total_peers > 1 && still_mapped && !talking
+}
+
 /// PBA-L1b-006: the most an UNVERIFIED height claim may raise the node's
 /// network-height evidence (`max_seen_height`, which drives the sync target
 /// and `eth_syncing.highestBlock`) above its own applied tip. Matches the
@@ -186,6 +223,180 @@ pub fn record_verified_height(seen: &std::sync::atomic::AtomicU64, height: u64) 
 pub fn record_unverified_height(seen: &std::sync::atomic::AtomicU64, claimed: u64, applied: u64) {
     let bounded = claimed.min(applied.saturating_add(MAX_UNVERIFIED_HEIGHT_LEAD));
     seen.fetch_max(bounded, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Distinct connected peers whose deferred blocks must reach a height before
+/// that height counts as network-height evidence (r1007 fleet split).
+pub const DEFERRED_HEIGHT_CORROBORATION: usize = 2;
+
+/// Peers whose highest deferred claim is remembered, at most; the oldest
+/// claim is dropped first.
+pub const MAX_DEFERRED_CLAIM_PEERS: usize = 256;
+
+/// A deferred claim counts for this long after it was last renewed.
+pub const DEFERRED_CLAIM_TTL: Duration = Duration::from_secs(120);
+
+/// How far above the higher of this node's applied tip and the corroborated
+/// deferred height an uncorroborated deferred block may raise the advertised
+/// head of the peer that delivered it: the undo window. Measured from those
+/// two, never from the peer's own previous head, so repeated claims cannot
+/// ratchet it upward (review round 2, P3). The node-wide evidence
+/// (`max_seen_height`) never moves on an uncorroborated claim; a peer's own
+/// head is advertised and unverified by design (the selector and the timeout
+/// penalty box treat it so), and refreshing it from that peer's relays keeps
+/// a cold node with one relaying peer pulling toward the tip.
+pub const UNCORROBORATED_HEAD_LEAD: u64 = crate::canonical_apply::MAX_REORG_DEPTH;
+
+/// Deferred-gossip height claims, per delivering peer (r1007 fleet split).
+///
+/// A block that defers on a missing parent passed gossip validation, which
+/// proves only a self-consistent, self-signed header: any key can sign any
+/// height. Recording every such height as network-height evidence
+/// (`record_unverified_height`) let one peer pin the sync target, and with it
+/// `eth_syncing` and the "behind" verdict, at a height nothing verified.
+///
+/// A height counts only once at least [`DEFERRED_HEIGHT_CORROBORATION`]
+/// distinct CURRENTLY CONNECTED peers delivered deferred blocks at or above it
+/// within [`DEFERRED_CLAIM_TTL`] (each peer's own highest claim counts once):
+/// the second-highest live claim. A node with a single connected peer counts
+/// that peer's claim (it has nothing to corroborate with). Claims of peers
+/// that disconnected are dropped ([`Self::set_connected`]), so an attacker
+/// that reconnects under a fresh key is still one peer. No known-proposer
+/// filter: that set is filled only from admitted blocks
+/// (`AttestedNetworkHead::observe`) and would blind a cold node.
+#[derive(Debug, Default)]
+pub struct DeferredHeights {
+    /// peer -> (highest claimed height, when it was last renewed).
+    by_peer: HashMap<String, (u64, Instant)>,
+    /// The connected peers as of the last sync tick; `None` before the first.
+    connected: Option<std::collections::HashSet<String>>,
+}
+
+impl DeferredHeights {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The peers connected now (the sync tick's snapshot). Claims of every
+    /// other peer are dropped.
+    pub fn set_connected(&mut self, peers: impl IntoIterator<Item = String>) {
+        let set: std::collections::HashSet<String> = peers.into_iter().collect();
+        self.by_peer.retain(|p, _| set.contains(p));
+        self.connected = Some(set);
+    }
+
+    /// Record `peer`'s deferred block at `claimed`; the corroborated height
+    /// after it (see [`Self::corroborated`]).
+    pub fn record(&mut self, peer: &str, claimed: u64, now: Instant) -> Option<u64> {
+        if self.connected.as_ref().is_some_and(|c| !c.contains(peer)) {
+            return self.corroborated(now);
+        }
+        match self.by_peer.get_mut(peer) {
+            Some(entry) => {
+                if claimed >= entry.0 {
+                    *entry = (claimed, now);
+                }
+            }
+            None => {
+                if self.by_peer.len() >= MAX_DEFERRED_CLAIM_PEERS {
+                    if let Some(oldest) = self
+                        .by_peer
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(p, _)| p.clone())
+                    {
+                        self.by_peer.remove(&oldest);
+                    }
+                }
+                self.by_peer.insert(peer.to_string(), (claimed, now));
+            }
+        }
+        self.corroborated(now)
+    }
+
+    /// The highest height that the live deferred claims of at least
+    /// [`DEFERRED_HEIGHT_CORROBORATION`] distinct connected peers reach (one,
+    /// with a single connected peer); `None` until that many have claimed.
+    pub fn corroborated(&self, now: Instant) -> Option<u64> {
+        let need = match &self.connected {
+            Some(c) => DEFERRED_HEIGHT_CORROBORATION.min(c.len().max(1)),
+            None => DEFERRED_HEIGHT_CORROBORATION,
+        };
+        let mut claims: Vec<u64> = self
+            .by_peer
+            .values()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < DEFERRED_CLAIM_TTL)
+            .map(|(h, _)| *h)
+            .collect();
+        claims.sort_unstable_by(|a, b| b.cmp(a));
+        claims.get(need.saturating_sub(1)).copied()
+    }
+
+    #[cfg(test)]
+    pub fn peers(&self) -> usize {
+        self.by_peer.len()
+    }
+}
+
+/// Whether a gossiped block may raise the advertised head of the peer that
+/// sent it (`PeerInfo::observe_gossiped_head`), judged AFTER gossip validation
+/// and admission (r1007 fleet split: it used to run on the raw block before
+/// either). A block this node admitted, or already holds, is verified. A
+/// deferred block raises it when the deferred claims of other peers
+/// corroborate its height, or when it is no more than
+/// [`UNCORROBORATED_HEAD_LEAD`] above the higher of this node's applied tip
+/// and the corroborated height: a lone peer's far-ahead claim never moves its
+/// head (not even step by step), and one relaying peer still keeps its head
+/// fresh during a cold sync.
+pub fn gossip_raises_head(
+    verified: bool,
+    height: u64,
+    corroborated: Option<u64>,
+    applied: u64,
+) -> bool {
+    verified
+        || corroborated.is_some_and(|c| height <= c)
+        || height
+            <= applied
+                .max(corroborated.unwrap_or(0))
+                .saturating_add(UNCORROBORATED_HEAD_LEAD)
+}
+
+/// Raise the advertised head of the peer that gossiped `block` (when
+/// [`gossip_raises_head`] allows it): height, hash and blue score together.
+pub async fn raise_gossip_head(
+    peer: Option<std::sync::Arc<citrate_network::peer::Peer>>,
+    block: &citrate_consensus::types::Block,
+) {
+    if let Some(p) = peer {
+        p.info.write().await.observe_gossiped_head(
+            block.header.height,
+            block.header.block_hash,
+            block.header.blue_score,
+        );
+    }
+}
+
+/// A deferred gossiped `block` from `peer`: raise that peer's advertised
+/// head when [`gossip_raises_head`] allows it (`corroborated` is the
+/// [`DeferredHeights`] verdict, `applied` this node's applied height).
+pub async fn raise_deferred_head(
+    peer: Option<std::sync::Arc<citrate_network::peer::Peer>>,
+    block: &citrate_consensus::types::Block,
+    corroborated: Option<u64>,
+    applied: u64,
+) {
+    let Some(p) = peer else {
+        return;
+    };
+    let mut info = p.info.write().await;
+    if gossip_raises_head(false, block.header.height, corroborated, applied) {
+        info.observe_gossiped_head(
+            block.header.height,
+            block.header.block_hash,
+            block.header.blue_score,
+        );
+    }
 }
 
 /// A connected peer considered as a block source for this tick.
@@ -341,6 +552,15 @@ pub struct SyncPeerSelector {
     /// tie-break and for diagnostics: unlike advertised head it cannot be
     /// inflated by relayed gossip (I4).
     served: HashMap<String, u64>,
+    /// The head each peer reported for ITSELF in its handshake
+    /// (Hello/HelloAck: its applied tip, or a dead branch's fork point).
+    /// Unlike the advertised head it is never raised by relayed gossip, so
+    /// it can show a peer is far behind (see `select`). With the
+    /// time the report was made: the handshake, then every sync request the
+    /// peer sends us (`serve_plane` refreshes it). The newest report wins; a
+    /// report is never dropped for age, so a far-behind
+    /// peer on a long connection stays far behind.
+    reported: HashMap<String, (u64, Instant)>,
 }
 
 impl SyncPeerSelector {
@@ -353,6 +573,15 @@ impl SyncPeerSelector {
         let e = self.failures.entry(id.to_string()).or_insert(0);
         *e = e.saturating_add(1);
         *e
+    }
+
+    /// A fork-point search against `id` gave up (sync_rejoin.rs). De-prefer it
+    /// as if it had reached the timeout threshold, so the next tick asks a
+    /// different useful peer if there is one (I2 still selects it when it is the
+    /// only one). Its next answer clears the count, like any answer does.
+    pub fn record_give_up(&mut self, id: &str) {
+        let e = self.failures.entry(id.to_string()).or_insert(0);
+        *e = (*e).max(DEPREFER_AT_FAILURES);
     }
 
     /// Clear `id`'s TIMEOUT count because it is being dropped and will
@@ -425,6 +654,29 @@ impl SyncPeerSelector {
         quality
     }
 
+    /// Record the head `id` reported for itself, reported now (tests; the
+    /// tick times reports at the handshake).
+    #[cfg(test)]
+    pub fn note_reported_head(&mut self, id: &str, height: u64) {
+        self.note_reported_head_at(id, height, Instant::now());
+    }
+
+    /// Record the head `id` reported for itself `at` (its handshake or its
+    /// latest sync request). An older report than the one held is ignored.
+    pub fn note_reported_head_at(&mut self, id: &str, height: u64, at: Instant) {
+        match self.reported.get(id) {
+            Some((_, held)) if *held > at => {}
+            _ => {
+                self.reported.insert(id.to_string(), (height, at));
+            }
+        }
+    }
+
+    /// The head `id` last reported for itself.
+    pub fn reported_head(&self, id: &str) -> Option<u64> {
+        self.reported.get(id).map(|(h, _)| *h)
+    }
+
     /// Current usefulness score (0 when never pulled from).
     pub fn score(&self, id: &str) -> i32 {
         self.score.get(id).copied().unwrap_or(0)
@@ -447,8 +699,9 @@ impl SyncPeerSelector {
     /// or below our tip cannot advance us, and selecting one is what made the
     /// live fleet re-import its own anchor every 2 s for seven hours.
     ///
-    /// I2: among those, de-preferred peers (>= [`DEPREFER_AT_FAILURES`]) are
-    /// skipped ONLY while a clean useful peer exists. When every useful peer is
+    /// I2: among those, de-preferred peers (>= [`DEPREFER_AT_FAILURES`]
+    /// timeouts, or a score at [`SCORE_MIN`]) are skipped ONLY while a clean
+    /// useful peer exists. When every useful peer is
     /// de-preferred, the best is used anyway — otherwise the penalty box can
     /// blacklist the entire network. Counters are NOT cleared on that escape;
     /// see the module docs for why that would disable the drop-and-re-handshake
@@ -490,7 +743,7 @@ impl SyncPeerSelector {
         // order of decreasing authority:
         //
         //   1. usefulness score  — what the peer has actually DONE for us
-        //   2. served watermark  — how far it has actually carried us
+        //   2. served watermark  — how far it has actually carried us ABOVE our tip
         //   3. advertised head   — the weakest evidence, gossip-inflatable (I4)
         //   4. peer id           — deterministic tie-break, never oscillates
         //
@@ -508,22 +761,396 @@ impl SyncPeerSelector {
         // filter: a peer with failures is ranked below an equal peer without them,
         // and can still be selected when it is all we have — which is what
         // unfreezes its counter.
+        //
+        // The served watermark counts only ABOVE our applied tip: a peer that
+        // carried us to a height we have since passed says nothing about
+        // whether it can carry us now. Two dead-fork bootnodes that served the
+        // shared history before a split otherwise outrank, forever, the one
+        // peer actually ahead on the network's chain once every score has
+        // bottomed out (r1006 bootnodes, 2026-11-03).
+        //
+        // De-preferred means timed out (>= DEPREFER_AT_FAILURES) OR bottomed
+        // out (score at SCORE_MIN: its answers carried nothing usable, again and
+        // again). A timeout penalty clears only when the peer is asked again;
+        // if a peer that answers every request with nothing still counted as
+        // clean, it would shut every timed-out peer out for good, however far
+        // ahead they are. That is H1 (r1007 planset): after a split whose
+        // serving was starved, the stopped side's siblings answered with
+        // their own tip forever and the peers that held the heavier chain were
+        // never asked again. With both kinds de-preferred, the score decides
+        // between them, and a peer that has not proven useless is asked.
+        let lead = |id: &str| self.served(id).saturating_sub(applied_height);
+        // (r1007, 2026-11-14): FAR BEHIND. A peer
+        // whose own handshake put it more than FAR_BEHIND_BAND below our
+        // applied tip, and that has never carried us above it, cannot be the
+        // source we need, whatever relayed gossip did to its advertised head.
+        // boot-2, rejoining at 104,271 with every peer's score at the floor,
+        // otherwise picked a member cold-syncing at ~2,600 by the id
+        // tie-break, again and again. Ranked after the penalty flag and the
+        // score (equal at the floor there), not filtered: with nothing else
+        // connected it is still asked (I2).
+        let far_behind = |id: &str| {
+            i32::from(
+                lead(id) == 0
+                    && self
+                        .reported_head(id)
+                        .is_some_and(|r| r.saturating_add(FAR_BEHIND_BAND) < applied_height),
+            )
+        };
+        let de_preferred = |id: &str| {
+            i32::from(self.failures(id) >= DEPREFER_AT_FAILURES || self.score(id) <= SCORE_MIN)
+        };
         useful.into_iter().max_by(|a, b| {
-            let fa = i32::from(self.failures(&a.id) >= DEPREFER_AT_FAILURES);
-            let fb = i32::from(self.failures(&b.id) >= DEPREFER_AT_FAILURES);
-            // Lower penalty flag is better, so compare b to a.
+            let fa = de_preferred(&a.id);
+            let fb = de_preferred(&b.id);
+            // Lower flags are better, so compare b to a. Far-behind ranks
+            // AFTER the penalty flag and the score:
+            // what a peer has done for us outranks what it said about itself
+            // at connect, so a reconnect that refreshes a report buys nothing.
             fb.cmp(&fa)
                 .then_with(|| self.score(&a.id).cmp(&self.score(&b.id)))
-                .then_with(|| self.served(&a.id).cmp(&self.served(&b.id)))
+                .then_with(|| far_behind(&b.id).cmp(&far_behind(&a.id)))
+                .then_with(|| lead(&a.id).cmp(&lead(&b.id)))
                 .then_with(|| a.head_height.cmp(&b.head_height))
                 .then_with(|| b.id.cmp(&a.id))
         })
     }
 }
 
+/// A peer whose own reported head is more than this far below our applied
+/// tip is far behind ([`SyncPeerSelector::select`]): one full
+/// window of in-flight sync ([`ANCESTRY_RECOVERY_WINDOW`]), so an honest peer
+/// whose handshake is a little stale is never caught by it.
+pub const FAR_BEHIND_BAND: u64 = ANCESTRY_RECOVERY_WINDOW;
+
+/// #477: may the pipelined downloader ask this peer for windows at all?
+///
+/// The one place the pipeline's peer-eligibility rule lives. A peer that does
+/// not claim a head above our applied tip has nothing the pipeline could ask
+/// it for. The pipeline also never assigns a window starting above a peer's
+/// advertised head, and drops a peer whose header chain the delivered blocks
+/// contradict (`sync_pipeline`).
+///
+/// `head_height` is the peer's advertised head, which relayed gossip can
+/// inflate (I4), so it is a necessary condition only; any further eligibility
+/// check for pipeline peers belongs in this function.
+pub fn pipeline_peer_admissible(candidate: &SyncCandidate, applied_height: u64) -> bool {
+    candidate.head_height > applied_height
+}
+
+/// SPLIT HEALING: how far BELOW our applied height a peer's advertised head
+/// may sit and still be treated as a sibling branch worth pulling. A peer above
+/// us is a forward source ([`SyncPeerSelector::select`], I1) and is never a
+/// split candidate.
+pub const SPLIT_PULL_HEIGHT_BAND: u64 = 8;
+/// One split pull per peer per this window.
+pub const SPLIT_PULL_PEER_BACKOFF: Duration = Duration::from_secs(60);
+/// At most one split pull, against any peer, per this window.
+pub const SPLIT_PULL_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A connected peer's advertised tip, considered for a split pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitCandidate {
+    pub id: String,
+    pub head_height: u64,
+    pub head_hash: Hash,
+}
+
+/// Rate limits on split pulls: one per peer per [`SPLIT_PULL_PEER_BACKOFF`],
+/// one in total per [`SPLIT_PULL_MIN_INTERVAL`].
+#[derive(Debug, Default)]
+pub struct SplitPullGate {
+    last_by_peer: HashMap<String, Instant>,
+    last_any: Option<Instant>,
+}
+
+impl SplitPullGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The peer to pull a sibling branch from now, if any; recorded as pulled.
+    ///
+    /// A candidate advertises a head at most [`SPLIT_PULL_HEIGHT_BAND`] below
+    /// our applied height and not above it, a known hash other than our tip,
+    /// and a block `holds` says we do not store (a tip we store is a branch we
+    /// already have, or our own chain). Among those not pulled within
+    /// [`SPLIT_PULL_PEER_BACKOFF`]: the highest head, then the smallest id.
+    /// Nothing at all within [`SPLIT_PULL_MIN_INTERVAL`] of the last pull.
+    ///
+    /// Advertised heads are unauthenticated hints (I4). A peer that lies about
+    /// its tip gets at most one bounded fork-point search per window, and the
+    /// blocks it serves still go through admission like any others.
+    pub fn pick<'a>(
+        &mut self,
+        candidates: &'a [SplitCandidate],
+        applied: (Hash, u64),
+        holds: impl Fn(&Hash) -> bool,
+        now: Instant,
+    ) -> Option<&'a SplitCandidate> {
+        // Bounded: an entry lives for one backoff window.
+        self.last_by_peer
+            .retain(|_, t| now.saturating_duration_since(*t) < SPLIT_PULL_PEER_BACKOFF);
+        if let Some(t) = self.last_any {
+            if now.saturating_duration_since(t) < SPLIT_PULL_MIN_INTERVAL {
+                return None;
+            }
+        }
+        let unknown = Hash::new([0u8; 32]);
+        let pick = candidates
+            .iter()
+            .filter(|c| {
+                c.head_height <= applied.1
+                    && applied.1.saturating_sub(c.head_height) <= SPLIT_PULL_HEIGHT_BAND
+                    && c.head_hash != applied.0
+                    && c.head_hash != unknown
+                    && !self.last_by_peer.contains_key(&c.id)
+            })
+            .filter(|c| !holds(&c.head_hash))
+            .max_by(|a, b| {
+                a.head_height
+                    .cmp(&b.head_height)
+                    .then_with(|| b.id.cmp(&a.id))
+            })?;
+        self.last_by_peer.insert(pick.id.clone(), now);
+        self.last_any = Some(now);
+        Some(pick)
+    }
+
+    #[cfg(test)]
+    pub fn tracked_peers(&self) -> usize {
+        self.last_by_peer.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a fork-point search gives up against the preferred peer, the next
+    /// tick asks a different useful peer; with no alternative it keeps the one.
+    #[test]
+    fn a_give_up_switches_to_another_useful_peer() {
+        let cands = vec![
+            SyncCandidate {
+                id: "a".into(),
+                head_height: 100,
+            },
+            SyncCandidate {
+                id: "b".into(),
+                head_height: 100,
+            },
+        ];
+        let mut sel = SyncPeerSelector::new();
+        sel.record_serve("a", 32, 60, 40, 32, false);
+        assert_eq!(sel.select(&cands, 50).map(|c| c.id.as_str()), Some("a"));
+        sel.record_give_up("a");
+        assert_eq!(sel.select(&cands, 50).map(|c| c.id.as_str()), Some("b"));
+        let only_a = vec![cands[0].clone()];
+        assert_eq!(sel.select(&only_a, 50).map(|c| c.id.as_str()), Some("a"));
+    }
+
+    /// (r1007, 2026-11-14, boot-2 journal): boot-2 rejoining at
+    /// applied 104,271 picked a member node that was itself cold-syncing at
+    /// ~2,600 as its sync peer, again and again (284 `Barren` in 3 min). That
+    /// member relays new blocks, so gossip had raised its advertised head to
+    /// the network tip like every other peer's; once every score had bottomed
+    /// out at the floor, the id tie-break named it. Its own handshake said it
+    /// was at 2,600. A peer whose own report puts it far below our applied
+    /// tip, and that has never carried us above it, must rank below every
+    /// peer that does not, whatever gossip says about it.
+    #[test]
+    fn a_far_behind_peer_is_never_chosen_over_one_that_is_not() {
+        let applied = 104_271u64;
+        let cands = vec![
+            // Smallest id, gossip-inflated head: the old tie-break's pick.
+            SyncCandidate {
+                id: "noise_26cee14b".into(),
+                head_height: 104_546,
+            },
+            SyncCandidate {
+                id: "noise_2b492467".into(),
+                head_height: 104_546,
+            },
+            SyncCandidate {
+                id: "noise_f356d3eb".into(),
+                head_height: 104_546,
+            },
+        ];
+        let mut sel = SyncPeerSelector::new();
+        for c in &cands {
+            for _ in 0..8 {
+                sel.record_serve(&c.id, 0, 0, 275, 32, false);
+            }
+            assert_eq!(sel.score(&c.id), SCORE_MIN);
+        }
+        sel.note_reported_head("noise_26cee14b", 2_603);
+        sel.note_reported_head("noise_2b492467", 104_400);
+        sel.note_reported_head("noise_f356d3eb", 104_390);
+        let picked = sel.select(&cands, applied).map(|c| c.id.as_str());
+        assert_ne!(
+            picked,
+            Some("noise_26cee14b"),
+            "picked the far-behind member"
+        );
+        // With the far-behind peer as the only one, it is still used (I2).
+        let only = vec![cands[0].clone()];
+        assert_eq!(
+            sel.select(&only, applied).map(|c| c.id.as_str()),
+            Some("noise_26cee14b")
+        );
+        // A peer that actually carried us above our tip is not "far behind",
+        // whatever its handshake said when it connected.
+        let mut sel2 = SyncPeerSelector::new();
+        sel2.note_reported_head("noise_26cee14b", 2_603);
+        sel2.record_serve("noise_26cee14b", 32, applied + 4, 275, 32, false);
+        assert_eq!(
+            sel2.select(&cands[..1], applied).map(|c| c.id.as_str()),
+            Some("noise_26cee14b")
+        );
+    }
+
+    /// the handshake report is set once per
+    /// connection. On a long-lived connection an honest peer's report falls
+    /// more than the band behind as we advance, and a peer that reconnects to
+    /// refresh its report must not win over it on that alone. Standing (the
+    /// score) outranks the far-behind flag, and a report that has aged out says
+    /// nothing.
+    #[test]
+    fn a_reconnecting_peer_does_not_outrank_an_honest_long_lived_one() {
+        let applied = 104_271u64;
+        let cands = vec![
+            SyncCandidate {
+                id: "honest".into(),
+                head_height: 104_600,
+            },
+            SyncCandidate {
+                id: "gamer".into(),
+                head_height: 104_600,
+            },
+        ];
+        let mut sel = SyncPeerSelector::new();
+        // The honest peer has served us well; its report is from when it
+        // connected, 600 heights ago.
+        for _ in 0..4 {
+            sel.record_serve("honest", 32, 104_200, 400, 32, false);
+        }
+        sel.note_reported_head("honest", applied - 600);
+        // The gamer has served nothing, and just reconnected with a high report.
+        for _ in 0..3 {
+            sel.record_serve("gamer", 0, 0, 400, 32, false);
+        }
+        sel.note_reported_head("gamer", 104_590);
+        assert_eq!(
+            sel.select(&cands, applied).map(|c| c.id.as_str()),
+            Some("honest"),
+            "a reconnect must not buy precedence over a peer that has served us"
+        );
+    }
+
+    /// The newest report wins; an older one (a stale snapshot noted late)
+    /// never replaces it. A refreshed report clears "far behind" once the
+    /// peer has caught up.
+    #[test]
+    fn the_newest_report_wins() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        let mut sel = SyncPeerSelector::new();
+        sel.note_reported_head_at("p", 100, t0);
+        sel.note_reported_head_at("p", 7_990, t1);
+        sel.note_reported_head_at("p", 100, t0);
+        assert_eq!(sel.reported_head("p"), Some(7_990));
+        let cands = vec![
+            SyncCandidate {
+                id: "a".into(),
+                head_height: 9_000,
+            },
+            SyncCandidate {
+                id: "p".into(),
+                head_height: 9_000,
+            },
+        ];
+        sel.note_reported_head_at("a", 100, t1);
+        assert_eq!(sel.select(&cands, 8_000).map(|c| c.id.as_str()), Some("p"));
+    }
+
+    /// on a connection that outlives the report
+    /// window, a far-behind peer (the cold-syncing member boot-2 chose) must
+    /// stay far behind. Dropping its report hands it the id tie-break again.
+    #[test]
+    fn a_far_behind_peer_stays_far_behind_on_a_long_connection() {
+        let applied = 104_271u64;
+        let t0 = Instant::now();
+        let cands = vec![
+            SyncCandidate {
+                id: "noise_26cee14b".into(),
+                head_height: 104_546,
+            },
+            SyncCandidate {
+                id: "noise_2b492467".into(),
+                head_height: 104_546,
+            },
+        ];
+        let mut sel = SyncPeerSelector::new();
+        for c in &cands {
+            for _ in 0..8 {
+                sel.record_serve(&c.id, 0, 0, 275, 32, false);
+            }
+        }
+        sel.note_reported_head_at("noise_26cee14b", 2_603, t0);
+        sel.note_reported_head_at("noise_2b492467", 104_400, t0);
+        // An hour on the same connection, no new report: still far behind.
+        assert_ne!(
+            sel.select(&cands, applied).map(|c| c.id.as_str()),
+            Some("noise_26cee14b"),
+            "the far-behind member regained the tie-break"
+        );
+    }
+
+    /// The r1006 bootnodes, 2026-11-03 (boot journals, read-only): boot-2's
+    /// peers were boot-1 and boot-3, each on its own dead fork, and rpc-1 on
+    /// the network's chain, far ahead. boot-1 and boot-3 had carried boot-2
+    /// along the shared history before the split, so their served watermark
+    /// was high; since the split every answer from any of them admitted
+    /// nothing (each node's tip anchor is unknown to the others). Once the
+    /// scores bottom out equal, the watermark decides, and it names a
+    /// dead-fork peer forever: `SYNCPEER switched` between the dead forks,
+    /// never to rpc-1.
+    ///
+    /// A watermark at or below our applied tip says nothing about whether a
+    /// peer can carry us now. Among equally barren peers, the one that is
+    /// actually ahead must be chosen.
+    #[test]
+    fn sync_peer_choice_converges_on_the_far_ahead_peer_over_dead_forks() {
+        let applied = 303_704u64;
+        let mut sel = SyncPeerSelector::new();
+        for p in ["boot-1", "boot-3"] {
+            for _ in 0..SCORE_MAX {
+                sel.record_serve(p, 32, 298_000, 1_000, 32, false);
+            }
+        }
+        let peers = [
+            cand("boot-1", 303_900),
+            cand("boot-3", 304_100),
+            cand("rpc-1", 312_000),
+        ];
+        // Every answer since the split admits nothing.
+        let mut chosen = Vec::new();
+        for _ in 0..60 {
+            let pick = sel
+                .select(&peers, applied)
+                .expect("a peer is ahead")
+                .id
+                .clone();
+            sel.record_serve(&pick, 0, 0, 312_000 - applied, 32, false);
+            chosen.push(pick);
+        }
+        let tail = &chosen[chosen.len() - 20..];
+        assert!(
+            tail.iter().all(|p| p == "rpc-1"),
+            "the selector settled on a dead-fork peer: last picks {tail:?}"
+        );
+    }
 
     fn cand(id: &str, head_height: u64) -> SyncCandidate {
         SyncCandidate {
@@ -626,6 +1253,43 @@ mod tests {
             assert!(ticks < 50, "counter must escalate, not plateau");
         }
         assert_eq!(sel.failures("dead"), DROP_AT);
+    }
+
+    /// RED (r1006 2026-11-01, prod-3 after the reseed: "6 Dropped peer … after
+    /// repeated sync timeouts" while it served six catching-up nodes). A peer
+    /// whose messages are still arriving has a working connection; its timeouts
+    /// mean the request or the answer was shed under load (often in this node's
+    /// own inbound queue). Dropping it costs its block gossip and a re-handshake
+    /// and fixes nothing. Timeouts still de-prefer it as a sync source.
+    #[test]
+    fn rcseal_red_a_peer_still_talking_is_not_dropped_for_timeouts() {
+        let heard = Some(Duration::from_secs(1));
+        assert!(
+            !drop_after_timeouts(DROP_AFTER_TIMEOUTS, 7, true, heard),
+            "dropped a peer heard from 1 s ago"
+        );
+        assert!(
+            !drop_after_timeouts(50, 7, true, Some(Duration::from_secs(29))),
+            "dropped a peer heard from within the 30 s request timeout"
+        );
+    }
+
+    /// The drop still happens where it is the fix: a silent connection (nothing
+    /// received for longer than the request timeout, or ever), never for the
+    /// only peer, never below the threshold, never for an unmapped peer.
+    #[test]
+    fn rcseal_silent_peers_are_still_dropped() {
+        let silent = Some(Duration::from_secs(31));
+        assert!(drop_after_timeouts(DROP_AFTER_TIMEOUTS, 7, true, silent));
+        assert!(drop_after_timeouts(DROP_AFTER_TIMEOUTS, 7, true, None));
+        assert!(!drop_after_timeouts(
+            DROP_AFTER_TIMEOUTS - 1,
+            7,
+            true,
+            silent
+        ));
+        assert!(!drop_after_timeouts(DROP_AFTER_TIMEOUTS, 1, true, silent));
+        assert!(!drop_after_timeouts(DROP_AFTER_TIMEOUTS, 7, false, silent));
     }
 
     /// `reset` is the drop-path clear; it must behave as a clean slate so the
@@ -916,6 +1580,80 @@ mod tests {
         );
     }
 
+    /// H1 (split_heal `stopped_side_rejoins_after_a_long_serving_cut`): after a
+    /// 4v3 split the three hear the four's blocks, but answers across the split
+    /// are lost for a while, so every one of the four reaches the timeout
+    /// threshold. The three's own siblings answer every request, with nothing
+    /// above the tip (they are on the same branch): they bottom out but never
+    /// time out. A timeout penalty clears only when the peer is asked again, so
+    /// if the bottomed-out siblings still count as clean, the four are never
+    /// asked again and the three stay on their branch after serving returns.
+    ///
+    /// A peer whose every answer carried nothing (score at the floor) is no
+    /// cleaner a source than one that timed out: both are de-preferred, and
+    /// among de-preferred peers the one that has not proven useless is asked.
+    #[test]
+    fn a_bottomed_out_peer_does_not_shut_out_timed_out_peers_ahead() {
+        let applied = 107u64;
+        let mut sel = SyncPeerSelector::new();
+        for p in ["p0", "p1", "p2", "p3"] {
+            for _ in 0..DEPREFER_AT_FAILURES {
+                sel.record_timeout(p);
+            }
+        }
+        for p in ["p5", "p6"] {
+            for _ in 0..8 {
+                // Nothing new on a current anchor: Barren.
+                sel.record_serve(p, 0, 0, 370, 32, false);
+            }
+            assert_eq!(sel.score(p), SCORE_MIN);
+        }
+        // Relayed gossip: every peer advertises the four's head.
+        let peers = [
+            cand("p0", 477),
+            cand("p1", 477),
+            cand("p2", 477),
+            cand("p3", 477),
+            cand("p5", 477),
+            cand("p6", 477),
+        ];
+        let pick = sel.select(&peers, applied).map(|c| c.id.clone());
+        assert!(
+            pick.as_deref().is_some_and(|p| p < "p4"),
+            "a timed-out peer ahead must be asked again once the clean peers \
+             have bottomed out, got {pick:?}"
+        );
+        // Its answer clears its timeouts; even an empty one (it lacks our tip)
+        // keeps it ahead of the bottomed-out siblings, so the strikes that
+        // start the fork-point search count against one peer.
+        let p = pick.expect("a peer");
+        sel.record_serve(&p, 0, 0, 370, 32, false);
+        assert_eq!(
+            sel.select(&peers, applied).map(|c| c.id.as_str()),
+            Some(p.as_str())
+        );
+    }
+
+    /// The floor rule does not override a clean peer that still serves: a
+    /// bottomed-out peer and a timed-out peer both lose to it.
+    #[test]
+    fn a_clean_serving_peer_outranks_both_de_preferred_kinds() {
+        let mut sel = SyncPeerSelector::new();
+        for _ in 0..DEPREFER_AT_FAILURES {
+            sel.record_timeout("flaky");
+        }
+        for _ in 0..8 {
+            sel.record_serve("barren", 0, 0, 500, 32, false);
+        }
+        sel.record_serve("good", 1, 101, 500, 32, false);
+        let peers = [
+            cand("flaky", 9_000),
+            cand("barren", 9_000),
+            cand("good", 900),
+        ];
+        assert_eq!(sel.select(&peers, 100).map(|c| c.id.as_str()), Some("good"));
+    }
+
     /// RED TEST — #150, at boot1's measured shape. A node 33,000 blocks behind
     /// receives the live tip by gossip. Pre-fix this queued an ancestry request
     /// for a parent 33,000 blocks deep, and did so for EVERY gossiped block:
@@ -976,6 +1714,111 @@ mod tests {
 }
 
 #[cfg(test)]
+mod split_pull_gate {
+    use super::*;
+
+    fn hx(n: u8) -> Hash {
+        Hash::new([n; 32])
+    }
+
+    fn sc(id: &str, head_height: u64, hash: u8) -> SplitCandidate {
+        SplitCandidate {
+            id: id.into(),
+            head_height,
+            head_hash: hx(hash),
+        }
+    }
+
+    fn tip() -> (Hash, u64) {
+        (hx(1), 100)
+    }
+
+    fn pick_id(
+        g: &mut SplitPullGate,
+        c: &[SplitCandidate],
+        held: &[u8],
+        now: Instant,
+    ) -> Option<String> {
+        g.pick(c, tip(), |h| held.iter().any(|n| hx(*n) == *h), now)
+            .map(|c| c.id.clone())
+    }
+
+    /// Only a sibling at or within the band below our height, with a known
+    /// tip that is neither ours nor stored here, is pulled.
+    #[test]
+    fn only_an_unheld_sibling_tip_in_the_band_is_pulled() {
+        let now = Instant::now();
+        let band = 100 - SPLIT_PULL_HEIGHT_BAND;
+        for (c, held, want) in [
+            (sc("p", 100, 9), vec![], true),
+            (sc("p", band, 9), vec![], true),
+            (sc("p", band - 1, 9), vec![], false),
+            (sc("p", 101, 9), vec![], false), // ahead: the selector's
+            (sc("p", 100, 1), vec![], false), // our own tip
+            (sc("p", 100, 0), vec![], false), // unknown hash
+            (sc("p", 97, 9), vec![9], false), // a tip we store
+        ] {
+            let mut g = SplitPullGate::new();
+            assert_eq!(
+                pick_id(&mut g, std::slice::from_ref(&c), &held, now).is_some(),
+                want,
+                "{c:?} held={held:?}"
+            );
+        }
+    }
+
+    /// One pull per peer per backoff window, one in total per interval;
+    /// deterministic among eligible peers (highest head, then smallest id).
+    #[test]
+    fn pulls_are_rate_limited_per_peer_and_in_total() {
+        let t0 = Instant::now();
+        let mut g = SplitPullGate::new();
+        let c = [sc("b", 100, 9), sc("a", 100, 8), sc("z", 99, 7)];
+        assert_eq!(pick_id(&mut g, &c, &[], t0).as_deref(), Some("a"));
+        assert_eq!(pick_id(&mut g, &c, &[], t0), None, "total interval");
+        let t1 = t0 + SPLIT_PULL_MIN_INTERVAL;
+        assert_eq!(pick_id(&mut g, &c, &[], t1).as_deref(), Some("b"));
+        let t2 = t1 + SPLIT_PULL_MIN_INTERVAL;
+        assert_eq!(pick_id(&mut g, &c, &[], t2).as_deref(), Some("z"));
+        let t3 = t2 + SPLIT_PULL_MIN_INTERVAL;
+        assert_eq!(
+            pick_id(&mut g, &c, &[], t3),
+            None,
+            "each peer once per window"
+        );
+        let t4 = t0 + SPLIT_PULL_PEER_BACKOFF;
+        assert_eq!(pick_id(&mut g, &c, &[], t4).as_deref(), Some("a"));
+    }
+
+    /// Adversarial: a peer that advertises a new unheld tip every tick still
+    /// gets one pull per window, and the gate's memory stays bounded by the
+    /// peers pulled within one window.
+    #[test]
+    fn a_peer_flipping_its_tip_gets_one_pull_per_window() {
+        let t0 = Instant::now();
+        let mut g = SplitPullGate::new();
+        let mut pulls = 0;
+        for tick in 0..300u64 {
+            let now = t0 + Duration::from_secs(2 * tick);
+            let c = [sc("liar", 100, (tick % 200) as u8 + 2)];
+            if pick_id(&mut g, &c, &[], now).is_some() {
+                pulls += 1;
+            }
+        }
+        // 600 s of ticks against a 60 s window.
+        assert!(pulls <= 10, "{pulls} pulls");
+        for n in 0..1_000u64 {
+            let now = t0 + Duration::from_secs(10_000) + SPLIT_PULL_MIN_INTERVAL * n as u32;
+            let c = [sc(&format!("p{n}"), 100, 9)];
+            let _ = pick_id(&mut g, &c, &[], now);
+        }
+        let per_window =
+            (SPLIT_PULL_PEER_BACKOFF.as_secs() / SPLIT_PULL_MIN_INTERVAL.as_secs()) as usize;
+        assert!(g.tracked_peers() <= per_window + 1, "{}", g.tracked_peers());
+    }
+}
+
+#[cfg(test)]
 mod pba_l1b_006_network_height {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1023,5 +1866,154 @@ mod pba_l1b_006_network_height {
         );
         assert!(src.contains("sync_peer::record_verified_height(&max_seen_for_rx"));
         assert!(src.contains("sync_peer::record_unverified_height("));
+    }
+}
+
+#[cfg(test)]
+mod deferred_height_evidence {
+    use super::*;
+
+    fn connected(n: usize) -> Vec<String> {
+        (0..n).map(|k| format!("p{k}")).collect()
+    }
+
+    #[test]
+    fn a_lone_peers_claim_is_not_evidence() {
+        let mut d = DeferredHeights::new();
+        let now = Instant::now();
+        d.set_connected(connected(3));
+        assert_eq!(d.record("p0", 9_000_000, now), None);
+        assert_eq!(
+            d.record("p0", 9_000_001, now),
+            None,
+            "repeats do not corroborate"
+        );
+        assert_eq!(d.corroborated(now), None);
+        // Before the first tick nobody is known connected: two are needed.
+        let mut fresh = DeferredHeights::new();
+        assert_eq!(fresh.record("p0", 50, now), None);
+    }
+
+    #[test]
+    fn two_connected_peers_corroborate_the_lower_of_their_claims() {
+        let mut d = DeferredHeights::new();
+        let now = Instant::now();
+        d.set_connected(connected(5));
+        assert_eq!(d.record("p0", 1_000, now), None);
+        assert_eq!(d.record("p1", 900, now), Some(900));
+        assert_eq!(
+            d.record("p2", 5_000_000, now),
+            Some(1_000),
+            "the second-highest claim"
+        );
+        assert_eq!(d.record("p1", 2_000, now), Some(2_000));
+    }
+
+    /// PR #483 review, P2: a peer that reconnects under a fresh key is still
+    /// one peer: claims of disconnected peers are dropped, and claims of
+    /// peers that are not connected are never recorded.
+    #[test]
+    fn a_reconnecting_attacker_does_not_corroborate_itself() {
+        let mut d = DeferredHeights::new();
+        let now = Instant::now();
+        d.set_connected(vec!["honest".into(), "evil-1".into()]);
+        let _ = d.record("evil-1", 9_000_000, now);
+        // evil-1 drops and comes back as evil-2.
+        d.set_connected(vec!["honest".into(), "evil-2".into()]);
+        assert_eq!(d.record("evil-2", 9_000_000, now), None);
+        assert_eq!(
+            d.record("evil-1", 9_000_000, now),
+            None,
+            "not connected: ignored"
+        );
+        assert_eq!(d.peers(), 1);
+    }
+
+    #[test]
+    fn claims_expire() {
+        let mut d = DeferredHeights::new();
+        let now = Instant::now();
+        d.set_connected(connected(2));
+        let _ = d.record("p0", 100, now);
+        assert_eq!(d.record("p1", 100, now), Some(100));
+        assert_eq!(d.corroborated(now + DEFERRED_CLAIM_TTL), None);
+    }
+
+    /// Cold sync: a node with one peer has nothing to corroborate with and
+    /// keeps hearing where that peer's network is.
+    #[test]
+    fn a_single_connected_peer_still_counts() {
+        let mut d = DeferredHeights::new();
+        let now = Instant::now();
+        d.set_connected(connected(1));
+        assert_eq!(d.record("p0", 50_000, now), Some(50_000));
+        d.set_connected(connected(2));
+        assert_eq!(
+            d.corroborated(now),
+            None,
+            "with two connected, one is not enough"
+        );
+    }
+
+    #[test]
+    fn the_claim_table_is_bounded_and_drops_the_oldest() {
+        let mut d = DeferredHeights::new();
+        let t0 = Instant::now();
+        d.set_connected(connected(MAX_DEFERRED_CLAIM_PEERS + 100));
+        for k in 0..(MAX_DEFERRED_CLAIM_PEERS as u64 + 100) {
+            let at = t0 + Duration::from_millis(k);
+            let _ = d.record(&format!("p{k}"), 1_000_000 - k, at);
+        }
+        assert_eq!(d.peers(), MAX_DEFERRED_CLAIM_PEERS);
+        // The oldest (and highest) claims went first.
+        let now = t0 + Duration::from_millis(1_000);
+        assert_eq!(d.corroborated(now), Some(1_000_000 - 101));
+    }
+
+    /// Review round 2, P3: claims stepping up one lead at a time do not
+    /// ratchet a lone peer's head: the bound is our tip, not its last head.
+    #[test]
+    fn a_lone_peers_head_cannot_ratchet() {
+        let applied = 100;
+        let mut head = 0u64;
+        for step in 1..=10u64 {
+            let claim = applied + step * UNCORROBORATED_HEAD_LEAD;
+            if gossip_raises_head(false, claim, None, applied) {
+                head = head.max(claim);
+            }
+        }
+        assert_eq!(head, applied + UNCORROBORATED_HEAD_LEAD);
+    }
+
+    #[test]
+    fn the_head_rule_needs_verification_corroboration_or_a_bounded_lead() {
+        assert!(gossip_raises_head(true, u64::MAX, None, 0));
+        assert!(gossip_raises_head(false, 10, Some(10), 0));
+        assert!(gossip_raises_head(false, 900, None, 50), "within the lead");
+        let cap = 50 + UNCORROBORATED_HEAD_LEAD;
+        assert!(gossip_raises_head(false, cap, None, 50));
+        assert!(!gossip_raises_head(false, cap + 1, None, 50));
+        assert!(gossip_raises_head(
+            false,
+            70 + UNCORROBORATED_HEAD_LEAD,
+            Some(70),
+            50
+        ));
+        assert!(
+            !gossip_raises_head(false, 1_000_000, None, 11),
+            "a far-ahead lone claim"
+        );
+    }
+
+    /// Tripwire: the inbound loop raises a peer's head only through the rule,
+    /// never on the raw block (the call that ran before validation is gone).
+    #[test]
+    fn main_loop_raises_heads_only_through_the_rule() {
+        let src = include_str!("main.rs");
+        assert_eq!(src.matches("observe_gossiped_head(").count(), 0);
+        assert!(src.contains("sync_peer::raise_deferred_head("));
+        assert!(src.contains("sync_peer::raise_gossip_head("));
+        assert!(src.contains("deferred_for_rx.lock().record("));
+        assert!(src.contains(".set_connected("));
     }
 }

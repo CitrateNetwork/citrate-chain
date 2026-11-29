@@ -25,7 +25,9 @@
 #                                                  before any host starts); then start in inventory
 #                                                  order, mining off, with health gates; then
 #                                                  (--mining on) switch mining on, host by host, only
-#                                                  once EVERY host shows the r1006 block 0
+#                                                  once EVERY host shows the r1006 block 0;
+#                                                  after its gates, re-arm the height watchdog
+#                                                  `stop` paused (where one is installed)
 #   r1006_bringup.sh smoke                         FLEET AGREE, chain id, code vs genesis alloc,
 #                                                  OrangeSeed story(), CheckDeployedAdmins in
 #                                                  genesis-chain mode (GENESIS_CHAIN=1, GENESIS_ALLOC
@@ -34,6 +36,8 @@
 #                                                  GENESIS-FLOOR all 0, no CONFLICT/
 #                                                  fork in logs, finality status, no contribution
 #                                                  recorder configured, memory per host
+#                                                  (FLEET AGREE also needs every node to have
+#                                                  EXECUTED the common block, citrate_isExecuted)
 #   r1006_bringup.sh stop                          stop every node (reverse order)
 #   r1006_bringup.sh wipe [--wipe-keys]            delete r1006 chain data only; keys kept unless
 #                                                  --wipe-keys (asks for the typed confirmation)
@@ -83,10 +87,20 @@
 #   smoke:        --skip CHECK[,CHECK] (orangeseed, admins, code, logs) printed as SKIP, never PASS
 #                 · --min-height N (60): wait (up to --gate-minutes) until every head is past N, so
 #                   FLEET AGREE compares a real common block, not block 0
+#                 · --logs-since EPOCH: the log scan's window start (unix seconds; default the
+#                   start record $STATE/started_at); the PASS/FAIL line always names the window;
+#                   a host whose node log cannot be read fails the scan
+#                 · forge (admins) is pinned (--fork-block-number) R1006_ADMINS_PIN_BACK (10) blocks
+#                   below the operator host's head, so a sibling reorg of the head cannot fail it
+#                 forge (admins) reads through the OPERATOR host's tunnel: the first inventory
+#                 host with "serve_recent_state_tags": N (r1006: citrate-prod-1, 64), whose
+#                 node.toml distribute writes with [rpc] serve_recent_state_tags = N. forge pins
+#                 every read to the block it started at, which a strict node (chain#425, the
+#                 default 0) refuses once the head moves. No such host: admins FAILs, naming the key.
 #   wipe:         --wipe-keys (destroys noise.key, proposer.key and the staker keystore)
 #
 # Env: R1006_SSH_KEY (inventory ssh_key) · CAST, FORGE (cast, forge) · R1006_TUNNEL_BASE (18545)
-#      DOCTL (doctl)
+#      DOCTL (doctl) · R1006_ADMINS_PIN_BACK (10)
 #
 # Exit: 0 ok · 1 a gate failed · 2 usage or refused
 set -euo pipefail
@@ -99,6 +113,7 @@ GUARD="$HERE/r1006/guard.py"
 CAST="${CAST:-cast}"
 FORGE="${FORGE:-forge}"
 TUNNEL_BASE="${R1006_TUNNEL_BASE:-18545}"
+ADMINS_PIN_BACK="${R1006_ADMINS_PIN_BACK:-10}"
 
 INVENTORY="$HERE/r1006/inventory.r1006.json"
 STATE="$HOME/r1006-state"
@@ -119,6 +134,8 @@ SKIPS=""
 MIN_HEIGHT=60
 WIPE_KEYS=0
 MIN_CHAIN_REV_OPT=""
+LOGS_SINCE=""
+LOGS_SINCE_SET=0
 
 die() { echo "r1006_bringup: $*" >&2; exit 2; }
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -149,11 +166,14 @@ while [[ $# -gt 0 ]]; do
     --min-height) MIN_HEIGHT="$2"; shift 2 ;;
     --wipe-keys) WIPE_KEYS=1; shift ;;
     --min-chain-rev) MIN_CHAIN_REV_OPT="$2"; shift 2 ;;
+    --logs-since) LOGS_SINCE="$2"; LOGS_SINCE_SET=1; shift 2 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
 
+[[ "$ADMINS_PIN_BACK" =~ ^[0-9]{1,4}$ ]] || die "R1006_ADMINS_PIN_BACK must be a whole number of blocks, got '$ADMINS_PIN_BACK'"
+[[ $LOGS_SINCE_SET -eq 0 || "$LOGS_SINCE" =~ ^[0-9]{1,12}$ ]] || die "--logs-since needs a unix time in seconds, got '$LOGS_SINCE'"
 [[ -f "$INVENTORY" ]] || die "no inventory at $INVENTORY"
 # Names, IPs and the host allowlist, before anything reads a host name.
 python3 "$GUARD" check-inventory --inventory "$INVENTORY" || die "inventory refused (see REFUSED above)"
@@ -190,6 +210,11 @@ else
   HOSTS=("${ALL_HOSTS[@]}")
 fi
 host_field() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([h for h in d["hosts"] if h["name"]==sys.argv[2]][0].get(sys.argv[3],""))' "$INVENTORY" "$1" "$2"; }
+# The operator endpoint: the first host whose inventory entry sets serve_recent_state_tags
+# above 0 (guard.py check-inventory has checked the value: an integer 0-1024). Empty: none.
+OPERATOR_HOST=$(inv 'next((h["name"] for h in d["hosts"] if h.get("serve_recent_state_tags", 0) > 0), "")')
+OPERATOR_WINDOW=""
+[[ -n "$OPERATOR_HOST" ]] && OPERATOR_WINDOW=$(host_field "$OPERATOR_HOST" serve_recent_state_tags)
 host_index() { local i=0; for h in "${ALL_HOSTS[@]}"; do [[ "$h" == "$1" ]] && { echo "$i"; return; }; i=$((i + 1)); done; die "unknown host $1"; }
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new)
@@ -564,11 +589,17 @@ step_distribute() {
   mkdir -p "$STATE/profiles"
   for h in "${HOSTS[@]}"; do
     log "distribute: $h"
+    local window
+    window=$(host_field "$h" serve_recent_state_tags)
     if [[ $DRY -eq 0 ]]; then
       python3 "$PY/render_profile.py" profile --template "$REPO/scripts/producers/profiles/r1006.json" \
-        --producers "$STATE/r1006-producers.json" --fill "$fill" --host "$h" --out "$STATE/profiles/$h.json" >/dev/null
+        --producers "$STATE/r1006-producers.json" --fill "$fill" --host "$h" --out "$STATE/profiles/$h.json" \
+        --serve-recent-state-tags "${window:-0}" >/dev/null
     else
       echo "  [dry-run] render_profile.py profile --host $h -> $STATE/profiles/$h.json"
+    fi
+    if [[ "${window:-0}" != 0 ]]; then
+      log "  $h: [rpc] serve_recent_state_tags = $window (the operator endpoint; every other host stays strict)"
     fi
     put "$h" "$STATE/bin/citrate-node" incoming/citrate-node
     if [[ $DRY -eq 0 ]]; then
@@ -736,6 +767,7 @@ step_start() {
   if [[ $DRY -eq 1 ]]; then
     echo "  [dry-run] gate: every node net_peerCount >= $MIN_PEERS within $GATE_MIN min (tcp-check 30303 between producers on failure)"
     echo "  [dry-run] gate: blocks with each of the ${#ALL_HOSTS[@]} producers' coinbases within $GATE_MIN min"
+    echo "  [dry-run] then: host_agent watchdog-rearm on every started host (resumes the height watchdog stop paused; no-op without one)"
     return 0
   fi
   local limit=$((GATE_MIN * 60))
@@ -748,6 +780,7 @@ step_start() {
   done
   if [[ $SKIP_PRODUCING -eq 1 ]]; then
     log "SKIP producing gate (--skip-producing-gate)"
+    rearm_watchdogs
     return 0
   fi
   rm -f -- "$STATE/miners.seen"
@@ -761,10 +794,35 @@ step_start() {
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [print(f"  coinbase {m}: {c} block(s)") for m,c in sorted(d["miners"].items())]' "$STATE/miners.seen" || true
   ((got >= want)) || gate_fail "only $got of $want producers have blocks after $GATE_MIN min"
   log "  ok: all $want producers have produced blocks (${t}s)"
+  rearm_watchdogs
+}
+
+# rearm_watchdogs: `stop` pauses an installed height watchdog for 12 h and the pause does
+# not expire by itself, so a successful start re-arms it on every host it started (a no-op
+# on a host without one). A failed resume fails the step; the nodes keep running.
+rearm_watchdogs() {
+  local h out
+  for h in "${HOSTS[@]}"; do
+    out=$(agent "$h" watchdog-rearm) ||
+      gate_fail "$h: the height watchdog was not re-armed (see above); the nodes keep running; re-arm it on $h with citrate-watchdog-ctl.sh resume"
+    log "  $h: ${out//$'\n'/; }"
+  done
 }
 
 # ---- smoke -------------------------------------------------------------------
 SMOKE_FAIL=0
+OPERATOR_KEY_MSG="no inventory host sets \"serve_recent_state_tags\": N (node.toml [rpc] serve_recent_state_tags, chain#425); forge's pinned reads need that window on the host it reads from (r1006: citrate-prod-1, 64; then distribute + start that host)"
+# The log scan's window: --logs-since, else the start record. Printed with its source.
+logs_window() { # -> "EPOCH SOURCE"
+  if [[ $LOGS_SINCE_SET -eq 1 ]]; then echo "$LOGS_SINCE --logs-since"
+  else echo "$(cat "$STATE/started_at" 2>/dev/null || echo 0) start"; fi
+}
+logs_window_text() { # EPOCH SOURCE
+  local when src
+  when=$(date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "?")
+  [[ "$2" == start ]] && src="the start record" || src="--logs-since"
+  echo "since $when (epoch $1, from $src)"
+}
 pass() { log "PASS  $*"; }
 fail() { log "FAIL  $*"; SMOKE_FAIL=1; }
 skipped() { [[ ",$SKIPS," == *",$1,"* ]]; }
@@ -773,14 +831,26 @@ step_smoke() {
   if [[ $DRY -eq 1 ]]; then
     for h in "${HOSTS[@]}"; do tunnel_up "$h"; done
     echo "  [dry-run] wait until every head is past block $MIN_HEIGHT (up to $GATE_MIN min)"
-    echo "  [dry-run] fleet_agree.sh over the ${#HOSTS[@]} tunnels, EXPECTED_GENESIS_HASH = fill genesis_hash"
+    echo "  [dry-run] fleet_agree.sh over the ${#HOSTS[@]} tunnels, EXPECTED_GENESIS_HASH = fill genesis_hash; every node must"
+    echo "            have EXECUTED the common block (citrate_isExecuted) and its own block 10 below its head"
     echo "  [dry-run] eth_chainId == 40204 on every host"
     echo "  [dry-run] eth_getCode(addr) == alloc[addr].code for every coded alloc entry (fill alloc_file), on every host"
     echo "  [dry-run] OrangeSeed (fill orangeseed): story() returns a non-empty string"
     echo "  [dry-run] CheckDeployedAdmins.s.sol, GENESIS_CHAIN=1, over the fill address_book with GENESIS_ALLOC = the fill alloc_file"
     echo "            (both staged under contracts/addresses, removed after): forge rc 0 and FACTORY-ADMIN, DEPLOYER-ADMIN,"
     echo "            NO-CODE, TIMELOCK-HOLDERS, GENESIS-FLOOR each reported once as 0"
-    echo "  [dry-run] host_agent logs-scan: no CONFLICT / fork line since start, every host"
+    if [[ -n "$OPERATOR_HOST" ]]; then
+      tunnel_up "$OPERATOR_HOST"
+      echo "            forge via $OPERATOR_HOST (serve_recent_state_tags = $OPERATOR_WINDOW): $(rpc_url "$OPERATOR_HOST"),"
+      echo "            pinned (--fork-block-number) $ADMINS_PIN_BACK blocks below that host's head"
+    else
+      echo "            FAIL: $OPERATOR_KEY_MSG"
+    fi
+    if [[ $LOGS_SINCE_SET -eq 1 ]]; then
+      echo "  [dry-run] host_agent logs-scan: no CONFLICT / fork line $(logs_window_text "$LOGS_SINCE" --logs-since), every host"
+    else
+      echo "  [dry-run] host_agent logs-scan: no CONFLICT / fork line since the start record (\$STATE/started_at), every host"
+    fi
     echo "  [dry-run] finality: eth_getBlockByNumber(finalized) answers (switch OFF: expect block 0)"
     echo "  [dry-run] config: no contribution recorder in node.toml / env / unit drop-ins, every host"
     echo "  [dry-run] memory: node RSS < 3 GiB on every host (runbook alert line)"
@@ -878,15 +948,34 @@ PY
     fail "admins (genesis-chain mode): no address book in the fill result, or no CheckDeployedAdmins.s.sol in this checkout"
   elif [[ -z "$admins_alloc" || ! -f "$STATE/genesis/$admins_alloc" ]]; then
     fail "admins (genesis-chain mode): no block-0 alloc in the fill result (GENESIS_ALLOC is required)"
+  elif [[ -z "$OPERATOR_HOST" ]]; then
+    fail "admins (genesis-chain mode): $OPERATOR_KEY_MSG"
   else
+    # forge pins its reads to the block it started at: only the operator host serves them.
+    tunnel_up "$OPERATOR_HOST"
+    local op_url
+    op_url=$(rpc_url "$OPERATOR_HOST")
+    # forge is pinned (--fork-block-number) ADMINS_PIN_BACK blocks below the operator host's
+    # head, not to the head: with several producers a one-block sibling reorg replaces the
+    # head block, and the node then refuses state for a block it no longer executes.
+    local op_head pin=""
+    op_head=$(hexnum "$(rpc "$OPERATOR_HOST" eth_blockNumber '[]')")
+    [[ -n "$op_head" ]] && pin=$((op_head > ADMINS_PIN_BACK ? op_head - ADMINS_PIN_BACK : 0))
+    log "  admins: forge via $OPERATOR_HOST ($op_url, serve_recent_state_tags = $OPERATOR_WINDOW), pinned to block ${pin:-?} (head ${op_head:-?} - $ADMINS_PIN_BACK)"
     # forge may read only under contracts/ (fs_permissions: ./addresses), and the state dir
     # is outside the checkout: stage the fill's (public) book and alloc there for this run only.
     local report frc=0 c n bad_classes="" staged="addresses/.r1006-smoke-$$.json" staged_alloc="addresses/.r1006-smoke-$$-alloc.json"
-    cp -f -- "$STATE/genesis/$book" "$REPO/contracts/$staged"
-    cp -f -- "$STATE/genesis/$admins_alloc" "$REPO/contracts/$staged_alloc"
-    report=$(cd "$REPO/contracts" && ADDRESS_BOOK="$staged" REQUIRE_ALL_CODE=true GENESIS_CHAIN=1 \
-      GENESIS_ALLOC="$staged_alloc" "$FORGE" script script/CheckDeployedAdmins.s.sol --rpc-url "${urls[0]}" 2>&1) || frc=$?
-    rm -f -- "$REPO/contracts/$staged" "$REPO/contracts/$staged_alloc"
+    if [[ -z "$pin" ]]; then
+      report="  $OPERATOR_HOST did not answer eth_blockNumber: no block to pin forge to"
+      frc=1
+    else
+      cp -f -- "$STATE/genesis/$book" "$REPO/contracts/$staged"
+      cp -f -- "$STATE/genesis/$admins_alloc" "$REPO/contracts/$staged_alloc"
+      report=$(cd "$REPO/contracts" && ADDRESS_BOOK="$staged" REQUIRE_ALL_CODE=true GENESIS_CHAIN=1 \
+        GENESIS_ALLOC="$staged_alloc" "$FORGE" script script/CheckDeployedAdmins.s.sol --rpc-url "$op_url" \
+        --fork-block-number "$pin" 2>&1) || frc=$?
+      rm -f -- "$REPO/contracts/$staged" "$REPO/contracts/$staged_alloc"
+    fi
     # The whole checker must pass (rc 0), and report each class exactly once, as 0.
     for c in "FACTORY-ADMIN failures" "DEPLOYER-ADMIN failures" "NO-CODE entries (reported)" \
       "TIMELOCK-HOLDERS failures" "GENESIS-FLOOR failures"; do
@@ -894,24 +983,37 @@ PY
       [[ $(printf '%s' "$n" | grep -c .) -eq 1 && "$n" == 0 ]] || bad_classes+=" ${c%% *}=${n:-missing}"
     done
     if [[ $frc -eq 0 && -z "$bad_classes" ]]; then
-      pass "admins (genesis-chain mode): FACTORY-ADMIN, DEPLOYER-ADMIN, NO-CODE, TIMELOCK-HOLDERS, GENESIS-FLOOR all 0"
+      pass "admins (genesis-chain mode): FACTORY-ADMIN, DEPLOYER-ADMIN, NO-CODE, TIMELOCK-HOLDERS, GENESIS-FLOOR all 0 (via $OPERATOR_HOST)"
     else
       printf '%s\n' "$report" | tail -15 | sed 's/^/  | /'
-      fail "admins (genesis-chain mode): forge rc=$frc;${bad_classes:- every class 0}"
+      if grep -q 'historical state not available' <<<"$report"; then
+        log "  $OPERATOR_HOST refused forge's pinned reads: check that its running node.toml has [rpc] serve_recent_state_tags = $OPERATOR_WINDOW"
+        log "  (else: stop, distribute, start --only $OPERATOR_HOST); a forge run longer than $OPERATOR_WINDOW - $ADMINS_PIN_BACK blocks also ends here"
+      fi
+      fail "admins (genesis-chain mode) via $OPERATOR_HOST: forge rc=$frc;${bad_classes:- every class 0}"
     fi
   fi
 
   # 6. logs: no CONFLICT / fork
-  local since
-  since=$(cat "$STATE/started_at" 2>/dev/null || echo 0)
+  local since window
+  read -r since window < <(logs_window)
+  window=$(logs_window_text "$since" "$window")
   if skipped logs; then
     log "SKIP  log scan (--skip logs)"
   else
     bad=0
+    local unread=""
     for h in "${HOSTS[@]}"; do
       local scan
-      scan=$(agent "$h" logs-scan "$since")
+      # A host whose log the agent cannot read fails the scan (never "0 matches").
+      if ! scan=$(agent "$h" logs-scan "$since"); then
+        unread+=" $h"
+        continue
+      fi
       if [[ "$(sed -n 's/^matches //p' <<<"$scan")" != 0 ]]; then bad=1; log "  $h:"; sed -n '/^  |/p' <<<"$scan"; fi
+      local rr
+      rr=$(sed -n 's/^recovery_reorgs //p' <<<"$scan")
+      [[ "${rr:-0}" != 0 ]] && log "  NOTE $h: $rr start-up recovery reorg(s) toward the fork-choice head (each within R1006_MAX_RECOVERY_ABANDON blocks)"
       local sr dr
       sr=$(sed -n 's/^shallow_reorgs //p' <<<"$scan")
       dr=$(sed -n 's/^deepest_reorg //p' <<<"$scan")
@@ -920,7 +1022,13 @@ PY
       ps=$(sed -n 's/^producer_skips //p' <<<"$scan")
       [[ "${ps:-0}" != 0 ]] && log "  NOTE $h: $ps production round(s) skipped by the MP-S1 guard (parent not yet applied)"
     done
-    [[ $bad -eq 0 ]] && pass "no CONFLICT / fork lines in any node log" || fail "CONFLICT / fork lines in node logs"
+    if [[ -n "$unread" ]]; then
+      fail "log scan: the node log could not be read on$unread (not scanned) $window"
+    elif [[ $bad -eq 0 ]]; then
+      pass "no CONFLICT / fork lines in any node log $window"
+    else
+      fail "CONFLICT / fork lines in node logs $window"
+    fi
   fi
 
   # 7. finality status
