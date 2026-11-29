@@ -6,3 +6,8 @@
 9c4936f1f68e05578262f681246d23e09d6a9984:contracts/addresses/40204.provenance.json:generic-api-key:104
 9c4936f1f68e05578262f681246d23e09d6a9984:contracts/addresses/40204.provenance.json:generic-api-key:1234
 9c4936f1f68e05578262f681246d23e09d6a9984:contracts/addresses/40204.provenance.json:generic-api-key:1245
+
+# Deliberate synthetic PEM redaction fixture; it contains no real private key.
+944568da8ebec222ae77bad9eebe1b306429258d:scripts/ci/lagged_sync_restart_harness_test.sh:private-key:67
+# Fixed 64-zero non-secret coinbase placeholder in generated isolated test config.
+944568da8ebec222ae77bad9eebe1b306429258d:scripts/ci/lagged_sync_restart_harness.sh:coinbase-access-token:438
