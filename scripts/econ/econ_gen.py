@@ -125,6 +125,8 @@ def validate(cfg: dict) -> None:
         raise EconError("committee: quorum must be at least 2/3 and below 1 (INV-C2)")
 
     g = cfg["governance"]
+    if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
+        raise EconError("governance.delegation_cap_floor: must be >= 1 (INV-V4)")
     if g["delegation_max_hops"] != 1:
         raise EconError("governance.delegation_max_hops: one hop only (INV-V3)")
     if not set(g["immutable"]) >= {"supply.max_supply_salt", "emission.halving_period_months", "allocation"}:
@@ -290,6 +292,7 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("QuorumNum", c["quorum_num"], "INV-C2"),
         ("QuorumDen", c["quorum_den"], "INV-C2"),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
+        ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),
         ("VoterMinSbtAgeDays", g["voter_min_sbt_age_days"], "INV-V4"),
         ("PrivilegedExpiryMonths", g["privileged_expiry_months_after_gm"], "INV-P5"),
@@ -344,7 +347,7 @@ def emit_md(cfg: dict, src: str) -> str:
                 f"{'flexible' if t['lock_months'] == 0 else str(t['lock_months']) + ' months'} {t['multiplier_bps'] / BPS:g}x"
                 for t in cfg["staking"]["tier"]) + " |",
             f"| Team vesting | {cfg['vesting']['TEAM_VESTING']['vest_months']} months, {cfg['vesting']['TEAM_VESTING']['cliff_months']}-month cliff |",
-            f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; cap {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs |",
+            f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; a delegate receives at most max({g['delegation_cap_floor']}, {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs) |",
             ""]
     return "\n".join(out)
 
@@ -362,7 +365,7 @@ def emit_json(cfg: dict, src: str) -> str:
             "emission_schedule": emission_schedule(cfg),
         },
     }
-    return json.dumps(doc, indent=2, sort_keys=False) + "\n"
+    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
 def emit_solidity(cfg: dict, src: str) -> str:
