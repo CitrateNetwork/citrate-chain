@@ -456,14 +456,40 @@ pub const SEMAPHORE_VERIFIER_RUNTIME_KECCAK: [u8; 32] = [
     0x17, 0x37, 0xf2, 0x60, 0x5b, 0x3e, 0xf2, 0xb6, 0x91, 0x18, 0x70, 0xbc, 0x39, 0x10, 0xd9, 0x08,
 ];
 
-/// The schema of the C2-7 result file (REVM BN254 precompiles vs arkworks differential).
-pub const C2_7_RESULT_SCHEMA: &str = "tok1b-c2-7-bn254-differential/1";
+/// The C2-7 result file (REVM BN254 precompiles vs arkworks differential, TOK-BN254
+/// chain#558), at the citrate-chain root: `key=value` lines, `#` comments.
+pub const C2_7_RESULT_PATH: &str = "consensus/bn254-differential.result";
+
+/// Whether `text` is a green C2-7 result: `schema=1`, `result=PASS`, `disagreements=0` and
+/// `spec_violations=0` (TOK-BN254's guard rule, LOG 07:14Z). Freshness (sources_sha256,
+/// fuzz_iterations) is checked by C2-7's own `result_file_is_current` test in CI.
+pub fn c2_7_is_green(text: &str) -> bool {
+    let mut kv = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((k, v)) => {
+                if kv.insert(k.trim(), v.trim()).is_some() {
+                    return false; // a repeated key is not a well-formed result
+                }
+            }
+            None => return false,
+        }
+    }
+    kv.get("schema") == Some(&"1")
+        && kv.get("result") == Some(&"PASS")
+        && kv.get("disagreements") == Some(&"0")
+        && kv.get("spec_violations") == Some(&"0")
+}
 
 /// Crosswalk merge order (TOK1B lead, 2026-11-30): the ZK verifiers join block 0 only after
 /// C2-7 (the REVM BN254 precompile vs arkworks differential test) is green. A block 0 that
 /// holds the SemaphoreVerifier (its runtime keccak) or any contract embedding a
 /// SemaphoreVerifier address (CitrateMembershipVerifier keeps it as an immutable) is refused
-/// unless `c2_7_result` is a `C2_7_RESULT_SCHEMA` file with `"result": "pass"`.
+/// unless `c2_7_result` (the contents of [`C2_7_RESULT_PATH`]) is green ([`c2_7_is_green`]).
 fn check_zk_verifier_gate(
     cfg: &GenesisConfig,
     c2_7_result: Option<&str>,
@@ -499,18 +525,13 @@ fn zk_verifier_gate(
     if verifiers.is_empty() && !dependants {
         return Ok(());
     }
-    let green = c2_7_result
-        .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
-        .is_some_and(|v| {
-            v.get("schema").and_then(|s| s.as_str()) == Some(C2_7_RESULT_SCHEMA)
-                && v.get("result").and_then(|s| s.as_str()) == Some("pass")
-        });
+    let green = c2_7_result.is_some_and(c2_7_is_green);
     if green {
         Ok(())
     } else {
         Err(invalid(format!(
             "block 0 holds the ZK membership verifier, but no green C2-7 result \
-             ({C2_7_RESULT_SCHEMA}, result pass) was given: the verifiers join block 0 only \
+             ({C2_7_RESULT_PATH}: result=PASS, 0 disagreements, 0 spec violations) given: the verifiers join block 0 only \
              after the REVM BN254 differential test"
         )))
     }
@@ -908,9 +929,23 @@ mod tests {
 
     #[test]
     fn the_zk_verifiers_join_block_0_only_after_a_green_c2_7_result() {
-        let pass = json!({"schema": C2_7_RESULT_SCHEMA, "result": "pass"}).to_string();
-        let fail = json!({"schema": C2_7_RESULT_SCHEMA, "result": "fail"}).to_string();
-        let other = json!({"schema": "something-else/1", "result": "pass"}).to_string();
+        let pass =
+            "# C2-7\nschema=1\ncompared=511\ndisagreements=0\nspec_violations=0\nresult=PASS\n";
+        let fail = "schema=1\ndisagreements=0\nspec_violations=0\nresult=FAIL\n".to_string();
+        let other = "schema=2\ndisagreements=0\nspec_violations=0\nresult=PASS\n".to_string();
+        let disagree = "schema=1\ndisagreements=1\nspec_violations=0\nresult=PASS\n";
+        let twice = "schema=1\ndisagreements=0\nspec_violations=0\nresult=FAIL\nresult=PASS\n";
+        assert!(c2_7_is_green(pass));
+        for bad in [
+            fail.as_str(),
+            other.as_str(),
+            disagree,
+            twice,
+            "result=PASS",
+            "garbage",
+        ] {
+            assert!(!c2_7_is_green(bad), "{bad:?}");
+        }
         for dependant in [false, true] {
             let (cfg, h) = with_verifier(dependant);
             for r in [
@@ -924,7 +959,7 @@ mod tests {
                     .to_string();
                 assert!(e.contains("C2-7"), "{e}");
             }
-            zk_verifier_gate(&cfg, Some(&pass), &h).expect("a green C2-7 result admits it");
+            zk_verifier_gate(&cfg, Some(pass), &h).expect("a green C2-7 result admits it");
         }
         // The gate keys on the recorded runtime hash: under another hash nothing is the
         // verifier, so nothing is gated.
