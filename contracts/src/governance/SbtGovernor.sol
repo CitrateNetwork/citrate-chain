@@ -160,6 +160,7 @@ contract SbtGovernor {
     error NotGuardian(address caller);
     error GuardianExpired();
     error RoleOverlap(address account);
+    error ActivatorNotGovernor();
     error ValueNotSupported();
 
     constructor(
@@ -181,6 +182,9 @@ contract SbtGovernor {
         // account that records GM (its veto must not be able to keep itself alive).
         guardian = guardian_ == address(0) ? address(0) : InitialAdmin.check(guardian_);
         if (guardian_ != address(0) && guardian_ == sunset_.activator()) revert RoleOverlap(guardian_);
+        // Owner 2026-11-30 05:20Z (Q8): mainnet is recorded by a timelocked governance proposal,
+        // so the sunset's activator must be this governor (its CREATE2 address is precomputed).
+        if (address(sunset_) != address(0) && sunset_.activator() != address(this)) revert ActivatorNotGovernor();
         sunset = sunset_;
         electorate = electorate_;
         votingPeriod = votingPeriod_;

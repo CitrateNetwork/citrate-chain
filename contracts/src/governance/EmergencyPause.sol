@@ -9,8 +9,9 @@ import {PrivilegedSunset} from "./PrivilegedSunset.sol";
 ///         2026-11-30 05:20Z and 06:45Z: a pause covers NAMED contracts only (fixed at genesis),
 ///         lasts at most 72 hours (259,200 s), expires on its own, and a contract that has been
 ///         paused cannot be paused again by the multisig until governance re-arms it through a
-///         passed proposal (the SbtGovernor is the only account that can call `rearm`). No pause
-///         is possible at or after the sunset. Paused contracts read `isPaused(address(this))`;
+///         passed proposal (the SbtGovernor, the sunset's activator, is the only account that can
+///         call `rearm`; a re-arm during an active pause lets the multisig pause again at once,
+///         which is renewal by governance). No pause starts or lasts at or after the sunset. Paused contracts read `isPaused(address(this))`;
 ///         wiring each named contract to it is part of that contract's own WP.
 contract EmergencyPause {
     uint64 public constant MAX_PAUSE = 72 hours;
@@ -35,11 +36,15 @@ contract EmergencyPause {
     error PauseUsed(address target);
     error EmergencyExpired();
     error DuplicateTarget(address target);
+    error RoleOverlap(address account);
 
-    constructor(address emergency_, address governor_, PrivilegedSunset sunset_, address[] memory targets) {
-        emergency = InitialAdmin.check(emergency_);
-        governor = InitialAdmin.check(governor_);
+    /// @param sunset_ the governance sunset; the governor is its activator (bound in SbtGovernor's
+    ///        constructor), so only a passed SbtGovernor proposal can re-arm.
+    constructor(address emergency_, PrivilegedSunset sunset_, address guardian_, address[] memory targets) {
         sunset = PrivilegedSunset(InitialAdmin.check(address(sunset_)));
+        governor = sunset_.activator();
+        emergency = InitialAdmin.check(emergency_);
+        if (emergency_ == governor || emergency_ == guardian_) revert RoleOverlap(emergency_);
         for (uint256 i; i < targets.length; ++i) {
             address t = InitialAdmin.check(targets[i]);
             if (named[t]) revert DuplicateTarget(t);
@@ -56,7 +61,10 @@ contract EmergencyPause {
         if (duration > MAX_PAUSE) revert PauseTooLong(duration);
         if (used[target]) revert PauseUsed(target);
         used[target] = true;
+        // A pause never outlives the transitional roles (INV-P5).
         uint64 until = uint64(block.timestamp) + duration;
+        uint64 end = sunset.expiresAt();
+        if (until > end) until = end;
         pausedUntil[target] = until;
         emit Paused(target, until);
     }
@@ -71,6 +79,6 @@ contract EmergencyPause {
 
     /// @notice True while `target` is paused. Expires on its own.
     function isPaused(address target) external view returns (bool) {
-        return block.timestamp < pausedUntil[target];
+        return block.timestamp < pausedUntil[target] && sunset.privilegedActive();
     }
 }

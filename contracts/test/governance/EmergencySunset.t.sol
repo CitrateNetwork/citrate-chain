@@ -48,14 +48,16 @@ contract EmergencySunsetTest is Test {
         return new GovernedParameters(g, a, e);
     }
 
-    function deployPause(address e, address g, PrivilegedSunset s, address[] memory t) external returns (EmergencyPause) {
-        return new EmergencyPause(e, g, s, t);
+    function deployPause(address e, PrivilegedSunset s, address g, address[] memory t) external returns (EmergencyPause) {
+        return new EmergencyPause(e, s, g, t);
     }
 
     function setUp() public {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
         sbt.mint(K1, bob);
+        // Owner Q8: the activator is the governor (deployed next, address precomputed).
+        activator = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         sunset = new PrivilegedSunset(activator, uint64(block.timestamp + BACKSTOP));
         gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian, sunset);
         FEE = keccak256("fees.marketplace_fee_bps");
@@ -305,7 +307,7 @@ contract EmergencySunsetTest is Test {
     function _pauseFor(address t) internal returns (EmergencyPause p) {
         address[] memory targets = new address[](1);
         targets[0] = t;
-        p = this.deployPause(emergency, address(gov), sunset, targets);
+        p = this.deployPause(emergency, sunset, guardian, targets);
     }
 
     function test_pauseUnnamedRefused() public {
@@ -379,12 +381,16 @@ contract EmergencySunsetTest is Test {
         dup[0] = address(box);
         dup[1] = address(box);
         vm.expectRevert(abi.encodeWithSelector(EmergencyPause.DuplicateTarget.selector, address(box)));
-        this.deployPause(emergency, address(gov), sunset, dup);
+        this.deployPause(emergency, sunset, guardian, dup);
         address[] memory none = new address[](0);
         vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
-        this.deployPause(address(0), address(gov), sunset, none);
+        this.deployPause(address(0), sunset, guardian, none);
         vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
-        this.deployPause(emergency, address(0), sunset, none);
+        this.deployPause(emergency, PrivilegedSunset(address(0)), guardian, none);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.RoleOverlap.selector, address(gov)));
+        this.deployPause(address(gov), sunset, guardian, none);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.RoleOverlap.selector, guardian));
+        this.deployPause(guardian, sunset, guardian, none);
         EmergencyPause p = _pauseFor(address(box));
         vm.prank(address(gov));
         vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotNamed.selector, address(params)));
@@ -394,7 +400,7 @@ contract EmergencySunsetTest is Test {
     // Owner 06:45Z values as constructor inputs (generated constants once the values PR lands).
     function test_ownerGovernanceValues() public {
         SbtGovernor g = new SbtGovernor(ISbtElectorate(address(sbt)), 7 days, 2 days, 14 days, 14 days, 2_000,
-            guardian, sunset);
+            address(0), PrivilegedSunset(address(0)));
         assertEq(g.votingPeriod(), 7 days);
         assertEq(g.revealPeriod(), 2 days);
         assertEq(g.timelockDelay(), 1_209_600);
@@ -402,7 +408,7 @@ contract EmergencySunsetTest is Test {
         assertEq(g.quorumBps(), 2_000);
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
-        GovernedParameters q = new GovernedParameters(address(g), a, emergency);
+        GovernedParameters q = new GovernedParameters(address(g), a, address(0));
         (uint256 lo, uint256 hi, uint256 step) = q.bounds(FEE);
         assertEq(lo, 0);
         assertEq(hi, 1_500);
@@ -414,5 +420,36 @@ contract EmergencySunsetTest is Test {
         vm.prank(emergency);
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.UnknownParameter.selector, nope));
         params.rollback(nope);
+    }
+
+    // TOK-REV-7 on #519, finding 1: a pause never outlives the sunset.
+    function test_pauseClippedAtSunset() public {
+        EmergencyPause p = _pauseFor(address(box));
+        vm.warp(sunset.expiresAt() - 1);
+        vm.prank(emergency);
+        p.pause(address(box), 72 hours);
+        assertEq(p.pausedUntil(address(box)), sunset.expiresAt());
+        assertTrue(p.isPaused(address(box)));
+        _skip(1);
+        assertFalse(p.isPaused(address(box)));
+    }
+
+    // Finding 2: the sunset's activator must be the governor.
+    function test_activatorMustBeGovernor() public {
+        PrivilegedSunset other = new PrivilegedSunset(address(0xAC7), uint64(vm.getBlockTimestamp() + BACKSTOP));
+        vm.expectRevert(SbtGovernor.ActivatorNotGovernor.selector);
+        this.deployGov(guardian, other);
+        assertEq(sunset.activator(), address(gov));
+    }
+
+    // Finding 3: only the governor (the sunset's activator) re-arms; the multisig cannot.
+    function test_pauseGovernorIsTheSunsetActivator() public {
+        EmergencyPause p = _pauseFor(address(box));
+        assertEq(p.governor(), address(gov));
+        vm.prank(emergency);
+        p.pause(address(box), 1 hours);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotGovernor.selector, emergency));
+        p.rearm(address(box));
     }
 }
