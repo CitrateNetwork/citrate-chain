@@ -418,6 +418,26 @@ contract SbtGovernorTest is Test {
         assertEq(forVotes, 1);
     }
 
+    // Owner 2026-11-30 05:20Z: a lapsed or quarantined SBT does not vote until it re-proves; it
+    // leaves the electorate (liveCount reflects it) and is excluded at the snapshot.
+    function test_lapsedTokenExcludedUntilReproof() public {
+        sbt.setLive(K3, false); // lapsed
+        _skip(1);
+        uint256 id1 = _propose(K1, bob);
+        assertEq(gov.getProposal(id1).electorate, 2, "lapsed token leaves the electorate");
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id1, K3));
+        gov.castVote(id1, K3, FOR, _none());
+        sbt.setLive(K3, true); // re-proved
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id1, K3));
+        gov.castVote(id1, K3, FOR, _none()); // still out of the proposal snapshotted while lapsed
+        _skip(1);
+        uint256 id2 = _propose(K1, bob);
+        assertEq(gov.getProposal(id2).electorate, 3);
+        _vote(id2, K3, dave, FOR, _none());
+    }
+
     // Finding 2: the governor holds no SALT, so a proposal carrying value is refused up front.
     function test_valueProposalRefused() public {
         vm.prank(bob);

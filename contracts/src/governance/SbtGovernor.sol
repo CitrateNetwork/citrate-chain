@@ -192,7 +192,8 @@ contract SbtGovernor {
 
     function _isOpen(uint256 from) internal view returns (bool) {
         uint256 n = _edges[from].length;
-        return n != 0 && _edges[from][n - 1].until == OPEN;
+        // Open edges carry until = OPEN; a closed edge's until is its close time (<= now).
+        return n > 0 && _edges[from][n - 1].until > block.timestamp;
     }
 
     // ---------------------------------------------------------------- proposals
