@@ -51,8 +51,9 @@ contract AttestorRegistryTest is Test {
     }
 
     function _mint(uint256 root, uint256 nullifier) internal {
+        uint256 rev = reg.revocationRoot(kycA, KYC); // read before the prank
         vm.prank(minter);
-        reg.consumeMint(KYC, kycA, root, reg.revocationRoot(kycA, KYC), nullifier);
+        reg.consumeMint(KYC, kycA, root, rev, nullifier);
     }
 
     // ── scope constants ────────────────────────────────────────────────
