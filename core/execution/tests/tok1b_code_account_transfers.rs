@@ -565,3 +565,17 @@ fn result_file_is_current() {
     let got = std::fs::read_to_string(&path).expect("result file present");
     assert_eq!(got, render(), "stale result file: rerun the suite with TOK1B_CAT_WRITE=1");
 }
+
+/// RED TEST (TOK-REV-9 P2 on #572): the committed result file carries every key the TOK1B
+/// genesis builder's gate (chain#561 `code_account_transfers_pass`) requires: schema=1,
+/// result=PASS and failures=0. Without failures=0 the builder refuses the file and no block 0
+/// that funds a contract can be built.
+#[test]
+fn result_file_meets_the_genesis_builder_gate() {
+    let path = format!("{}/{RESULT}", env!("CARGO_MANIFEST_DIR"));
+    let got = std::fs::read_to_string(&path).expect("result file present");
+    let keys: Vec<&str> = got.lines().filter(|l| !l.starts_with('#')).collect();
+    for want in ["schema=1", "result=PASS", "failures=0"] {
+        assert!(keys.contains(&want), "result file lacks {want}");
+    }
+}
