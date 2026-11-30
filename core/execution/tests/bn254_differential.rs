@@ -347,7 +347,7 @@ fn g2_not_in_subgroup(seed: u64) -> G2Affine {
     let mut i = seed;
     loop {
         let x = Fq2::new(Fq::from(i), Fq::from(i.wrapping_mul(7).wrapping_add(3)));
-        if let Some(q) = G2Affine::get_point_from_x_unchecked(x, i % 2 == 0) {
+        if let Some(q) = G2Affine::get_point_from_x_unchecked(x, i.is_multiple_of(2)) {
             if q.is_on_curve() && !q.is_in_correct_subgroup_assuming_on_curve() {
                 return q;
             }
@@ -680,7 +680,7 @@ fn corpus() -> Vec<Case> {
     }
     let pair_src = cat(&[&g, &q, &neg_g, &q, &g, &q]);
     for len in [0usize, 1, 64, 128, 191, 192, 193, 255, 383, 384, 385, 576] {
-        let spec = if len % 192 == 0 {
+        let spec = if len.is_multiple_of(192) {
             Spec::OkAny
         } else {
             Spec::Halt
