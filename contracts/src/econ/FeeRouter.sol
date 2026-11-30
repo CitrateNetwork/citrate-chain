@@ -4,6 +4,8 @@ pragma solidity ^0.8.26;
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 import {Burner} from "../lib/Burner.sol";
 import {ReentrancyGuard} from "../lib/ReentrancyGuard.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
+import {IPausable} from "../governance/IPausable.sol";
 
 /// @notice The staking contract's fee-share intake (E2-3 StakingTiers).
 interface IFeeShareSink {
@@ -45,6 +47,12 @@ interface ITreasuryDeposit {
 ///
 ///         Shares are fractions of v from the generated SaltEconomics constants, so they scale
 ///         with the supply (SALT SUPPLY SCALE). Not upgradeable.
+///
+///         Ceremony (canonical TOK1B BIND/SEAL INTERFACE, codex LOG 08:41Z): the immutable
+///         `ceremonyDeployer` binds EmergencyPause once with `bindPause`, then `seal()` (reverts
+///         BindMissing without it). Nothing works before seal (NotSealed). `withdraw` is the
+///         named pause function; `settle` is never paused, so the marketplace keeps settling
+///         and providers' credits stay recorded during a pause.
 contract FeeRouter is ReentrancyGuard {
     struct Split {
         uint256 fee;
@@ -61,6 +69,10 @@ contract FeeRouter is ReentrancyGuard {
     ITreasuryDeposit public immutable treasury;
     IGovernedFee public immutable params;
     bytes32 public immutable feeParamId;
+    /// @notice The ceremony account that binds the pause and seals; powerless once sealed.
+    address public immutable ceremonyDeployer;
+    IPausable public pause;
+    bool public isSealed;
 
     mapping(address => uint256) public owed;
     uint256 public totalOwed;
@@ -76,6 +88,8 @@ contract FeeRouter is ReentrancyGuard {
         uint256 provider
     );
     event Withdrawn(address indexed payee, uint256 amount);
+    event PauseBound(address indexed pause);
+    event CeremonySealed();
 
 
     error ZeroAddress();
@@ -84,12 +98,23 @@ contract FeeRouter is ReentrancyGuard {
     error PaymentFailed();
     error PlainTransfer();
     error FeeOutOfBounds(uint256 bps);
+    error NotCeremonyDeployer(address caller);
+    error AlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
+
+    modifier whenSealed() {
+        if (!isSealed) revert NotSealed();
+        _;
+    }
 
     constructor(
         Burner burner_,
         IFeeShareSink stakers_,
         ITreasuryDeposit treasury_,
-        IGovernedFee params_
+        IGovernedFee params_,
+        address ceremonyDeployer_
     ) {
         if (
             address(burner_) == address(0) || address(stakers_) == address(0) || address(treasury_) == address(0)
@@ -102,6 +127,26 @@ contract FeeRouter is ReentrancyGuard {
         treasury = treasury_;
         params = params_;
         feeParamId = params_.MARKETPLACE_FEE_BPS();
+        // An explicit argument: under the CREATE2 factory msg.sender is the factory.
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
+    }
+
+    /// @notice Bind EmergencyPause. Ceremony only, once, before seal.
+    function bindPause(IPausable pause_) external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) != address(0)) revert AlreadyBound();
+        pause = IPausable(InitialAdmin.check(address(pause_)));
+        emit PauseBound(address(pause_));
+    }
+
+    /// @notice End the ceremony; the deployer has no power afterwards.
+    function seal() external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) == address(0)) revert BindMissing();
+        isSealed = true;
+        emit CeremonySealed();
     }
 
     /// @notice The governed fee in bps, bounded (fail closed).
@@ -126,7 +171,7 @@ contract FeeRouter is ReentrancyGuard {
 
     /// @notice Settle one job at its clearing amount `msg.value` for `payee`.
     /// @param ref The marketplace's job reference, for the event log only.
-    function settle(bytes32 ref, address payee) external payable nonReentrant returns (Split memory s) {
+    function settle(bytes32 ref, address payee) external payable whenSealed nonReentrant returns (Split memory s) {
         if (msg.value == 0) revert ZeroAmount();
         if (payee == address(0)) revert ZeroAddress();
         s = split(msg.value);
@@ -139,7 +184,8 @@ contract FeeRouter is ReentrancyGuard {
     }
 
     /// @notice Pull everything credited to the caller.
-    function withdraw() external nonReentrant {
+    function withdraw() external whenSealed nonReentrant {
+        if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
         uint256 amount = owed[msg.sender];
         if (amount == 0) revert NothingOwed();
         owed[msg.sender] = 0;

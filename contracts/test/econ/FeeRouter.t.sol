@@ -5,6 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {FeeRouter, IFeeShareSink, ITreasuryDeposit, IGovernedFee} from "../../src/econ/FeeRouter.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
+import {PauseCheck} from "../helpers/PauseSwitch.sol";
 
 /// @dev Test fixture: the GovernedParameters fee slot (chain#517 enforces bounds and steps;
 ///      this fixture lets the test set any value to prove the router reads it and fails closed).
@@ -74,7 +77,7 @@ contract ReenteringPayee {
 /// @notice INV-F1: burn + stakers + treasury = fee exactly, fee + provider = job value; the
 ///         treasury share is the remainder so no grain is lost (the `floor_each` negative).
 ///         SALT-paid fees burn directly (INV-F4's market path waits for the oracle ADR).
-contract FeeRouterTest is Test {
+contract FeeRouterTest is PauseCheck {
     uint256 internal constant BPS = 10_000;
 
     Burner internal burner;
@@ -84,25 +87,81 @@ contract FeeRouterTest is Test {
     address internal provider = makeAddr("provider");
     address internal poster = makeAddr("poster");
     FeeParamFixture internal params;
+    address internal ceremony = makeAddr("ceremonyDeployer");
 
     function setUp() public {
         burner = new Burner();
         stakers = new SinkFixture();
         treasury = new SinkFixture();
         params = new FeeParamFixture();
-        router = new FeeRouter(burner, stakers, treasury, params);
+        router = new FeeRouter(burner, stakers, treasury, params, ceremony);
+        _deployPauseSwitch();
+        vm.prank(ceremony);
+        router.bindPause(IPausable(address(pauseSwitch)));
+        vm.prank(ceremony);
+        router.seal();
         vm.deal(poster, E.MAX_SUPPLY_GRAINS);
     }
 
     function test_constructorRefusesZero() public {
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(Burner(payable(address(0))), stakers, treasury, params);
+        new FeeRouter(Burner(payable(address(0))), stakers, treasury, params, ceremony);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(burner, IFeeShareSink(address(0)), treasury, params);
+        new FeeRouter(burner, IFeeShareSink(address(0)), treasury, params, ceremony);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(burner, stakers, ITreasuryDeposit(address(0)), params);
+        new FeeRouter(burner, stakers, ITreasuryDeposit(address(0)), params, ceremony);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(burner, stakers, treasury, IGovernedFee(address(0)));
+        new FeeRouter(burner, stakers, treasury, IGovernedFee(address(0)), ceremony);
+    }
+
+    // ---------------------------------------------------------------- ceremony bind/seal + pause
+
+    function test_nothingWorksBeforeSeal() public {
+        FeeRouter r = new FeeRouter(burner, stakers, treasury, params, ceremony);
+        vm.prank(poster);
+        vm.expectRevert(FeeRouter.NotSealed.selector);
+        r.settle{value: 1000}(bytes32("x"), provider);
+        vm.prank(provider);
+        vm.expectRevert(FeeRouter.NotSealed.selector);
+        r.withdraw();
+    }
+
+    function test_bindAndSealOnlyCeremonyOnce() public {
+        FeeRouter r = new FeeRouter(burner, stakers, treasury, params, ceremony);
+        IPausable sw = IPausable(address(pauseSwitch));
+        vm.prank(poster);
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.NotCeremonyDeployer.selector, poster));
+        r.bindPause(sw);
+        vm.prank(ceremony);
+        vm.expectRevert(FeeRouter.BindMissing.selector);
+        r.seal();
+        vm.prank(ceremony);
+        r.bindPause(sw);
+        vm.prank(ceremony);
+        vm.expectRevert(FeeRouter.AlreadyBound.selector);
+        r.bindPause(sw);
+        vm.prank(ceremony);
+        r.seal();
+        vm.prank(ceremony);
+        vm.expectRevert(FeeRouter.Sealed.selector);
+        r.seal();
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new FeeRouter(burner, stakers, treasury, params, InitialAdmin.CREATE2_FACTORY);
+    }
+
+    /// withdraw is the named pause function; settle keeps working during a pause.
+    function test_withdrawHonoursThePauseSettleDoesNot() public {
+        vm.prank(poster);
+        router.settle{value: 1000}(bytes32("a"), provider);
+        assertPauseBlocks(address(router), provider, abi.encodeCall(FeeRouter.withdraw, ()));
+        pauseSwitch.set(address(router), true);
+        vm.prank(poster);
+        router.settle{value: 1000}(bytes32("b"), provider);
+        assertEq(router.owed(provider), 1800, "credits still recorded while paused");
+        pauseSwitch.set(address(router), false);
+        vm.prank(provider);
+        router.withdraw();
+        assertEq(router.owed(provider), 0);
     }
 
     // A2C-09: the split reads the governed fee (owner 06:45Z: [0, 1500] bps) and fails closed.
