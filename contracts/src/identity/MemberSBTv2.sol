@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 import {Governable} from "../lib/Governable.sol";
 import {ISbtElectorate} from "../governance/ISbtElectorate.sol";
 import {MemberEmblem} from "../core_membership/MemberEmblem.sol";
@@ -39,6 +40,7 @@ import {IMembershipVerifier} from "./IMembershipVerifier.sol";
 ///         (`reprove`, `attestedUntil`), never through an on-chain identifier (INV-I7 with I3-8).
 contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     using Strings for uint256;
+    using Checkpoints for Checkpoints.Trace208;
 
     // ── constants ──────────────────────────────────────────────────────
 
@@ -81,6 +83,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     mapping(address => uint256) private _liveByAttestor;
     uint256 private _live;
     uint256 private _minted;
+    /// History for snapshots (ISbtElectorate liveAt / liveCountAt): 1 = live, 0 = not.
+    mapping(uint256 => Checkpoints.Trace208) private _liveHistory;
+    Checkpoints.Trace208 private _liveCountHistory;
 
     // ── errors and events ──────────────────────────────────────────────
 
@@ -160,8 +165,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
         });
         _tokenOfNullifier[nullifier] = tokenId;
         _tokenOfWallet[to] = tokenId;
-        ++_liveByAttestor[attestor];
-        ++_live;
+        _enterLive(tokenId, attestor);
         _mint(to, tokenId); // no receiver callback: no re-entry before state is final
         emit Locked(tokenId);
         emit Minted(tokenId, to, attestor, nullifier);
@@ -199,15 +203,14 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
         }
         Token storage t = _requireStatus(tokenId, STATUS_ACTIVE);
         t.status = STATUS_QUARANTINED;
-        _leaveLive(t.attestor);
+        _leaveLive(tokenId, t.attestor);
         emit Quarantined(tokenId);
     }
 
     function unquarantine(uint256 tokenId) external onlyGovernance {
         Token storage t = _requireStatus(tokenId, STATUS_QUARANTINED);
         t.status = STATUS_ACTIVE;
-        ++_liveByAttestor[t.attestor];
-        ++_live;
+        _enterLive(tokenId, t.attestor);
         emit Unquarantined(tokenId);
     }
 
@@ -216,7 +219,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
         Token storage t = _tokens[tokenId];
         uint8 s = t.status;
         if (s != STATUS_ACTIVE && s != STATUS_QUARANTINED) revert BadStatus(tokenId, s);
-        if (s == STATUS_ACTIVE) _leaveLive(t.attestor);
+        if (s == STATUS_ACTIVE) _leaveLive(tokenId, t.attestor);
         t.status = STATUS_REVOKED;
         delete _tokenOfWallet[_ownerOf(tokenId)];
         _burn(tokenId);
@@ -257,6 +260,16 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     /// @inheritdoc ISbtElectorate
     function liveCount() public view returns (uint256) {
         return _live;
+    }
+
+    /// @inheritdoc ISbtElectorate
+    function liveAt(uint256 tokenId, uint64 t) external view returns (bool) {
+        return _liveHistory[tokenId].upperLookup(_key(t)) == 1;
+    }
+
+    /// @inheritdoc ISbtElectorate
+    function liveCountAt(uint64 t) external view returns (uint256) {
+        return _liveCountHistory.upperLookup(_key(t));
     }
 
     // ── other views ────────────────────────────────────────────────────
@@ -400,8 +413,26 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
         if (t.status != want) revert BadStatus(tokenId, t.status);
     }
 
-    function _leaveLive(address attestor) internal {
+    function _enterLive(uint256 tokenId, address attestor) internal {
+        ++_liveByAttestor[attestor];
+        uint256 live = ++_live;
+        _record(tokenId, 1, live);
+    }
+
+    function _leaveLive(uint256 tokenId, address attestor) internal {
         --_liveByAttestor[attestor];
-        --_live;
+        uint256 live = --_live;
+        _record(tokenId, 0, live);
+    }
+
+    /// @dev A second change in the same block overwrites the first (Checkpoints same-key push).
+    function _record(uint256 tokenId, uint208 liveFlag, uint256 live) internal {
+        uint48 nowKey = uint48(block.timestamp);
+        _liveHistory[tokenId].push(nowKey, liveFlag);
+        _liveCountHistory.push(nowKey, uint208(live));
+    }
+
+    function _key(uint64 t) internal pure returns (uint48) {
+        return t > type(uint48).max ? type(uint48).max : uint48(t);
     }
 }

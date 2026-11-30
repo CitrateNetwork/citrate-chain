@@ -490,6 +490,87 @@ contract MemberSBTv2Test is Test {
         assertTrue(sbt.supportsInterface(0x80ac58cd)); // ERC-721
     }
 
+    // ── ISbtElectorate history (liveAt / liveCountAt, chain#514 @dd402164) ──
+
+    function test_liveAt_followsStatusHistory() public {
+        uint64 t0 = uint64(block.timestamp);
+        _mintAlice();
+        vm.warp(t0 + 100);
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        vm.warp(t0 + 200);
+        vm.prank(slasher);
+        sbt.quarantine(1);
+        vm.warp(t0 + 300);
+        vm.prank(gov);
+        sbt.unquarantine(1);
+        vm.warp(t0 + 400);
+        vm.prank(gov);
+        sbt.revoke(1);
+        vm.warp(t0 + 500);
+
+        assertFalse(sbt.liveAt(1, t0 - 1));
+        assertTrue(sbt.liveAt(1, t0));
+        assertTrue(sbt.liveAt(1, t0 + 199));
+        assertFalse(sbt.liveAt(1, t0 + 200));
+        assertFalse(sbt.liveAt(1, t0 + 299));
+        assertTrue(sbt.liveAt(1, t0 + 300));
+        assertFalse(sbt.liveAt(1, t0 + 400));
+        assertFalse(sbt.liveAt(1, type(uint64).max));
+        assertFalse(sbt.liveAt(2, t0 + 99));
+        assertTrue(sbt.liveAt(2, t0 + 100));
+        assertTrue(sbt.liveAt(2, type(uint64).max));
+        assertFalse(sbt.liveAt(3, t0 + 500));
+
+        assertEq(sbt.liveCountAt(t0 - 1), 0);
+        assertEq(sbt.liveCountAt(t0), 1);
+        assertEq(sbt.liveCountAt(t0 + 100), 2);
+        assertEq(sbt.liveCountAt(t0 + 200), 1);
+        assertEq(sbt.liveCountAt(t0 + 300), 2);
+        assertEq(sbt.liveCountAt(t0 + 400), 1);
+        assertEq(sbt.liveCountAt(type(uint64).max), sbt.liveCount());
+    }
+
+    /// Several changes in one block: the last one at that time wins.
+    function test_liveAt_sameTimestampLastChangeWins() public {
+        uint64 t0 = uint64(block.timestamp);
+        _mintAlice();
+        vm.startPrank(gov);
+        sbt.quarantine(1);
+        sbt.unquarantine(1);
+        sbt.quarantine(1);
+        vm.stopPrank();
+        assertFalse(sbt.liveAt(1, t0));
+        assertEq(sbt.liveCountAt(t0), 0);
+        assertEq(sbt.liveCount(), 0);
+    }
+
+    function testFuzz_liveCountAtNowEqualsLiveCount(uint8 ops) public {
+        uint256 nextN = 9000;
+        uint256 clock = block.timestamp; // own clock: via-IR may reuse a block.timestamp read across vm.warp
+        for (uint256 i; i < uint256(ops) % 12; ++i) {
+            clock += 1;
+            vm.warp(clock);
+            uint256 pick = uint256(keccak256(abi.encode(ops, i))) % 4;
+            uint256 last = sbt.totalMinted();
+            if (pick == 0 || last == 0) {
+                _mint(address(uint160(0x10000 + i)), kycA, ROOT, ++nextN);
+            } else if (pick == 1 && sbt.statusOf(last) == 1) {
+                vm.prank(gov);
+                sbt.quarantine(last);
+            } else if (pick == 2 && sbt.statusOf(last) == 2) {
+                vm.prank(gov);
+                sbt.unquarantine(last);
+            } else if (pick == 3 && (sbt.statusOf(last) == 1 || sbt.statusOf(last) == 2)) {
+                vm.prank(gov);
+                sbt.revoke(last);
+            }
+            assertEq(sbt.liveCountAt(uint64(clock)), sbt.liveCount());
+            for (uint256 id = 1; id <= sbt.totalMinted(); ++id) {
+                assertEq(sbt.liveAt(id, uint64(clock)), sbt.isLive(id));
+            }
+        }
+    }
+
     // ── INV-I1: no identifier in metadata ──────────────────────────────
 
     function test_tokenURI_carriesNoIdentifier() public {
