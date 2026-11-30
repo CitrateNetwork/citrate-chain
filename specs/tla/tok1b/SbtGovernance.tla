@@ -13,7 +13,10 @@
 \* floor so that the cap binds in a 3-token model (ModelFloor = 0 keeps the generated value). The
 \* cap binds twice, as in SbtGovernor (chain#514/#516): at Delegate against the live count then,
 \* and per proposal against the electorate at its snapshot (the count can fall in between).
-\* Tokens can be suspended (quarantine, revocation) and reinstated. Liveness and age are judged
+\* Tokens can be suspended (quarantine, revocation) and reinstated, and a token's non-revocation
+\* proof lapses RevocationTimeLimitDays (d) after it was made: a lapsed token is not live, leaves
+\* the electorate and the live count, and does not vote until it re-proves (owner 2026-11-30
+\* 05:20Z; MemberSBT v2 attestedUntil = proof time + d). Liveness and age are judged
 \* at the snapshot, and a counted token must still be live when its vote is cast. A token that
 \* was delegating at the snapshot votes itself only when its delegate is no longer live.
 \* GM (mainnet activation) is recorded once by an action, at any time up to the fixed backstop
@@ -33,13 +36,13 @@ ASSUME ExtInit \in ExtLive
 ASSUME Mutation \in {"none", "balance_weighted", "no_hop_check", "no_bounds", "no_sunset",
                      "no_floor", "no_cap", "no_age", "no_timelock", "no_step",
                      "no_proposal_cap", "no_snapshot_live", "no_still_live", "fallback_any",
-                     "fallback_recount", "no_backstop", "gm_after_backstop"}
+                     "fallback_recount", "no_backstop", "gm_after_backstop", "no_lapse"}
 
-VARIABLES minted, live, ext, mintedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
+VARIABLES minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
           elecAtOpen, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
           gmAt, emergencyLate, capBreach, badDirect, staleCount, fellBack, now, steps
 
-vars == <<minted, live, ext, mintedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
+vars == <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
           elecAtOpen, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
           gmAt, emergencyLate, capBreach, badDirect, staleCount, fellBack, now, steps>>
 
@@ -48,7 +51,14 @@ Term == PrivilegedExpiryMonths * Month
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
 Floor == IF ModelFloor = 0 THEN DelegationCapFloor ELSE ModelFloor
-LiveCount == ext + Cardinality(live)
+\* `live` is the status (not quarantined, not revoked). Live also needs a proof younger than d.
+\* LiveI is what the implementation checks (the seeded no_lapse bug ignores the proof age);
+\* LiveD is the design rule and decides the history flags whatever the mutation.
+Fresh(k) == now < provedAt[k] + RevocationTimeLimitDays
+LiveD(k) == k \in live /\ Fresh(k)
+LiveI(k) == k \in live /\ (Fresh(k) \/ Mutation = "no_lapse")
+LiveSet == {k \in SBT : LiveI(k)}
+LiveCount == ext + Cardinality(LiveSet)
 ShareCap(n) == (DelegationCapBps * n) \div 10000
 \* The rule (INV-V4) and what the code enforces; one seeded bug drops the floor.
 CapFor(n) == Max(Floor, ShareCap(n))
@@ -77,6 +87,7 @@ Init ==
     /\ live = InitialSBT
     /\ ext = ExtInit
     /\ mintedAt = [k \in SBT |-> 0]
+    /\ provedAt = [k \in SBT |-> VoterMinSbtAgeDays]   \* every token proved at Init
     /\ salt = [k \in SBT |-> 0]
     /\ delegate = [k \in SBT |-> None]
     /\ delegAt = [k \in SBT |-> 0]
@@ -113,6 +124,7 @@ Mint(k) ==
     /\ minted' = minted \cup {k}
     /\ live' = live \cup {k}
     /\ mintedAt' = [mintedAt EXCEPT ![k] = now]
+    /\ provedAt' = [provedAt EXCEPT ![k] = now]
     /\ Step
     /\ UNCHANGED <<ext, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
@@ -123,7 +135,7 @@ Suspend(k) ==
     /\ k \in live
     /\ live' = live \ {k}
     /\ Step
-    /\ UNCHANGED <<minted, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -132,7 +144,16 @@ Reinstate(k) ==
     /\ k \in minted \ live
     /\ live' = live \cup {k}
     /\ Step
-    /\ UNCHANGED <<minted, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED PropVars
+    /\ UNCHANGED GovVars
+
+\* A fresh non-revocation proof: the token is live again if its status allows (re-proof).
+Reprove(k) ==
+    /\ k \in live /\ provedAt[k] /= now
+    /\ provedAt' = [provedAt EXCEPT ![k] = now]
+    /\ Step
+    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -141,7 +162,7 @@ ExtChange(n) ==
     /\ n /= ext
     /\ ext' = n
     /\ Step
-    /\ UNCHANGED <<minted, live, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -150,7 +171,7 @@ SetBalance(k, b) ==
     /\ k \in live
     /\ salt' = [salt EXCEPT ![k] = b]
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -161,7 +182,7 @@ HopOk(k, j) ==
 \* INV-V4 at delegation time: the cap at the live count now. capBreach records a delegation
 \* that exceeded the design cap when it was made (the seeded no_cap bug skips the check).
 Delegate(k, j) ==
-    /\ k \in live /\ j \in live /\ k /= j
+    /\ LiveI(k) /\ LiveI(j) /\ k /= j
     /\ ~ActiveDeleg(k)
     /\ HopOk(k, j)
     /\ (Mutation = "no_cap" \/ Cardinality(Incoming(j)) < EnforcedCapFor(LiveCount))
@@ -169,7 +190,7 @@ Delegate(k, j) ==
     /\ delegAt' = [delegAt EXCEPT ![k] = now]
     /\ capBreach' = (capBreach \/ Cardinality(Incoming(j)) >= CapFor(LiveCount))
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -177,7 +198,7 @@ Revoke(k) ==
     /\ delegate[k] /= None
     /\ delegate' = [delegate EXCEPT ![k] = None]
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
@@ -186,27 +207,27 @@ Revoke(k) ==
 Open(p) ==
     /\ ~opened[p]
     /\ opened' = [opened EXCEPT ![p] = TRUE]
-    /\ liveAtOpen' = [liveAtOpen EXCEPT ![p] = live]
+    /\ liveAtOpen' = [liveAtOpen EXCEPT ![p] = LiveSet]
     /\ agedAtOpen' = [agedAtOpen EXCEPT ![p] = {k \in SBT : Aged(k)}]
     /\ elecAtOpen' = [elecAtOpen EXCEPT ![p] = LiveCount]
     /\ snapDeleg' = [snapDeleg EXCEPT ![p] =
                         [k \in SBT |-> IF ActiveDeleg(k) THEN delegate[k] ELSE None]]
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, counted, carried,
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, counted, carried,
                    tally, badDirect, staleCount, fellBack, capBreach, now>>
     /\ UNCHANGED GovVars
 
 \* SbtGovernor._requireEligible: live at the snapshot, still live now, aged at the snapshot.
 Eligible(p, k) ==
     /\ (k \in liveAtOpen[p] \/ Mutation = "no_snapshot_live")
-    /\ (k \in live \/ Mutation = "no_still_live")
+    /\ (LiveI(k) \/ Mutation = "no_still_live")
     /\ (k \in agedAtOpen[p] \/ Mutation = "no_age")
 
 \* k may cast its own vote: it was not delegating at the snapshot, or its delegate is no longer
 \* live (the fallback). The seeded fallback_any bug lets it vote over a live delegate.
 MayVoteItself(p, k) ==
     \/ snapDeleg[p][k] = None
-    \/ snapDeleg[p][k] \notin live
+    \/ ~LiveI(snapDeleg[p][k])
     \/ Mutation = "fallback_any"
 IsFallback(p, k) == snapDeleg[p][k] /= None
 
@@ -227,11 +248,11 @@ Vote(p, k, D) ==
     /\ counted' = [counted EXCEPT ![p] = @ \cup {k} \cup D]
     /\ carried' = [carried EXCEPT ![p][k] = @ + Cardinality(D)]
     /\ tally' = [tally EXCEPT ![p] = @ + VoteWeight(p, k, D)]
-    /\ badDirect' = (badDirect \/ (snapDeleg[p][k] /= None /\ snapDeleg[p][k] \in live))
-    /\ staleCount' = (staleCount \/ \E t \in D \cup {k} : t \notin live)
+    /\ badDirect' = (badDirect \/ (snapDeleg[p][k] /= None /\ LiveD(snapDeleg[p][k])))
+    /\ staleCount' = (staleCount \/ \E t \in D \cup {k} : ~LiveD(t))
     /\ fellBack' = (fellBack \/ IsFallback(p, k))
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, opened, liveAtOpen,
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen,
                    agedAtOpen, elecAtOpen, snapDeleg, capBreach, now>>
     /\ UNCHANGED GovVars
 
@@ -246,7 +267,7 @@ Queue(p, v) ==
     /\ InBounds(v)
     /\ queued' = {[val |-> v, at |-> now]}
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED <<param, lastChange, supplyParam, gmAt, emergencyLate>>
 
@@ -257,7 +278,7 @@ Execute == \E q \in queued :
     /\ lastChange' = {[from |-> param, to |-> q.val, queuedAt |-> q.at, at |-> now]}
     /\ queued' = {}
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED <<supplyParam, gmAt, emergencyLate>>
 
@@ -267,7 +288,7 @@ RecordGM ==
     /\ (now <= GmBackstop \/ Mutation = "gm_after_backstop")
     /\ gmAt' = {now}
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED <<param, queued, lastChange, supplyParam, emergencyLate>>
 
@@ -278,7 +299,7 @@ GuardianCancel ==
     /\ queued' = {}
     /\ emergencyLate' = (emergencyLate \/ now >= SunsetAt)
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED <<param, lastChange, supplyParam, gmAt>>
 
@@ -289,19 +310,19 @@ EmergencyRollback(v) ==
     /\ param' = v
     /\ emergencyLate' = (emergencyLate \/ now >= SunsetAt)
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach, now>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach, now>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED <<queued, lastChange, supplyParam, gmAt>>
 
 Tick(d) ==
     /\ now' = now + d
     /\ Step
-    /\ UNCHANGED <<minted, live, ext, mintedAt, salt, delegate, delegAt, capBreach>>
+    /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, capBreach>>
     /\ UNCHANGED PropVars
     /\ UNCHANGED GovVars
 
 Next ==
-    \/ \E k \in SBT : Mint(k) \/ Suspend(k) \/ Reinstate(k) \/ Revoke(k)
+    \/ \E k \in SBT : Mint(k) \/ Suspend(k) \/ Reinstate(k) \/ Reprove(k) \/ Revoke(k)
     \/ \E n \in ExtLive : ExtChange(n)
     \/ \E k \in SBT, b \in 0..MaxSalt : SetBalance(k, b)
     \/ \E k, j \in SBT : Delegate(k, j)
@@ -331,7 +352,8 @@ TallyExact == \A p \in Proposals : tally[p] = Cardinality(counted[p])
 TallyAtMostElectorate == \A p \in Proposals : tally[p] <= Cardinality(liveAtOpen[p])
 \* Liveness is judged at the snapshot: every counted token was live then ...
 CountedLiveAtSnapshot == \A p \in Proposals : counted[p] \subseteq liveAtOpen[p]
-\* ... and was still live when its vote was cast.
+\* ... and was still live (status and a proof younger than d) when its vote was cast: a lapsed
+\* or quarantined token's vote never counts until it re-proves.
 CountedLiveAtVote == ~staleCount
 
 \* INV-V3: one outgoing edge per token (by type), no self edge, no edge onto a delegating token.
