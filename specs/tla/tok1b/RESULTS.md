@@ -9,7 +9,7 @@ status: draft (TOK1B SPEC-S1; gate G2 g2-modules evidence for these five modules
 
 Run: `scripts/ci/tla_tok1b.sh` on build host 1 (citrate-core-linux-build), 2026-11-30, TLC 1.7.1
 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5),
-JDK 21.0.13, 3 workers, host under shared load. Constants: `generated/EconConstants.tla` from
+JDK 21.0.13, 3 workers. Rerun after the INV-V4 delegation cap floor (owner 2026-11-30): 28 configs. Constants: `generated/EconConstants.tla` from
 `economics/salt-economics.toml` (model unit 100,000 SALT). Every cfg met its `\* EXPECT:` line.
 
 | Module | Config | Expect | Result | Distinct states |
@@ -39,12 +39,16 @@ JDK 21.0.13, 3 workers, host under shared load. Constants: `generated/EconConsta
 | | SbtGovernance_cycle.negative.cfg (delegation cycle) | violated DelegationAcyclic | caught | |
 | | SbtGovernance_bounds.negative.cfg | violated ParamWithinBounds | caught | |
 | | SbtGovernance_sunset.negative.cfg | violated EmergencySunset | caught | |
+| | SbtGovernance_nofloor.negative.cfg (cap without the floor) | violated CapRule | caught | |
+| | SbtGovernance_reach.cfg (probe: delegation reachable below 1,000 SBTs) | violated NoDelegationEver | reached | |
+| | SbtGovernance_nofloor_reach.cfg (probe: without the floor, none reachable) | pass | pass | 1,218 |
 
 ## Coverage and limits
 
 - Invariants modelled: INV-S1, S2, S3, V1 (SaltSupply); E1..E9 (Emission); G1..G5 (GrantPool);
-  F1, F3, F5, O1, O2, O3 (FeeRouter); V2, V3, V4, P1..P5 and the governance half of F2
-  (SbtGovernance).
+  F1, F3, F5, O1, O2, O3 (FeeRouter); V2, V3, V4 (with the cap floor), P1..P5 and the
+  governance half of F2 (SbtGovernance). The model samples 3 SBTs of an electorate of 900, so
+  the cap is the floor (5) and does not bind; the binding case needs a larger model.
 - Not modelled here: INV-T2 (a property of the treasury contract and its deploy, ECON-S2) and
   INV-F4 (buy-and-burn delay and band; bounds are `[open]`). INV-L1 is ledger accounting only.
 - Small-model values stand in for constants the sources do not fix yet (`[open]` in

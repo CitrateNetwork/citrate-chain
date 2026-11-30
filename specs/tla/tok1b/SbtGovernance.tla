@@ -6,8 +6,9 @@
 \* Invariants (planset 03): INV-V2, INV-V3, INV-V4, INV-P1, INV-P2, INV-P3, INV-P4, INV-P5,
 \* INV-F2 (governance half: SALT balance and stake never weigh a vote).
 \* Constants from salt-economics.toml come through EconConstants (generated). The model's SBT
-\* set is a sample of an electorate of LiveScale live tokens, so the delegation cap uses the real
-\* basis points: DelegCap = DelegationCapBps x LiveScale / 10,000. Time unit: one day; a month
+\* set is a sample of an electorate of LiveScale live tokens. Delegation cap (INV-V4, owner
+\* 2026-11-30, paper G.7): max(DelegationCapFloor, DelegationCapBps x LiveScale / 10,000), so a
+\* network below 1,000 live SBTs can still delegate. Time unit: one day; a month
 \* is 30 days in this model. Values the sources do not fix yet (timelock, per-change step,
 \* quorum) are small-model CONSTANTS, marked [open] in salt-economics.toml.
 \* Mutation selects a seeded bug for the negative configs; "none" is the design.
@@ -18,7 +19,7 @@ CONSTANTS SBT, InitialSBT, Proposals, LiveScale, MaxSalt, TickSet, ParamMin, Par
 
 None == "none"
 ASSUME InitialSBT \subseteq SBT
-ASSUME Mutation \in {"none", "balance_weighted", "no_hop_check", "no_bounds", "no_sunset"}
+ASSUME Mutation \in {"none", "balance_weighted", "no_hop_check", "no_bounds", "no_sunset", "no_floor"}
 
 VARIABLES live, mintedAt, salt, delegate, delegAt, opened, snap, voted, tally,
           param, queued, lastChange, supplyParam, emergencyLate, now, steps
@@ -27,7 +28,11 @@ vars == <<live, mintedAt, salt, delegate, delegAt, opened, snap, voted, tally,
           param, queued, lastChange, supplyParam, emergencyLate, now, steps>>
 
 Month == 30
-DelegCap == (DelegationCapBps * LiveScale) \div 10000
+Max(a, b) == IF a > b THEN a ELSE b
+ShareCap == (DelegationCapBps * LiveScale) \div 10000
+\* The rule (INV-V4) and what Delegate enforces; the seeded bug drops the floor.
+DelegCap == Max(DelegationCapFloor, ShareCap)
+EnforcedCap == IF Mutation = "no_floor" THEN ShareCap ELSE DelegCap
 SunsetAt == PrivilegedExpiryMonths * Month         \* GM at day 0
 ParamMax == MarketplaceFeeMaxBps
 ProposedValues == {ParamMin, MarketplaceFeeBps, MarketplaceFeeBps + ParamStep, ParamMax, 3000}
@@ -87,7 +92,7 @@ Delegate(k, j) ==
     /\ k \in live /\ j \in live /\ k /= j
     /\ ~ActiveDeleg(k)
     /\ HopOk(k, j)
-    /\ Cardinality(Incoming(j)) < DelegCap
+    /\ Cardinality(Incoming(j)) < EnforcedCap
     /\ delegate' = [delegate EXCEPT ![k] = j]
     /\ delegAt' = [delegAt EXCEPT ![k] = now]
     /\ Step
@@ -196,6 +201,11 @@ DelegationAcyclic ==
 
 \* INV-V4: delegations received <= DelegCap; only aged tokens carry weight.
 DelegationCapped == \A k \in SBT : Cardinality(Incoming(k)) <= DelegCap
+\* INV-V4 cap rule: the enforced cap is max(floor, share), never the share alone.
+CapRule == EnforcedCap = DelegCap
+\* Reachability probe (not a safety property): violated means some delegation is reachable.
+\* With the floor, a small network can delegate; without it, below 1,000 SBTs it cannot.
+NoDelegationEver == \A k \in SBT : ~ActiveDeleg(k)
 OnlyAgedVote == \A p \in Proposals : \A k \in voted[p] : now - mintedAt[k] >= VoterMinSbtAgeDays
 
 \* INV-P1..P3.

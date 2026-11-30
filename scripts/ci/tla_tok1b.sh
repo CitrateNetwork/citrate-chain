@@ -57,7 +57,7 @@ for cfg in "$SPECS"/*.cfg; do
           tlc2.TLC -config "$cfg" -workers "$WORKERS" -metadir "$tmp" -deadlock "$spec.tla" 2>&1)" || true
   rm -rf "${tmp:?}"
   secs=$(( $(date +%s) - start ))
-  states="$(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1 | tr -d ',' | cut -d' ' -f1)"
+  states="$(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1 | tr -d ',' | cut -d' ' -f1 || true)"
   if [ "$expect" = "pass" ]; then
     if grep -q "Model checking completed. No error has been found." <<<"$out"; then
       printf '  PASS        %-48s %s states, %ss\n' "$name" "${states:-?}" "$secs"
@@ -68,7 +68,8 @@ for cfg in "$SPECS"/*.cfg; do
     fi
   else
     inv="${expect#violated }"
-    if grep -qE "^Error: Invariant $inv is violated" <<<"$out"; then
+    # TLC 1.7.1 words a violation in a reachable state and in the initial state differently.
+    if grep -qE "^Error: (Invariant $inv is violated|The invariant of $inv is equal to FALSE)" <<<"$out"; then
       printf '  VIOLATED    %-48s %s (as expected), %ss\n' "$name" "$inv" "$secs"
     else
       printf '  FAIL        %-48s expected %s violated\n' "$name" "$inv"
