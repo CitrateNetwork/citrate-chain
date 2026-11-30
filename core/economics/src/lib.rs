@@ -22,6 +22,7 @@ pub mod generated;
 pub mod genesis;
 pub mod governance;
 pub mod institutional;
+pub mod nonce_floor;
 pub mod r1006;
 pub mod r1007;
 pub mod revenue_sharing;
