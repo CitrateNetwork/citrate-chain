@@ -92,7 +92,12 @@ contract FixturePool is INodeGrantPool {
         return (b.status, address(0), b.granted, 0, 0);
     }
 
-    function bondRequirement() external pure returns (uint256) {
+    function stakeOf(uint256 id) external view returns (uint256) {
+        B memory b = bonds[id];
+        return b.status == 1 ? b.granted : 0;
+    }
+
+    function minStake() external pure returns (uint256) {
         return S_MIN;
     }
 
@@ -156,9 +161,10 @@ contract ValidatorRegistryV2Test is Test {
         sbt = new FixtureSBT(address(reg));
         fresh = sbt;
         stk = new FixturePool(address(reg));
-        vm.roll(0);
+        vm.roll(1_234); // the ceremony runs on a devnet that has already mined blocks
         reg.bindMemberSbt(address(sbt));
         reg.bindGrantPool(address(stk));
+        reg.seal();
         _ed25519(true);
     }
 
@@ -558,20 +564,28 @@ contract ValidatorRegistryV2Test is Test {
         new ValidatorRegistryV2(address(this), IAttestorScopes(address(0)));
     }
 
-    /// One-time binds (A2C-12, X7 addendum 6 + amendment 8): MemberSBTv2 (also the freshness
-    /// source) and NodeGrantPool, each once, by the ceremony deployer, in block 0, and only to a
-    /// contract that names this registry back. Neither constructor takes the other's address.
-    function test_blockZeroBindsBothLinksOnce() public {
+    /// One-time binds, then seal (A2C-12; BLOCK-0 DEPLOY METHOD; TOK-GEN-B BIND/SEAL interface):
+    /// MemberSBTv2 (also the freshness source) and NodeGrantPool, each once, by the immutable
+    /// ceremony deployer, only to a peer that names this registry back, at any block height; seal()
+    /// only after both; after seal nothing binds. Neither constructor takes the other's address.
+    function test_bindsOnceThenSealAtAnyHeight() public {
         assertEq(address(reg.sbt()), address(sbt));
         assertEq(address(reg.freshness()), address(sbt), "freshness is the SBT");
         assertEq(address(reg.grantPool()), address(stk));
-        vm.expectRevert(ValidatorRegistryV2.SbtAlreadyBound.selector);
-        reg.bindMemberSbt(address(sbt)); // second bind
-        vm.expectRevert(ValidatorRegistryV2.GrantPoolAlreadyBound.selector);
+        assertTrue(reg.sealed());
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        reg.bindMemberSbt(address(sbt));
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
         reg.bindGrantPool(address(stk));
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        reg.seal();
+
+        vm.roll(987_654); // RED (TOK-REV-6): a devnet far past block 0 must still bind
         ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), att);
-        vm.expectRevert(ValidatorRegistryV2.SbtNotBound.selector);
+        vm.expectRevert(ValidatorRegistryV2.NotBound.selector);
         r2.isAttested(1); // unbound: every SBT read refuses
+        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        r2.seal(); // nothing bound yet
         FixtureSBT s2 = new FixtureSBT(address(r2));
         FixturePool p2 = new FixturePool(address(r2));
         vm.prank(address(0xBAD));
@@ -584,17 +598,27 @@ contract ValidatorRegistryV2Test is Test {
         r2.bindMemberSbt(address(sbt)); // an SBT whose slasher is another registry
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(stk)));
         r2.bindGrantPool(address(stk)); // a pool whose registry is another registry
-        vm.roll(1);
-        vm.expectRevert(ValidatorRegistryV2.NotBlockZero.selector);
-        r2.bindMemberSbt(address(s2)); // after block 0
-        vm.expectRevert(ValidatorRegistryV2.NotBlockZero.selector);
-        r2.bindGrantPool(address(p2));
-        vm.roll(0);
         vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
         r2.bindMemberSbt(address(0));
         r2.bindMemberSbt(address(s2));
+        vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
+        r2.bindMemberSbt(address(s2)); // second bind
+        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        r2.seal(); // the pool is still missing
         r2.bindGrantPool(address(p2));
+        vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
+        r2.bindGrantPool(address(p2));
+        vm.prank(address(0xBAD));
+        vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
+        r2.seal();
+        r2.seal();
+        assertTrue(r2.sealed());
         assertEq(address(r2.freshness()), address(s2));
+    }
+
+    function test_constructorRefusesTheCreate2FactoryAsDeployer() public {
+        vm.expectRevert();
+        new ValidatorRegistryV2(0x4e59b44847b379578588920cA78FbF26c0B4956C, att);
     }
 
     function test_registerNodeDigestBindsEveryField() public view {

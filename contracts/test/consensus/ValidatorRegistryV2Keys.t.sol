@@ -33,9 +33,9 @@ contract ValidatorRegistryV2KeysTest is Test {
         reg = new ValidatorRegistryV2(address(this), att);
         sbt = new FixtureSBT(address(reg));
         stk = new FixturePool(address(reg));
-        vm.roll(0);
         reg.bindMemberSbt(address(sbt));
         reg.bindGrantPool(address(stk));
+        reg.seal();
         _verifiers(true, true);
         ka = sbt.mint(alice);
         kb = sbt.mint(bob);
