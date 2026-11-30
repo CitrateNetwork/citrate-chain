@@ -1,0 +1,49 @@
+name: tla-tok1b
+
+# TOK1B SPEC-S1 T1-6 (planset tok1b-mainnet 03; gate G2 g2-modules): bounded TLC model
+# checking of the economics and governance specs in specs/tla/tok1b/. Gating. Every cfg
+# carries "\* SPEC:" and "\* EXPECT:" headers; each module ships *.negative.cfg seeded bugs
+# that must be caught, so a vacuous invariant fails the job. Constants come from the
+# generated specs/tla/tok1b/generated/EconConstants.tla (economics/salt-economics.toml), so
+# a change to the economics file reruns the specs. TLC 1.7.1 is sha256-pinned in the script.
+# Same script runs locally: scripts/ci/tla_tok1b.sh
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'specs/tla/tok1b/**'
+      - 'economics/**'
+      - 'scripts/econ/**'
+      - 'scripts/ci/tla_tok1b.sh'
+      - '.github/workflows/tla-tok1b.yml'
+  pull_request:
+    paths:
+      - 'specs/tla/tok1b/**'
+      - 'economics/**'
+      - 'scripts/econ/**'
+      - 'scripts/ci/tla_tok1b.sh'
+      - '.github/workflows/tla-tok1b.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-tok1b-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Java (runner-provided)
+        run: java -version
+      - name: Generated constants are current (econ parity)
+        run: scripts/ci/econ_parity_tripwire.sh
+      - name: TLC - TOK1B economics and governance specs + negative configs
+        env:
+          TLC_WORKERS: '4'
+        run: bash scripts/ci/tla_tok1b.sh
