@@ -37,14 +37,19 @@ contract EmergencyPause {
     error EmergencyExpired();
     error DuplicateTarget(address target);
     error RoleOverlap(address account);
+    error SunsetNotSealed();
 
     /// @param sunset_ the governance sunset; the governor is its activator (bound in SbtGovernor's
     ///        constructor), so only a passed SbtGovernor proposal can re-arm.
     constructor(address emergency_, PrivilegedSunset sunset_, address guardian_, address[] memory targets) {
         sunset = PrivilegedSunset(InitialAdmin.check(address(sunset_)));
+        // Built only on a sealed sunset, whose activator is the bound governor (block-0 method).
+        if (!sunset_.isSealed()) revert SunsetNotSealed();
         governor = sunset_.activator();
         emergency = InitialAdmin.check(emergency_);
-        if (emergency_ == governor || emergency_ == guardian_) revert RoleOverlap(emergency_);
+        if (emergency_ == governor || emergency_ == guardian_ || emergency_ == sunset_.ceremonyDeployer()) {
+            revert RoleOverlap(emergency_);
+        }
         for (uint256 i; i < targets.length; ++i) {
             address t = InitialAdmin.check(targets[i]);
             if (named[t]) revert DuplicateTarget(t);

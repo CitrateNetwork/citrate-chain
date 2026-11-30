@@ -167,7 +167,6 @@ contract SbtGovernor {
     error NotGuardian(address caller);
     error GuardianExpired();
     error RoleOverlap(address account);
-    error ActivatorNotGovernor();
     error ValueNotSupported();
     error NoCode(address target);
 
@@ -187,12 +186,15 @@ contract SbtGovernor {
                 || (guardian_ != address(0) && address(sunset_) == address(0))
         ) revert BadConfig();
         // PBA-L2-002: a set guardian is never zero or the CREATE2 factory, and never the
-        // account that records GM (its veto must not be able to keep itself alive).
+        // account that records GM (this governor) or the ceremony deployer (powerless after seal).
         guardian = guardian_ == address(0) ? address(0) : InitialAdmin.check(guardian_);
-        if (guardian_ != address(0) && guardian_ == sunset_.activator()) revert RoleOverlap(guardian_);
-        // Owner 2026-11-30 05:20Z (Q8): mainnet is recorded by a timelocked governance proposal,
-        // so the sunset's activator must be this governor (its CREATE2 address is precomputed).
-        if (address(sunset_) != address(0) && sunset_.activator() != address(this)) revert ActivatorNotGovernor();
+        if (guardian_ != address(0) && (guardian_ == address(this) || guardian_ == sunset_.ceremonyDeployer())) {
+            revert RoleOverlap(guardian_);
+        }
+        // Owner 2026-11-30 05:20Z (Q8): mainnet is recorded by a timelocked governance proposal.
+        // The sunset's activator is this governor: the ceremony binds it on the sunset
+        // (PrivilegedSunset.bindGovernor checks this governor names that sunset) and seals; no
+        // constructor takes the other's address (block-0 deploy method, LEAD DECISION 09:00Z).
         sunset = sunset_;
         electorate = electorate_;
         votingPeriod = votingPeriod_;
