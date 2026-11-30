@@ -29,6 +29,7 @@ pub mod revenue_sharing;
 pub mod rewards;
 pub mod slashing;
 pub mod tok1b;
+pub mod tok1b_inputs;
 pub mod token;
 pub mod unified_economics;
 

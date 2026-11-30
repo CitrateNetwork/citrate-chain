@@ -283,6 +283,239 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
     Ok(cfg)
 }
 
+/// Which genesis the builder makes: the rehearsal (N1-6, devnet soak) or the ceremony
+/// genesis (N2-1). The allocation's `inputs_status` must match: `rehearsal` or `final`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    Rehearsal,
+    Ceremony,
+}
+
+/// The TOK1B genesis builder (GEN-S1 N1-1 + N1-3 part 1): [`config_from_alloc`], the
+/// allocation's status checked against `mode`, and the cross-genesis nonce floor (N1-7,
+/// X10) applied: every code-less account of every earlier 40204 genesis in `prior` (nonce 0
+/// and pooled senders included) is raised to its prior next nonce plus the generated margin
+/// ([`crate::nonce_floor`]). It takes the checked ceremony inputs
+/// ([`crate::tok1b_inputs::CeremonyInputs`]), so it cannot run without them. Fails closed:
+/// a status that does not match the mode, no prior snapshot, a snapshot the library
+/// refuses, the emission account or a block-0 contract among the floored addresses, or any
+/// floored account still below its floor. A floored address with no block-0 account gets a
+/// zero-balance one, so the supply and the bucket balances are unchanged (INV-S1, INV-S2).
+pub fn build_genesis(
+    alloc_json: &str,
+    prior: &[crate::nonce_floor::PriorChainSnapshot],
+    _inputs: &crate::tok1b_inputs::CeremonyInputs,
+    mode: BuildMode,
+    c2_7_result: Option<&str>,
+) -> Result<GenesisConfig, GenesisError> {
+    use crate::nonce_floor as nf;
+    let status = serde_json::from_str::<serde_json::Value>(alloc_json)
+        .ok()
+        .and_then(|v| {
+            v.get("inputs_status")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        });
+    let want = match mode {
+        BuildMode::Rehearsal => "rehearsal",
+        BuildMode::Ceremony => "final",
+    };
+    if status.as_deref() != Some(want) {
+        return Err(invalid(format!(
+            "a {mode:?} genesis needs inputs_status {want:?}, the allocation has {status:?}"
+        )));
+    }
+    let mut cfg = config_from_alloc(alloc_json)?;
+    check_zk_verifier_gate(&cfg, c2_7_result)?;
+    check_no_legacy_membership_stake(&cfg, prior)?;
+    let floor_err = |e: nf::NonceFloorError| invalid(format!("nonce floor (N1-7): {e}"));
+    let chain = nf::floored_chain_id().map_err(floor_err)?;
+    let margin = nf::default_margin().map_err(floor_err)?;
+    let floors = nf::compute_nonce_floors(chain, prior, margin).map_err(floor_err)?;
+    if floors.contains_key(&EMISSION_POOL_ADDRESS.0) {
+        return Err(invalid(format!(
+            "bucket {EMISSION_BUCKET}: the protocol account signed on an earlier genesis; it \
+             must have no key and nonce 0"
+        )));
+    }
+    nf::apply_nonce_floors(&mut cfg, chain, &floors).map_err(floor_err)?;
+    if let Some(v) = nf::check_nonce_floors(&cfg, &floors).first() {
+        return Err(invalid(format!(
+            "0x{}: nonce {:?} is below its floor {} after the floor was applied",
+            hex::encode(v.address),
+            v.got,
+            v.floor
+        )));
+    }
+    cfg.accounts.sort_by_key(|a| a.address.0);
+    cfg.validate()?;
+    // No value enters through the prior-state inputs: block 0 still holds exactly the cap.
+    let held = cfg
+        .total_preallocation()
+        .ok_or(GenesisError::ExceedsSupply)?;
+    if held != U256::from(MAX_SUPPLY_GRAINS) || !cfg.mining_pool_max.is_zero() {
+        return Err(invalid(
+            "block 0 does not hold exactly MAX_SUPPLY_GRAINS (INV-S2)",
+        ));
+    }
+    Ok(cfg)
+}
+
+/// The prior (r1007) address book, the record of the earlier genesis's contracts.
+const R1007_BOOK_JSON: &str = include_str!("../../../contracts/addresses/r1007/40204.json");
+
+/// The legacy membership stake contracts of the r1007 book. The TOK1B block 0 carries
+/// nothing of them over: no code, storage or balance at their addresses, and no position or
+/// grant moved anywhere (the node grant path is NodeGrantPool only).
+pub const LEGACY_MEMBERSHIP_STAKE_CONTRACTS: [&str; 3] = [
+    "MemberBond",
+    "MembershipStakeVault",
+    "MembershipStakeVaultImpl",
+];
+
+/// The addresses of [`LEGACY_MEMBERSHIP_STAKE_CONTRACTS`] in the r1007 book (`contracts`).
+/// Fails closed when the book does not name one of them.
+pub fn legacy_membership_stake_addresses() -> Result<Vec<[u8; 20]>, GenesisError> {
+    let book: serde_json::Value =
+        serde_json::from_str(R1007_BOOK_JSON).map_err(|e| invalid(format!("r1007 book: {e}")))?;
+    LEGACY_MEMBERSHIP_STAKE_CONTRACTS
+        .iter()
+        .map(|name| {
+            let a = book
+                .get("contracts")
+                .and_then(|c| c.get(*name))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| invalid(format!("r1007 book: no contracts.{name}")))?;
+            Ok(address(a)?.0)
+        })
+        .collect()
+}
+
+/// `snapshot` without the legacy membership stake contracts, for the ceremony's input
+/// preparation: the builder refuses a prior snapshot that still lists them.
+pub fn exclude_legacy_membership_stake(
+    snapshot: &mut crate::nonce_floor::PriorChainSnapshot,
+) -> Result<(), GenesisError> {
+    let legacy = legacy_membership_stake_addresses()?;
+    snapshot
+        .accounts
+        .retain(|a| address(&a.address).map_or(true, |addr| !legacy.contains(&addr.0)));
+    Ok(())
+}
+
+/// Nothing of the legacy membership stake contracts reaches block 0: their r1007 addresses
+/// hold no code, balance or storage in the alloc, and no prior snapshot lists them (so no
+/// floor creates or touches an account there).
+fn check_no_legacy_membership_stake(
+    cfg: &GenesisConfig,
+    prior: &[crate::nonce_floor::PriorChainSnapshot],
+) -> Result<(), GenesisError> {
+    let legacy = legacy_membership_stake_addresses()?;
+    for a in &cfg.accounts {
+        if legacy.contains(&a.address.0)
+            && (a.code.is_some() || !a.balance.is_zero() || !a.storage.is_empty())
+        {
+            return Err(invalid(format!(
+                "0x{}: a legacy membership stake contract is not carried over (no code, \
+                 balance or storage at its address)",
+                hex::encode(a.address.0)
+            )));
+        }
+    }
+    for s in prior {
+        for a in &s.accounts {
+            if address(&a.address).is_ok_and(|addr| legacy.contains(&addr.0)) {
+                return Err(invalid(format!(
+                    "prior snapshot {}: lists the legacy membership stake contract {}; \
+                     exclude it (exclude_legacy_membership_stake)",
+                    s.genesis, a.address
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`build_genesis`] with the ceremony inputs read from the process environment (the
+/// ceremony host). Refuses before anything else when an input is missing.
+pub fn build_genesis_from_env(
+    alloc_json: &str,
+    prior: &[crate::nonce_floor::PriorChainSnapshot],
+    mode: BuildMode,
+    c2_7_result: Option<&str>,
+) -> Result<GenesisConfig, GenesisError> {
+    let inputs = crate::tok1b_inputs::CeremonyInputs::read(&|k| std::env::var(k).ok())?;
+    build_genesis(alloc_json, prior, &inputs, mode, c2_7_result)
+}
+
+/// keccak256 of the vendored SemaphoreVerifier's runtime code, compiled with the deploy
+/// profile (`[profile.default]`, chain#525 Class C table; no constructor args, no
+/// immutables, so it is also its on-chain codehash).
+pub const SEMAPHORE_VERIFIER_RUNTIME_KECCAK: [u8; 32] = [
+    0xe3, 0xc8, 0x12, 0x55, 0xc5, 0x93, 0xb2, 0x59, 0xb7, 0x98, 0xbd, 0x62, 0x18, 0x69, 0x60, 0x17,
+    0x17, 0x37, 0xf2, 0x60, 0x5b, 0x3e, 0xf2, 0xb6, 0x91, 0x18, 0x70, 0xbc, 0x39, 0x10, 0xd9, 0x08,
+];
+
+/// The schema of the C2-7 result file (REVM BN254 precompiles vs arkworks differential).
+pub const C2_7_RESULT_SCHEMA: &str = "tok1b-c2-7-bn254-differential/1";
+
+/// Crosswalk merge order (TOK1B lead, 2026-11-30): the ZK verifiers join block 0 only after
+/// C2-7 (the REVM BN254 precompile vs arkworks differential test) is green. A block 0 that
+/// holds the SemaphoreVerifier (its runtime keccak) or any contract embedding a
+/// SemaphoreVerifier address (CitrateMembershipVerifier keeps it as an immutable) is refused
+/// unless `c2_7_result` is a `C2_7_RESULT_SCHEMA` file with `"result": "pass"`.
+fn check_zk_verifier_gate(
+    cfg: &GenesisConfig,
+    c2_7_result: Option<&str>,
+) -> Result<(), GenesisError> {
+    zk_verifier_gate(cfg, c2_7_result, &SEMAPHORE_VERIFIER_RUNTIME_KECCAK)
+}
+
+/// [`check_zk_verifier_gate`] for the verifier runtime keccak `verifier_runtime_keccak`.
+fn zk_verifier_gate(
+    cfg: &GenesisConfig,
+    c2_7_result: Option<&str>,
+    verifier_runtime_keccak: &[u8; 32],
+) -> Result<(), GenesisError> {
+    use sha3::{Digest, Keccak256};
+    let verifiers: Vec<[u8; 20]> = cfg
+        .accounts
+        .iter()
+        .filter(|a| {
+            a.code.as_ref().is_some_and(|c| {
+                let h: [u8; 32] = Keccak256::digest(c).into();
+                h == *verifier_runtime_keccak
+            })
+        })
+        .map(|a| a.address.0)
+        .collect();
+    let dependants = cfg.accounts.iter().any(|a| {
+        a.code.as_ref().is_some_and(|c| {
+            verifiers
+                .iter()
+                .any(|v| !c.is_empty() && c.windows(20).any(|w| w == v.as_slice()))
+        })
+    });
+    if verifiers.is_empty() && !dependants {
+        return Ok(());
+    }
+    let green = c2_7_result
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+        .is_some_and(|v| {
+            v.get("schema").and_then(|s| s.as_str()) == Some(C2_7_RESULT_SCHEMA)
+                && v.get("result").and_then(|s| s.as_str()) == Some("pass")
+        });
+    if green {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "block 0 holds the ZK membership verifier, but no green C2-7 result \
+             ({C2_7_RESULT_SCHEMA}, result pass) was given: the verifiers join block 0 only \
+             after the REVM BN254 differential test"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,13 +526,12 @@ mod tests {
     fn fixture() -> Value {
         let mut buckets = serde_json::Map::new();
         let mut accounts = Vec::new();
-        let mut i = 0u8;
-        for (id, _, grains) in ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET) {
+        let held = ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET);
+        for (i, (id, _, grains)) in (0u8..).zip(held) {
             let a = format!("0x{}{:02x}", "00".repeat(19), 0xb0 + i);
             buckets.insert((*id).to_string(), json!(a));
             accounts.push(json!({"address": a, "balance": format!("0x{grains:x}"),
                 "nonce": 1, "code": "0x6080"}));
-            i += 1;
         }
         let e = bucket_grains(EMISSION_BUCKET).expect("emission");
         accounts.push(
@@ -478,5 +710,313 @@ mod tests {
             GenesisConfig::testnet_beta().validate(),
             Err(GenesisError::ExceedsSupply)
         ));
+    }
+
+    // GEN-S1 N1-3 part 1: the builder with its ceremony inputs and the N1-7 nonce floor.
+
+    fn inputs() -> crate::tok1b_inputs::CeremonyInputs {
+        let m = crate::tok1b_inputs::tests::sentinel_inputs();
+        crate::tok1b_inputs::CeremonyInputs::read(&|k| m.get(k).cloned()).expect("inputs")
+    }
+
+    fn prior(accounts: Vec<(String, u64, bool)>) -> crate::nonce_floor::PriorChainSnapshot {
+        crate::nonce_floor::PriorChainSnapshot {
+            schema: crate::nonce_floor::SNAPSHOT_SCHEMA.to_string(),
+            chain_id: 40_204,
+            genesis: format!("0x{}", "cf".repeat(32)),
+            head_height: 1_000,
+            head_hash: format!("0x{}", "ab".repeat(32)),
+            accounts: {
+                let mut a = accounts;
+                a.sort();
+                a
+            }
+            .into_iter()
+            .map(
+                |(address, nonce, has_code)| crate::nonce_floor::PriorAccount {
+                    address,
+                    nonce,
+                    has_code,
+                },
+            )
+            .collect(),
+        }
+    }
+
+    fn nonce_of(cfg: &GenesisConfig, a: [u8; 20]) -> Option<u64> {
+        cfg.accounts
+            .iter()
+            .find(|x| x.address.0 == a)
+            .map(|x| x.nonce)
+    }
+
+    #[test]
+    fn the_builder_floors_every_earlier_signer_and_keeps_the_supply() {
+        let key = format!("0x{}", "aa".repeat(20)); // in the alloc at nonce 0
+        let fresh = format!("0x{}", "5a".repeat(20)); // not in the alloc
+        let never = format!("0x{}", "6b".repeat(20)); // nonce 0 on the earlier chain
+        let p = prior(vec![
+            (key, 7, false),
+            (fresh, 41, false),
+            (never, 0, false),
+            (format!("0x{}", "c0".repeat(20)), 9, true),
+        ]);
+        let cfg = build_genesis(
+            &fixture().to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+        )
+        .expect("builds");
+        let margin = crate::nonce_floor::default_margin().expect("margin");
+        assert_eq!(nonce_of(&cfg, [0xaa; 20]), Some(7 + margin));
+        assert_eq!(nonce_of(&cfg, [0x5a; 20]), Some(41 + margin));
+        assert_eq!(
+            nonce_of(&cfg, [0x6b; 20]),
+            Some(margin),
+            "nonce 0 is floored too"
+        );
+        assert_eq!(
+            nonce_of(&cfg, [0xc0; 20]),
+            None,
+            "a prior contract is not floored"
+        );
+        let total = cfg.total_preallocation().expect("sum");
+        assert_eq!(total, U256::from(MAX_SUPPLY_GRAINS), "INV-S1/S2 unchanged");
+        assert!(cfg
+            .accounts
+            .windows(2)
+            .all(|w| w[0].address.0 < w[1].address.0));
+        assert_eq!(nonce_of(&cfg, EMISSION_POOL_ADDRESS.0), Some(0));
+    }
+
+    #[test]
+    fn the_builder_refuses_without_an_earlier_genesis_snapshot() {
+        let e = build_genesis(
+            &fixture().to_string(),
+            &[],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+        )
+        .expect_err("no snapshot")
+        .to_string();
+        assert!(e.contains("nonce floor"), "{e}");
+    }
+
+    #[test]
+    fn the_builder_refuses_a_floor_on_the_emission_account_or_a_bucket_contract() {
+        let pool = format!("0x{}", hex::encode(EMISSION_POOL_ADDRESS.0));
+        let e = build_genesis(
+            &fixture().to_string(),
+            &[prior(vec![(pool, 0, false)])],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+        )
+        .expect_err("emission account floored")
+        .to_string();
+        assert!(e.contains(EMISSION_BUCKET), "{e}");
+        let holder = format!("0x{}{:02x}", "00".repeat(19), 0xb0);
+        let e = build_genesis(
+            &fixture().to_string(),
+            &[prior(vec![(holder, 3, false)])],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+        )
+        .expect_err("a block-0 contract floored")
+        .to_string();
+        assert!(e.contains("nonce floor"), "{e}");
+    }
+
+    #[test]
+    fn the_ceremony_build_needs_final_inputs_and_the_rehearsal_build_rehearsal_ones() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let e = build_genesis(
+            &fixture().to_string(),
+            std::slice::from_ref(&p),
+            &inputs(),
+            BuildMode::Ceremony,
+            None,
+        )
+        .expect_err("rehearsal inputs at the ceremony")
+        .to_string();
+        assert!(e.contains("final"), "{e}");
+        let mut f = fixture();
+        f["inputs_status"] = json!("final");
+        build_genesis(
+            &f.to_string(),
+            std::slice::from_ref(&p),
+            &inputs(),
+            BuildMode::Ceremony,
+            None,
+        )
+        .expect("final inputs build the ceremony genesis");
+        assert!(
+            build_genesis(&f.to_string(), &[p], &inputs(), BuildMode::Rehearsal, None).is_err()
+        );
+    }
+
+    #[test]
+    fn the_builder_from_env_refuses_when_a_ceremony_input_is_missing() {
+        // The test process never sets the ceremony inputs (the tripwire in tok1b_inputs
+        // keeps their values out of the repository).
+        for i in crate::tok1b_inputs::REQUIRED {
+            assert!(
+                std::env::var(i.env).is_err(),
+                "{} is set in the test env",
+                i.env
+            );
+        }
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let e = build_genesis_from_env(&fixture().to_string(), &[p], BuildMode::Rehearsal, None)
+            .expect_err("no ceremony inputs")
+            .to_string();
+        assert!(e.contains("REQUIRED CEREMONY INPUT"), "{e}");
+    }
+
+    /// A stand-in verifier runtime (its keccak replaces the recorded SemaphoreVerifier hash
+    /// in these tests only; the real runtime is chain#525's vendored contract).
+    const VERIFIER_CODE: [u8; 4] = [0x60, 0x80, 0x60, 0x40];
+    const VERIFIER_AT: [u8; 20] = [0x5e; 20];
+
+    fn with_verifier(dependant: bool) -> (GenesisConfig, [u8; 32]) {
+        use sha3::{Digest, Keccak256};
+        let mut cfg = build(&fixture()).expect("tok1b builds");
+        cfg.accounts.push(GenesisAccount {
+            address: Address(VERIFIER_AT),
+            balance: U256::zero(),
+            nonce: 1,
+            code: Some(VERIFIER_CODE.to_vec()),
+            storage: vec![],
+        });
+        if dependant {
+            let mut code = vec![0x73];
+            code.extend_from_slice(&VERIFIER_AT);
+            cfg.accounts.push(GenesisAccount {
+                address: Address([0x5f; 20]),
+                balance: U256::zero(),
+                nonce: 1,
+                code: Some(code),
+                storage: vec![],
+            });
+        }
+        (cfg, Keccak256::digest(VERIFIER_CODE).into())
+    }
+
+    #[test]
+    fn the_zk_verifiers_join_block_0_only_after_a_green_c2_7_result() {
+        let pass = json!({"schema": C2_7_RESULT_SCHEMA, "result": "pass"}).to_string();
+        let fail = json!({"schema": C2_7_RESULT_SCHEMA, "result": "fail"}).to_string();
+        let other = json!({"schema": "something-else/1", "result": "pass"}).to_string();
+        for dependant in [false, true] {
+            let (cfg, h) = with_verifier(dependant);
+            for r in [
+                None,
+                Some(fail.as_str()),
+                Some(other.as_str()),
+                Some("not json"),
+            ] {
+                let e = zk_verifier_gate(&cfg, r, &h)
+                    .expect_err("gated")
+                    .to_string();
+                assert!(e.contains("C2-7"), "{e}");
+            }
+            zk_verifier_gate(&cfg, Some(&pass), &h).expect("a green C2-7 result admits it");
+        }
+        // The gate keys on the recorded runtime hash: under another hash nothing is the
+        // verifier, so nothing is gated.
+        let (cfg, _) = with_verifier(true);
+        assert!(
+            zk_verifier_gate(&cfg, None, &[0u8; 32]).is_ok(),
+            "no verifier found"
+        );
+        // No verifier in block 0: no result needed (the real hash on the plain fixture).
+        let plain = build(&fixture()).expect("tok1b builds");
+        check_zk_verifier_gate(&plain, None).expect("no verifier, no gate");
+    }
+
+    // Legacy membership stake contracts are not carried over (red first, then green).
+
+    fn legacy() -> Vec<[u8; 20]> {
+        legacy_membership_stake_addresses().expect("the r1007 book names them")
+    }
+
+    #[test]
+    fn the_legacy_membership_stake_addresses_come_from_the_r1007_book() {
+        let l = legacy();
+        assert_eq!(l.len(), LEGACY_MEMBERSHIP_STAKE_CONTRACTS.len());
+        assert!(l.iter().all(|a| *a != [0u8; 20]));
+        let mut d = l.clone();
+        d.sort();
+        d.dedup();
+        assert_eq!(d.len(), l.len(), "distinct");
+    }
+
+    #[test]
+    fn an_alloc_carrying_a_legacy_membership_stake_contract_is_refused() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        for addr in legacy() {
+            let at = format!("0x{}", hex::encode(addr));
+            for extra in [
+                json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+                json!({"address": at, "balance": "0x0", "nonce": 0,
+                       "storage": {format!("0x{}", "00".repeat(32)): format!("0x{}01", "00".repeat(31))}}),
+                json!({"address": at, "balance": "0x1", "nonce": 0}),
+            ] {
+                let mut f = fixture();
+                let accts = f["accounts"].as_array_mut().expect("accounts");
+                accts.push(extra);
+                accts.sort_by_key(|a| a["address"].as_str().unwrap_or_default().to_string());
+                assert!(
+                    build_genesis(
+                        &f.to_string(),
+                        std::slice::from_ref(&p),
+                        &inputs(),
+                        BuildMode::Rehearsal,
+                        None
+                    )
+                    .is_err(),
+                    "{at} carried over"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_prior_snapshot_listing_a_legacy_membership_stake_contract_is_refused() {
+        for addr in legacy() {
+            let at = format!("0x{}", hex::encode(addr));
+            for has_code in [true, false] {
+                let mut p = prior(vec![
+                    (at.clone(), 3, has_code),
+                    (format!("0x{}", "5a".repeat(20)), 1, false),
+                ]);
+                let e = build_genesis(
+                    &fixture().to_string(),
+                    std::slice::from_ref(&p),
+                    &inputs(),
+                    BuildMode::Rehearsal,
+                    None,
+                )
+                .expect_err("listed")
+                .to_string();
+                assert!(e.contains("legacy membership stake"), "{e}");
+                exclude_legacy_membership_stake(&mut p).expect("exclude");
+                let cfg = build_genesis(
+                    &fixture().to_string(),
+                    &[p],
+                    &inputs(),
+                    BuildMode::Rehearsal,
+                    None,
+                )
+                .expect("builds once excluded");
+                assert!(cfg.accounts.iter().all(|a| a.address.0 != addr));
+                let total = cfg.total_preallocation().expect("sum");
+                assert_eq!(total, U256::from(MAX_SUPPLY_GRAINS), "exactly 1e27 grains");
+            }
+        }
     }
 }
