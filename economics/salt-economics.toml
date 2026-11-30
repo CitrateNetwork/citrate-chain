@@ -165,4 +165,7 @@ names = [
   "staking.loyalty_multiplier",
   "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
   "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
+  "weight.stake_factor_curve between its anchors (factor 1 at s_min, max at 4 x s_min)",
+  "weight.institution_pool_clamp_sharing (how a pool above 25% is shared; pro rata in the simulation)",
+  "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)",
 ]
