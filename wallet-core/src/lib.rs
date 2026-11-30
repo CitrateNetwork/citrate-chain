@@ -24,11 +24,14 @@ pub mod address;
 pub mod error;
 pub mod format;
 pub mod keys;
+// secp256k1 secret-key operations on libsecp256k1 (derivation, signing,
+// ECDH). Available in BOTH the lean `crypto` and the full `native` build.
+pub mod secp;
 pub mod session;
 pub mod types;
 
-// Lean EIP-155 secp256k1 transaction signing (B1.4.0). Pure `sha3` +
-// `k256` + `rlp` — no RPC, no consensus, no U256. Available in BOTH the
+// Lean EIP-155 secp256k1 transaction signing (B1.4.0). `sha3` +
+// libsecp256k1 (`secp`) + `rlp` — no RPC, no consensus, no U256. Available in BOTH the
 // lean `crypto` build and the full `native` build. citrate-core's lean
 // `crypto` consumer signs real 40204 transactions through this without
 // pulling the native/zk/execution stack into the key path.
@@ -49,6 +52,7 @@ pub use keys::KeyManager;
 // (e.g. citrate-core's A2 vault, Option A). Available in BOTH the lean
 // `crypto` build and the full `native` build.
 pub use keys::{secp256k1_from_mnemonic, secp256k1_from_seed, UnifiedKey};
+pub use secp::Secp256k1Key;
 // Lean EIP-155 signing primitives (B1.4.0). Exported in BOTH `crypto`
 // and `native` so citrate-core's lean build and desktop/CLI both consume
 // the same signer.
