@@ -91,6 +91,47 @@ class EconConfig(unittest.TestCase):
         for name in ("TIMELOCK", "STALENESS", "PER_UPDATE", "LOYALTY"):
             self.assertNotIn(name, rs)
 
+    # Mutation-tested (agentile refactor-mutate): every validation check has a case that
+    # only that check refuses. Each entry: (mutation, expected message fragment).
+    def test_every_check_bites(self):
+        def rename_bucket(c):
+            c["allocation"] = {("RESERVE_X" if k == "RESERVE_C" else k): v for k, v in c["allocation"].items()}
+
+        def odd_bucket(c):
+            c["supply"]["max_supply_salt"] = 999_999_999
+
+        def tiers_unsorted(c):
+            c["staking"]["tier"][1]["lock_months"] = 7
+
+        def caps_unsorted(c):
+            c["weight"]["institution_cap"][1]["min_institutions"] = 5_000
+
+        def pool_overrun(c):
+            c["emission"]["first_epoch_salt"] = 300_000_000
+
+        cases = [
+            (lambda c: c["emission"].update(topup_twap_days="90"), "must be an integer"),
+            (lambda c: c["emission"].update(topup_twap_days=-1), "must be >= 0"),
+            (lambda c: c.update(schema_version=2), "schema_version"),
+            (lambda c: c["units"].update(seconds_per_month=2_629_801), "seconds_per_month x 12"),
+            (rename_bucket, "buckets must be exactly"),
+            (odd_bucket, "not a whole SALT amount"),
+            (lambda c: c["vesting"]["TEAM_VESTING"].update(cliff_months=60), "INV-V1"),
+            (lambda c: c["emission"].update(topup_min_venues=2), "INV-E8"),
+            (lambda c: c["emission"].update(halving_period_months=18), "whole years"),
+            (lambda c: c["beta"].update(duration_min_months=7), "min duration above max"),
+            (lambda c: c["fees"].update(base_fee_burned=False), "INV-F3"),
+            (tiers_unsorted, "INV-F5"),
+            (lambda c: c["weight"].update(stake_factor_max=1), "INV-W2"),
+            (caps_unsorted, "thresholds must start at 0"),
+            (lambda c: c["governance"].update(delegation_max_hops=2), "INV-V3"),
+            (lambda c: (c["tla"].update(supply_unit_salt=1), c["supply"].update(max_supply_salt=3_000_000_000)), "32-bit"),
+            (pool_overrun, "INV-E4"),
+        ]
+        for mutate, needle in cases:
+            with self.subTest(needle=needle):
+                self.bad(mutate, needle)
+
     def test_generation_is_deterministic(self):
         self.assertEqual(eg.render(ROOT), eg.render(ROOT))
 
