@@ -238,6 +238,54 @@
       "meaning": "lower governance bound of the E4 validation-reward floor that triggers the security top-up",
       "unit": "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
     },
+    "oracle_committee_max_term_seconds": {
+      "consumers": "E2-4 oracle v2, SbtGovernor",
+      "invariants": "INV-P1, INV-P2",
+      "meaning": "seat lifetime before governance must renew it",
+      "unit": "seconds"
+    },
+    "oracle_committee_min_members": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "fewest committee seats with which a round can finalise; must be >= 3; below it every feed goes stale",
+      "unit": "count"
+    },
+    "oracle_committee_min_quorum_count": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "fewest submissions that finalise a round, whatever the fraction gives; must be >= 2 and more than half of oracle_committee_min_members",
+      "unit": "count"
+    },
+    "oracle_committee_quorum_bps": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "share of current members (rounded up) whose submissions finalise a round at their median; must be > 5000",
+      "unit": "bps of current members"
+    },
+    "oracle_max_report_lag_seconds": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O2",
+      "meaning": "oldest observation (TWAP window end) an update may carry; must be below oracle_staleness_seconds",
+      "unit": "seconds"
+    },
+    "oracle_max_venue_dispersion_bps": {
+      "consumers": "oracle committee procedure, E2-4 update event",
+      "invariants": "INV-O1",
+      "meaning": "largest distance of any venue TWAP from the venue median; beyond it the committee does not post",
+      "unit": "bps"
+    },
+    "oracle_min_update_interval_seconds": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O3",
+      "meaning": "least time between two finalised updates of one feed, so bounded moves cannot compound in one block",
+      "unit": "seconds"
+    },
+    "oracle_quote_twap_window_seconds": {
+      "consumers": "E2-4 oracle v2, E2-2 FeeRouter, ComputeMarketplace, BulkComputeGateway",
+      "invariants": "INV-O1, INV-F4",
+      "meaning": "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)",
+      "unit": "seconds"
+    },
     "treasury_timelock_seconds": {
       "consumers": "E2-5 Treasury constructor (delay), genesis builder",
       "invariants": "INV-T2, INV-T1",
@@ -245,5 +293,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "fbf972bb4f2d80ba460e0465f3089bf1774eb2873d4c9b299b214e039878536f"
+  "source_sha256": "82250fe8cf992d1ef9957fd2864aed8e15da6d145d64e9688dc34559c531dd12"
 }

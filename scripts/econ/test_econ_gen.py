@@ -139,9 +139,13 @@ class EconConfig(unittest.TestCase):
         self.assertFalse(any("base_stake" in n for n in c["open"]["names"]))
         # Still open: the security-floor bounds are ceremony inputs (never in a repo file) and the
         # treasury timelock awaits an owner value.
+        oracle_v2 = {"oracle_min_update_interval_seconds", "oracle_max_report_lag_seconds",
+                     "oracle_quote_twap_window_seconds", "oracle_max_venue_dispersion_bps",
+                     "oracle_committee_min_members", "oracle_committee_quorum_bps",
+                     "oracle_committee_min_quorum_count", "oracle_committee_max_term_seconds"}
         self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
                                                 "emission_topup_trigger_floor_max",
-                                                "treasury_timelock_seconds"})
+                                                "treasury_timelock_seconds"} | oracle_v2)
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
             self.assertNotIn(k, c["emission"])
 
@@ -156,6 +160,10 @@ class EconConfig(unittest.TestCase):
             (lambda c: c["governance"].update(timelock_seconds=0), "must be >= 1"),
             (lambda c: c["oracle"].pop("staleness_seconds"), "staleness_seconds: missing"),
             (lambda c: c["units"].update(calendar="gregorian"), "Julian"),
+            (lambda c: c["oracle"].update(max_report_lag_seconds=900), "below oracle.staleness"),
+            (lambda c: c["oracle"].update(committee_min_members=2), ">= 3"),
+            (lambda c: c["oracle"].update(committee_quorum_bps=5_000), "strict majority"),
+            (lambda c: c["oracle"].update(committee_min_members=4, committee_min_quorum_count=2), "over half"),
         ]
         for mutate, needle in cases:
             with self.subTest(needle=needle):

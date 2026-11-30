@@ -172,8 +172,20 @@ def validate_owner_values(cfg: dict) -> None:
     if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
             or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
         raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    o = cfg["oracle"]
     for k in ("staleness_seconds", "max_move_bps_per_update"):
-        _req_int(cfg["oracle"], k, "oracle", 1)
+        _req_int(o, k, "oracle", 1)
+    # Oracle v2 constraints (ADR fed#745 s4, s9), checked once the owner sets the values.
+    if "max_report_lag_seconds" in o and not 0 < o["max_report_lag_seconds"] < o["staleness_seconds"]:
+        raise EconError("oracle.max_report_lag_seconds must be below oracle.staleness_seconds (INV-O2)")
+    if "committee_min_members" in o and o["committee_min_members"] < 3:
+        raise EconError("oracle.committee_min_members must be >= 3 (INV-O1)")
+    if "committee_quorum_bps" in o and not 5_000 < o["committee_quorum_bps"] <= BPS:
+        raise EconError("oracle.committee_quorum_bps must be a strict majority (INV-O1)")
+    if "committee_min_quorum_count" in o and (
+            o["committee_min_quorum_count"] < 2
+            or 2 * o["committee_min_quorum_count"] <= o.get("committee_min_members", 0)):
+        raise EconError("oracle.committee_min_quorum_count must be >= 2 and over half the minimum members (INV-O1)")
     for k in ("mint_epoch_seconds", "mint_cap_per_epoch"):
         _req_int(a, k, "attestor", 1)
     if cfg["units"].get("calendar") != "julian":
