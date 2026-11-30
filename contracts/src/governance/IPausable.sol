@@ -6,8 +6,12 @@ pragma solidity ^0.8.26;
 ///         2026-11-30T08:08Z). Owner 2026-11-30 05:20Z (Q9): the emergency multisig may pause
 ///         NAMED contracts only, for at most 72 hours, with auto-expiry and no renewal without
 ///         governance. EmergencyPause (src/governance/EmergencyPause.sol) answers `isPaused`.
-///         Block-0 contracts are immutable, so each named contract takes the pause address in
-///         its constructor (never address(0)) and starts each named function with:
+///         Block-0 contracts are immutable. EmergencyPause needs a sealed PrivilegedSunset and the
+///         named targets in its constructor, so it is deployed after the named contracts; each
+///         named contract therefore takes the pause by a one-shot `bindPause(IPausable)` (only its
+///         ceremonyDeployer, once, before its `seal()`, which reverts BindMissing without it; the
+///         canonical TOK1B BIND/SEAL INTERFACE, codex/LOG.md 08:41Z), and starts each named
+///         function, which works only once sealed, with:
 ///
 ///             if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
 ///
