@@ -21,7 +21,13 @@ import difflib
 import hashlib
 import json
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (e.g. Ubuntu 22.04's 3.10): the API-compatible backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        sys.exit("econ_gen.py needs Python 3.11+ (tomllib) or the tomli package")
 from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
@@ -216,6 +222,8 @@ def emit_rust(cfg: dict, src: str) -> str:
              f"pub const GRAINS_PER_SALT: u128 = {_rs_int(grain)};",
              f"pub const MAX_SUPPLY_GRAINS: u128 = {_rs_int(max_salt * grain)};", ""]
     for name, v in _flat(cfg):
+        if name == "COMMITTEE_QUORUM_NUM":
+            lines.append("/// INV-C2 is STRICT: quorum when signed * QUORUM_DEN > expected * QUORUM_NUM, never >=.")
         if isinstance(v, bool):
             lines.append(f"pub const {name}: bool = {'true' if v else 'false'};")
         else:
@@ -289,8 +297,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("StakeFactorMax", w["stake_factor_max"], "INV-W2"),
         ("InstitutionPoolCapBps", w["institution_pool_cap_bps"], "INV-W4"),
         ("CommitteeSize", c["committee_size"], "INV-C1"),
-        ("QuorumNum", c["quorum_num"], "INV-C2"),
-        ("QuorumDen", c["quorum_den"], "INV-C2"),
+        ("QuorumNum", c["quorum_num"], "INV-C2: STRICT, signed * Den > expected * Num"),
+        ("QuorumDen", c["quorum_den"], "INV-C2: STRICT, never >="),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
         ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),
