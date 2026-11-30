@@ -106,9 +106,9 @@ fn security_floor_bounds_fail_closed_until_the_ceremony() {
 #[test]
 fn owner_values_hold_their_relations() {
     // Owner 2026-11-30 06:45Z (Q10, Q6).
-    assert!(g::GRANT_POOL_UNBONDING_SECONDS > g::COMMITTEE_EVIDENCE_WINDOW_SECONDS);
-    assert!(g::COMMITTEE_QUORUM_BPS * 3 > 2 * 10_000);
-    assert!(g::GOVERNANCE_QUORUM_BPS < g::ATTESTOR_GOVERNANCE_SHARE_CAP_BPS);
+    const { assert!(g::GRANT_POOL_UNBONDING_SECONDS > g::COMMITTEE_EVIDENCE_WINDOW_SECONDS) };
+    const { assert!(g::COMMITTEE_QUORUM_BPS * 3 > 2 * 10_000) };
+    const { assert!(g::GOVERNANCE_QUORUM_BPS < g::ATTESTOR_GOVERNANCE_SHARE_CAP_BPS) };
     assert_eq!(g::EMISSION_CLOCK_MEDIAN_WINDOW % 2, 1);
     let grant_grains = g::GRANT_POOL_GRANT_SALT * g::GRAINS_PER_SALT;
     let pool = g::ALLOCATION
