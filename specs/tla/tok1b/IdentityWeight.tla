@@ -14,14 +14,16 @@
 (* live nodes on the hardware of all of O's registrations and S distinct   *)
 (* eligible staff operators across them,                                   *)
 (*     raw(O) = min(fleet(N), StaffMul x S) x Q,   StaffMul = 2,            *)
-(*     fleet(N) = N if N <= FleetFull else FleetFull + FleetMul x isqrt(N - FleetFull) *)
+(*     fleet(N) = min(N, FleetFull + FleetMul x isqrt(N - FleetFull)) for N > FleetFull, else N *)
+(*     (owner 2026-11-30 05:20Z, Q12)                                      *)
 (* and a token is bound as staff operator to at most one institution (the  *)
 (* registry refuses a second binding, INV-W6). raw(O) is capped per owner   *)
 (* and as a pool, with no redistribution of clamped weight. n_inst counts   *)
-(* registrations with at least one live node (a choice to confirm: H.3     *)
-(* says "registered"; empty shells would otherwise lower the cap).         *)
+(* institutions with at least one LIVE node (owner 2026-11-30 05:20Z, Q13), *)
+(* so registered shells with no node do not lower the cap.                 *)
 (*                                                                         *)
-(* Cap base (a spec decision, flagged for the owner): the paper caps an    *)
+(* Cap base (owner 2026-11-30 05:20Z, Q11: caps on individual weight only): *)
+(* the paper caps an                                                        *)
 (* owner at cap(n_inst) x W_total and the pool at PoolBps of W_total, where *)
 (* W_total itself contains institution weight. To stay non-circular and    *)
 (* integer-exact in node and contract, this module evaluates both caps on  *)
@@ -86,7 +88,8 @@ CONSTANTS
     AggregateBy,  \* "owner" | "registration"
     StaffBound,   \* "owner" | "registration"
     StaffUnique,  \* BOOLEAN
-    WeightPer     \* "token" | "node"
+    WeightPer,    \* "token" | "node"
+    FleetCapped   \* TRUE: fleet(N) <= N by min (Q12, design); FALSE: the uncapped formula
 
 \* Beneficial-owner maps for the configs: every registration under one owner (the
 \* fleet-split attack surface) or one owner per registration.
@@ -95,6 +98,7 @@ DistinctOwners == [i \in Insts |-> i]
 
 ASSUME Q \in Nat \ {0} /\ SMin \in Nat \ {0} /\ D \in Nat /\ MaxEpoch \in Nat
 ASSUME PoolBps \in 1..9999
+ASSUME FleetCapped \in BOOLEAN
 ASSUME AggregateBy \in {"owner", "registration"} /\ WeightPer \in {"token", "node"}
 ASSUME StaffBound \in {"owner", "registration"} /\ StaffUnique \in BOOLEAN /\ StaffMul \in Nat \ {0}
 
@@ -119,8 +123,11 @@ StakeFactor(s) ==
     LET sc == Min(s, 4 * SMin)
     IN Max(Q, Min(2 * Q, ISqrt((sc * Q * Q) \div SMin)))
 
-FleetOf(n, full, mul) == IF n <= full THEN n ELSE full + mul * ISqrt(n - full)
-Fleet(n) == FleetOf(n, FleetFull, FleetMul)
+\* Uncapped planset formula (exceeds N for full < N < full + mul^2 ... e.g. fleet(101) = 110).
+FleetRawOf(n, full, mul) == IF n <= full THEN n ELSE full + mul * ISqrt(n - full)
+\* Owner ruling Q12 (2026-11-30 05:20Z): fleet(N) = min(N, 100 + 10 x isqrt(N - 100)).
+FleetOf(n, full, mul) == Min(n, FleetRawOf(n, full, mul))
+Fleet(n) == IF FleetCapped THEN FleetOf(n, FleetFull, FleetMul) ELSE FleetRawOf(n, FleetFull, FleetMul)
 
 CapBps(nInst) == IF nInst < CapT1 THEN CapHi ELSE IF nInst < CapT2 THEN CapMid ELSE CapLo
 
@@ -133,13 +140,10 @@ ASSUME FleetOf(10000, 100, 10) = 1090
 ASSUME \A n \in 0..300 : FleetOf(n, 100, 10) <= FleetOf(n + 1, 100, 10)
 ASSUME \A n \in 0..30 : Fleet(n) <= Fleet(n + 1)
 
-\* OPEN FINDING (T2-2, for the owner): H.3 says a fleet "counts its first 100 nodes
-\* fully and further nodes at a square-root rate", which implies fleet(N) <= N. The
-\* formula 100 + 10 x isqrt(N - 100) exceeds N for 101 <= N <= 199 (fleet(101) = 110).
-\* IdentityWeight_fleet.negative.cfg checks this on the configured constants and is
-\* expected to fail until the formula is settled (for example min(N, ...)).
+\* INV-W3 fleet bound (owner 2026-11-30 05:20Z, Q12): a fleet never counts more
+\* nodes than it has (H.3: first FleetFull fully, further at a square-root rate).
 FleetCheckMax == 300
-H3_FleetNeverExceedsNodes == \A n \in 0..FleetCheckMax : Fleet(n) <= n
+INV_W3_FleetNeverExceedsNodes == \A n \in 0..FleetCheckMax : Fleet(n) <= n
 
 -----------------------------------------------------------------------------
 VARIABLES

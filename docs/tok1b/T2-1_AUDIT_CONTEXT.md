@@ -112,8 +112,8 @@ of the registry contracts.
 |---|---|---|---|---|
 | INV-W1 | weight > 0 only with a non-revocation proof no older than d | weight = stake; no attestation input | add `attest(K)` gate with proof age | T2-2 |
 | INV-W2 | 1 <= w(K) <= 2 for eligible K, independent of node count | per-key stake, no upper bound per person, one key per staker address but any number of addresses | weight keyed by tokenId; `f` clamped to [1, 2] | T2-2 |
-| INV-W3 | for each beneficial owner O, `W_owner(O) = min(fleet(N_O), 2 x S_O, cap x W_total)`, N_O and S_O summed over every institution O owns (owner ruling on P1-4, 2026-11-30) | none | integer `isqrt`, Q16.16, aggregation per owner | T2-2 |
-| INV-W4 | per beneficial owner <= cap(n_inst) x W_total; pool <= 25%; no redistribution | 1/3 fixpoint clamp per key (redistributes by shrinking the total) | per-owner caps, pool scaling without redistribution | T2-2 |
+| INV-W3 | for each beneficial owner O, `W_owner(O) = min(fleet(N_O), 2 x S_O, cap x W_total)`, N_O and S_O summed over every institution O owns (owner ruling on P1-4); `fleet(N) = min(N, 100 + 10 x isqrt(N - 100))` (owner 2026-11-30 05:20Z, Q12) | none | integer `isqrt`, Q16.16, aggregation per owner | T2-2 |
+| INV-W4 | per beneficial owner <= cap(n_inst) x W_total; pool <= 25%; no redistribution; caps on individual weight only (Q11), n_inst = institutions with a live node (Q13), owner 2026-11-30 05:20Z | 1/3 fixpoint clamp per key (redistributes by shrinking the total) | per-owner caps, pool scaling without redistribution | T2-2 |
 | INV-W5 | a natural person's individual weight <= 2 | not modelled | employer devices count to the employer | T2-2 |
 | INV-W6 | each SBT is bound as staff operator to at most one institution (P1-4) | not modelled | the registry refuses a second staff binding | T2-2 |
 | INV-F2 | holder stake gives no weight; self-stake only through `f` | registry stake is the weight | weight independent of holder-tier stake | T2-2 |
