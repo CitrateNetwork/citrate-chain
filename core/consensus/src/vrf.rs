@@ -97,8 +97,11 @@ pub struct VrfProposerSelector {
     /// VRF key bound to its tokenId in ValidatorRegistryV2, keyed by snapshot height S(E).
     /// Data source: registry_sync's V2 view (`keySetOf(tokenId)` at state S(E)), through
     /// [`Self::record_bound_vrf_keys`]. Bounded like the proposer-set history.
-    bound_vrf_keys: Arc<std::sync::RwLock<BTreeMap<u64, HashMap<PublicKey, [u8; 33]>>>>,
+    bound_vrf_keys: Arc<std::sync::RwLock<BoundVrfKeyHistory>>,
 }
+
+/// TOK1B: snapshot height S(E) -> (proposer ed25519 key -> SEC1 compressed P-256 VRF key).
+type BoundVrfKeyHistory = BTreeMap<u64, HashMap<PublicKey, [u8; 33]>>;
 
 /// PSET-EPOCH: one epoch's materialised proposer set.
 #[derive(Debug, Clone, Default)]
