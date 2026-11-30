@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {ISbtElectorate} from "./ISbtElectorate.sol";
+import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 
 /// @title SbtGovernor: one live membership SBT, one vote; delegation by token id
 /// @notice TOK1B GOV-S1 G1-1. White paper G.7; invariants INV-V2, INV-V3 and the governance
@@ -23,12 +24,18 @@ import {ISbtElectorate} from "./ISbtElectorate.sol";
 ///         (`castVote`, then `countDelegated` for more), and each one is checked against that
 ///         history.
 ///
-///         Not in G1-1: the delegation cap, the 12-month expiry, the 30-day voter age and
-///         commit-reveal ballots (G1-5); bounded, step-limited parameters (G1-2); guardian
-///         and emergency roles (G1-3). Parameter and attestor proposals need commit-reveal,
-///         so they are refused until G1-5. Timelock, voting period, execution window and
-///         quorum are open in salt-economics.toml: they are constructor arguments the
-///         genesis builder sets, and zero is refused.
+///         Limits (G1-5, INV-V4; white paper G.7). A token votes, proposes or counts as a
+///         delegator only once it is 30 days old at the snapshot. A delegation lapses 12 months
+///         after it is made. No token receives delegations from more than 0.1% of live tokens
+///         (rounded down, so below 1,000 live tokens there is no delegation). Parameter and
+///         attestor proposals use commit-reveal ballots: commits during the voting period,
+///         reveals (with delegators) during the reveal period. These values come from
+///         SaltEconomics (generated from salt-economics.toml).
+///
+///         Not here: bounded, step-limited parameters (G1-2); guardian and emergency roles
+///         (G1-3). Timelock, voting and reveal periods, execution window and quorum are open
+///         in salt-economics.toml: they are constructor arguments the genesis builder sets,
+///         and zero is refused.
 contract SbtGovernor {
     enum ProposalClass {
         General,
@@ -48,7 +55,8 @@ contract SbtGovernor {
     struct Edge {
         uint256 to;
         uint64 since; // opened at (unix s)
-        uint64 until; // closed at; type(uint64).max while open
+        uint64 until; // lapses at (since + 12 months), or the revocation time if earlier
+        bool settled; // removed from delegatorCount (revoked or pruned after lapsing)
     }
 
     struct Proposal {
@@ -59,6 +67,7 @@ contract SbtGovernor {
         bytes data;
         uint64 snapshot;
         uint64 voteEnd;
+        uint64 revealEnd;
         uint64 eta;
         uint256 electorate;
         uint256 forVotes;
@@ -71,10 +80,14 @@ contract SbtGovernor {
     uint8 public constant FOR = 1;
     uint8 public constant ABSTAIN = 2;
     uint256 internal constant BPS = 10_000;
-    uint64 internal constant OPEN = type(uint64).max;
+    uint64 public constant MIN_SBT_AGE = uint64(E.GOVERNANCE_VOTER_MIN_SBT_AGE_DAYS * E.UNITS_SECONDS_PER_DAY);
+    uint64 public constant DELEGATION_TTL =
+        uint64(E.GOVERNANCE_DELEGATION_EXPIRY_MONTHS * E.UNITS_SECONDS_PER_MONTH);
+    uint256 public constant DELEGATION_CAP_BPS = E.GOVERNANCE_DELEGATION_CAP_BPS_OF_LIVE_SBTS;
 
     ISbtElectorate public immutable electorate;
     uint64 public immutable votingPeriod;
+    uint64 public immutable revealPeriod;
     uint64 public immutable timelockDelay;
     uint64 public immutable executionWindow;
     uint16 public immutable quorumBps;
@@ -85,12 +98,16 @@ contract SbtGovernor {
     mapping(uint256 => uint256) public delegatorCount;
     /// @notice proposal => token => counted (directly or as a delegator).
     mapping(uint256 => mapping(uint256 => bool)) public counted;
-    /// @notice proposal => voter => support + 1 (0 = has not voted).
+    /// @notice proposal => voter => support + 1 (0 = has not voted or not yet revealed).
     mapping(uint256 => mapping(uint256 => uint8)) internal _ballot;
+    /// @notice proposal => voter => sealed ballot (commit-reveal classes).
+    mapping(uint256 => mapping(uint256 => bytes32)) public commitment;
 
     event Delegated(uint256 indexed from, uint256 indexed to, uint64 expiresAt);
     event Undelegated(uint256 indexed from);
     event ProposalCreated(uint256 indexed id, uint256 indexed proposer, uint8 class_);
+    event VoteCommitted(uint256 indexed id, uint256 indexed voter);
+    event DelegationPruned(uint256 indexed from, uint256 indexed to);
     event VoteCast(uint256 indexed id, uint256 indexed voter, uint8 support, uint256 weight);
     event ProposalQueued(uint256 indexed id, uint64 eta);
     event ProposalExecuted(uint256 indexed id);
@@ -103,7 +120,13 @@ contract SbtGovernor {
     error DelegateIsDelegating(uint256 tokenId);
     error HasDelegators(uint256 tokenId);
     error NotDelegating(uint256 tokenId);
-    error ClassNotEnabled(uint8 class_);
+    error BadClass(uint8 class_);
+    error DelegationCapReached(uint256 to, uint256 cap);
+    error NothingToPrune(uint256 from);
+    error CommitRevealRequired(uint256 id);
+    error NotCommitReveal(uint256 id);
+    error AlreadyCommitted(uint256 id, uint256 voter);
+    error BadReveal(uint256 id, uint256 voter);
     error BadSupport(uint8 support);
     error UnknownProposal(uint256 id);
     error WrongState(uint256 id);
@@ -118,16 +141,18 @@ contract SbtGovernor {
     constructor(
         ISbtElectorate electorate_,
         uint64 votingPeriod_,
+        uint64 revealPeriod_,
         uint64 timelockDelay_,
         uint64 executionWindow_,
         uint16 quorumBps_
     ) {
         if (
-            address(electorate_) == address(0) || votingPeriod_ == 0 || timelockDelay_ == 0
+            address(electorate_) == address(0) || votingPeriod_ == 0 || revealPeriod_ == 0 || timelockDelay_ == 0
                 || executionWindow_ == 0 || quorumBps_ == 0 || quorumBps_ > BPS
         ) revert BadConfig();
         electorate = electorate_;
         votingPeriod = votingPeriod_;
+        revealPeriod = revealPeriod_;
         timelockDelay = timelockDelay_;
         executionWindow = executionWindow_;
         quorumBps = quorumBps_;
@@ -140,17 +165,22 @@ contract SbtGovernor {
 
     // ---------------------------------------------------------------- delegation
 
-    /// @notice Delegate `from`'s vote to token `to` (one hop, revocable).
+    /// @notice Delegate `from`'s vote to token `to` (one hop, revocable, lapses after 12 months,
+    ///         at most 0.1% of live tokens into any one token).
     function delegate(uint256 from, uint256 to) external onlyHolder(from) {
         if (from == to) revert SelfDelegation(from);
         if (!electorate.isLive(from)) revert NotLive(from);
         if (!electorate.isLive(to)) revert NotLive(to);
         if (_isOpen(from)) revert AlreadyDelegating(from);
         if (_isOpen(to)) revert DelegateIsDelegating(to);
+        _settleLapsed(from);
         if (delegatorCount[from] != 0) revert HasDelegators(from);
-        _edges[from].push(Edge({to: to, since: uint64(block.timestamp), until: OPEN}));
+        uint256 cap = electorate.liveCount() * DELEGATION_CAP_BPS / BPS;
+        if (delegatorCount[to] + 1 > cap) revert DelegationCapReached(to, cap);
+        uint64 lapses = uint64(block.timestamp) + DELEGATION_TTL;
+        _edges[from].push(Edge({to: to, since: uint64(block.timestamp), until: lapses, settled: false}));
         delegatorCount[to] += 1;
-        emit Delegated(from, to, OPEN);
+        emit Delegated(from, to, lapses);
     }
 
     /// @notice Close `from`'s open delegation.
@@ -158,8 +188,26 @@ contract SbtGovernor {
         if (!_isOpen(from)) revert NotDelegating(from);
         Edge storage e = _edges[from][_edges[from].length - 1];
         e.until = uint64(block.timestamp);
+        e.settled = true;
         delegatorCount[e.to] -= 1;
         emit Undelegated(from);
+    }
+
+    /// @notice Remove a lapsed delegation from its target's count. Permissionless: it only
+    ///         records what the 12-month expiry already decided.
+    function prune(uint256 from) external {
+        if (!_settleLapsed(from)) revert NothingToPrune(from);
+    }
+
+    function _settleLapsed(uint256 from) internal returns (bool) {
+        uint256 n = _edges[from].length;
+        if (n == 0) return false;
+        Edge storage e = _edges[from][n - 1];
+        if (e.settled || e.until > block.timestamp) return false;
+        e.settled = true;
+        delegatorCount[e.to] -= 1;
+        emit DelegationPruned(from, e.to);
+        return true;
     }
 
     /// @notice The token `from` currently delegates to (0 when none; token ids start at 1).
@@ -186,7 +234,9 @@ contract SbtGovernor {
 
     function _isOpen(uint256 from) internal view returns (bool) {
         uint256 n = _edges[from].length;
-        return n != 0 && _edges[from][n - 1].until == OPEN;
+        if (n == 0) return false;
+        Edge storage e = _edges[from][n - 1];
+        return !e.settled && e.until > block.timestamp;
     }
 
     // ---------------------------------------------------------------- proposals
@@ -197,8 +247,8 @@ contract SbtGovernor {
         onlyHolder(proposer)
         returns (uint256 id)
     {
-        if (class_ != uint8(ProposalClass.General)) revert ClassNotEnabled(class_);
-        if (!electorate.isLive(proposer) || electorate.mintedAt(proposer) >= block.timestamp) {
+        if (class_ > uint8(ProposalClass.Attestor)) revert BadClass(class_);
+        if (!electorate.isLive(proposer) || uint256(electorate.mintedAt(proposer)) + MIN_SBT_AGE > block.timestamp) {
             revert NotLive(proposer);
         }
         id = _proposals.length;
@@ -210,6 +260,7 @@ contract SbtGovernor {
         p.data = data;
         p.snapshot = uint64(block.timestamp);
         p.voteEnd = uint64(block.timestamp) + votingPeriod;
+        p.revealEnd = _sealed(ProposalClass(class_)) ? p.voteEnd + revealPeriod : p.voteEnd;
         p.electorate = electorate.liveCount();
         emit ProposalCreated(id, proposer, class_);
     }
@@ -220,6 +271,41 @@ contract SbtGovernor {
         onlyHolder(voter)
     {
         Proposal storage p = _active(id);
+        if (_sealed(p.class_)) revert CommitRevealRequired(id);
+        _cast(id, p, voter, support, delegators);
+    }
+
+    /// @notice Seal `voter`'s ballot on a parameter or attestor proposal (voting period).
+    ///         h = ballotHash(id, voter, support, salt).
+    function commitVote(uint256 id, uint256 voter, bytes32 h) external onlyHolder(voter) {
+        Proposal storage p = _active(id);
+        if (!_sealed(p.class_)) revert NotCommitReveal(id);
+        if (commitment[id][voter] != bytes32(0)) revert AlreadyCommitted(id, voter);
+        _requireEligible(id, p, voter);
+        if (delegateAt(voter, p.snapshot) != 0) revert DelegatedAtSnapshot(voter);
+        commitment[id][voter] = h;
+        emit VoteCommitted(id, voter);
+    }
+
+    /// @notice Open a sealed ballot (reveal period) and count the named delegators with it.
+    function revealVote(uint256 id, uint256 voter, uint8 support, bytes32 salt, uint256[] calldata delegators)
+        external
+        onlyHolder(voter)
+    {
+        Proposal storage p = _revealing(id);
+        bytes32 h = commitment[id][voter];
+        if (h == bytes32(0) || h != ballotHash(id, voter, support, salt)) revert BadReveal(id, voter);
+        _cast(id, p, voter, support, delegators);
+    }
+
+    /// @notice The sealed-ballot hash, bound to chain, governor, proposal and voter.
+    function ballotHash(uint256 id, uint256 voter, uint8 support, bytes32 salt) public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this), id, voter, support, salt));
+    }
+
+    function _cast(uint256 id, Proposal storage p, uint256 voter, uint8 support, uint256[] calldata delegators)
+        internal
+    {
         if (support > ABSTAIN) revert BadSupport(support);
         if (counted[id][voter]) revert AlreadyCounted(id, voter);
         _requireEligible(id, p, voter);
@@ -234,7 +320,9 @@ contract SbtGovernor {
     ///         Permissionless: each delegator is checked against the snapshot edge to `voter`,
     ///         so anyone may complete a tally but no one can redirect a vote.
     function countDelegated(uint256 id, uint256 voter, uint256[] calldata delegators) external {
-        Proposal storage p = _active(id);
+        Proposal storage p = _get(id);
+        if (_sealed(p.class_)) _revealing(id);
+        else _active(id);
         uint8 b = _ballot[id][voter];
         if (b == 0) revert HasNotVoted(id, voter);
         _add(id, p, voter, b - 1, _countDelegators(id, p, voter, delegators));
@@ -265,7 +353,7 @@ contract SbtGovernor {
         if (p.eta != 0) {
             return block.timestamp > uint256(p.eta) + executionWindow ? ProposalState.Expired : ProposalState.Queued;
         }
-        if (block.timestamp <= p.voteEnd) return ProposalState.Active;
+        if (block.timestamp <= p.revealEnd) return ProposalState.Active;
         return _passed(p) ? ProposalState.Succeeded : ProposalState.Defeated;
     }
 
@@ -294,9 +382,19 @@ contract SbtGovernor {
         if (block.timestamp > p.voteEnd) revert WrongState(id);
     }
 
-    /// @dev Live now and minted before the snapshot (no voter seated mid-ballot).
+    function _revealing(uint256 id) internal view returns (Proposal storage p) {
+        p = _get(id);
+        if (block.timestamp <= p.voteEnd || block.timestamp > p.revealEnd) revert WrongState(id);
+    }
+
+    function _sealed(ProposalClass c) internal pure returns (bool) {
+        return c == ProposalClass.Parameter || c == ProposalClass.Attestor;
+    }
+
+    /// @dev Live now and at least 30 days old at the snapshot (INV-V4; no voter seated
+    ///      mid-ballot).
     function _requireEligible(uint256 id, Proposal storage p, uint256 tokenId) internal view {
-        if (!electorate.isLive(tokenId) || electorate.mintedAt(tokenId) >= p.snapshot) {
+        if (!electorate.isLive(tokenId) || uint256(electorate.mintedAt(tokenId)) + MIN_SBT_AGE > p.snapshot) {
             revert NotEligible(id, tokenId);
         }
     }

@@ -11,6 +11,11 @@ contract FixtureElectorate is ISbtElectorate {
     mapping(uint256 => uint64) internal _minted;
     mapping(uint256 => bool) internal _live;
     uint256 internal _liveCount;
+    uint256 internal _extraLive; // stands in for the rest of the electorate (cap and quorum basis)
+
+    function setExtraLive(uint256 n) external {
+        _extraLive = n;
+    }
 
     function mint(uint256 id, address to) external {
         _owner[id] = to;
@@ -29,7 +34,7 @@ contract FixtureElectorate is ISbtElectorate {
     function ownerOf(uint256 id) external view returns (address) { return _owner[id]; }
     function isLive(uint256 id) external view returns (bool) { return _live[id]; }
     function mintedAt(uint256 id) external view returns (uint64) { return _minted[id]; }
-    function liveCount() external view returns (uint256) { return _liveCount; }
+    function liveCount() external view returns (uint256) { return _liveCount + _extraLive; }
 }
 
 /// @notice Target a passed proposal calls.
@@ -50,9 +55,12 @@ contract SbtGovernorTest is Test {
     Box box;
 
     uint64 constant VOTING = 3 days;
+    uint64 constant REVEAL = 2 days;
+    uint64 constant AGE = 30 days;
     uint64 constant TIMELOCK = 2 days;
     uint64 constant WINDOW = 7 days;
-    uint16 constant QUORUM_BPS = 2_000; // test value; the real one is [open] and set at genesis
+    uint16 constant QUORUM_BPS = 1; // test value; the real one is [open] and set at genesis
+    uint256 constant EXTRA_LIVE = 2_997; // 3,000 live tokens: delegation cap 3 (0.1%)
 
     address bob = address(0xB0B);
     address carol = address(0xCA201);
@@ -67,12 +75,13 @@ contract SbtGovernorTest is Test {
     function setUp() public {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, TIMELOCK, WINDOW, QUORUM_BPS);
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
         box = new Box();
         sbt.mint(K1, bob);
         sbt.mint(K2, carol);
         sbt.mint(K3, dave);
-        _skip(1);
+        sbt.setExtraLive(EXTRA_LIVE);
+        _skip(AGE);
     }
 
     /// @dev via-IR may fold repeated block.timestamp reads in one test; read the cheatcode clock.
@@ -283,9 +292,8 @@ contract SbtGovernorTest is Test {
     }
 
     function test_belowQuorumDefeated() public {
-        for (uint256 i = 10; i < 20; ++i) sbt.mint(i, address(uint160(i)));
-        _skip(1);
-        uint256 id = _propose(K1, bob); // electorate 13, quorum ceil(2.6) = 3
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 10);
+        uint256 id = _propose(K1, bob); // electorate 3,000, quorum ceil(3) = 3
         _vote(id, K1, bob, FOR, _none());
         _vote(id, K2, carol, FOR, _none());
         _skip(VOTING + 1);
@@ -311,29 +319,158 @@ contract SbtGovernorTest is Test {
         gov.castVote(id, K1, FOR, _none());
     }
 
-    // Parameter and attestor votes need commit-reveal (G1-5); until then they cannot be proposed.
-    function test_parameterAndAttestorClassesRefused() public {
-        vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.ClassNotEnabled.selector, uint8(1)));
-        gov.propose(K1, uint8(SbtGovernor.ProposalClass.Parameter), address(box), 0, "");
-        vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.ClassNotEnabled.selector, uint8(2)));
-        gov.propose(K1, uint8(SbtGovernor.ProposalClass.Attestor), address(box), 0, "");
-    }
-
     function test_constructorRejectsZeroParameters() public {
         ISbtElectorate e = ISbtElectorate(address(sbt));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(ISbtElectorate(address(0)), VOTING, TIMELOCK, WINDOW, QUORUM_BPS);
+        new SbtGovernor(ISbtElectorate(address(0)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, 0, TIMELOCK, WINDOW, QUORUM_BPS);
+        new SbtGovernor(e, 0, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, 0, WINDOW, QUORUM_BPS);
+        new SbtGovernor(e, VOTING, 0, TIMELOCK, WINDOW, QUORUM_BPS);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, TIMELOCK, 0, QUORUM_BPS);
+        new SbtGovernor(e, VOTING, REVEAL, 0, WINDOW, QUORUM_BPS);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 0);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, 0, QUORUM_BPS);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 10_001);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 0);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 10_001);
+    }
+
+    // ---------------------------------------------------------------- G1-5 (INV-V4, G.7)
+
+    // F5 "Delegation cannot be concentrated": 0.1% of live SBTs already delegate to K1.
+    function test_delegationCapReverts() public {
+        for (uint256 i = 10; i < 13; ++i) sbt.mint(i, address(uint160(i)));
+        sbt.setExtraLive(EXTRA_LIVE - 3); // still 3,000 live: cap 3
+        for (uint256 i = 10; i < 13; ++i) {
+            vm.prank(address(uint160(i)));
+            gov.delegate(i, K1);
+        }
+        assertEq(gov.delegatorCount(K1), 3);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 3));
+        gov.delegate(K2, K1);
+    }
+
+    function test_noDelegationBelowOneThousandLiveTokens() public {
+        sbt.setExtraLive(996); // 999 live: 0.1% rounds down to 0
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 0));
+        gov.delegate(K2, K1);
+    }
+
+    function test_delegationLapsesAfterTwelveMonths() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(uint256(gov.DELEGATION_TTL()) + 1);
+        assertEq(gov.delegateOf(K2), 0, "lapsed");
+        uint256 id = _propose(K1, bob);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotDelegatedAtSnapshot.selector, K2, K1));
+        gov.castVote(id, K1, FOR, _one(K2));
+        _vote(id, K2, carol, FOR, _none()); // Carol votes herself again
+        assertEq(gov.delegatorCount(K1), 1, "count stale until pruned");
+        gov.prune(K2);
+        assertEq(gov.delegatorCount(K1), 0);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NothingToPrune.selector, K2));
+        gov.prune(K2);
+    }
+
+    function test_lapsedDelegationSettledOnRedelegate() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(uint256(gov.DELEGATION_TTL()) + 1);
+        vm.prank(carol);
+        gov.delegate(K2, K3);
+        assertEq(gov.delegatorCount(K1), 0);
+        assertEq(gov.delegatorCount(K3), 1);
+    }
+
+    function test_youngTokenCannotVoteProposeOrBeCounted() public {
+        sbt.mint(7, address(0x7));
+        _skip(AGE - 1); // 1 second short of 30 days at the snapshot
+        vm.prank(address(0x7));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotLive.selector, 7));
+        gov.propose(7, uint8(SbtGovernor.ProposalClass.General), address(box), 0, "");
+        uint256 id = _propose(K1, bob);
+        vm.prank(address(0x7));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, 7));
+        gov.castVote(id, 7, FOR, _none());
+        _skip(2);
+        uint256 id2 = _propose(K1, bob);
+        _vote(id2, 7, address(0x7), FOR, _none()); // 30 days old at this snapshot
+    }
+
+    // Parameter and attestor votes are sealed (G.7).
+    function _proposeSealed(uint8 cls) internal returns (uint256 id) {
+        vm.prank(bob);
+        id = gov.propose(K1, cls, address(box), 0, abi.encodeCall(Box.set, (7)));
+    }
+
+    function test_sealedClassesRefuseOpenBallots() public {
+        uint256 idP = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
+        uint256 idA = _proposeSealed(uint8(SbtGovernor.ProposalClass.Attestor));
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.CommitRevealRequired.selector, idP));
+        gov.castVote(idP, K1, FOR, _none());
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.CommitRevealRequired.selector, idA));
+        gov.castVote(idA, K1, FOR, _none());
+        uint256 idG = _propose(K1, bob);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotCommitReveal.selector, idG));
+        gov.commitVote(idG, K1, bytes32(uint256(1)));
+    }
+
+    function test_commitRevealWithDelegatorAndExecute() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
+        bytes32 salt = keccak256("s");
+        bytes32 h = gov.ballotHash(id, K1, FOR, salt); // computed first: a call would consume the prank
+        vm.prank(bob);
+        gov.commitVote(id, K1, h);
+        (uint256 f,,) = gov.tally(id);
+        assertEq(f, 0, "nothing visible before reveal");
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.revealVote(id, K1, FOR, salt, _one(K2));
+        _skip(VOTING + 1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.BadReveal.selector, id, K1));
+        gov.revealVote(id, K1, AGAINST, salt, _one(K2));
+        vm.prank(bob);
+        gov.revealVote(id, K1, FOR, salt, _one(K2));
+        (f,,) = gov.tally(id);
+        assertEq(f, 2);
+        assertEq(uint8(gov.state(id)), uint8(SbtGovernor.ProposalState.Active), "reveal period");
+        _skip(REVEAL);
+        gov.queue(id);
+        _skip(TIMELOCK);
+        gov.execute(id);
+        assertEq(box.value(), 7);
+    }
+
+    function test_ballotHashBoundToVoterAndProposal() public {
+        uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Attestor));
+        bytes32 salt = keccak256("s");
+        bytes32 other = gov.ballotHash(id, K2, FOR, salt); // hash for another voter
+        vm.prank(bob);
+        gov.commitVote(id, K1, other);
+        _skip(VOTING + 1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.BadReveal.selector, id, K1));
+        gov.revealVote(id, K1, FOR, salt, _none());
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.BadReveal.selector, id, K2));
+        gov.revealVote(id, K2, FOR, salt, _none()); // never committed
+    }
+
+    function test_constantsFromSaltEconomics() public view {
+        assertEq(gov.MIN_SBT_AGE(), 30 days);
+        assertEq(gov.DELEGATION_TTL(), 12 * 2_629_800);
+        assertEq(gov.DELEGATION_CAP_BPS(), 10);
     }
 }

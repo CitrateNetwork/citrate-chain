@@ -31,3 +31,15 @@ status: active
   alone. Tests here read the cheatcode clock (`vm.getBlockTimestamp()`) instead.
 - Slither on the Mac compiles through crytic-compile, which runs `forge build` locally. The swarm
   rule keeps forge on the build hosts; run slither on a host, or force the solc framework.
+
+## G1-5 delegation limits and sealed ballots
+
+- The 0.1% cap is read literally (received <= floor(0.1% x live tokens)), so a network with
+  fewer than 1,000 live tokens has no delegation at all. Flagged to the owner; a test pins it.
+- A lapsed delegation stops counting at its expiry time with no transaction; the target's
+  delegator count is corrected by a permissionless `prune` or on the delegator's next
+  delegation. The stale count only ever over-states, so it can block a delegation but never let
+  one past the cap.
+- Four mutants (no cap, no expiry, no age, open ballots on sealed classes) each fail a test.
+- `vm.prank` is consumed by the first external call, including one inside an argument
+  expression (`commitVote(id, k, gov.ballotHash(...))`); compute the argument first.
