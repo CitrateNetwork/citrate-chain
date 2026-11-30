@@ -121,3 +121,29 @@ When this work begins:
 ## Medium findings (50) — followup
 
 The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 punch list. Most are likely informational on inspection (e.g., `divide-before-multiply` is often algorithm-intentional, `unused-return` is often safe-by-design). Same triage pattern: catalogue + disposition + suppress-or-fix.
+
+## TOK1B I3-1 / I3-8: vendored Semaphore verifier and the membership modules (2026-11-30)
+
+**Run**: slither 0.11.3, `slither . --foundry-compile-all --filter-paths "lib/|test/" --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/identity/zk/**` (chain#525 + chain#529) with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Host 1. Result: 3 High, 0 Medium, 2 Low. No other snarkjs-generated verifier exists in this repo, so all five are new.
+
+### T1-T3. `incorrect-return` (High, 3) in `SemaphoreVerifier.verifyProof` (vendored, byte-identical to semaphore-protocol v4.14.5)
+
+- **File**: `src/identity/zk/vendor/semaphore-4.14.5/base/SemaphoreVerifier.sol#37-187` (Yul helpers `checkField` #47-52, `g1_mulAccC` #55-84, `checkPairing` #86-164).
+- **What Slither sees**: Yul helper functions that end the whole call with `return(0, 0x20)` instead of returning to the caller.
+- **Disposition**: 🟡 **REVIEW-WITH-AUDITOR** (believed false positive). This is the snarkjs Groth16 template's reject path: each helper writes 0 to memory word 0 and halts with `return(0, 0x20)`, which is a well-formed ABI-encoded `false` for `verifyProof(...) returns (bool)`. A non-canonical public input (`checkField`) or a failed ecMul/ecAdd/ecPairing precompile call therefore makes the external call return `false`, which `CitrateMembershipVerifier.verify` turns into `InvalidProof`. Evidence: `test_nonCanonicalNullifierFails` (checkField path), `test_zeroAndInfinityPointsFail` and `testFuzz_mutatedPointFails` (precompile/pairing path) all observe `false`. No inline suppression: the file must stay byte-identical to upstream (`SHA256SUMS`). The circuit and verifier audit item in AUD-S2 (see docs/tok1b/I3-1_MEMBERSHIP_CIRCUIT.md section 2) covers it.
+
+### T4-T5. `timestamp` (Low, 2)
+
+- `CitrateMembershipVerifier.verify` (`block.timestamp - supersededAt >= rootGrace`) and `NonRevocationReproof.attestationStatus` (`block.timestamp < attestedUntil`): 🟢 **FALSE-POSITIVE / design**. The mechanism is time-based by specification (grace window of 1 hour, d = 30 days); producer timestamp skew of seconds is negligible at those scales. Modelled in `specs/tla/tok1b/NonRevocation.tla`.
+
+## TOK1B identity contracts (MemberSBT v2, chain#530): Medium triage (TOK-A2C A2-3, 2026-11-30)
+
+TOK1B class-C bar: no new High or Medium. TOK-A2C's Slither 0.11.3 run (solc 0.8.36) at ab822637 reported four new Medium results in `src/identity/MemberSBTv2.sol`.
+
+| Id | Detector | Location | Disposition | Rationale |
+|---|---|---|---|---|
+| TOK1B-I3-3-EQ | incorrect-equality | `_record` (assert on push results) | FIXED | The assert was removed. |
+| TOK1B-I3-3-UR | unused-return (x5) | `_record` (2), `_onAttested` (1), `_enterLive` and `_leaveLive` (`_liveByAttestorHistory`, 1 each): `Checkpoints.Trace208.push` | FIXED | Every push's (previous, new) pair is bound and emitted (`LiveCheckpointed`, `AttestorLiveCheckpointed`, `AttestedUntilCheckpointed`); no return value is dropped (TOK-REV-9 P1 on #530). |
+| TOK1B-I3-3-RE | reentrancy-no-eth | `mint` (state written after `registry.consumeMint`) | FIXED | `registry.consumeMint` is now the last statement (checks, effects, interactions). `verify` is a view (staticcall). The callees are immutable: the verifier and the registry. |
+
+TOK-ID2 base-vs-head re-run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, closure of the changed contracts, base #521 @05a23904 vs head #530 @4e1a25a6. New High: 2 `incorrect-return` in the vendored `SemaphoreVerifier` (covered by T1-T3 above). New Medium at that head: only `unused-return` on `Checkpoints.push` (TOK1B-I3-3-UR), since FIXED; see the re-run below.
