@@ -6,7 +6,7 @@ import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedParameters.sol";
-import {FixtureElectorate, Box} from "./SbtGovernor.t.sol";
+import {FixtureElectorate, Box, ballotHashOf} from "./SbtGovernor.t.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 
@@ -82,7 +82,7 @@ contract EmergencySunsetTest is Test {
         uint256 id = gov.propose(K1, uint8(SbtGovernor.ProposalClass.Parameter), address(params), 0,
             abi.encodeCall(GovernedParameters.set, (FEE, to)));
         bytes32 salt = keccak256(abi.encode(to));
-        bytes32 h = gov.ballotHash(id, K1, 1, salt);
+        bytes32 h = ballotHashOf(address(gov), id, K1, 1, salt);
         vm.prank(bob);
         gov.commitVote(id, K1, h);
         _skip(VOTING + 1);

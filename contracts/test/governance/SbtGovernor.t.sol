@@ -70,6 +70,33 @@ contract FixtureElectorate is ISbtElectorate {
     }
 
     function liveCountAt(uint64 t) external view returns (uint256) { return _at(_count, t) + _extraLive - _underReport; }
+
+    // INV-I8 (A2C-05): the mint attestor of each token and its counted share (MemberSBTv2 #530
+    // computes min(live tokens it backed, its cap share of the live electorate)); unset = no bound.
+    mapping(uint256 => address) internal _attestor;
+    mapping(address => uint256) internal _countedFor;
+    mapping(address => bool) internal _countedSet;
+
+    function setAttestor(uint256 id, address a) external {
+        _attestor[id] = a;
+    }
+
+    function setCountedForAttestor(address a, uint256 n) external {
+        _countedFor[a] = n;
+        _countedSet[a] = true;
+    }
+
+    function mintAttestorOf(uint256 id) external view returns (address) { return _attestor[id]; }
+
+    function countedForAttestorVote(address a) external view returns (uint256) {
+        return _countedSet[a] ? _countedFor[a] : type(uint256).max;
+    }
+}
+
+/// @dev The sealed-ballot encoding (A2C-17: no on-chain view takes the salt, so computing it never
+///      sends the salt to a node). Same bytes as SbtGovernor's internal hash.
+function ballotHashOf(address gov, uint256 id, uint256 voter, uint8 support, bytes32 salt) view returns (bytes32) {
+    return keccak256(abi.encode(block.chainid, gov, id, voter, support, salt));
 }
 
 /// @notice Target a passed proposal calls.
@@ -517,7 +544,7 @@ contract SbtGovernorTest is Test {
         _skip(1);
         uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
         bytes32 salt = keccak256("s");
-        bytes32 h = gov.ballotHash(id, K1, FOR, salt); // computed first: a call would consume the prank
+        bytes32 h = ballotHashOf(address(gov), id, K1, FOR, salt); // computed first: a call would consume the prank
         vm.prank(bob);
         gov.commitVote(id, K1, h);
         (uint256 f,,) = gov.tally(id);
@@ -544,7 +571,7 @@ contract SbtGovernorTest is Test {
     function test_ballotHashBoundToVoterAndProposal() public {
         uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Attestor));
         bytes32 salt = keccak256("s");
-        bytes32 other = gov.ballotHash(id, K2, FOR, salt); // hash for another voter
+        bytes32 other = ballotHashOf(address(gov), id, K2, FOR, salt); // hash for another voter
         vm.prank(bob);
         gov.commitVote(id, K1, other);
         _skip(VOTING + 1);
@@ -722,8 +749,8 @@ contract SbtGovernorTest is Test {
 
     function test_sealedBallotCannotBeOverwritten() public {
         uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
-        bytes32 h1 = gov.ballotHash(id, K1, FOR, keccak256("a"));
-        bytes32 h2 = gov.ballotHash(id, K1, AGAINST, keccak256("b"));
+        bytes32 h1 = ballotHashOf(address(gov), id, K1, FOR, keccak256("a"));
+        bytes32 h2 = ballotHashOf(address(gov), id, K1, AGAINST, keccak256("b"));
         vm.prank(bob);
         gov.commitVote(id, K1, h1);
         vm.prank(bob);
@@ -737,7 +764,7 @@ contract SbtGovernorTest is Test {
         gov.delegate(K2, K1);
         _skip(1);
         uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Attestor));
-        bytes32 h = gov.ballotHash(id, K2, FOR, keccak256("c"));
+        bytes32 h = ballotHashOf(address(gov), id, K2, FOR, keccak256("c"));
         vm.prank(carol);
         vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegatedAtSnapshot.selector, K2));
         gov.commitVote(id, K2, h);
