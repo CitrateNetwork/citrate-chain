@@ -572,7 +572,7 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(address(reg.sbt()), address(sbt));
         assertEq(address(reg.freshness()), address(sbt), "freshness is the SBT");
         assertEq(address(reg.grantPool()), address(stk));
-        assertTrue(reg.sealed());
+        assertTrue(reg.isSealed());
         vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
         reg.bindMemberSbt(address(sbt));
         vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
@@ -612,7 +612,7 @@ contract ValidatorRegistryV2Test is Test {
         vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
         r2.seal();
         r2.seal();
-        assertTrue(r2.sealed());
+        assertTrue(r2.isSealed());
         assertEq(address(r2.freshness()), address(s2));
     }
 
