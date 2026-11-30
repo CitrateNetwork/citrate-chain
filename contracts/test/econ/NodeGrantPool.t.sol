@@ -56,11 +56,13 @@ contract ReenteringOwner {
 }
 
 abstract contract PoolFixture is Test {
-    // The per-node grant is a genesis-builder input (salt-economics.toml [open]); the tests
-    // derive it from the generated pool bucket so no SALT amount is written here.
-    uint256 internal constant NODES_PER_POOL = 30_000;
-    uint256 internal constant GRANT = E.ALLOCATION_NODE_GRANT_POOL_GRAINS / NODES_PER_POOL;
-    uint64 internal constant UNBONDING = uint64(E.UNITS_SECONDS_PER_DAY * 14);
+    // Owner 2026-11-30 06:45Z: grant 200 SALT, self-stake unbonding 1,814,400 s (21 d),
+    // evidence window 1,209,600 s (14 d). Constructor inputs until TOK-ECON-B's values PR puts
+    // them in the generated SaltEconomics constants; then these read the generated names.
+    uint256 internal constant GRANT = 200 * E.GRAINS_PER_SALT;
+    uint256 internal constant NODES_PER_POOL = E.ALLOCATION_NODE_GRANT_POOL_GRAINS / GRANT;
+    uint64 internal constant UNBONDING = uint64(E.UNITS_SECONDS_PER_DAY * 21);
+    uint64 internal constant EVIDENCE = uint64(E.UNITS_SECONDS_PER_DAY * 14);
 
     address internal governance = makeAddr("governance");
     address internal orchestrator = makeAddr("orchestrator");
@@ -76,7 +78,7 @@ abstract contract PoolFixture is Test {
     function _deploy() internal {
         elig = new EligibilityFixture();
         burner = new Burner();
-        pool = new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING);
+        pool = new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         // Block 0 funds the pool with the NODE_GRANT_POOL bucket (GEN-S1 N1-3 wires this).
         vm.deal(address(pool), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
         elig.set(1, true);
@@ -105,30 +107,55 @@ contract NodeGrantPoolTest is PoolFixture {
 
     function test_constructorRefusesZeroInputs() public {
         vm.expectRevert(NodeGrantPool.ZeroAddress.selector);
-        new NodeGrantPool(address(0), orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING);
+        new NodeGrantPool(address(0), orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.expectRevert(NodeGrantPool.ZeroAddress.selector);
-        new NodeGrantPool(governance, orchestrator, registry, treasury, IGrantEligibility(address(0)), burner, GRANT, UNBONDING);
+        new NodeGrantPool(governance, orchestrator, registry, treasury, IGrantEligibility(address(0)), burner, GRANT, UNBONDING, EVIDENCE);
         vm.expectRevert(NodeGrantPool.ZeroAmount.selector);
-        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, 0, UNBONDING);
+        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, 0, UNBONDING, EVIDENCE);
         vm.expectRevert(NodeGrantPool.ZeroAmount.selector);
-        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, 0);
+        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, 0, EVIDENCE);
+        vm.expectRevert(NodeGrantPool.ZeroAmount.selector);
+        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING, 0);
         vm.expectRevert(NodeGrantPool.GrantAboveBucket.selector);
         new NodeGrantPool(
-            governance, orchestrator, registry, treasury, elig, burner, E.ALLOCATION_NODE_GRANT_POOL_GRAINS + 1, UNBONDING
+            governance, orchestrator, registry, treasury, elig, burner, E.ALLOCATION_NODE_GRANT_POOL_GRAINS + 1, UNBONDING, EVIDENCE
         );
+    }
+
+    /// TLA+ EquivocationSlashing `_unbond`: unbonding EQUAL to the evidence window lets an
+    /// equivocator withdraw before the evidence lands, so the constructor refuses it.
+    function test_unbondingEqualToEvidenceWindowRefused() public {
+        vm.expectRevert(
+            abi.encodeWithSelector(NodeGrantPool.UnbondingNotAboveEvidenceWindow.selector, EVIDENCE, EVIDENCE)
+        );
+        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, EVIDENCE, EVIDENCE);
+    }
+
+    function test_unbondingBelowEvidenceWindowRefused() public {
+        vm.expectRevert(
+            abi.encodeWithSelector(NodeGrantPool.UnbondingNotAboveEvidenceWindow.selector, EVIDENCE - 1, EVIDENCE)
+        );
+        new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, EVIDENCE - 1, EVIDENCE);
+    }
+
+    function test_unbondingOneSecondAboveEvidenceWindowAccepted() public {
+        NodeGrantPool p =
+            new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, EVIDENCE + 1, EVIDENCE);
+        assertEq(p.unbondingSeconds(), EVIDENCE + 1);
+        assertEq(p.evidenceWindowSeconds(), EVIDENCE);
     }
 
     /// PBA-L2-002: block 0 deploys through the CREATE2 factory; no role may be the factory.
     function test_constructorRefusesFactoryForEveryRole() public {
         address f = InitialAdmin.CREATE2_FACTORY;
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new NodeGrantPool(f, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING);
+        new NodeGrantPool(f, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new NodeGrantPool(governance, f, registry, treasury, elig, burner, GRANT, UNBONDING);
+        new NodeGrantPool(governance, f, registry, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new NodeGrantPool(governance, orchestrator, f, treasury, elig, burner, GRANT, UNBONDING);
+        new NodeGrantPool(governance, orchestrator, f, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new NodeGrantPool(governance, orchestrator, registry, f, elig, burner, GRANT, UNBONDING);
+        new NodeGrantPool(governance, orchestrator, registry, f, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.prank(governance);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
         pool.setOrchestrator(f);
@@ -189,7 +216,7 @@ contract NodeGrantPoolTest is PoolFixture {
     }
 
     function test_grantRefusedWhenPoolShort() public {
-        NodeGrantPool small = new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING);
+        NodeGrantPool small = new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING, EVIDENCE);
         vm.deal(address(small), GRANT - 1);
         vm.prank(orchestrator);
         vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.PoolShort.selector, GRANT - 1, GRANT));
@@ -219,9 +246,72 @@ contract NodeGrantPoolTest is PoolFixture {
         pool.release(1);
         (NodeGrantPool.Status s,, uint256 granted,,) = pool.bondOf(1);
         assertEq(uint8(s), uint8(NodeGrantPool.Status.Unbonding), "every exit unbonds");
+        assertEq(granted, GRANT, "grant held, slashable, through the evidence window");
+        (uint64 ret,) = pool.exitTimes(1);
+        assertEq(ret, uint64(block.timestamp) + EVIDENCE);
+        vm.warp(ret - 1);
+        vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.StillLocked.selector, ret));
+        pool.returnGrant(1);
+        vm.warp(ret);
+        vm.prank(bob); // permissionless
+        pool.returnGrant(1);
+        (s,, granted,,) = pool.bondOf(1);
+        assertEq(uint8(s), uint8(NodeGrantPool.Status.Exited));
         assertEq(granted, 0);
         assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "grant back in the pool");
         assertEq(alice.balance, aliceBefore, "grant never reaches the member");
+    }
+
+    /// Owner 06:45Z: the granted stake is soulbound to the node and never withdrawable.
+    function test_grantNeverWithdrawable() public {
+        _grant(1, alice);
+        vm.prank(registry);
+        pool.release(1);
+        vm.warp(block.timestamp + UNBONDING + 1);
+        vm.prank(alice);
+        vm.expectRevert(NodeGrantPool.ZeroAmount.selector);
+        pool.withdrawSelfStake(1);
+        uint256 aliceBefore = alice.balance;
+        pool.returnGrant(1);
+        assertEq(alice.balance, aliceBefore);
+        assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
+    }
+
+    /// Owner 06:45Z: evidence that lands inside the window still slashes the exiting bond.
+    function test_grantSlashableThroughEvidenceWindow() public {
+        _grant(1, alice);
+        vm.prank(alice);
+        pool.addSelfStake{value: GRANT}(1);
+        vm.prank(registry);
+        pool.release(1);
+        vm.warp(block.timestamp + EVIDENCE - 1);
+        vm.prank(registry);
+        pool.slash(1, keccak256("in window"));
+        assertEq(address(burner).balance, GRANT, "self-stake burned");
+        assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "grant to the pool");
+        assertEq(pool.totalGranted(), 0);
+    }
+
+    /// A2C-03: the ValidatorRegistryV2 IValidatorStake views.
+    function test_registryStakeViews() public {
+        assertEq(pool.minStake(), GRANT);
+        assertEq(pool.stakeOf(1), 0, "no bond, no stake");
+        _grant(1, alice);
+        assertEq(pool.stakeOf(1), GRANT, "granted stake = s_min, weight 1");
+        vm.prank(alice);
+        pool.addSelfStake{value: 3 * GRANT}(1);
+        assertEq(pool.stakeOf(1), 4 * GRANT);
+        vm.prank(registry);
+        pool.release(1);
+        assertEq(pool.stakeOf(1), 0, "an exiting bond carries no weight");
+    }
+
+    /// The owner's values: 200 SALT grant, 21 d self-stake unbonding > 14 d evidence window.
+    function test_ownerValues() public view {
+        assertEq(pool.bondRequirement(), 200 * E.GRAINS_PER_SALT);
+        assertEq(pool.unbondingSeconds(), 1_814_400);
+        assertEq(pool.evidenceWindowSeconds(), 1_209_600);
+        assertGt(pool.unbondingSeconds(), pool.evidenceWindowSeconds());
     }
 
     function test_releaseOnlyRegistry() public {
@@ -506,7 +596,7 @@ contract NodeGrantPoolTest is PoolFixture {
     function test_viewsAtOneThousandthScale() public {
         uint256 bucket = E.ALLOCATION_NODE_GRANT_POOL_GRAINS / 1000;
         NodeGrantPool small =
-            new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT / 1000, UNBONDING);
+            new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT / 1000, UNBONDING, EVIDENCE);
         vm.deal(address(small), bucket);
         assertEq(bucket * 1000, E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "bucket divides exactly");
         assertEq(small.bondRequirement() * 1000, pool.bondRequirement(), "bond divides exactly");
@@ -553,8 +643,9 @@ contract GrantPoolHandler is Test {
     function doGrant(uint256 seed) external {
         uint256 id = _id(seed);
         (NodeGrantPool.Status s,,,,) = pool.bondOf(id);
-        (,,, uint256 self_, uint64 unbondAt) = pool.bondOf(id);
-        bool exitDone = s == NodeGrantPool.Status.Unbonding && self_ == 0 && block.timestamp >= unbondAt;
+        (,,, uint256 self_,) = pool.bondOf(id);
+        (uint64 ret,) = pool.exitTimes(id);
+        bool exitDone = s == NodeGrantPool.Status.Unbonding && self_ == 0 && block.timestamp >= ret;
         if ((s != NodeGrantPool.Status.None && s != NodeGrantPool.Status.Exited && !exitDone) || pool.slashed(id)) {
             return;
         }
@@ -594,7 +685,7 @@ contract GrantPoolHandler is Test {
     function doWithdraw(uint256 seed) external {
         uint256 id = _id(seed);
         (NodeGrantPool.Status s,,, uint256 self_, uint64 unbondAt) = pool.bondOf(id);
-        if (s != NodeGrantPool.Status.Unbonding) return;
+        if (s != NodeGrantPool.Status.Unbonding || self_ == 0) return;
         if (block.timestamp < unbondAt) vm.warp(unbondAt);
         address o = owners[id - 1];
         uint256 before = o.balance;
@@ -602,6 +693,15 @@ contract GrantPoolHandler is Test {
         pool.withdrawSelfStake(id);
         paidToOwners += o.balance - before;
         require(o.balance - before == self_, "withdraw pays exactly the self-stake");
+    }
+
+    function doReturnGrant(uint256 seed) external {
+        uint256 id = _id(seed);
+        (NodeGrantPool.Status s,, uint256 granted,,) = pool.bondOf(id);
+        if (s != NodeGrantPool.Status.Unbonding || granted == 0) return;
+        (uint64 ret,) = pool.exitTimes(id);
+        if (block.timestamp < ret) vm.warp(ret);
+        pool.returnGrant(id);
     }
 
     function doTopUp(uint256 amt) external {
@@ -655,7 +755,12 @@ contract NodeGrantPoolInvariants is StdInvariant, PoolFixture {
         uint256 sum;
         for (uint256 id = 1; id <= 3; ++id) {
             (NodeGrantPool.Status s,, uint256 granted,,) = pool.bondOf(id);
-            if (granted > 0) assertEq(uint8(s), uint8(NodeGrantPool.Status.Active));
+            if (granted > 0) {
+                assertTrue(
+                    s == NodeGrantPool.Status.Active || s == NodeGrantPool.Status.Unbonding,
+                    "granted only while bonded or in the evidence window"
+                );
+            }
             if (pool.slashed(id)) assertEq(granted, 0);
             sum += granted;
         }

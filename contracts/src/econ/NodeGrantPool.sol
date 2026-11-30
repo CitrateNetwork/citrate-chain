@@ -31,9 +31,12 @@ interface IGrantEligibility {
 ///         `available`, never to a wallet (INV-G3); a slashed token id is never granted again
 ///         (INV-G5). Treasury top-ups are capped at 1% of maximum supply per year (INV-G4).
 ///
-///         Locks are timestamp-only: block heights on the BlockDAG are not a clock. Every exit
-///         unbonds for `unbondingSeconds` (grant-only bonds too) before the token id can be
-///         granted again; self-stake leaves only to the bond owner after that time. Evidence
+///         Locks are timestamp-only: block heights on the BlockDAG are not a clock (owner
+///         2026-11-30 06:45Z). The granted stake is soulbound to the node and never withdrawable:
+///         on exit it stays bonded, and slashable, for `evidenceWindowSeconds`, then returns to
+///         the pool (`returnGrant`, permissionless). Self-stake unbonds over `unbondingSeconds`,
+///         which is strictly longer than the evidence window, and leaves only to the bond owner.
+///         The token id cannot be granted again before the evidence window has passed. Evidence
 ///         that reaches the registry later still slashes: a slash on an Exited bond records the
 ///         identity as slashed (nothing left to burn), so it is never granted again (INV-G5).
 ///
@@ -62,6 +65,7 @@ contract NodeGrantPool is ReentrancyGuard {
         Status status;
         address owner;
         uint64 unbondAt;
+        uint64 grantReturnAt;
         bytes32 identity;
         uint256 granted;
         uint256 selfStake;
@@ -79,6 +83,12 @@ contract NodeGrantPool is ReentrancyGuard {
     uint256 public immutable grantGrains;
     /// @notice Self-stake unbonding time after exit, seconds. Genesis-builder input.
     uint64 public immutable unbondingSeconds;
+    /// @notice How long after an offence equivocation evidence may still land, seconds.
+    ///         Genesis-builder input from salt-economics.toml `committee_evidence_window_seconds`
+    ///         ([open]). `unbondingSeconds` must be STRICTLY greater (TLA+ EquivocationSlashing
+    ///         `_unbond` negative: with equal values an equivocator withdraws before the evidence
+    ///         lands).
+    uint64 public immutable evidenceWindowSeconds;
     /// @notice Origin of the INV-G4 year windows.
     uint64 public immutable deployedAt;
 
@@ -93,7 +103,10 @@ contract NodeGrantPool is ReentrancyGuard {
 
     event Granted(uint256 indexed tokenId, address indexed owner, uint256 amount);
     event SelfStaked(uint256 indexed tokenId, uint256 amount, uint256 total);
-    event Released(uint256 indexed tokenId, uint256 grantReturned, uint256 selfStakeUnbonding, uint64 unbondAt);
+    event Released(
+        uint256 indexed tokenId, uint256 grantHeld, uint256 selfStakeUnbonding, uint64 grantReturnAt, uint64 unbondAt
+    );
+    event GrantReturned(uint256 indexed tokenId, uint256 amount);
     event Slashed(
         uint256 indexed tokenId, bytes32 indexed identity, bytes32 evidence, uint256 selfStakeBurned, uint256 grantReturned
     );
@@ -104,6 +117,7 @@ contract NodeGrantPool is ReentrancyGuard {
     error ZeroAddress();
     error ZeroAmount();
     error GrantAboveBucket();
+    error UnbondingNotAboveEvidenceWindow(uint64 unbondingSeconds, uint64 evidenceWindowSeconds);
     error Unauthorized(address caller);
     error NotEligible(uint256 tokenId);
     error SlashedIdentity(uint256 tokenId);
@@ -127,27 +141,30 @@ contract NodeGrantPool is ReentrancyGuard {
         IGrantEligibility eligibility_,
         Burner burner_,
         uint256 grantGrains_,
-        uint64 unbondingSeconds_
+        uint64 unbondingSeconds_,
+        uint64 evidenceWindowSeconds_
     ) {
         if (
             governance_ == address(0) || orchestrator_ == address(0) || registry_ == address(0)
                 || treasury_ == address(0) || address(eligibility_) == address(0) || address(burner_) == address(0)
         ) revert ZeroAddress();
         // Block 0 deploys through the CREATE2 ceremony: refuse the factory as any role.
-        InitialAdmin.check(governance_);
-        InitialAdmin.check(orchestrator_);
-        InitialAdmin.check(registry_);
-        InitialAdmin.check(treasury_);
-        if (grantGrains_ == 0 || unbondingSeconds_ == 0) revert ZeroAmount();
+
+        if (grantGrains_ == 0 || unbondingSeconds_ == 0 || evidenceWindowSeconds_ == 0) revert ZeroAmount();
+        if (unbondingSeconds_ <= evidenceWindowSeconds_) {
+            revert UnbondingNotAboveEvidenceWindow(unbondingSeconds_, evidenceWindowSeconds_);
+        }
         if (grantGrains_ > E.ALLOCATION_NODE_GRANT_POOL_GRAINS) revert GrantAboveBucket();
-        governance = governance_;
-        orchestrator = orchestrator_;
-        registry = registry_;
-        treasury = treasury_;
+        // Block 0 deploys through the CREATE2 ceremony: refuse the factory as any role.
+        governance = InitialAdmin.check(governance_);
+        orchestrator = InitialAdmin.check(orchestrator_);
+        registry = InitialAdmin.check(registry_);
+        treasury = InitialAdmin.check(treasury_);
         eligibility = eligibility_;
         burner = burner_;
         grantGrains = grantGrains_;
         unbondingSeconds = unbondingSeconds_;
+        evidenceWindowSeconds = evidenceWindowSeconds_;
         deployedAt = uint64(block.timestamp);
         emit OrchestratorSet(address(0), orchestrator_);
     }
@@ -161,9 +178,9 @@ contract NodeGrantPool is ReentrancyGuard {
         if (owner == address(0)) revert ZeroAddress();
         if (slashed[tokenId]) revert SlashedIdentity(tokenId);
         Bond storage b = _bonds[tokenId];
-        if (b.status == Status.Unbonding && b.selfStake == 0 && block.timestamp >= b.unbondAt) {
-            // A grant-only bond whose unbonding window has passed: the exit is complete.
-            b.status = Status.Exited;
+        if (b.status == Status.Unbonding && b.selfStake == 0 && block.timestamp >= b.grantReturnAt) {
+            // A grant-only bond past its evidence window: complete the exit first.
+            _returnGrant(tokenId, b);
         }
         if (b.status != Status.None && b.status != Status.Exited) revert BadStatus(tokenId, b.status);
         if (!eligibility.isEligible(tokenId)) revert NotEligible(tokenId);
@@ -197,13 +214,33 @@ contract NodeGrantPool is ReentrancyGuard {
     function release(uint256 tokenId) external only(registry) {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Active) revert BadStatus(tokenId, b.status);
+        // The grant stays bonded (slashable) through the evidence window; self-stake unbonds
+        // over the longer unbonding time.
+        b.status = Status.Unbonding;
+        b.grantReturnAt = uint64(block.timestamp) + evidenceWindowSeconds;
+        b.unbondAt = b.selfStake > 0 ? uint64(block.timestamp) + unbondingSeconds : 0;
+        emit Released(tokenId, b.granted, b.selfStake, b.grantReturnAt, b.unbondAt);
+    }
+
+    /// @notice After the evidence window the granted stake returns to the pool (INV-G2), never
+    ///         to a wallet. Anyone may call it.
+    function returnGrant(uint256 tokenId) external {
+        Bond storage b = _bonds[tokenId];
+        if (b.status != Status.Unbonding || b.granted == 0) revert BadStatus(tokenId, b.status);
+        if (block.timestamp < b.grantReturnAt) revert StillLocked(b.grantReturnAt);
+        _returnGrant(tokenId, b);
+    }
+
+    function _returnGrant(uint256 tokenId, Bond storage b) internal {
         uint256 g = b.granted;
         b.granted = 0;
+        b.grantReturnAt = 0;
         totalGranted -= g;
-        // Every exit unbonds, so late evidence has a window before any re-grant.
-        b.status = Status.Unbonding;
-        b.unbondAt = uint64(block.timestamp) + unbondingSeconds;
-        emit Released(tokenId, g, b.selfStake, b.unbondAt);
+        if (b.selfStake == 0) {
+            b.status = Status.Exited;
+            b.unbondAt = 0;
+        }
+        emit GrantReturned(tokenId, g);
     }
 
     /// @notice Equivocation or another slashable breach proven to the registry (INV-G3, INV-G5).
@@ -220,6 +257,7 @@ contract NodeGrantPool is ReentrancyGuard {
         b.selfStake = 0;
         b.granted = 0;
         b.unbondAt = 0;
+        b.grantReturnAt = 0;
         b.status = Status.Suspended;
         slashed[tokenId] = true;
         slashedIdentity[b.identity] = true;
@@ -234,8 +272,11 @@ contract NodeGrantPool is ReentrancyGuard {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Unbonding) revert BadStatus(tokenId, b.status);
         if (msg.sender != b.owner) revert Unauthorized(msg.sender);
-        if (block.timestamp < b.unbondAt) revert StillLocked(b.unbondAt);
         uint256 s = b.selfStake;
+        if (s == 0) revert ZeroAmount();
+        if (block.timestamp < b.unbondAt) revert StillLocked(b.unbondAt);
+        // unbondAt > grantReturnAt (constructor), so the grant goes back to the pool first.
+        if (b.granted != 0) _returnGrant(tokenId, b);
         b.selfStake = 0;
         b.unbondAt = 0;
         b.status = Status.Exited;
@@ -274,9 +315,8 @@ contract NodeGrantPool is ReentrancyGuard {
 
     function setOrchestrator(address next) external only(governance) {
         if (next == address(0)) revert ZeroAddress();
-        InitialAdmin.check(next);
         emit OrchestratorSet(orchestrator, next);
-        orchestrator = next;
+        orchestrator = InitialAdmin.check(next);
     }
 
     // ------------------------------------------------------------------ views
@@ -316,6 +356,25 @@ contract NodeGrantPool is ReentrancyGuard {
     {
         Bond storage b = _bonds[tokenId];
         return (b.status, b.owner, b.granted, b.selfStake, b.unbondAt);
+    }
+
+    /// @notice ValidatorRegistryV2 `IValidatorStake` (X8): granted plus self stake of an
+    ///         ACTIVE bond; zero once the node has left (exiting stake carries no weight).
+    function stakeOf(uint256 tokenId) external view returns (uint256) {
+        Bond storage b = _bonds[tokenId];
+        return b.status == Status.Active ? b.granted + b.selfStake : 0;
+    }
+
+    /// @notice ValidatorRegistryV2 `IValidatorStake` (X8): s_min, the grant size; stake s_min
+    ///         gives weight 1.
+    function minStake() external view returns (uint256) {
+        return grantGrains;
+    }
+
+    /// @notice When an exiting bond's grant returns to the pool and its self-stake unlocks.
+    function exitTimes(uint256 tokenId) external view returns (uint64 grantReturnAt, uint64 unbondAt) {
+        Bond storage b = _bonds[tokenId];
+        return (b.grantReturnAt, b.unbondAt);
     }
 
     /// @notice The identity key recorded at the token's last grant (zero if never granted).
