@@ -62,7 +62,10 @@ jobs:
             -max_total_time=300 \
             -max_len=4096
         env:
-          RUSTFLAGS: "-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=edge -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Clink-dead-code -Cllvm-args=-sanitizer-coverage-stack-depth -C codegen-units=1"
+          # RUSTSEC-2026-0620: nightly sets cfg(nightly) in curve25519-dalek 4.1.3, which
+          # compiles its AVX-512 IFMA backend; the serial backend builds no vector code at all.
+          # scripts/ci/check_dalek_avx512.py refuses this workflow without it.
+          RUSTFLAGS: "--cfg curve25519_dalek_backend=\"serial\" -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=edge -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Clink-dead-code -Cllvm-args=-sanitizer-coverage-stack-depth -C codegen-units=1"
 
       - name: Upload crash artifacts
         if: failure()
