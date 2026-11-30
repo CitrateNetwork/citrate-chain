@@ -149,8 +149,7 @@ class EconConfig(unittest.TestCase):
                      "oracle_committee_min_members", "oracle_committee_quorum_bps",
                      "oracle_committee_min_quorum_count", "oracle_committee_max_term_seconds"}
         self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
-                                                "emission_topup_trigger_floor_max",
-                                                "treasury_timelock_seconds"} | oracle_v2)
+                                                "emission_topup_trigger_floor_max"} | oracle_v2)
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
             self.assertNotIn(k, c["emission"])
 
@@ -163,6 +162,14 @@ class EconConfig(unittest.TestCase):
         self.assertEqual(f["inference_provider_min_stake_grains"] * 1000, 100 * grain)  # was 100 SALT
         self.assertGreater(f["model_registration_fee_grains"], 0)
         self.assertGreater(f["inference_provider_min_stake_grains"], 0)
+
+    # Lead decision 2026-11-30: the treasury delay is governance.timelock_seconds.
+    def test_separate_treasury_delay_refused(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertNotIn("treasury_timelock_seconds", self.cfg["open"]["key"])
+        self.bad(lambda c: c["open"]["key"].update(treasury_timelock_seconds=dict(meta)), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(timelock_seconds=1), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(delay_seconds=1), "no separate treasury delay")
 
     def test_owner_value_relations_bite(self):
         cases = [

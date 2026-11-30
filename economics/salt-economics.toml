@@ -187,8 +187,7 @@ mint_cap_per_epoch = 500           # INV-I5: mints per attestor per epoch (owner
 governance_share_cap_bps = 3_300   # INV-I8: above governance.quorum_bps, below one third (owner 06:45Z)
 
 [treasury]
-# No value is fixed yet: the treasury timelock is a named key under [open.key.treasury_*]
-# below (INV-T2). It is separate from governance.timelock_seconds (INV-P2).
+# Treasury delay = governance.timelock_seconds (lead decision 2026-11-30: the controller IS the governance timelock).
 
 [genesis]
 chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
@@ -228,12 +227,6 @@ unit = "US dollars per epoch of validation rewards, fixed-point cents (ceremony 
 invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
 meaning = "upper governance bound of the same floor"
 consumers = "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)"
-
-[open.key.treasury_timelock_seconds]
-unit = "seconds"
-invariants = "INV-T2, INV-T1"
-meaning = "delay between queueing a treasury spend and executing it; separate from the governance timelock"
-consumers = "E2-5 Treasury constructor (delay), genesis builder"
 
 # Oracle v2 (ADR fed#745, E2-6): no values; the ADR constraints are checked once values exist.
 [open.key.oracle_min_update_interval_seconds]

@@ -230,6 +230,11 @@ def validate_open(cfg: dict) -> None:
             raise EconError(f"{where}: name must start with a section name and '_'")
         if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
             raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
+    # The treasury delay is governance.timelock_seconds (lead decision 2026-11-30); no separate
+    # treasury delay key may exist, open or set.
+    if any(k.startswith("treasury_") and "timelock" in k or k.startswith("treasury_delay")
+           for k in open_keys(cfg)) or any("timelock" in k or "delay" in k for k in cfg.get("treasury", {})):
+        raise EconError("treasury: no separate treasury delay; it is governance.timelock_seconds")
 
 
 def salt_amounts(cfg: dict) -> dict[str, int]:

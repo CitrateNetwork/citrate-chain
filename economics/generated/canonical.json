@@ -285,13 +285,7 @@
       "invariants": "INV-O1, INV-F4",
       "meaning": "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)",
       "unit": "seconds"
-    },
-    "treasury_timelock_seconds": {
-      "consumers": "E2-5 Treasury constructor (delay), genesis builder",
-      "invariants": "INV-T2, INV-T1",
-      "meaning": "delay between queueing a treasury spend and executing it; separate from the governance timelock",
-      "unit": "seconds"
     }
   },
-  "source_sha256": "dc333ae9c978c657e9a6de39bba5a1d2ca27014013f464cc6a30ffa4a49e4616"
+  "source_sha256": "7232c288276dc4dff86e598834128c0df7b39cee372fe52489e4bd8976b660d8"
 }
