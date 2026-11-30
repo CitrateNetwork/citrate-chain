@@ -38,8 +38,9 @@ import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 ///         Powers (paper G.7). Governance holds no power over individual tokens: there is no
 ///         governance revoke, and the verifier cannot be replaced. Credential revocation is the
 ///         attestor's, and reaches the token through the re-proof (attestedUntil lapses after d).
-///         The slasher (bound once, the validator registry's consensus-misconduct path) may
-///         SUSPEND a token; the slasher or governance may lift a suspension. Nothing burns a token.
+///         The slasher (fixed at construction: the validator registry's consensus-misconduct
+///         path, whose CREATE2 address the genesis builder computes first) may SUSPEND a token;
+///         the slasher or governance may lift a suspension. Nothing burns a token.
 contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof {
     using Strings for uint256;
     using Checkpoints for Checkpoints.Trace208;
@@ -66,8 +67,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     }
 
     IAttestorRegistry public immutable registry;
-    /// @notice May suspend (the validator registry's slashing path). Bound once; zero = unbound.
-    address public slasher;
+    /// @notice May suspend (the validator registry's slashing path). Immutable.
+    address public immutable slasher;
 
     mapping(uint256 => Token) private _tokens;
     mapping(uint256 => uint256) private _tokenOfNullifier;
@@ -86,7 +87,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     error Soulbound();
     error NotSlasher(address caller);
     error NotStatusAuthority(address caller);
-    error SlasherAlreadyBound(address slasher);
     error BadStatus(uint256 tokenId, uint8 status);
 
     /// @notice ERC-5192: the token is locked (soulbound) from mint.
@@ -94,7 +94,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     event Minted(uint256 indexed tokenId, address indexed to, address indexed attestor, uint256 nullifier);
     event Suspended(uint256 indexed tokenId);
     event Unsuspended(uint256 indexed tokenId);
-    event SlasherBound(address indexed slasher);
 
     // ── construction ───────────────────────────────────────────────────
 
@@ -104,18 +103,24 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @param governance_      SbtGovernor's executor (two-step transfer via Governable)
     /// @param revocationLimit_ d: seconds one proof keeps a token attested
     ///                         (genesis: IDENTITY_REVOCATION_TIME_LIMIT_DAYS x 86400)
+    /// @param slasher_         ValidatorRegistry v2's slashing path (its precomputed CREATE2
+    ///                         address); never changeable, so governance can never suspend
     constructor(
         IAttestorRegistry registry_,
         CitrateMembershipVerifier verifier_,
         address governance_,
-        uint64 revocationLimit_
+        uint64 revocationLimit_,
+        address slasher_
     )
         ERC721("Citrate Member", "CIT-MEMBER")
         Governable(governance_)
         NonRevocationReproof(verifier_, SCOPE, revocationLimit_)
     {
-        if (address(registry_) == address(0) || address(verifier_) == address(0)) revert ZeroAddress();
+        if (address(registry_) == address(0) || address(verifier_) == address(0) || slasher_ == address(0)) {
+            revert ZeroAddress();
+        }
         registry = registry_;
+        slasher = slasher_;
     }
 
     // ── mint ───────────────────────────────────────────────────────────
@@ -159,7 +164,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     /// @notice Consensus misconduct (the slasher only): out of the electorate and validation.
     function suspend(uint256 tokenId) external {
-        if (msg.sender != slasher || slasher == address(0)) revert NotSlasher(msg.sender);
+        if (msg.sender != slasher) revert NotSlasher(msg.sender);
         Token storage t = _requireStatus(tokenId, STATUS_ACTIVE);
         t.status = STATUS_SUSPENDED;
         _leaveLive(tokenId, t.mintAttestor);
@@ -168,7 +173,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     /// @notice Lifts a suspension (the slasher, or governance).
     function unsuspend(uint256 tokenId) external {
-        if (msg.sender != governance() && (msg.sender != slasher || slasher == address(0))) {
+        if (msg.sender != governance() && msg.sender != slasher) {
             revert NotStatusAuthority(msg.sender);
         }
         Token storage t = _requireStatus(tokenId, STATUS_SUSPENDED);
@@ -177,19 +182,10 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         emit Unsuspended(tokenId);
     }
 
-    /// @notice One-time bind of the slasher (the ceremony binds ValidatorRegistry v2 before the
-    ///         deployer renounces). After that no one can change it.
-    function bindSlasher(address slasher_) external onlyGovernance {
-        if (slasher != address(0)) revert SlasherAlreadyBound(slasher);
-        if (slasher_ == address(0)) revert ZeroAddress();
-        slasher = slasher_;
-        emit SlasherBound(slasher_);
-    }
-
     // ── ISbtElectorate ─────────────────────────────────────────────────
 
     /// @inheritdoc ISbtElectorate
-    /// @dev Reverts (ERC721NonexistentToken) for a token never minted or revoked.
+    /// @dev Reverts (ERC721NonexistentToken) for a token never minted (tokens are never burned).
     function ownerOf(uint256 tokenId) public view override(ERC721, ISbtElectorate) returns (address) {
         return super.ownerOf(tokenId);
     }
