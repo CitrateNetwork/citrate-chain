@@ -25,6 +25,15 @@ contract IdentityContractBad {
         tokenOf[keccak256(abi.encode(id))] = id;
     }
 
+    /// TOK-REV-2 #523 probe: one local variable must not hide the flow.
+    function reg(bytes calldata subject) external {
+        bytes memory b = subject;
+        // ruleid: tok1b-i3-7-identity-no-hash-of-input
+        bytes32 k = keccak256(b);
+        // ruleid: tok1b-i3-7-identity-no-hash-keyed-storage
+        tokenOf[k] = 1;
+    }
+
     function bindBytes(bytes calldata blob) external {
         // ruleid: tok1b-i3-7-identity-no-hash-of-input
         last = sha256(blob);

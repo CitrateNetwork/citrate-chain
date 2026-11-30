@@ -28,33 +28,48 @@ rules:
     languages: [solidity]
     severity: ERROR
     message: >
-      TOK1B INV-I1 (identity contracts): hashing the caller-supplied `$P`. A hash of an input
-      under src/identity/ can be a hash of an identifier; commit off chain with holder randomness.
-    patterns:
-      - pattern-either:
-          - pattern-inside: |
-              function $F(..., string $P, ...) { ... }
-          - pattern-inside: |
-              function $F(..., string calldata $P, ...) { ... }
-          - pattern-inside: |
-              function $F(..., string memory $P, ...) { ... }
-          - pattern-inside: |
-              function $F(..., bytes $P, ...) { ... }
-          - pattern-inside: |
-              function $F(..., bytes calldata $P, ...) { ... }
-          - pattern-inside: |
-              function $F(..., bytes memory $P, ...) { ... }
-      - pattern-either:
-          - pattern: keccak256(<... $P ...>)
-          - pattern: sha256(<... $P ...>)
+      TOK1B INV-I1 (identity contracts): a caller-supplied string or bytes value reaches
+      keccak256/sha256 (directly or through local variables). A hash of an input under
+      src/identity/ can be a hash of an identifier; commit off chain with holder randomness.
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  function $F(..., string $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., string calldata $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., string memory $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes calldata $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes memory $P, ...) { ... }
+          - pattern: $P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: keccak256($X)
+              - pattern: sha256($X)
+          - focus-metavariable: $X
 
   - id: tok1b-i3-7-identity-no-hash-keyed-storage
     languages: [solidity]
     severity: ERROR
     message: >
-      TOK1B INV-I1 (identity contracts): storage keyed by a hash computed here. Key identity
-      storage by token ids, nullifiers, roots or commitments supplied as field elements.
-    pattern-either:
-      - pattern: $M[keccak256(...)] = $V;
-      - pattern: $M[sha256(...)] = $V;
-      - pattern: $M[keccak256(...)][$K] = $V;
+      TOK1B INV-I1 (identity contracts): storage keyed by a hash computed here (directly or
+      through a local variable). Key identity storage by token ids, nullifiers, roots or
+      commitments supplied as field elements.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: keccak256(...)
+          - pattern: sha256(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $M[$K] = $V;
+              - pattern: $M[$K][$J] = $V;
+          - focus-metavariable: $K
