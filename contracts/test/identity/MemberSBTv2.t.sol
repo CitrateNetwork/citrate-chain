@@ -507,6 +507,64 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.liveCount(), 0);
     }
 
+    // ── X5 addendum for NodeGrantPool (TOK-ECON2, chain#528): identityOf, isEligible ──
+
+    /// identityOf = bytes32(nullifier): fixed at mint, unchanged by a re-proof, zero if unminted,
+    /// distinct for distinct holder secrets.
+    function test_identityOf_isTheNullifier_stableAcrossReproof() public {
+        assertEq(sbt.identityOf(1), bytes32(0));
+        _mintAlice();
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
+        assertEq(sbt.identityOf(2), bytes32(N_BOB));
+        assertTrue(sbt.identityOf(1) != sbt.identityOf(2));
+        vm.warp(T0 + 10 days);
+        _reproveNow(1, ROOT + 60, N_ALICE);
+        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
+        // a re-proof can never change it: another nullifier is refused for this token
+        _commit(kycA, 9061, ROOT + 61);
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT + 61, N_BOB, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
+        vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NullifierMismatch.selector, uint256(1)));
+        sbt.reprove(1, p);
+    }
+
+    /// isEligible = live (Active and attested) AND a re-proof dated after the bound attestor's
+    /// latest revocation (NonRevocationReproof.isPayoutEligible).
+    function test_isEligible_requiresLiveAndFreshProof() public {
+        assertFalse(sbt.isEligible(1)); // unminted
+        _mintAlice();
+        _mint(bob, kycA, ROOT, N_BOB);
+        vm.warp(T0 + 1 days);
+        assertTrue(sbt.isEligible(1));
+        // any revocation by the bound attestor makes earlier proofs stale for money paths
+        uint256[] memory a = new uint256[](1);
+        a[0] = 7;
+        vm.prank(kycA);
+        reg.revoke(1, a, 777);
+        assertTrue(sbt.isLive(1));
+        assertFalse(sbt.isEligible(1));
+        vm.warp(T0 + 1 days + 1);
+        _reproveNow(1, ROOT + 70, N_ALICE);
+        assertTrue(sbt.isEligible(1));
+        // suspended: not eligible
+        vm.prank(slasher);
+        sbt.suspend(1);
+        assertFalse(sbt.isEligible(1));
+        // lapsed: not eligible
+        uint64 late = T0 + WINDOW + 2 days;
+        vm.warp(late);
+        assertFalse(sbt.isEligible(2));
+        // lapsed, synced out, then re-proved but not yet synced back: still not eligible
+        sbt.syncAttestation(2);
+        vm.warp(late + 1);
+        _reproveNow(2, ROOT + 80, N_BOB);
+        assertTrue(sbt.isPayoutEligible(2));
+        assertFalse(sbt.isEligible(2));
+        sbt.syncAttestation(2);
+        assertTrue(sbt.isEligible(2));
+    }
+
     // ── INV-I8: attestor share for attestor-governance votes ───────────
 
     function test_countedForAttestorVote_capsShare() public {
