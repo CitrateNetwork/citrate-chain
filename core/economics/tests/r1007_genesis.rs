@@ -34,8 +34,14 @@ fn r1007_and_r1006_are_refused_and_their_pins_stay_prior_geneses() {
     use citrate_economics::genesis::GenesisError;
     for activation in [Some(0), None, Some(1)] {
         let _g = rule(activation);
-        assert!(matches!(GenesisConfig::r1007(), Err(GenesisError::Retired(_))));
-        assert!(matches!(GenesisConfig::r1006(), Err(GenesisError::Retired(_))));
+        assert!(matches!(
+            GenesisConfig::r1007(),
+            Err(GenesisError::Retired(_))
+        ));
+        assert!(matches!(
+            GenesisConfig::r1006(),
+            Err(GenesisError::Retired(_))
+        ));
         assert!(r1007::compute_genesis_hash_for_ceremony().is_err());
         for layout in [
             r1007::prior_layout().expect("r1007 layout"),

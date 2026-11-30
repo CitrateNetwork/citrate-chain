@@ -423,8 +423,14 @@ mod tests {
         let a = r1006::prior_genesis_block_at(&cfg, GENESIS_TIMESTAMP).expect("prior fixture");
         let b = r1006::prior_genesis_block_at(&prior_layout().expect("r1007"), GENESIS_TIMESTAMP)
             .expect("prior fixture");
-        assert_eq!(a.header.block_hash, b.header.block_hash, "two builds differ");
-        assert_eq!(a.header.timestamp, GENESIS_TIMESTAMP, "stamped at the ceremony");
+        assert_eq!(
+            a.header.block_hash, b.header.block_hash,
+            "two builds differ"
+        );
+        assert_eq!(
+            a.header.timestamp, GENESIS_TIMESTAMP,
+            "stamped at the ceremony"
+        );
         assert_eq!(
             *a.header.block_hash.as_bytes(),
             citrate_consensus::hardening::R1007_GENESIS,

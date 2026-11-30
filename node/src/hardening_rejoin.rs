@@ -1425,9 +1425,8 @@ pub(crate) mod tests {
                 chain_id,
                 ..Default::default()
             };
-            let h =
-                crate::genesis::initialize_genesis_state_with_profile(st, ex, &cfg, profile)
-                    .await?;
+            let h = crate::genesis::initialize_genesis_state_with_profile(st, ex, &cfg, profile)
+                .await?;
             Ok(*h.as_bytes())
         }
         for profile in [

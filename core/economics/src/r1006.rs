@@ -651,7 +651,10 @@ mod tests {
             .expect("prior fixture");
         let b = prior_genesis_block_at(&prior_layout().expect("r1006 layout"), at)
             .expect("prior fixture");
-        assert_eq!(a.header.block_hash, b.header.block_hash, "two builds differ");
+        assert_eq!(
+            a.header.block_hash, b.header.block_hash,
+            "two builds differ"
+        );
         assert_eq!(
             *a.header.block_hash.as_bytes(),
             citrate_consensus::hardening::R1006_GENESIS,
@@ -665,7 +668,10 @@ mod tests {
     /// (GenesisCheck PriorGenesisHashes), distinct from r1005's.
     #[test]
     fn r1006_genesis_is_refused_and_its_pin_stays_a_prior_genesis() {
-        assert!(matches!(GenesisConfig::r1006(), Err(GenesisError::Retired(_))));
+        assert!(matches!(
+            GenesisConfig::r1006(),
+            Err(GenesisError::Retired(_))
+        ));
         let layout = prior_layout().expect("r1006 layout");
         assert!(matches!(
             genesis_block_hash(&layout),

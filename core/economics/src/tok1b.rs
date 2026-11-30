@@ -146,7 +146,10 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
     for a in &f.accounts {
         let addr = address(&a.address)?;
         if prev.is_some_and(|p| p >= addr.0) {
-            return Err(invalid(format!("{}: accounts not strictly sorted", a.address)));
+            return Err(invalid(format!(
+                "{}: accounts not strictly sorted",
+                a.address
+            )));
         }
         prev = Some(addr.0);
         let code = match &a.code {
@@ -179,10 +182,14 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
             .ok_or_else(|| invalid(format!("bucket {id} has no holder")))?;
         let h = address(a)?;
         if h == EMISSION_POOL_ADDRESS {
-            return Err(invalid(format!("bucket {id}: holder is the emission account")));
+            return Err(invalid(format!(
+                "bucket {id}: holder is the emission account"
+            )));
         }
         if holders.insert(h, id).is_some() {
-            return Err(invalid(format!("bucket {id}: holder {a} holds another bucket")));
+            return Err(invalid(format!(
+                "bucket {id}: holder {a} holds another bucket"
+            )));
         }
     }
     let known: HashSet<&str> = ALLOCATION.iter().map(|(b, _, _)| *b).collect();
@@ -196,9 +203,8 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
         )));
     }
 
-    let emission = U256::from(
-        bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?,
-    );
+    let emission =
+        U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
     let mut held = U256::zero();
     let mut emission_seen = false;
     for acct in &accounts {
@@ -214,7 +220,9 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
                 )));
             }
             emission_seen = true;
-            held = held.checked_add(emission).ok_or(GenesisError::ExceedsSupply)?;
+            held = held
+                .checked_add(emission)
+                .ok_or(GenesisError::ExceedsSupply)?;
             continue;
         }
         match holders.remove(&acct.address) {
@@ -253,7 +261,9 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
         )));
     }
     if held != U256::from(MAX_SUPPLY_GRAINS) {
-        return Err(invalid("the buckets do not sum to MAX_SUPPLY_GRAINS (INV-S2)"));
+        return Err(invalid(
+            "the buckets do not sum to MAX_SUPPLY_GRAINS (INV-S2)",
+        ));
     }
     let treasury = address(
         f.buckets
@@ -292,10 +302,14 @@ mod tests {
             i += 1;
         }
         let e = bucket_grains(EMISSION_BUCKET).expect("emission");
-        accounts.push(json!({"address": "0x000000000000000000000000000000c17a7ee001",
-            "balance": format!("0x{e:x}"), "nonce": 0}));
-        accounts.push(json!({"address": "0x4e59b44847b379578588920ca78fbf26c0b4956c",
-            "balance": "0x0", "nonce": 1, "code": "0x7fff"}));
+        accounts.push(
+            json!({"address": "0x000000000000000000000000000000c17a7ee001",
+            "balance": format!("0x{e:x}"), "nonce": 0}),
+        );
+        accounts.push(
+            json!({"address": "0x4e59b44847b379578588920ca78fbf26c0b4956c",
+            "balance": "0x0", "nonce": 1, "code": "0x7fff"}),
+        );
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
         json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
@@ -326,7 +340,10 @@ mod tests {
             pool.balance,
             U256::from(bucket_grains(EMISSION_BUCKET).expect("emission"))
         );
-        assert_eq!(U256::from(crate::TOTAL_SUPPLY) * crate::wei_per_salt(), total);
+        assert_eq!(
+            U256::from(crate::TOTAL_SUPPLY) * crate::wei_per_salt(),
+            total
+        );
     }
 
     /// WP-P4-3 property on the TOK1B profile: block 0 seeds exactly the declared
@@ -362,14 +379,22 @@ mod tests {
     fn salt_outside_the_buckets_is_refused() {
         let mut v = fixture();
         v["accounts"][8]["balance"] = json!("0x1");
-        assert!(err(&v).contains("outside the genesis buckets"), "{}", err(&v));
+        assert!(
+            err(&v).contains("outside the genesis buckets"),
+            "{}",
+            err(&v)
+        );
     }
 
     #[test]
     fn the_emission_account_is_fixed_and_exact() {
         let mut v = fixture();
         v["accounts"][6]["balance"] = json!("0x0");
-        assert!(err(&v).contains("protocol account must hold exactly"), "{}", err(&v));
+        assert!(
+            err(&v).contains("protocol account must hold exactly"),
+            "{}",
+            err(&v)
+        );
 
         let mut v = fixture();
         v["accounts"][6]["code"] = json!("0x00");
@@ -441,8 +466,14 @@ mod tests {
             );
         }
         assert!(crate::genesis::retired_profile(PROFILE).is_none());
-        assert!(matches!(GenesisConfig::r1007(), Err(GenesisError::Retired(_))));
-        assert!(matches!(GenesisConfig::r1006(), Err(GenesisError::Retired(_))));
+        assert!(matches!(
+            GenesisConfig::r1007(),
+            Err(GenesisError::Retired(_))
+        ));
+        assert!(matches!(
+            GenesisConfig::r1006(),
+            Err(GenesisError::Retired(_))
+        ));
         assert!(matches!(
             GenesisConfig::testnet_beta().validate(),
             Err(GenesisError::ExceedsSupply)

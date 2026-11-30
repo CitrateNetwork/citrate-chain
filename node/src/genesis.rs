@@ -37,7 +37,9 @@ impl Default for GenesisConfig {
     /// this config.
     fn default() -> Self {
         Self {
-            chain_id: 40204,
+            // A devnet (crosswalk X19): the TOK1B chain id builds only the TOK1B genesis.
+            // Callers set the node's own chain id (`GenesisConfig { chain_id, ..Default }`).
+            chain_id: crate::config::DEV_CHAIN_ID,
             timestamp: CANONICAL_GENESIS_TIMESTAMP,
             initial_accounts: vec![
                 // Dev account with initial balance (ed25519)
@@ -81,14 +83,10 @@ impl Default for GenesisConfig {
 /// (`citrate_economics::tok1b::PROFILE`) joins with GEN-S1 N1-3/N1-4, and only after the
 /// pool-debit emission (crosswalk X17; see the `tok1b_is_compiled_only_after_emission_debits
 /// _the_pool` test).
-pub const COMPILED_GENESIS_PROFILES: &[&str] = &[
-    "default",
-    "testnet_beta",
-    "team_testnet",
-    "mainnet",
-    R1006_PROFILE,
-    R1007_PROFILE,
-];
+/// The 1T-era profiles (testnet_beta, r1006, r1007) and the legacy `mainnet` layout are
+/// refused by this build (`citrate_economics::genesis::profile_refusal`); `default` and
+/// `team_testnet` build on a devnet chain id only.
+pub const COMPILED_GENESIS_PROFILES: &[&str] = &["default", "team_testnet"];
 
 /// The genesis profile whose block 0 holds the ceremony's contracts (r1006).
 pub const R1006_PROFILE: &str = "r1006";
@@ -415,12 +413,15 @@ pub async fn initialize_genesis_state(
 
 /// Initialize genesis state with an explicit genesis profile selector.
 ///
-/// The `genesis_profile` chooses which economics genesis configuration to use:
-/// - `Some("team_testnet")` — team testnet with 10 pre-funded validators
-/// - `Some("testnet_beta")` — public testnet beta
-/// - `Some("mainnet")` — mainnet genesis
-/// - `Some("default")` — devnet accounts
-/// - `None` — infer from chain_id (backward compatible)
+/// The `genesis_profile` chooses which economics genesis configuration to use
+/// ([`COMPILED_GENESIS_PROFILES`]), on a devnet chain id only:
+/// - `Some("team_testnet")`: team testnet with 10 pre-funded validators
+/// - `Some("default")` or `None`: devnet accounts
+///
+/// Refused before any block 0 is built (`citrate_economics::genesis::profile_refusal`,
+/// crosswalk X4/X19): every profile, and no profile, on the TOK1B chain id until the TOK1B
+/// profile is compiled (N1-3/N1-4, after X17); the 1T-era profiles (testnet_beta, r1006,
+/// r1007) and the legacy `mainnet` layout on every chain id.
 ///
 /// Any other name is refused. A profile this build does not compile (a typo, or a
 /// network whose genesis is not in this release) must never fall back to the chain-id
@@ -432,10 +433,11 @@ pub async fn initialize_genesis_state_with_profile(
     genesis_profile: Option<&str>,
 ) -> anyhow::Result<Hash> {
     // A profile this build refuses (crosswalk X4) is refused before any block 0 is built.
-    if let Some(why) =
-        citrate_economics::genesis::profile_refusal(config.chain_id, genesis_profile)
+    if let Some(why) = citrate_economics::genesis::profile_refusal(config.chain_id, genesis_profile)
     {
-        anyhow::bail!("[chain] genesis_profile = {genesis_profile:?} is refused by this build: {why}");
+        anyhow::bail!(
+            "[chain] genesis_profile = {genesis_profile:?} is refused by this build: {why}"
+        );
     }
 
     // Create genesis block. r1007 is stamped at ceremony time
@@ -484,14 +486,9 @@ pub async fn initialize_genesis_state_with_profile(
                 COMPILED_GENESIS_PROFILES.join(", ")
             );
         }
-        None => {
-            // Backward compatible: infer from chain_id
-            if config.chain_id == 40204 {
-                EconomicsGenesisConfig::testnet_beta()
-            } else {
-                EconomicsGenesisConfig::default()
-            }
-        }
+        // No profile: the devnet default. On the TOK1B chain id `profile_refusal` has
+        // already refused it (the chain-id default was testnet_beta there).
+        None => EconomicsGenesisConfig::default(),
     };
 
     // Use the SHARED genesis initialization function.
@@ -685,7 +682,12 @@ mod tests {
         // TOK1B E0-5 / crosswalk X4: testnet_beta (r1005), r1006 and r1007 allocate 1T SALT;
         // this build carries the 1B cap and refuses them by name (and the chain-id
         // fallback on 40204, which was testnet_beta), before any block 0 is built.
-        for p in [Some("testnet_beta"), Some(R1006_PROFILE), Some(R1007_PROFILE), None] {
+        for p in [
+            Some("testnet_beta"),
+            Some(R1006_PROFILE),
+            Some(R1007_PROFILE),
+            None,
+        ] {
             let e = match build_with_profile(40204, p).await {
                 Ok(h) => panic!(
                     "genesis_profile {p:?} built block 0 {} instead of being refused",
@@ -766,7 +768,10 @@ mod tests {
     /// one, never the TOK1B chain id (X19).
     #[test]
     fn the_default_genesis_config_is_a_devnet_one() {
-        assert_eq!(GenesisConfig::default().chain_id, crate::config::DEV_CHAIN_ID);
+        assert_eq!(
+            GenesisConfig::default().chain_id,
+            crate::config::DEV_CHAIN_ID
+        );
         assert_eq!(
             crate::config::DEV_CHAIN_ID,
             citrate_economics::genesis::DEVNET_CHAIN_ID
@@ -795,7 +800,10 @@ mod tests {
             // Negative control while tok1b is not compiled: today's emission mints, so the
             // probe is live. When the pool-debit wiring lands this flips: N1-3 then compiles
             // tok1b and drops this branch.
-            assert!(mints, "the probe no longer sees a minting emission (X17: see above)");
+            assert!(
+                mints,
+                "the probe no longer sees a minting emission (X17: see above)"
+            );
         }
     }
 
@@ -810,10 +818,9 @@ mod tests {
         use primitive_types::U256;
         let ex = Executor::with_chain_id(Arc::new(StateDB::new()), crate::config::DEV_CHAIN_ID);
         let pool = citrate_economics::tok1b::EMISSION_POOL_ADDRESS;
-        let pool_grains = citrate_economics::tok1b::bucket_grains(
-            citrate_economics::tok1b::EMISSION_BUCKET,
-        )
-        .expect("the EMISSION_POOL bucket");
+        let pool_grains =
+            citrate_economics::tok1b::bucket_grains(citrate_economics::tok1b::EMISSION_BUCKET)
+                .expect("the EMISSION_POOL bucket");
         ex.set_balance(&Address(pool.0), U256::from(pool_grains));
         let coinbase = [0x77u8; 20];
         let blue = BlockBuilder::new()
@@ -833,8 +840,8 @@ mod tests {
         let treasury = crate::canonical_apply::canonical_reward_config().treasury_address;
         let touched = |ex: &Executor| {
             [Address(pool.0), Address(coinbase), treasury]
-            .iter()
-            .fold(U256::zero(), |acc, a| acc + ex.get_balance(a))
+                .iter()
+                .fold(U256::zero(), |acc, a| acc + ex.get_balance(a))
         };
         let before = touched(&ex);
         ex.execute_mergeset(
