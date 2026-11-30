@@ -5,31 +5,58 @@ import {Test} from "forge-std/Test.sol";
 import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 
-/// @notice Test fixture: an in-memory electorate (test-only; MemberSBT v2 is ID-S3 I3-3).
+/// @notice Test fixture: an in-memory electorate with status history (test-only; MemberSBT v2
+///         is ID-S3 I3-3 and implements ISbtElectorate).
 contract FixtureElectorate is ISbtElectorate {
+    struct Point {
+        uint64 t;
+        uint256 v;
+    }
+
     mapping(uint256 => address) internal _owner;
     mapping(uint256 => uint64) internal _minted;
-    mapping(uint256 => bool) internal _live;
-    uint256 internal _liveCount;
+    mapping(uint256 => Point[]) internal _status; // v = 1 live, 0 not
+    Point[] internal _count;
+
+    function _now() internal view returns (uint64) {
+        return uint64(block.timestamp);
+    }
+
+    function _push(Point[] storage h, uint256 v) internal {
+        if (h.length != 0 && h[h.length - 1].t == _now()) h[h.length - 1].v = v;
+        else h.push(Point({t: _now(), v: v}));
+    }
+
+    function _at(Point[] storage h, uint64 t) internal view returns (uint256) {
+        for (uint256 i = h.length; i > 0; --i) {
+            if (h[i - 1].t <= t) return h[i - 1].v;
+        }
+        return 0;
+    }
+
+    function _last(Point[] storage h) internal view returns (uint256) {
+        return h.length == 0 ? 0 : h[h.length - 1].v;
+    }
 
     function mint(uint256 id, address to) external {
         _owner[id] = to;
-        _minted[id] = uint64(block.timestamp);
-        _live[id] = true;
-        _liveCount++;
+        _minted[id] = _now();
+        _push(_status[id], 1);
+        _push(_count, _last(_count) + 1);
     }
 
     function setLive(uint256 id, bool on) external {
-        if (_live[id] == on) return;
-        _live[id] = on;
-        if (on) _liveCount++;
-        else _liveCount--;
+        if ((_last(_status[id]) == 1) == on) return;
+        _push(_status[id], on ? 1 : 0);
+        _push(_count, on ? _last(_count) + 1 : _last(_count) - 1);
     }
 
     function ownerOf(uint256 id) external view returns (address) { return _owner[id]; }
-    function isLive(uint256 id) external view returns (bool) { return _live[id]; }
+    function isLive(uint256 id) external view returns (bool) { return _last(_status[id]) == 1; }
     function mintedAt(uint256 id) external view returns (uint64) { return _minted[id]; }
-    function liveCount() external view returns (uint256) { return _liveCount; }
+    function liveCount() external view returns (uint256) { return _last(_count); }
+    function liveAt(uint256 id, uint64 t) external view returns (bool) { return _at(_status[id], t) == 1; }
+    function liveCountAt(uint64 t) external view returns (uint256) { return _at(_count, t); }
 }
 
 /// @notice Target a passed proposal calls.
@@ -335,5 +362,49 @@ contract SbtGovernorTest is Test {
         new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 0);
         vm.expectRevert(SbtGovernor.BadConfig.selector);
         new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 10_001);
+    }
+
+    // ---------------------------------------------------------------- review #514 (TOK-REV-1)
+
+    // PoC (a): quarantined at the snapshot, reinstated during the vote: not in the snapshot set,
+    // so it cannot vote, whatever the call order (T1-5 Weight).
+    function test_reinstatedAfterSnapshotCannotVote() public {
+        sbt.setLive(K3, false);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        sbt.setLive(K3, true);
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, K3));
+        gov.castVote(id, K3, FOR, _none());
+        assertEq(gov.getProposal(id).electorate, 2, "electorate = live at the snapshot");
+    }
+
+    // PoC (b): a delegate quarantined after the snapshot does not strand its delegators.
+    function test_delegatorsVoteDirectlyIfDelegateNoLongerLive() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        sbt.setLive(K1, false);
+        _vote(id, K2, carol, FOR, _none());
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 1);
+    }
+
+    function test_delegatorStillBoundWhileDelegateLive() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegatedAtSnapshot.selector, K2));
+        gov.castVote(id, K2, FOR, _none());
+    }
+
+    // Finding 2: the governor holds no SALT, so a proposal carrying value is refused up front.
+    function test_valueProposalRefused() public {
+        vm.prank(bob);
+        vm.expectRevert(SbtGovernor.ValueNotSupported.selector);
+        gov.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(box), 1, "");
     }
 }
