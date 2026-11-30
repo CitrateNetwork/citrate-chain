@@ -23,9 +23,12 @@
 (* which in the full-set regime is "faulty < 1/3". The tail that g4-sampling *)
 (* (salt_1b committee_safety) must bound is this joint event (an oversized   *)
 (* committee or a faulty share), not the faulty share alone.               *)
-(* StepSeconds names the checkpoint step length, open for the owner (G4):   *)
-(* it changes the per-year sampling tail and the wall time of MissLimit,    *)
-(* not this module's safety argument, so the configs leave it unset.        *)
+(* Owner 2026-11-30 05:20Z: Q14 fixes this bound as the committee rule     *)
+(* (INV_C2_CommitteeBound); Q6 fixes the checkpoint step at StepSeconds =   *)
+(* 12 (12 s finality; MissLimit = 24 steps is then about 5 minutes). The    *)
+(* step length changes the per-year sampling tail, not this module's safety *)
+(* argument. ExpectedW is the committee size in weight units and stays a    *)
+(* named constant until the sim confirms it (about 10,000 to 11,000).       *)
 (* Honest members keep a durable signed-vote record (one vote per step).   *)
 (* Faulty members vote freely. A faulty member that registered an           *)
 (* aggregation key without a proof of possession (a rogue key) can forge    *)
@@ -68,12 +71,14 @@ CONSTANTS
     MissLimit,      \* consecutive missed steps before leaving the eligible set (24)
     MaxVrfKeys,
     ExpectedW,      \* expected committee weight under self-selection (C weight units)
-    StepSeconds,    \* checkpoint step length: open (owner, G4); not used by the logic
+    StepSeconds,    \* checkpoint step length in seconds (owner Q6: 12); not used by the logic
     PerCandidate, AssumeA2, A2Form, PoPCheck, KeyBindCheck, LivenessRule
 
 UnitWeight == [m \in Members |-> 1]
 \* Mixed weights 1 and 2 (INV-W2 range): the faulty members and one honest weigh 2.
 MixedWeight == [m \in Members |-> IF m \in Faulty \/ m = CHOOSE h \in Members \ Faulty : TRUE THEN 2 ELSE 1]
+
+ASSUME StepSeconds = 12
 
 Steps == 1..NSteps
 Honest == Members \ Faulty
@@ -234,6 +239,12 @@ LiveSpec == Spec /\ \A m \in Members : WF_vars(SubmitEvidence(m))
 INV_C1 ==
     /\ \A s \in Steps, h1, h2 \in Hashes : comm[<<s, h1>>] = comm[<<s, h2>>]
     /\ selOK
+
+\* INV-C2 hypothesis (owner Q14, 2026-11-30 05:20Z): every step's committee has
+\* realized + faulty weight below twice the step's quorum (expected-weight quorum).
+INV_C2_CommitteeBound ==
+    \A s \in 1..cur, h \in Hashes :
+        SumW(comm[<<s, h>>]) + SumW(comm[<<s, h>>] \cap Faulty) < 2 * quor[s]
 
 \* INV-C2: no two conflicting checkpoints finalize at one step.
 INV_C2 == \A s \in Steps : Cardinality(fin[s]) <= 1
