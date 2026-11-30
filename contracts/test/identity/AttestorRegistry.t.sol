@@ -43,23 +43,24 @@ contract AttestorRegistryTest is Test {
         DEVICE = reg.SCOPE_DEVICE();
                 _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kycA, KYC, 3, 3300)));
         _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kybB, KYB, 3, 3300)));
-        _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYC, minter)));
     }
 
     // ── helpers ────────────────────────────────────────────────────────
 
-    function _newRegistry(uint64 epoch, uint32 maxCap, uint16 maxGov) internal returns (AttestorRegistry) {
+    function _newRegistry(uint64 epoch, uint32 maxCap, uint16 maxGov) internal returns (AttestorRegistry r) {
+        r = _unsealedRegistry(epoch, maxCap, maxGov);
+        r.bindGovernor(address(gov));
+        r.bindSunset(address(sunset));
+        r.bindMinter(minter);
+        r.seal();
+    }
+
+    /// Block-0 method (lead 2026-11-30 ~09:00Z): this test contract is the ceremonyDeployer.
+    function _unsealedRegistry(uint64 epoch, uint32 maxCap, uint16 maxGov) internal returns (AttestorRegistry) {
         AttestorRegistry.InitialAttestor[] memory none = new AttestorRegistry.InitialAttestor[](0);
         return new AttestorRegistry(
-            AttestorRegistry.Config({
-                governor: address(gov),
-                guardian: guardian,
-                sunset: address(sunset),
-                mintEpochSeconds: epoch,
-                maxMintCap: maxCap,
-                maxGovCapBps: maxGov
-            }),
-            address(0),
+            address(this),
+            AttestorRegistry.Bounds({guardian: guardian, mintEpochSeconds: epoch, maxMintCap: maxCap, maxGovCapBps: maxGov}),
             none
         );
     }
@@ -504,33 +505,75 @@ contract AttestorRegistryTest is Test {
         assertTrue(reg.isActive(address(0xC3)));
     }
 
-    /// Block 0 needs attestors and the KYC minter before any vote can pass: the constructor seeds
-    /// them, within the same bounds.
-    function test_A2C06_constructorSeedsGenesisAttestorsAndMinter() public {
+    /// Block 0 needs attestors before any vote can pass: the constructor seeds them, within the
+    /// same bounds.
+    function test_A2C06_constructorSeedsGenesisAttestors() public {
         AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](2);
         init[0] = AttestorRegistry.InitialAttestor(kycA, KYC, 500, 3300);
         init[1] = AttestorRegistry.InitialAttestor(kybB, KYB, 10, 0);
-        AttestorRegistry.Config memory cfg = AttestorRegistry.Config({
-            governor: address(gov),
+        AttestorRegistry.Bounds memory bnd = AttestorRegistry.Bounds({
             guardian: guardian,
-            sunset: address(sunset),
             mintEpochSeconds: EPOCH,
             maxMintCap: MAX_MINT_CAP,
             maxGovCapBps: MAX_GOV_CAP_BPS
         });
-        AttestorRegistry r = new AttestorRegistry(cfg, minter, init);
-        assertTrue(r.hasScope(kycA, KYC));
-        assertTrue(r.hasScope(kybB, KYB));
+        AttestorRegistry r = new AttestorRegistry(address(this), bnd, init);
+        assertTrue(r.isActive(kycA));
         assertEq(r.mintCap(kycA), 500);
         assertEq(r.govCapBps(kycA), 3300);
-        assertEq(r.minterOf(KYC), minter);
-        assertEq(address(r.governor()), address(gov));
         init[1] = AttestorRegistry.InitialAttestor(kybB, KYB, 501, 0);
         vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
-        new AttestorRegistry(cfg, minter, init);
-        cfg.governor = address(0);
+        new AttestorRegistry(address(this), bnd, init);
         vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
-        new AttestorRegistry(cfg, minter, new AttestorRegistry.InitialAttestor[](0));
+        new AttestorRegistry(address(0), bnd, new AttestorRegistry.InitialAttestor[](0));
+    }
+
+    // ── block-0 deploy method: one-shot binds by the ceremonyDeployer, then seal ──
+
+    function test_bind_onlyCeremonyDeployerOnceThenSeal() public {
+        AttestorRegistry r = _unsealedRegistry(EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
+        assertEq(r.ceremonyDeployer(), address(this));
+        assertFalse(r.isSealed());
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotCeremonyDeployer.selector, stranger));
+        r.bindGovernor(address(gov));
+        // seal needs every bind
+        vm.expectRevert(AttestorRegistry.BindMissing.selector);
+        r.seal();
+        r.bindGovernor(address(gov));
+        vm.expectRevert(AttestorRegistry.AlreadyBound.selector);
+        r.bindGovernor(stranger);
+        r.bindSunset(address(sunset));
+        vm.expectRevert(AttestorRegistry.AlreadyBound.selector);
+        r.bindSunset(stranger);
+        vm.expectRevert(AttestorRegistry.BindMissing.selector);
+        r.seal();
+        vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
+        r.bindMinter(address(0));
+        r.bindMinter(minter);
+        r.seal();
+        assertTrue(r.isSealed());
+        assertEq(address(r.governor()), address(gov));
+        assertEq(address(r.sunset()), address(sunset));
+        assertEq(r.minterOf(KYC), minter);
+        // after the seal the deployer has no power at all
+        vm.expectRevert(AttestorRegistry.Sealed.selector);
+        r.seal();
+        vm.expectRevert(AttestorRegistry.Sealed.selector);
+        r.bindMinter(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(this)));
+        r.addAttestor(stranger, KYC, 1, 1);
+    }
+
+    /// Before the seal the governed surface is closed (no setters, no freeze), not open.
+    function test_beforeSeal_setterAndFreezeRefused() public {
+        AttestorRegistry r = _unsealedRegistry(EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
+        r.bindGovernor(address(gov));
+        vm.expectRevert(AttestorRegistry.NotSealed.selector);
+        gov.exec(2, address(r), abi.encodeCall(AttestorRegistry.addAttestor, (stranger, KYC, 1, 1)));
+        vm.prank(guardian);
+        vm.expectRevert(AttestorRegistry.NotSealed.selector);
+        r.freezeAttestor(kycA);
     }
 
     // ── A2C-07: guardian freeze until the sunset; revocation never blocked ──
