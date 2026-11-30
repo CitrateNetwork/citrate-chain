@@ -25,11 +25,22 @@ interface IAttestationFreshness {
 /// @notice The MemberSBTv2 surface the registry needs as its slasher (chain#530).
 interface IMemberSBTv2 is IMemberSBTv2View, IAttestationFreshness {
     function slasher() external view returns (address);
+    /// @dev Accepts Active (1) or Lapsed (3) (#530 A2C-02); anything else reverts.
     function suspend(uint256 tokenId) external;
+    /// @dev 0 None, 1 Active, 2 Suspended, 3 Lapsed (MemberSBTv2 STATUS_*).
+    function statusOf(uint256 tokenId) external view returns (uint8);
 }
 
 /// @notice NodeGrantPool (TOK1B E2-1, chain#528, interface X8 amendment 8): the registry reads the
 ///         bond and, as the pool's `registry`, releases it at exit and slashes it on evidence.
+/// @notice SbtGovernor (#514/#519): the only path that lifts an institution group's equivocation bar.
+interface ISbtGovernorView {
+    function timelockDelay() external view returns (uint64);
+    function quorumBps() external view returns (uint16);
+    /// @dev class: 0 General, 1 Parameter, 2 Attestor (SbtGovernor.ProposalClass).
+    function isExecuting(uint8 class_) external view returns (bool);
+}
+
 /// @notice The stake views (#528 X8) the weight function reads.
 interface IValidatorStake {
     /// @dev Granted + self stake of an ACTIVE bond, 0 otherwise.
@@ -97,6 +108,8 @@ contract ValidatorRegistryV2 {
     uint8 internal constant BOND_ACTIVE = 1;
     uint8 internal constant BOND_UNBONDING = 2;
     uint8 internal constant BOND_EXITED = 3;
+    uint8 internal constant SBT_ACTIVE = 1;
+    uint8 internal constant SBT_LAPSED = 3;
 
     /// @notice MemberSBT v2 (also the freshness source) and NodeGrantPool are bound once each by the
     ///         ceremony deployer, then the registry is sealed (BLOCK-0 DEPLOY METHOD): both peers name
@@ -104,6 +117,8 @@ contract ValidatorRegistryV2 {
     IMemberSBTv2 public sbt;
     IAttestationFreshness public freshness;
     INodeGrantPool public grantPool;
+    /// @notice The SbtGovernor, bound once in the ceremony (deployed after this registry).
+    ISbtGovernorView public governor;
     address public immutable ceremonyDeployer;
     IAttestorScopes public immutable attestors;
     /// @notice Set by seal() once every bind is done; the deployer has no power afterwards.
@@ -160,6 +175,7 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => bytes32) private _instKeyGroupOfNode; // signing node -> owner group (A2C-13)
     mapping(uint256 => bool) public tokenSlashed;
     mapping(bytes32 => bool) public institutionSlashed; // an equivocating institution key bars its group
+    mapping(bytes32 => bytes32) public institutionBarEvidence; // the evidence record that barred it
     mapping(bytes32 => bool) public usedEvidence;
     bytes32 public genesisHash;
 
@@ -227,6 +243,9 @@ contract ValidatorRegistryV2 {
     );
     event InstitutionKeysUnbound(bytes32 indexed ownerGroup, bytes32 indexed nodeId);
     event GenesisHashRecorded(bytes32 genesisHash);
+    event GovernorBound(address indexed governor);
+    event GenesisHashSetByGovernance(bytes32 genesisHash);
+    event InstitutionBarLifted(bytes32 indexed ownerGroup, bytes32 indexed evidenceId);
     event EquivocationSlashed(
         bytes32 indexed edKey, bytes32 indexed evidenceId, uint8 kind, uint256 tokenId, bytes32 ownerGroup,
         uint64 height, bool bondSlashed, bool sbtSuspended
@@ -276,6 +295,10 @@ contract ValidatorRegistryV2 {
     error GenesisNotRecorded();
     error GenesisAlreadyRecorded();
     error GenesisHashUnavailable();
+    error EvidenceTooOld(uint64 epoch, uint256 acceptedUntil);
+    error NotGovernanceProposal();
+    error NotBarred(bytes32 ownerGroup);
+    error WrongEvidence(bytes32 ownerGroup, bytes32 evidenceId);
     error InstitutionKeysNotBound(bytes32 ownerGroup);
     error NotOwnerGroupAdmin(bytes32 ownerGroup);
 
@@ -310,13 +333,31 @@ contract ValidatorRegistryV2 {
         emit GrantPoolBound(pool_);
     }
 
-    /// @notice Ends the ceremony for this contract: only the deployer, only once both peers are
+    /// @notice One-time bind of the SbtGovernor: once, by the ceremony deployer, before seal(), and
+    ///         only to a governor whose timelock and quorum are at least the generated
+    ///         GOVERNANCE_TIMELOCK_SECONDS (14 days) and GOVERNANCE_QUORUM_BPS (20%), the bar-lift
+    ///         terms of the overall lead's decision (owner-delegated, 2026-11-30).
+    function bindGovernor(address governor_) external {
+        _onlyUnsealedDeployer();
+        if (address(governor) != address(0)) revert AlreadyBound();
+        if (governor_ == address(0)) revert ZeroAddress();
+        ISbtGovernorView g = ISbtGovernorView(governor_);
+        if (g.timelockDelay() < E.GOVERNANCE_TIMELOCK_SECONDS || g.quorumBps() < E.GOVERNANCE_QUORUM_BPS) {
+            revert NotPaired(governor_);
+        }
+        governor = g;
+        emit GovernorBound(governor_);
+    }
+
+    /// @notice Ends the ceremony for this contract: only the deployer, only once every peer is
     ///         bound (else BindMissing). Afterwards no bind can run (Sealed), the deployer is never
     ///         consulted again, and only now do reads of the bound peers work (NotSealed before).
     function seal() external {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
         if (isSealed) revert Sealed();
-        if (address(sbt) == address(0) || address(grantPool) == address(0)) revert BindMissing();
+        if (address(sbt) == address(0) || address(grantPool) == address(0) || address(governor) == address(0)) {
+            revert BindMissing();
+        }
         isSealed = true;
         emit RegistrySealed();
     }
@@ -641,9 +682,14 @@ contract ValidatorRegistryV2 {
 
     // ─────────────────────── equivocation (C2-4 library, #547) ───────────────────────
 
-    /// @notice Permissionless, once, within the first 256 blocks: records blockhash(0), the genesis
-    ///         hash the checkpoint votes name.
+    /// @notice Permissionless, once, on the live chain after the seal, within the first 256 blocks:
+    ///         records blockhash(0), the genesis hash the checkpoint votes name. The genesis hash
+    ///         commits to the block-0 state, so it can never be written in the ceremony: the
+    ///         builder / GenesisCheck must assert genesisHash() == 0 in the block-0 alloc (a value
+    ///         recorded on the ceremony devnet would be that devnet's hash). If the 256-block
+    ///         window is missed, setGenesisHash is the governance-only recovery (TOK-REV-9 on #548).
     function recordGenesisHash() external {
+        if (!isSealed) revert NotSealed();
         if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
         bytes32 h = blockhash(0);
         if (h == bytes32(0)) revert GenesisHashUnavailable();
@@ -670,6 +716,7 @@ contract ValidatorRegistryV2 {
         if (h.kind == KEY_NONE) revert UnknownKey(edKey);
         (uint64 height, bytes32 evidenceId) =
             EquivocationEvidence.verify(edKey, voteA, sigA, voteB, sigB, block.chainid, gh);
+        _requireFresh(voteA, voteB);
         if (usedEvidence[evidenceId]) revert EvidenceUsed(evidenceId);
         usedEvidence[evidenceId] = true;
         bool bondSlashed = false;
@@ -689,17 +736,64 @@ contract ValidatorRegistryV2 {
                 pool.slash(t, evidenceId);
                 bondSlashed = true;
             }
+            // Suspend from Active OR Lapsed (TOK-REV-9 on #548): a lapse, which the holder can
+            // trigger, never evades the suspension (#530 A2C-02).
             IMemberSBTv2 m = _sbt();
-            if (m.isLive(t)) {
+            uint8 st = m.statusOf(t);
+            if (st == SBT_ACTIVE || st == SBT_LAPSED) {
                 m.suspend(t);
                 suspended = true;
             }
         } else {
             if (institutionSlashed[h.ownerGroup]) revert OwnerGroupSlashed(h.ownerGroup);
             institutionSlashed[h.ownerGroup] = true;
+            institutionBarEvidence[h.ownerGroup] = evidenceId;
             if (_instKeys[h.ownerGroup].live) _unbindInstKeys(h.ownerGroup);
         }
         emit EquivocationSlashed(edKey, evidenceId, h.kind, h.tokenId, h.ownerGroup, height, bondSlashed, suspended);
+    }
+
+    /// @notice Recovery when recordGenesisHash was missed: ONLY the bound SbtGovernor executing a
+    ///         passed Parameter- or Attestor-class proposal (sealed ballot, 14-day timelock, 20%
+    ///         quorum), only while the hash is unset, never zero.
+    function setGenesisHash(bytes32 h) external {
+        ISbtGovernorView g = governor;
+        if (msg.sender != address(g) || address(g) == address(0)) revert NotGovernanceProposal();
+        if (!g.isExecuting(1) && !g.isExecuting(2)) revert NotGovernanceProposal();
+        if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
+        if (h == bytes32(0)) revert ZeroId();
+        genesisHash = h;
+        emit GenesisHashSetByGovernance(h);
+    }
+
+    /// @notice Lifts an institution group's equivocation bar. ONLY by the bound SbtGovernor while it
+    ///         executes a passed Parameter- or Attestor-class proposal (sealed ballot; the governor's
+    ///         14-day timelock and 20% quorum, checked at bind), naming the group and citing the
+    ///         evidence record that barred it. Never automatic, never by time; nothing is restored:
+    ///         the group binds a NEW key set (its old keys stay burned), and a token's slash
+    ///         (tokenSlashed, the burned self stake) has no lift path at all. Overall lead's decision
+    ///         (owner-delegated), 2026-11-30.
+    function liftInstitutionBar(bytes32 ownerGroup, bytes32 evidenceId) external {
+        ISbtGovernorView g = governor;
+        if (msg.sender != address(g) || address(g) == address(0)) revert NotGovernanceProposal();
+        if (!g.isExecuting(1) && !g.isExecuting(2)) revert NotGovernanceProposal();
+        if (!institutionSlashed[ownerGroup]) revert NotBarred(ownerGroup);
+        if (institutionBarEvidence[ownerGroup] != evidenceId) revert WrongEvidence(ownerGroup, evidenceId);
+        institutionSlashed[ownerGroup] = false;
+        delete institutionBarEvidence[ownerGroup];
+        emit InstitutionBarLifted(ownerGroup, evidenceId);
+    }
+
+    /// Evidence-age limit at the registry (defense in depth beside #547's verifier; overall lead's
+    /// decision 2026-11-30): a vote's epoch is floor(unix time / COMMITTEE_EPOCH_SECONDS), the
+    /// registry's epoch convention (X7); evidence is accepted until the end of the later vote's
+    /// epoch plus the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days).
+    function _requireFresh(bytes calldata voteA, bytes calldata voteB) private view {
+        uint64 ea = EquivocationEvidence.parse(voteA).epoch;
+        uint64 eb = EquivocationEvidence.parse(voteB).epoch;
+        uint64 e = ea > eb ? ea : eb;
+        uint256 until = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        if (block.timestamp > until) revert EvidenceTooOld(e, until);
     }
 
     function bindInstitutionKeysDigest(
