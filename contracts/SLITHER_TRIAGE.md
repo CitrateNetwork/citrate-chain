@@ -143,8 +143,11 @@ TOK1B class-C bar: no new High or Medium. TOK-A2C's Slither 0.11.3 run (solc 0.8
 | Id | Detector | Location | Disposition | Rationale |
 |---|---|---|---|---|
 | TOK1B-I3-3-EQ | incorrect-equality | `_record` (assert on push results) | FIXED | The assert was removed. |
-| TOK1B-I3-3-UR | unused-return (x2) | `_record`: `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
+| TOK1B-I3-3-UR | unused-return (x3) | `_record` (2) and `_onAttested` (1): `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
 | TOK1B-I3-3-RE | reentrancy-no-eth | `mint` (state written after `registry.consumeMint`) | FIXED | `registry.consumeMint` is now the last statement (checks, effects, interactions). `verify` is a view (staticcall). The callees are immutable: the verifier and the registry. |
+
+TOK-ID2 base-vs-head re-run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, closure of the changed contracts, base #521 @05a23904 vs head #530 @4e1a25a6. New High: 2 `incorrect-return` in the vendored `SemaphoreVerifier` (covered by T1-T3 above). New Medium: only `unused-return` on `Checkpoints.push` (TOK1B-I3-3-UR). No other new High or Medium.
+
 ## TOK1B ECON-S2 E2-1/E2-2/E2-3/E2-5: grant pool, fee router, staking, treasury (2026-11-30)
 
 **Run**: slither 0.11.3, `slither . --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/econ/**` and the four `src/lib` files they import, with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Build host 2. (`slither .` on the whole repo stops with an SSA AssertionError elsewhere.) Result: 0 High, 3 Medium, Low `timestamp` only. The four `unused-return` Mediums the internal audit saw (`InitialAdmin.check`) are fixed by assigning the result; three `incorrect-equality` Mediums on zero checks were rewritten as `> 0`.
