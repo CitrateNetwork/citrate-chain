@@ -42,8 +42,9 @@ new chain. The genesis builder (GEN-S1) therefore imports no legacy membership s
 | `isActive(tokenId)` | `isActive(tokenId)` (same selector) = `isLive(tokenId)` |
 | `isKycVerified(tokenId)` | no flag: a v2 token exists only behind a KYC-individual attestation; money out additionally needs a fresh re-proof (`attestedUntil`, I3-8) |
 | term (`termStart`, `termEnd`, `renewTerm`) | no term on the token: the attestor revokes a lapsed credential (zeroes its leaf and posts a new root); `attestedUntil` = proof time + 30 days, refreshed by the I3-8 re-proof (TOK-ZK) |
-| quarantine / revoke by the owner key | quarantine by governance or the slasher; unquarantine and revoke by governance (SbtGovernor executor) |
-| revoked sub can never re-mint (v1 Q1) | a revoked v2 token's nullifier stays used; the attestor's one-person gate (identity I1-2) refuses a fresh credential for the same person |
+| quarantine by the owner key | `suspend` by the slasher only (consensus misconduct; bound once); `unsuspend` by the slasher or governance |
+| revoke (burn) by the owner key | no equivalent: governance holds no power over a token and nothing burns one (paper G.7). The attestor revokes the credential; the token lapses after d (`isAttested` false: no weight, no payouts) |
+| revoked sub can never re-mint (v1 Q1) | the nullifier stays used for ever, so the same secret never mints a second token; the attestor's one-person gate (identity I1-2) refuses a fresh credential for the same person |
 | token ids from 0 | token ids from 1 (0 means none in `memberOf`) |
 | `tokenURI` with wallet and subHash attributes | `tokenURI` with the wallet emblem, token id and status only |
 | worker / investor class (coop) | not on chain in v2 (see section 6, open question) |
@@ -102,11 +103,11 @@ Forge (host 1, forge 1.9.0, closure-scoped compile with the repository `foundry.
 | `test_control_v1MintStoresTheIdentifierHash` | positive control: the storage probe finds v1's subHash |
 | `test_v1Holder_reprovesIntoV2_withoutTheIdentifier` | a v1 holder mints v2 by proof; neither v2 nor the registry writes the subHash |
 | `test_personWithV1AndCoopSeat_getsOneV2Token` | one person, two legacy memberships, two wallets, two attestors: one v2 token |
-| `test_statusMapping_v1IsActiveEqualsV2IsLive` | active, quarantined and revoked map one to one; ids re-key by wallet |
+| `test_statusMapping_v1IsActiveEqualsV2IsLive` | active and quarantined map one to one (quarantine to suspend); v1 revoke maps to a credential lapse on v2; ids re-key by wallet |
 | `test_isActiveSelector_dropInForParentLinkage` | AgentSBT-style parents keep working |
-| `test_v1OnlySurfaces_absentFromV2` and its control | `isKycVerified`, `tokenIdForSub`, `isSubBound`, `getMember`, `setKycVerified`, `renewTerm`, `mintMember` do not exist on v2 |
+| `test_v1OnlySurfaces_absentFromV2` and its control | `isKycVerified`, `tokenIdForSub`, `isSubBound`, `getMember`, `setKycVerified`, `renewTerm`, `mintMember`, `revoke` do not exist on v2 |
 | `test_v2StartsEmpty_noImportPath` | no imported state at genesis |
-| `test_revokedInV2_cannotRemint` | v1 Q1 kept by the nullifier |
+| `test_suspendedInV2_cannotMintASecondToken` | v1 Q1 kept by the nullifier |
 
 The I3-7 tripwire (`contracts/.semgrep/no-pii-storage.yml`) excludes exactly the three legacy
 contracts above; removing their exclusions makes it fire 7 times. Once GEN-S1 drops them from

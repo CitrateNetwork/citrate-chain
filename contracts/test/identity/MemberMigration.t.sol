@@ -7,8 +7,8 @@ import {MembershipSBT} from "../../src/coop/MembershipSBT.sol";
 import {KYCRegistry} from "../../src/KYCRegistry.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
-import {RootBoundVerifier} from "./fixtures/RootBoundVerifier.sol";
-import {ICitrateMembershipVerifier} from "../../src/identity/ICitrateMembershipVerifier.sol";
+import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
+import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
 
 /// @notice TOK1B ID-S3 I3-5 migration test: holders of CitrateMemberSBT (v1, r1007) and coop
 ///         MembershipSBT re-prove into MemberSBT v2 on the TOK1B genesis. Plan:
@@ -20,7 +20,9 @@ contract MemberMigrationTest is Test {
     KYCRegistry internal kyc;
     AttestorRegistry internal reg;
     MemberSBTv2 internal v2;
-    RootBoundVerifier internal ver;
+    CitrateMembershipVerifier internal ver;
+    SignalBoundSemaphoreVerifier internal sem;
+    address internal slasher = address(0x51A5);
 
     address internal gov = address(0x60F);
     address internal kycA = address(0xA1);
@@ -43,9 +45,11 @@ contract MemberMigrationTest is Test {
 
         // TOK1B genesis contracts.
         reg = new AttestorRegistry(gov, 1 days);
-        ver = new RootBoundVerifier(reg, 1 hours);
+        sem = new SignalBoundSemaphoreVerifier();
+        ver = new CitrateMembershipVerifier(sem, reg, 1 hours);
         v2 = new MemberSBTv2(reg, ver, gov, 30 days);
         vm.startPrank(gov);
+        v2.bindSlasher(slasher);
         reg.addAttestor(kycA, 1, 100, 5000);
         reg.addAttestor(kycC, 1, 100, 5000);
         reg.setMinter(1, address(v2));
@@ -62,17 +66,21 @@ contract MemberMigrationTest is Test {
     function _proofFor(address to, uint256 root, uint256 n)
         internal
         view
-        returns (ICitrateMembershipVerifier.MembershipProof memory p)
+        returns (CitrateMembershipVerifier.MembershipProof memory p)
     {
         p.merkleTreeDepth = 20;
         p.merkleTreeRoot = root;
         p.nullifier = n;
         p.scope = ver.sbtScope();
-        p.points[0] = ver.expected(root, n, ver.mintMessage(address(v2), to));
+        uint256 m = ver.mintMessage(address(v2), to);
+        p.points[0] = sem.expected(
+            [root, n, uint256(keccak256(abi.encodePacked(m))) >> 8, uint256(keccak256(abi.encodePacked(p.scope))) >> 8],
+            20
+        );
     }
 
     function _reprove(address to, address att, uint256 root, uint256 n) internal returns (uint256) {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proofFor(to, root, n);
+        CitrateMembershipVerifier.MembershipProof memory p = _proofFor(to, root, n);
         return v2.mint(att, p, to);
     }
 
@@ -114,7 +122,7 @@ contract MemberMigrationTest is Test {
 
         _reprove(alice, kycA, ROOT, N_ALICE);
         // Same person, same holder secret, other wallet and even another attestor: refused.
-        ICitrateMembershipVerifier.MembershipProof memory p = _proofFor(aliceCoop, ROOT + 1, N_ALICE);
+        CitrateMembershipVerifier.MembershipProof memory p = _proofFor(aliceCoop, ROOT + 1, N_ALICE);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE));
         v2.mint(kycC, p, aliceCoop);
         assertEq(v2.liveCount(), 1);
@@ -135,18 +143,20 @@ contract MemberMigrationTest is Test {
 
         // active
         assertEq(v1.isActive(0), v2.isActive(1));
-        // quarantined
+        // v1 quarantine maps to v2 suspension (slasher path only)
         v1.quarantine(0);
-        vm.prank(gov);
-        v2.quarantine(1);
+        vm.prank(slasher);
+        v2.suspend(1);
         assertEq(v1.isActive(0), v2.isActive(1));
         assertFalse(v2.isLive(1));
-        // revoked
+        // v1 revoke (owner burn) has NO v2 equivalent: the attestor revokes the credential and
+        // the token lapses after d (weight and payouts stop); it is never burned.
         v1.revoke(1);
-        vm.prank(gov);
-        v2.revoke(2);
-        assertEq(v1.isActive(1), v2.isActive(2));
-        assertFalse(v2.isActive(2));
+        assertFalse(v1.isActive(1));
+        vm.warp(block.timestamp + 30 days);
+        assertTrue(v2.isActive(2));
+        assertFalse(v2.isAttested(2));
+        assertFalse(v2.isPayoutEligible(2));
     }
 
     /// AgentSBT-style parents call isActive(uint256); the selector is unchanged in v2.
@@ -173,6 +183,8 @@ contract MemberMigrationTest is Test {
             (bool ok,) = address(v2).call(abi.encodeWithSignature(gone[i], uint256(1), uint256(1)));
             assertFalse(ok, gone[i]);
         }
+        (bool okRevoke,) = address(v2).call(abi.encodeWithSignature("revoke(uint256)", uint256(1)));
+        assertFalse(okRevoke);
         (bool okMint,) = address(v2).call(
             abi.encodeWithSignature("mintMember(address,bytes32,uint64,uint64)", bob, bytes32(0), uint64(1), uint64(2))
         );
@@ -196,17 +208,16 @@ contract MemberMigrationTest is Test {
         assertEq(v2.liveCountAt(type(uint64).max), 0);
     }
 
-    // ── 6. A revoked v1 member cannot use v2 to come back on chain alone ──
+    // ── 6. A suspended v2 member cannot come back with a second token ──
 
-    /// v1 Q1 (no re-mint after revocation) moves off chain: the attestor's one-person gate
-    /// (identity I1-2) refuses a fresh credential. On chain, a used nullifier stays used, so a
-    /// member revoked in v2 can never mint again with the same secret.
-    function test_revokedInV2_cannotRemint() public {
+    /// v1 Q1 (no re-mint after revocation) holds by the nullifier: a suspended member's
+    /// nullifier stays used, so the same secret can never mint a second token.
+    function test_suspendedInV2_cannotMintASecondToken() public {
         _reprove(alice, kycA, ROOT, N_ALICE);
-        vm.prank(gov);
-        v2.revoke(1);
-        ICitrateMembershipVerifier.MembershipProof memory p = _proofFor(alice, ROOT, N_ALICE);
+        vm.prank(slasher);
+        v2.suspend(1);
+        CitrateMembershipVerifier.MembershipProof memory p = _proofFor(bob, ROOT, N_ALICE);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE));
-        v2.mint(kycA, p, alice);
+        v2.mint(kycA, p, bob);
     }
 }
