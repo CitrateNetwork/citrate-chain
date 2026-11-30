@@ -25,6 +25,9 @@ contract AttestorRegistryHandler is Test {
     mapping(address => mapping(uint256 => uint256)) public mintsAt; // attestor -> epoch -> count
     uint256 public nextC = 1;
     uint256[] public committed;
+    mapping(uint256 => address) public cAtt;
+    mapping(uint256 => uint8) public cScope;
+    bool public badRevoke; // a removed (frozen) attestor moved its root
 
     constructor(AttestorRegistry reg_, address gov_, address minter_, address a0, address a1) {
         reg = reg_;
@@ -49,6 +52,8 @@ contract AttestorRegistryHandler is Test {
         try reg.commit(scope, b, root) {
             if (!inScope) badCommit = true;
             committed.push(nextC);
+            cAtt[nextC] = a;
+            cScope[nextC] = scope;
             nextC++;
         } catch {}
     }
@@ -56,21 +61,22 @@ contract AttestorRegistryHandler is Test {
     function revoke(uint256 ci, uint256 newRoot) external {
         if (committed.length == 0) return;
         uint256 c = committed[ci % committed.length];
-        (address a, uint8 scope,) = reg.commitmentInfo(c);
+        address a = cAtt[c];
         uint256[] memory b = new uint256[](1);
         b[0] = c;
+        bool wasActive = reg.isActive(a);
         vm.prank(a);
-        try reg.revoke(scope, b, bound(newRoot, 1, 1000)) {} catch {}
+        try reg.revoke(cScope[c], b, bound(newRoot, 1, 1000)) {
+            if (!wasActive) badRevoke = true;
+        } catch {}
     }
 
-    function mint(uint256 ai, uint256 root, uint256 nullifier) external {
+    function mint(uint256 ai, uint256 nullifier) external {
         address a = _att(ai);
-        root = bound(root, 1, 1000);
         nullifier = bound(nullifier, 1, 20); // small space so reuse is attempted often
         bool ok = reg.hasScope(a, KYC);
-        uint256 rev = reg.revocationRoot(a, KYC);
         vm.prank(minter);
-        try reg.consumeMint(KYC, a, root, rev, nullifier) {
+        try reg.consumeMint(KYC, a, nullifier) {
             if (!ok) badMint = true;
             if (consumedCount[nullifier] == 0) consumed.push(nullifier);
             consumedCount[nullifier]++;
@@ -114,7 +120,7 @@ contract AttestorRegistryInvariantTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, 1 hours, 0x1111);
+        reg = new AttestorRegistry(gov, 1 hours);
         h = new AttestorRegistryHandler(reg, gov, minter, a0, a1);
         vm.startPrank(gov);
         reg.addAttestor(a0, 1, 2, 5000);
@@ -142,6 +148,7 @@ contract AttestorRegistryInvariantTest is Test {
     function invariant_I4_onlyInScope() public view {
         assertFalse(h.badCommit());
         assertFalse(h.badMint());
+        assertFalse(h.badRevoke());
     }
 
     /// forge-config: default.invariant.runs = 64
