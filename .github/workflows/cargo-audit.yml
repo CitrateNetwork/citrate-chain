@@ -54,6 +54,16 @@ jobs:
           python3 scripts/ci/check_crypto_bigint_users.py --self-test
           python3 scripts/ci/check_crypto_bigint_users.py
 
+      - name: RUSTSEC-2026-0620 ignore guard (blocking)
+        # Fails when the reason for the 0620 ignore stops being true: a
+        # curve25519-dalek below 5.1.0 off the 4.x line, a stale ignore, the
+        # 2027-02-28 expiry, an unpinned or nightly toolchain, or a build flag
+        # that can compile the 4.x AVX-512 backend. The compiled-rlib probe is
+        # in dalek-0620.yml.
+        run: |
+          python3 scripts/ci/check_dalek_avx512.py --self-test
+          python3 scripts/ci/check_dalek_avx512.py
+
       - name: Lockfile audit self-test (negative + positive control)
         # Proves the gate still flags a lockfile pinned to a vulnerable
         # version, passes the patched one, and fails on an expired ignore.
