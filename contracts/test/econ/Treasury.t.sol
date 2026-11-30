@@ -6,6 +6,8 @@ import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {Treasury, IPrivilegedSunset} from "../../src/econ/Treasury.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {PauseCheck} from "../helpers/PauseSwitch.sol";
 import {NodeGrantPool, IGrantEligibility} from "../../src/econ/NodeGrantPool.sol";
 
 contract AllEligible is IGrantEligibility {
@@ -46,7 +48,7 @@ contract ReenteringRecipient {
 /// @notice White paper v0.4 G.5, G.7. The controller is the governance timelock (A2C-04);
 ///         categories are ids that governance registers with a yearly cap; the contract names
 ///         no purpose.
-contract TreasuryTest is Test {
+contract TreasuryTest is PauseCheck {
     bytes32 internal constant CAT_A = keccak256("category-a");
     bytes32 internal constant CAT_POOL = keccak256("category-grant-pool");
     // Owner 2026-11-30 06:45Z: the treasury timelock is the governance timelock, 1,209,600 s
@@ -59,12 +61,18 @@ contract TreasuryTest is Test {
     address internal guardian = makeAddr("guardian");
     address internal payee = makeAddr("payee");
     address internal stranger = makeAddr("stranger");
+    address internal ceremony = makeAddr("ceremonyDeployer");
     SunsetFixture internal sunset;
     Treasury internal t;
 
     function setUp() public {
         sunset = new SunsetFixture();
-        t = new Treasury(governance, governance, guardian, sunset, DELAY);
+        t = new Treasury(governance, governance, guardian, sunset, DELAY, ceremony);
+        _deployPauseSwitch();
+        vm.prank(ceremony);
+        t.bindPause(IPausable(address(pauseSwitch)));
+        vm.prank(ceremony);
+        t.seal();
         // Block 0 funds the treasury with the TREASURY bucket (GEN-S1 N1-3 wires this).
         vm.deal(address(t), E.ALLOCATION_TREASURY_GRAINS);
         vm.prank(governance);
@@ -80,19 +88,19 @@ contract TreasuryTest is Test {
 
     function test_constructorRefusesZero() public {
         vm.expectRevert(Treasury.ZeroAddress.selector);
-        new Treasury(address(0), address(0), guardian, sunset, DELAY);
+        new Treasury(address(0), address(0), guardian, sunset, DELAY, ceremony);
         vm.expectRevert(Treasury.ZeroAddress.selector);
-        new Treasury(governance, governance, address(0), sunset, DELAY);
+        new Treasury(governance, governance, address(0), sunset, DELAY, ceremony);
         vm.expectRevert(Treasury.ZeroAddress.selector);
-        new Treasury(governance, governance, guardian, IPrivilegedSunset(address(0)), DELAY);
+        new Treasury(governance, governance, guardian, IPrivilegedSunset(address(0)), DELAY, ceremony);
         vm.expectRevert(Treasury.ZeroDelay.selector);
-        new Treasury(governance, governance, guardian, sunset, 0);
+        new Treasury(governance, governance, guardian, sunset, 0, ceremony);
     }
 
     /// A2C-04: the controller must be the governance timelock itself.
     function test_controllerMustBeTheGovernanceTimelock() public {
         vm.expectRevert(abi.encodeWithSelector(Treasury.ControllerNotTimelock.selector, stranger, governance));
-        new Treasury(governance, stranger, guardian, sunset, DELAY);
+        new Treasury(governance, stranger, guardian, sunset, DELAY, ceremony);
         assertEq(t.controller(), t.governance());
     }
 
@@ -100,9 +108,69 @@ contract TreasuryTest is Test {
     function test_constructorRefusesFactory() public {
         address f = InitialAdmin.CREATE2_FACTORY;
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new Treasury(f, f, guardian, sunset, DELAY);
+        new Treasury(f, f, guardian, sunset, DELAY, ceremony);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new Treasury(governance, governance, f, sunset, DELAY);
+        new Treasury(governance, governance, f, sunset, DELAY, ceremony);
+    }
+
+    // ---------------------------------------------------------------- ceremony bind/seal + pause
+
+    function test_nothingWorksBeforeSealExceptDeposits() public {
+        Treasury u = new Treasury(governance, governance, guardian, sunset, DELAY, ceremony);
+        vm.prank(governance);
+        vm.expectRevert(Treasury.NotSealed.selector);
+        u.setCategory(CAT_A, address(0), bytes4(0), CAP_A, true);
+        vm.prank(governance);
+        vm.expectRevert(Treasury.NotSealed.selector);
+        u.propose(CAT_A, payee, 1);
+        vm.expectRevert(Treasury.NotSealed.selector);
+        u.execute(1);
+        vm.prank(governance);
+        vm.expectRevert(Treasury.NotSealed.selector);
+        u.cancel(1);
+        vm.deal(stranger, 1);
+        vm.prank(stranger);
+        u.deposit{value: 1}();
+        assertEq(address(u).balance, 1);
+    }
+
+    function test_bindAndSealOnlyCeremonyOnce() public {
+        Treasury u = new Treasury(governance, governance, guardian, sunset, DELAY, ceremony);
+        IPausable sw = IPausable(address(pauseSwitch));
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.NotCeremonyDeployer.selector, stranger));
+        u.bindPause(sw);
+        vm.prank(ceremony);
+        vm.expectRevert(Treasury.BindMissing.selector);
+        u.seal();
+        vm.prank(ceremony);
+        u.bindPause(sw);
+        vm.prank(ceremony);
+        vm.expectRevert(Treasury.AlreadyBound.selector);
+        u.bindPause(sw);
+        vm.prank(ceremony);
+        u.seal();
+        vm.prank(ceremony);
+        vm.expectRevert(Treasury.Sealed.selector);
+        u.seal();
+        vm.expectRevert(abi.encodeWithSelector(Treasury.RoleOverlap.selector, governance));
+        new Treasury(governance, governance, guardian, sunset, DELAY, governance);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new Treasury(governance, governance, guardian, sunset, DELAY, InitialAdmin.CREATE2_FACTORY);
+    }
+
+    /// execute is the named pause function; queueing and cancelling are not paused.
+    function test_executeHonoursThePause() public {
+        uint256 id = _propose(CAT_A, payee, 1);
+        vm.warp(block.timestamp + DELAY);
+        assertPauseBlocks(address(t), stranger, abi.encodeCall(Treasury.execute, (id)));
+        pauseSwitch.set(address(t), true);
+        uint256 id2 = _propose(CAT_A, payee, 1);
+        vm.prank(governance);
+        t.cancel(id2);
+        pauseSwitch.set(address(t), false);
+        t.execute(id);
+        assertEq(payee.balance, 1);
     }
 
     function test_ownerTimelockIsFourteenDays() public view {
@@ -289,8 +357,13 @@ contract TreasuryTest is Test {
             new Burner(),
             E.ALLOCATION_NODE_GRANT_POOL_GRAINS / 30_000,
             uint64(E.UNITS_SECONDS_PER_DAY),
-            uint64(E.UNITS_SECONDS_PER_DAY / 2)
+            uint64(E.UNITS_SECONDS_PER_DAY / 2),
+            ceremony
         );
+        vm.prank(ceremony);
+        pool.bindPause(IPausable(address(pauseSwitch)));
+        vm.prank(ceremony);
+        pool.seal();
         uint256 cap = pool.topUpCapPerYear();
         vm.prank(governance);
         t.setCategory(CAT_POOL, address(pool), NodeGrantPool.topUp.selector, 2 * cap, true);
