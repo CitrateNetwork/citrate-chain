@@ -205,6 +205,34 @@ async fn the_participation_share_stays_in_the_pool() {
     assert_eq!(balance(&e, POOL), allocation() - paid);
 }
 
+/// TOK-REV-7 on chain#537: the retained participation share must not re-enter the balance
+/// the schedule is limited by. A small pool run to exhaustion pays consensus at most its
+/// share of everything released, and the retained total is the rest, still in the pool.
+#[tokio::test]
+async fn at_exhaustion_the_retained_share_is_never_released_again() {
+    let _l = LOCK.lock().expect("lock");
+    let _u = Uninstall;
+    let _rule = install();
+    let e = Executor::new(Arc::new(StateDB::new()));
+    let small: u128 = 1_000_000_000_000_000_000_000; // far below one month of beta release
+    e.set_balance(&Address(POOL), U256::from(small));
+    for i in 1..=24u64 {
+        settle(&e, i, BETA_START + i * month(), EOA)
+            .await
+            .expect("TOK1B settlement");
+    }
+    let paid = balance(&e, EOA);
+    let retained = slot_value(&e, slot::RETAINED).expect("retained written");
+    assert_eq!(paid + retained, small, "the whole pool was released exactly once");
+    assert!(paid * 10_000 <= small * g::EMISSION_CONSENSUS_SHARE_BPS);
+    assert_eq!(balance(&e, POOL), retained, "the retained share is still in the pool");
+    // Further blocks release nothing more: the available balance is pool - retained = 0.
+    settle(&e, 25, BETA_START + 30 * month(), EOA)
+        .await
+        .expect("TOK1B settlement");
+    assert_eq!(balance(&e, EOA), paid);
+}
+
 #[tokio::test]
 async fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
     let _l = LOCK.lock().expect("lock");
