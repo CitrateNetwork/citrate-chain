@@ -31,12 +31,23 @@ SmallNonceFloor == [a \in SmallPriorAddrs |-> SmallPriorNonce[a] + 1000]
 SmallAccounts == SmallBuckets
 SmallAlloc == [a \in SmallAccounts |-> SmallBucket[a]]
 SmallAccountBucket == [a \in SmallAccounts |-> a]
+SmallAccountKind == [a \in SmallAccounts |-> SmallHolder[a]]
 
 \* Mutations for the negative configs.
 \* A testnet EOA balance carried into block 0.
 CarryAccounts == SmallBuckets \cup {"testnet_eoa"}
 CarryAlloc == [a \in CarryAccounts |-> IF a = "testnet_eoa" THEN 5 ELSE SmallBucket[a]]
 CarryAccountBucket == [a \in CarryAccounts |-> IF a = "testnet_eoa" THEN None ELSE a]
+CarryAccountKind == [a \in CarryAccounts |-> IF a = "testnet_eoa" THEN "eoa" ELSE SmallHolder[a]]
+\* An EOA account labelled TREASURY holds 5 SALT taken off the timelock's account
+\* (TOK-REV-1's probe): sums and bucket labels still match.
+EoaTrAccounts == SmallBuckets \cup {"eoa_treasury"}
+EoaTrAlloc == [a \in EoaTrAccounts |->
+                 CASE a = "eoa_treasury" -> 5
+                   [] a = "TREASURY" -> SmallBucket["TREASURY"] - 5
+                   [] OTHER -> SmallBucket[a]]
+EoaTrAccountBucket == [a \in EoaTrAccounts |-> IF a = "eoa_treasury" THEN "TREASURY" ELSE a]
+EoaTrAccountKind == [a \in EoaTrAccounts |-> IF a = "eoa_treasury" THEN "eoa" ELSE SmallHolder[a]]
 \* The treasury held by an EOA.
 EoaTreasuryHolder == [SmallHolder EXCEPT !["TREASURY"] = "eoa"]
 BadNonceFloor == [a \in SmallPriorAddrs |-> IF a = "addr1" THEN 7 ELSE 1000]

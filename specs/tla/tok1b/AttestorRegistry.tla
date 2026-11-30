@@ -22,9 +22,10 @@
 (*                                                                         *)
 (* Not covered by this module or its small model (honest bounds):          *)
 (*   INV-I7 (revocation reaches weight within d): IdentityWeight carries it. *)
-(*   INV-I8 (attestor share cap in attestor-governance votes): a property of *)
-(*     the vote tally, so it belongs to SbtGovernance (T1-5); the cap value  *)
-(*     is an open item in salt-economics.toml.                              *)
+(*   INV-I8 is checked here on an abstract attestor-governance tally (the   *)
+(*     Tally action); the full vote is SbtGovernance (T1-5). GovCapBps is a *)
+(*     constant: the value is OPEN in salt-economics.toml (proposed 3,300   *)
+(*     bps), so the configs use the proposal, not a settled design value.   *)
 (*   The quarantine half of INV-I5; a renewal presented from a different    *)
 (*   wallet (CredHolder ties the wallet to the person by construction);     *)
 (*   re-mint after revocation or recovery (I1-1 ADR); the 128-bit hiding    *)
@@ -35,6 +36,8 @@
 (*   NullifierCheck  TRUE: a used nullifier refuses the mint (design)       *)
 (*   ScopeCheck      TRUE: commits only by an active attestor in its scope  *)
 (*   CapCheck        TRUE: the per-attestor per-epoch mint cap is enforced  *)
+(*   GovCapCheck     TRUE: the tally counts each attestor's tokens at most   *)
+(*                   to GovCapBps of the live electorate                    *)
 (*   StoreAttrHash   FALSE: the mint stores no identifier-derived value;    *)
 (*                   TRUE models CitrateMemberSBT v1, which stores subHash  *)
 (*   PayoutCheck     TRUE: payout re-checks the current revocation root     *)
@@ -54,7 +57,8 @@ CONSTANTS
     None,
     MintCap,        \* mints per attestor per epoch
     MaxEpoch,
-    NullifierCheck, ScopeCheck, CapCheck, StoreAttrHash, PayoutCheck, Soulbound
+    GovCapBps,      \* attestor share cap for attestor-governance votes, bps (OPEN; proposed 3300)
+    NullifierCheck, ScopeCheck, CapCheck, GovCapCheck, StoreAttrHash, PayoutCheck, Soulbound
 
 \* Configs: c1 and c2 are two credentials of one person (same secret, a renewal),
 \* c3 an institution's (kyb), c4 a second person's (kyc, so the KYC attestor's cap
@@ -81,9 +85,11 @@ VARIABLES
     mints,          \* [Attestors -> Nat]: mints this epoch attributed to the attestor
     onchain,        \* SUBSET kinds of value ever written to chain state
     badCommit,      \* ghost: a commit out of scope or by an inactive attestor
-    paidRevoked     \* ghost: a payout went to a token whose credential is revoked
+    paidRevoked,    \* ghost: a payout went to a token whose credential is revoked
+    tally,          \* [Attestors -> Nat]: tokens counted per attestor in the last tally
+    tallyLive       \* live electorate size at the last tally
 
-vars == <<now, active, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked>>
+vars == <<now, active, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked, tally, tallyLive>>
 
 TypeOK ==
     /\ now \in 0..MaxEpoch
@@ -96,7 +102,9 @@ TypeOK ==
     /\ mints \in [Attestors -> 0..MintCap + Cardinality(Creds)]
     /\ onchain \subseteq AllowedKinds \cup {"attr_hash"}
     /\ badCommit \in BOOLEAN /\ paidRevoked \in BOOLEAN
+    /\ tally \in [Attestors -> 0..Cardinality(Creds)] /\ tallyLive \in 0..Cardinality(Creds)
 
+Min2(x, y) == IF x <= y THEN x ELSE y
 Committed(c) == commitBy[c] # None
 Live(c) == tokCred[c] /\ c \notin revoked
 
@@ -112,6 +120,8 @@ Init ==
     /\ onchain = {}
     /\ badCommit = FALSE
     /\ paidRevoked = FALSE
+    /\ tally = [a \in Attestors |-> 0]
+    /\ tallyLive = 0
 
 \* Attestor a commits credential c (after its own dedup, assumption A-1).
 Commit(a, c) ==
@@ -120,7 +130,7 @@ Commit(a, c) ==
     /\ commitBy' = [commitBy EXCEPT ![c] = a]
     /\ onchain' = onchain \cup {"commitment", "root"}
     /\ badCommit' = (badCommit \/ a \notin active \/ CredScope[c] \notin AttScope[a])
-    /\ UNCHANGED <<now, active, revoked, used, tokCred, owner, mints, paidRevoked>>
+    /\ UNCHANGED <<now, active, revoked, used, tokCred, owner, mints, paidRevoked, tally, tallyLive>>
 
 \* Only the committing attestor revokes its credential (also after its removal:
 \* revoking never admits anyone).
@@ -128,7 +138,7 @@ Revoke(a, c) ==
     /\ Committed(c) /\ commitBy[c] = a /\ c \notin revoked
     /\ revoked' = revoked \cup {c}
     /\ onchain' = onchain \cup {"revocation", "root"}
-    /\ UNCHANGED <<now, active, commitBy, used, tokCred, owner, mints, badCommit, paidRevoked>>
+    /\ UNCHANGED <<now, active, commitBy, used, tokCred, owner, mints, badCommit, paidRevoked, tally, tallyLive>>
 
 \* Permissionless mint by proof: c in the tree, not revoked, fresh nullifier, under cap.
 Mint(c) ==
@@ -140,37 +150,51 @@ Mint(c) ==
     /\ owner' = [owner EXCEPT ![c] = CredHolder[c]]
     /\ mints' = [mints EXCEPT ![commitBy[c]] = @ + 1]
     /\ onchain' = onchain \cup {"nullifier", "token"} \cup (IF StoreAttrHash THEN {"attr_hash"} ELSE {})
-    /\ UNCHANGED <<now, active, commitBy, revoked, badCommit, paidRevoked>>
+    /\ UNCHANGED <<now, active, commitBy, revoked, badCommit, paidRevoked, tally, tallyLive>>
 
 \* Governance removes or re-adds an attestor (SbtGovernor).
 RemoveAttestor(a) ==
     /\ a \in active
     /\ active' = active \ {a}
-    /\ UNCHANGED <<now, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked>>
+    /\ UNCHANGED <<now, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked, tally, tallyLive>>
 
 AddAttestor(a) ==
     /\ a \notin active
     /\ active' = active \cup {a}
-    /\ UNCHANGED <<now, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked>>
+    /\ UNCHANGED <<now, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked, tally, tallyLive>>
 
 \* Fee, grant or beta payout to a token: needs a fresh non-revocation proof.
 Payout(c) ==
     /\ tokCred[c]
     /\ PayoutCheck => c \notin revoked
     /\ paidRevoked' = (paidRevoked \/ c \in revoked)
-    /\ UNCHANGED <<now, active, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit>>
+    /\ UNCHANGED <<now, active, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, tally, tallyLive>>
 
 Transfer(c, h) ==
     /\ ~Soulbound
     /\ tokCred[c] /\ h # owner[c]
     /\ owner' = [owner EXCEPT ![c] = h]
-    /\ UNCHANGED <<now, active, commitBy, revoked, used, tokCred, mints, onchain, badCommit, paidRevoked>>
+    /\ UNCHANGED <<now, active, commitBy, revoked, used, tokCred, mints, onchain, badCommit, paidRevoked, tally, tallyLive>>
+
+LiveTokens == {c \in Creds : Live(c)}
+MintedBy(a) == {c \in LiveTokens : commitBy[c] = a}
+ShareCap(n) == (GovCapBps * n) \div 10000
+
+\* Attestor-governance tally: each attestor's minted live tokens count, at most to
+\* its share cap when GovCapCheck holds.
+Tally ==
+    LET n == Cardinality(LiveTokens)
+    IN /\ tally' = [a \in Attestors |->
+                       IF GovCapCheck THEN Min2(Cardinality(MintedBy(a)), ShareCap(n))
+                       ELSE Cardinality(MintedBy(a))]
+       /\ tallyLive' = n
+       /\ UNCHANGED <<now, active, commitBy, revoked, used, tokCred, owner, mints, onchain, badCommit, paidRevoked>>
 
 Tick ==
     /\ now < MaxEpoch
     /\ now' = now + 1
     /\ mints' = [a \in Attestors |-> 0]
-    /\ UNCHANGED <<active, commitBy, revoked, used, tokCred, owner, onchain, badCommit, paidRevoked>>
+    /\ UNCHANGED <<active, commitBy, revoked, used, tokCred, owner, onchain, badCommit, paidRevoked, tally, tallyLive>>
 
 Next ==
     \/ \E a \in Attestors, c \in Creds : Commit(a, c)
@@ -178,6 +202,7 @@ Next ==
     \/ \E c \in Creds : Mint(c) \/ Payout(c)
     \/ \E a \in Attestors : RemoveAttestor(a) \/ AddAttestor(a)
     \/ \E c \in Creds, h \in Holders : Transfer(c, h)
+    \/ Tally
     \/ Tick
 
 Spec == Init /\ [][Next]_vars
@@ -203,6 +228,10 @@ INV_I4 == ~badCommit /\ \A c \in Creds : Committed(c) => CredScope[c] \in AttSco
 INV_I5_MintCap == \A a \in Attestors : mints[a] <= MintCap
 INV_I5_Payout == ~paidRevoked
 INV_I5 == INV_I5_MintCap /\ INV_I5_Payout
+
+\* INV-I8: in every attestor-governance tally, no attestor counts for more than its
+\* share cap of the live electorate.
+INV_I8 == \A a \in Attestors : tally[a] * 10000 <= GovCapBps * tallyLive
 
 \* INV-I6: the membership token never changes wallet.
 INV_I6 == \A c \in Creds : tokCred[c] => owner[c] = CredHolder[c]

@@ -41,6 +41,7 @@ CONSTANTS
     Accounts,           \* every funded account in the block-0 alloc
     Alloc,              \* [Accounts -> Nat]: balance in whole SALT
     AccountBucket,      \* [Accounts -> BucketIds \cup {None}]: the bucket an account holds
+    AccountKind,        \* [Accounts -> holder kind]: what the account is (contract kind or "eoa")
     None
 
 RECURSIVE SumB(_)
@@ -88,8 +89,14 @@ INV_S4_Domains ==
     /\ DomainVersion \notin PriorDomainVersions
     /\ Create2Salt \notin PriorSalts
 
-\* INV-T2: the treasury bucket sits in a timelocked contract, never an EOA.
-INV_T2 == Holder[TreasuryId] = "timelock" /\ \A b \in BucketIds : Holder[b] # "eoa" \/ Bucket[b] = 0
+\* INV-T2: the treasury bucket sits in a timelocked contract, never an EOA; every
+\* funded account is of its bucket's holder kind, so no EOA holds bucket SALT.
+INV_T2 ==
+    /\ Holder[TreasuryId] = "timelock"
+    /\ \A b \in BucketIds : Holder[b] # "eoa" \/ Bucket[b] = 0
+    /\ \A a \in Accounts : Alloc[a] > 0 /\ AccountBucket[a] # None =>
+          AccountKind[a] = Holder[AccountBucket[a]]
+    /\ \A a \in Accounts : Alloc[a] > 0 => AccountKind[a] # "eoa"
 
 \* INV-G1: the grant pool is held by the pool contract; no granted stake at block 0.
 INV_G1 == Holder[GrantPoolId] = "grant_pool" /\ GrantedAtGenesis = 0
