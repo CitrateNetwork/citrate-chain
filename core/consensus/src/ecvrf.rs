@@ -510,13 +510,48 @@ pub fn compress_affine_key(x: &[u8; 32], y: &[u8; 32]) -> Result<[u8; 33], Ecvrf
 }
 
 /// RFC 6979 §3.2 nonce with m = h_string, x = the VRF secret scalar (RFC 9381 §5.4.2.1).
+///
+/// qlen = hlen = 256 for P-256 with SHA-256, so bits2int(h1) is h1 read big-endian and
+/// bits2octets(h1) is that integer reduced mod q, as 32 bytes.
 fn nonce_rfc6979(x: &Scalar, h_string: &[u8]) -> Scalar {
-    nonce_generation(
-        x,
-        &decode_point(h_string)
-            .map(ProjectivePoint::from)
-            .unwrap_or_default(),
-    )
+    use p256::elliptic_curve::ops::Reduce;
+    let h1 = Sha256::digest(h_string);
+    let h1_octets =
+        <Scalar as Reduce<p256::U256>>::reduce_bytes(p256::FieldBytes::from_slice(&h1)).to_bytes();
+    let x_octets: Zeroizing<p256::FieldBytes> = Zeroizing::new(x.to_bytes());
+
+    // RFC 6979 §3.2 steps b-g. (K, V) wiped on drop.
+    let mut v: Zeroizing<[u8; 32]> = Zeroizing::new([0x01u8; 32]);
+    let mut k: Zeroizing<[u8; 32]> = Zeroizing::new([0x00u8; 32]);
+    for sep in [0x00u8, 0x01] {
+        let mut mac = hmac_sha256(k.as_ref());
+        mac.update(v.as_ref());
+        mac.update(&[sep]);
+        mac.update(x_octets.as_ref());
+        mac.update(&h1_octets);
+        *k = mac.finalize().into_bytes().into();
+        let mut mac = hmac_sha256(k.as_ref());
+        mac.update(v.as_ref());
+        *v = mac.finalize().into_bytes().into();
+    }
+    // Step h: qlen = 256 = one HMAC block per candidate; accept 1 <= k < q.
+    loop {
+        let mut mac = hmac_sha256(k.as_ref());
+        mac.update(v.as_ref());
+        *v = mac.finalize().into_bytes().into();
+        let candidate: Option<Scalar> =
+            Scalar::from_repr(*p256::FieldBytes::from_slice(v.as_ref())).into();
+        if let Some(nonce) = candidate.filter(|c| *c != Scalar::ZERO) {
+            return nonce;
+        }
+        let mut mac = hmac_sha256(k.as_ref());
+        mac.update(v.as_ref());
+        mac.update(&[0x00]);
+        *k = mac.finalize().into_bytes().into();
+        let mut mac = hmac_sha256(k.as_ref());
+        mac.update(v.as_ref());
+        *v = mac.finalize().into_bytes().into();
+    }
 }
 
 /// ECVRF_prove (RFC 9381 §5.1) with the secret scalar x.
@@ -530,7 +565,8 @@ pub fn prove_rfc9381(x: &Scalar, alpha: &[u8]) -> Result<(Rfc9381Proof, [u8; 32]
     let h_string = h.to_affine().to_encoded_point(true);
     let gamma = h * x;
     let k: Zeroizing<Scalar> = Zeroizing::new(nonce_rfc6979(x, h_string.as_bytes()));
-    let c = hash_points(&[h, gamma, ProjectivePoint::GENERATOR * *k, h * *k]);
+    // ECVRF_challenge_generation(Y, H, Gamma, k*B, k*H) (RFC 9381 §5.1 step 6).
+    let c = hash_points(&[y, h, gamma, ProjectivePoint::GENERATOR * *k, h * *k]);
     let s = *k + challenge_to_scalar(&c) * x;
     let gamma = gamma.to_affine();
     let beta = proof_to_hash(&gamma);
@@ -561,8 +597,8 @@ pub fn verify_rfc9381(pk_string: &[u8], alpha: &[u8], pi: &[u8]) -> Result<[u8; 
     let c = challenge_to_scalar(&proof.c);
     let u = ProjectivePoint::GENERATOR * proof.s - y * c;
     let v = h * proof.s - gamma * c;
-    let _ = y;
-    if hash_points(&[h, gamma, u, v]) != proof.c {
+    // c' = ECVRF_challenge_generation(Y, H, Gamma, U, V) (RFC 9381 §5.3 step 10).
+    if hash_points(&[y, h, gamma, u, v]) != proof.c {
         return Err(EcvrfError::InvalidPoint);
     }
     Ok(proof_to_hash(&proof.gamma))
