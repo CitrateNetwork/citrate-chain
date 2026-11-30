@@ -91,7 +91,12 @@ export class FixtureChain {
   transport(): Transport {
     return async (method, params) => {
       this.calls.push(method);
-      const tag = (t: unknown): Block => (t === "latest" || t === undefined ? this.head : this.at(BigInt(t as string)));
+      const tag = (t: unknown): Block => (t === "latest" ? this.head : this.at(BigInt(t as string)));
+      // The node serves account state at its executed head only (chain#425).
+      const headOnly = (t: unknown): Block => {
+        if (t !== "latest") throw new Error("historical state not available on this node");
+        return this.head;
+      };
       switch (method) {
         case "eth_chainId":
           return hex(this.book.chainId);
@@ -99,11 +104,11 @@ export class FixtureChain {
           return hex(this.head.number);
         case "eth_getBalance": {
           const [addr, t] = params as [string, string];
-          return hex(tag(t).balances.get(addr.toLowerCase()) ?? 0n);
+          return hex(headOnly(t).balances.get(addr.toLowerCase()) ?? 0n);
         }
         case "eth_call": {
           const [call, t] = params as [{ to: string; data: string }, string];
-          const b = tag(t);
+          const b = headOnly(t);
           if (call.to.toLowerCase() !== this.book.holders.NODE_GRANT_POOL) return "0x";
           if (call.data === SELECTORS.totalGranted) return word(b.totalGranted);
           if (call.data === SELECTORS.totalSelfStake) return word(b.totalSelfStake);
@@ -114,6 +119,7 @@ export class FixtureChain {
           const b = tag(t);
           return {
             number: hex(b.number),
+            hash: word(b.number + 1n),
             timestamp: hex(b.timestamp),
             baseFeePerGas: hex(b.baseFeePerGas),
             gasUsed: hex(b.gasUsed),

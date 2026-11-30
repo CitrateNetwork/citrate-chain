@@ -14,12 +14,12 @@ export function describeSource(s: Source): string {
   switch (s.kind) {
     case "constant":
       return s.ref;
-    case "eth_getBalance":
-      return `eth_getBalance ${s.address} @ ${s.block}`;
-    case "eth_call":
-      return `eth_call ${s.address} ${s.method} @ ${s.block}`;
-    case "eth_getBlockByNumber":
-      return `${s.ref} (eth_getBlockByNumber ${s.block})`;
+    case "balance":
+      return `balance of ${s.address} at head ${s.head}`;
+    case "call":
+      return `${s.method} on ${s.address} at head ${s.head}`;
+    case "block":
+      return `${s.ref} (block ${s.block})`;
     case "indexer":
       return `${s.ref} (indexer, through ${s.throughBlock})`;
     case "derived":

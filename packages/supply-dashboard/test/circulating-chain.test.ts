@@ -75,9 +75,9 @@ test("chain: every figure names its source", async () => {
   const r = circulatingSupply(await snap(chain), econ);
   for (const f of [r.circulating, r.totalSupply, r.burned, ...r.nonCirculating, ...r.memo]) {
     assert.ok(f.source, f.id);
-    if (f.source.kind === "eth_getBalance" || f.source.kind === "eth_call") {
+    if (f.source.kind === "balance" || f.source.kind === "call") {
       assert.match(f.source.address, /^0x[0-9a-f]{40}$/, f.id);
-      assert.match(f.source.block, /^0x[0-9a-f]+$/, f.id);
+      assert.match(f.source.head, /^0x[0-9a-f]+$/, f.id);
     } else if (f.source.kind === "derived") {
       assert.ok(f.source.from.length > 0, f.id);
     } else {

@@ -84,7 +84,7 @@ export function buildSupplyView(i: ViewInputs): SupplyView {
   const r = circulatingSupply(i.snapshot, e);
   const months = i.months ?? Number(e.beta.maxMonths + e.emission.halvingPeriodMonths);
   const cal = emissionCalendar(e, { betaStart: i.clock.betaStart, t0: i.t0, months });
-  const vStart = i.vestingStart ?? { at: i.clock.betaStart, source: { kind: "eth_getBlockByNumber", ref: "block 0 timestamp (no separate vesting start read)", block: "0x0" } as Source };
+  const vStart = i.vestingStart ?? { at: i.clock.betaStart, source: { kind: "block", ref: "block 0 timestamp (no separate vesting start read)", block: "0x0" } as Source };
   const vc = vestingCalendar(e, { start: vStart.at });
   return {
     format: VIEW_FORMAT,
