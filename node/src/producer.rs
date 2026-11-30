@@ -4852,6 +4852,35 @@ mod tests {
         assert_ne!(vrf.output, Hash::default(), "VRF output must be non-zero");
     }
 
+    /// TOK1B: an 81-byte RFC 9381 proof under the node's bound key
+    /// `derive_public_key(seed)`, admitted by a TOK1B selector holding that binding.
+    #[test]
+    fn tok1b_block_vrf_is_rfc9381_under_the_bound_key() {
+        let sk = test_signing_key();
+        let proposer = PublicKey::new(sk.verifying_key().to_bytes());
+        let prev_vrf = Hash::new([3u8; 32]);
+        let slot = 7u64;
+        let vrf =
+            generate_block_vrf_with_rule(&real_vrf_prover(), &sk, &proposer, &prev_vrf, slot, true)
+                .expect("RFC 9381 prove");
+        assert_eq!(vrf.proof.len(), citrate_consensus::ecvrf::RFC9381_PROOF_LEN);
+
+        let bound: [u8; 33] = citrate_consensus::ecvrf::derive_public_key(&sk.to_bytes())
+            .try_into()
+            .expect("33-byte key");
+        let selector =
+            citrate_consensus::VrfProposerSelector::production().with_tok1b_hardening(true);
+        selector.record_bound_vrf_keys(0, [(proposer, bound)].into_iter().collect());
+        assert!(selector
+            .verify_vrf_math_at(&proposer, &vrf, &prev_vrf, 1, slot)
+            .expect("verify"));
+
+        // The pre-TOK1B rule is what this process uses (no TOK1B genesis published).
+        let legacy = generate_block_vrf(&real_vrf_prover(), &sk, &proposer, &prev_vrf, slot)
+            .expect("ECVRF prove");
+        assert_eq!(legacy.proof.len(), 114);
+    }
+
     #[test]
     fn test_vrf_verifiable() {
         let sk = test_signing_key();
