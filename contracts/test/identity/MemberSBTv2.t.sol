@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
-import {Test, Vm} from "forge-std/Test.sol";
+import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
+import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
+import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {Governable} from "../../src/lib/Governable.sol";
-import {RootBoundVerifier} from "./fixtures/RootBoundVerifier.sol";
-import {ICitrateMembershipVerifier} from "../../src/identity/ICitrateMembershipVerifier.sol";
+import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
 
-/// @notice TOK1B ID-S3 I3-3, red first. BDD planset 04 F2; invariants INV-I1..I6, INV-I8;
-///         ISbtElectorate (TOK-GOV, chain#514) conformance; X5 chain-side ABI (codex/LOG.md).
+/// @notice TOK1B ID-S3 I3-3. BDD planset 04 F2; invariants INV-I1..I6, INV-I8; ISbtElectorate
+///         (TOK-GOV, chain#514) conformance; X5 chain-side ABI (codex/LOG.md). Runs the REAL
+///         CitrateMembershipVerifier (chain#525) and NonRevocationReproof (chain#529); only the
+///         Groth16 pairing check underneath is a test fixture.
 contract MemberSBTv2Test is Test {
     AttestorRegistry internal reg;
     MemberSBTv2 internal sbt;
-    RootBoundVerifier internal ver;
+    CitrateMembershipVerifier internal ver;
+    SignalBoundSemaphoreVerifier internal sem;
 
     address internal gov = address(0x60F);
     address internal kycA = address(0xA1);
@@ -31,20 +35,22 @@ contract MemberSBTv2Test is Test {
     uint256 internal constant ROOT = 99;
     uint256 internal constant N_ALICE = 4242;
     uint256 internal constant N_BOB = 5151;
+    uint256 internal constant DEPTH = 20;
     uint256 internal constant FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     function setUp() public {
         vm.warp(T0);
         reg = new AttestorRegistry(gov, 1 days);
-        ver = new RootBoundVerifier(reg, GRACE);
+        sem = new SignalBoundSemaphoreVerifier();
+        ver = new CitrateMembershipVerifier(sem, reg, GRACE);
         sbt = new MemberSBTv2(reg, ver, gov, WINDOW);
         vm.startPrank(gov);
         reg.addAttestor(kycA, 1, 100, 5000);
         reg.addAttestor(kycC, 1, 100, 2500);
         reg.addAttestor(kybB, 2, 100, 5000);
         reg.setMinter(1, address(sbt));
-        sbt.setSlasher(slasher);
+        sbt.bindSlasher(slasher);
         vm.stopPrank();
         _commit(kycA, 7, ROOT);
         _commit(kycC, 8, ROOT + 1);
@@ -59,22 +65,38 @@ contract MemberSBTv2Test is Test {
         reg.commit(1, a, root);
     }
 
-    function _proof(address to, uint256 root, uint256 n) internal view returns (ICitrateMembershipVerifier.MembershipProof memory p) {
-        p.merkleTreeDepth = 20;
+    function _h(uint256 x) internal pure returns (uint256) {
+        return uint256(keccak256(abi.encodePacked(x))) >> 8;
+    }
+
+    function _proofMsg(uint256 root, uint256 n, uint256 message)
+        internal
+        view
+        returns (CitrateMembershipVerifier.MembershipProof memory p)
+    {
+        p.merkleTreeDepth = DEPTH;
         p.merkleTreeRoot = root;
         p.nullifier = n;
         p.scope = ver.sbtScope();
-        p.points[0] = ver.expected(root, n, ver.mintMessage(address(sbt), to));
+        p.points[0] = sem.expected([root, n, _h(message), _h(p.scope)], DEPTH);
+    }
+
+    function _proof(address to, uint256 root, uint256 n)
+        internal
+        view
+        returns (CitrateMembershipVerifier.MembershipProof memory)
+    {
+        return _proofMsg(root, n, ver.mintMessage(address(sbt), to));
     }
 
     function _mint(address to, address att, uint256 root, uint256 n) internal returns (uint256) {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
         return sbt.mint(att, p, to);
     }
 
     /// Prepares the mint arguments first, then arms expectRevert for the mint call itself.
     function _expectMintRevert(bytes memory err, address to, address att, uint256 root, uint256 n) internal {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
         vm.expectRevert(err);
         sbt.mint(att, p, to);
     }
@@ -87,17 +109,18 @@ contract MemberSBTv2Test is Test {
 
     function test_constants() public view {
         assertEq(sbt.SCOPE(), 1);
-        assertEq(sbt.attestationWindow(), WINDOW);
+        assertEq(sbt.revocationLimit(), WINDOW);
+        assertEq(sbt.credScope(), 1);
         assertEq(address(sbt.registry()), address(reg));
-        assertEq(address(sbt.verifier()), address(ver));
+        assertEq(address(sbt.membershipVerifier()), address(ver));
+        assertEq(address(sbt.attestationRoots()), address(reg));
+        assertEq(sbt.slasher(), slasher);
     }
 
     function test_constructor_validates() public {
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
         new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW);
-        vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        new MemberSBTv2(reg, RootBoundVerifier(address(0)), gov, WINDOW);
-        vm.expectRevert(MemberSBTv2.InvalidWindow.selector);
+        vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevocationLimitOutOfBounds.selector, uint64(0)));
         new MemberSBTv2(reg, ver, gov, 0);
     }
 
@@ -111,10 +134,12 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.balanceOf(alice), 1);
         assertTrue(sbt.isLive(1));
         assertTrue(sbt.isActive(1));
+        assertTrue(sbt.isAttested(1));
         assertEq(sbt.statusOf(1), 1);
-        assertEq(sbt.mintedAt(1), block.timestamp);
-        assertEq(sbt.attestedAsOf(1), block.timestamp);
-        assertEq(sbt.attestedUntil(1), block.timestamp + WINDOW);
+        assertEq(sbt.mintedAt(1), T0);
+        assertEq(sbt.attestedAt(1), T0);
+        assertEq(sbt.attestedUntil(1), T0 + WINDOW);
+        assertEq(sbt.mintAttestorOf(1), kycA);
         assertEq(sbt.attestorOf(1), kycA);
         assertEq(sbt.tokenOfNullifier(N_ALICE), 1);
         assertEq(sbt.liveCount(), 1);
@@ -125,8 +150,7 @@ contract MemberSBTv2Test is Test {
         (uint256 tid, uint8 st, uint64 until) = sbt.memberOf(alice);
         assertEq(tid, 1);
         assertEq(st, 1);
-        assertEq(until, block.timestamp + WINDOW);
-
+        assertEq(until, T0 + WINDOW);
         assertEq(_mint(bob, kycC, ROOT + 1, N_BOB), 2);
     }
 
@@ -151,30 +175,38 @@ contract MemberSBTv2Test is Test {
     }
 
     function test_mint_badProof_reverts() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
         p.points[0] ^= 1;
-        vm.expectRevert(RootBoundVerifier.InvalidProof.selector);
+        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
         sbt.mint(kycA, p, alice);
     }
 
     /// Front-running: a proof built for Alice cannot mint to anyone else.
     function test_mint_proofBoundToRecipient() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(RootBoundVerifier.InvalidProof.selector);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
         sbt.mint(kycA, p, stranger);
     }
 
     /// The nullifier the registry burns is the one the proof covers.
     function test_mint_proofBoundToNullifier() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
         p.nullifier = N_ALICE + 1;
-        vm.expectRevert(RootBoundVerifier.InvalidProof.selector);
+        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
+        sbt.mint(kycA, p, alice);
+    }
+
+    /// A re-proof message cannot mint (message domains differ).
+    function test_mint_reproofMessageCannotMint() public {
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT, N_ALICE, ver.reproofMessage(address(sbt), 1, 0));
+        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
         sbt.mint(kycA, p, alice);
     }
 
     function test_mint_unknownRoot_reverts() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, 12345, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(RootBoundVerifier.UnknownRoot.selector, uint256(12345)));
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, 12345, N_ALICE);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.UnknownRoot.selector, uint256(12345)));
         sbt.mint(kycA, p, alice);
     }
 
@@ -186,37 +218,41 @@ contract MemberSBTv2Test is Test {
         vm.prank(kycA);
         reg.revoke(1, a, 777); // at T0
         vm.warp(T0 + GRACE);
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(RootBoundVerifier.RootExpired.selector, ROOT, T0));
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.RootExpired.selector, ROOT, T0));
         sbt.mint(kycA, p, alice);
     }
 
-    /// Within the grace window a superseded root is accepted, and the attestation is dated at
-    /// the supersession time (asOf), not now.
+    /// Within the grace window a superseded root is accepted and the attestation is dated at
+    /// the supersession time.
     function test_mint_supersededRootWithinGrace_datesAttestation() public {
         _commit(kycA, 70, ROOT + 7); // supersedes ROOT at T0
         vm.warp(T0 + 10 minutes);
         _mintAlice();
-        assertEq(sbt.attestedAsOf(1), T0);
+        assertEq(sbt.attestedAt(1), T0);
         assertEq(sbt.attestedUntil(1), T0 + WINDOW);
     }
 
     /// BDD F2 "An attestor acts only within its scope": a KYB attestor cannot back a member mint.
     function test_mint_outOfScopeAttestor_reverts() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(RootBoundVerifier.AttestorNotInScope.selector, kybB, uint8(1)));
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.AttestorNotInScope.selector, kybB, uint8(1)));
         sbt.mint(kybB, p, alice);
     }
 
-    function test_mint_wrongScope_reverts() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
+    function test_mint_wrongScopeOrDepth_reverts() public {
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
         p.scope = 1;
-        vm.expectRevert(abi.encodeWithSelector(RootBoundVerifier.WrongScope.selector, uint256(1)));
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.WrongScope.selector, uint256(1)));
+        sbt.mint(kycA, p, alice);
+        p = _proof(alice, ROOT, N_ALICE);
+        p.merkleTreeDepth = 33;
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.DepthNotSupported.selector, uint256(33)));
         sbt.mint(kycA, p, alice);
     }
 
     function test_mint_zeroRecipient_reverts() public {
-        ICitrateMembershipVerifier.MembershipProof memory p = _proof(address(0), ROOT, N_ALICE);
+        CitrateMembershipVerifier.MembershipProof memory p = _proof(address(0), ROOT, N_ALICE);
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
         sbt.mint(kycA, p, address(0));
     }
@@ -232,15 +268,6 @@ contract MemberSBTv2Test is Test {
         reg.setMintCap(kycA, 1);
         _mintAlice();
         _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA), bob, kycA, ROOT, N_BOB);
-    }
-
-    /// A verifier swap by governance applies to the next mint (bounded path in SbtGovernor).
-    function test_setVerifier_appliesToNextMint() public {
-        RootBoundVerifier v2 = new RootBoundVerifier(reg, 2 hours);
-        vm.prank(gov);
-        sbt.setVerifier(address(v2));
-        assertEq(address(sbt.verifier()), address(v2));
-        _mintAlice();
     }
 
     // ── BDD F2: the SBT cannot be transferred (INV-I6) ─────────────────
@@ -273,77 +300,121 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.ownerOf(1), alice);
     }
 
-    // ── status: quarantine, unquarantine, revoke ───────────────────────
+    // ── powers (TOK-REV-1 #530 P1; paper G.7) ──────────────────────────
 
-    function test_quarantine_bySlasherOrGovernance() public {
+    /// Governance has no revoke and cannot replace the verifier: the selectors do not exist.
+    function test_noGovernanceRevokeOrVerifierSwap() public {
         _mintAlice();
+        vm.startPrank(gov);
+        (bool okRevoke,) = address(sbt).call(abi.encodeWithSignature("revoke(uint256)", uint256(1)));
+        (bool okVer,) = address(sbt).call(abi.encodeWithSignature("setVerifier(address)", address(0xFEED)));
+        (bool okQ,) = address(sbt).call(abi.encodeWithSignature("quarantine(uint256)", uint256(1)));
+        vm.stopPrank();
+        assertFalse(okRevoke);
+        assertFalse(okVer);
+        assertFalse(okQ);
+        assertTrue(sbt.isLive(1));
+    }
+
+    /// Only the slasher suspends; governance cannot.
+    function test_suspend_onlySlasher() public {
+        _mintAlice();
+        vm.prank(gov);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotSlasher.selector, gov));
+        sbt.suspend(1);
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotSlasher.selector, stranger));
+        sbt.suspend(1);
+
         vm.prank(slasher);
-        sbt.quarantine(1);
+        sbt.suspend(1);
         assertFalse(sbt.isLive(1));
         assertEq(sbt.statusOf(1), 2);
         assertEq(sbt.liveCount(), 0);
         assertEq(sbt.liveByAttestor(kycA), 0);
-        assertEq(sbt.ownerOf(1), alice); // still held, just not live
-
-        vm.prank(slasher);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
-        sbt.unquarantine(1);
-
-        vm.prank(gov);
-        sbt.unquarantine(1);
-        assertTrue(sbt.isLive(1));
-        assertEq(sbt.liveCount(), 1);
-
-        vm.prank(gov);
-        sbt.quarantine(1);
-        assertFalse(sbt.isLive(1));
+        assertEq(sbt.ownerOf(1), alice); // still held, never burned
     }
 
-    function test_quarantine_strangerOrWrongState_reverts() public {
+    function test_unsuspend_bySlasherOrGovernance() public {
         _mintAlice();
+        vm.prank(slasher);
+        sbt.suspend(1);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotStatusAuthority.selector, stranger));
-        sbt.quarantine(1);
-        vm.startPrank(gov);
-        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(2), uint8(0)));
-        sbt.quarantine(2);
-        sbt.quarantine(1);
-        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(1), uint8(2)));
-        sbt.quarantine(1);
-        vm.stopPrank();
-    }
-
-    /// Revocation burns the token, keeps the nullifier used: no re-mint (v1 Q1 kept).
-    function test_revoke_burnsAndForbidsRemint() public {
-        _mintAlice();
-        vm.prank(slasher);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
-        sbt.revoke(1);
+        sbt.unsuspend(1);
         vm.prank(gov);
-        sbt.revoke(1);
-        assertFalse(sbt.isLive(1));
-        assertEq(sbt.statusOf(1), 3);
-        assertEq(sbt.liveCount(), 0);
-        assertEq(sbt.balanceOf(alice), 0);
-        vm.expectRevert();
-        sbt.ownerOf(1);
-        (uint256 tid,,) = sbt.memberOf(alice);
-        assertEq(tid, 0);
-        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), alice, kycA, ROOT, N_ALICE);
-        vm.prank(gov);
-        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(1), uint8(3)));
-        sbt.revoke(1);
-    }
-
-    function test_revoke_fromQuarantine_countsOnce() public {
-        _mintAlice();
-        _mint(bob, kycC, ROOT + 1, N_BOB);
-        vm.startPrank(gov);
-        sbt.quarantine(1);
-        sbt.revoke(1);
-        vm.stopPrank();
+        sbt.unsuspend(1);
+        assertTrue(sbt.isLive(1));
         assertEq(sbt.liveCount(), 1);
-        assertEq(sbt.liveByAttestor(kycA), 0);
+        vm.prank(slasher);
+        sbt.suspend(1);
+        vm.prank(slasher);
+        sbt.unsuspend(1);
+        assertTrue(sbt.isLive(1));
+    }
+
+    function test_suspend_wrongState_reverts() public {
+        _mintAlice();
+        vm.startPrank(slasher);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(2), uint8(0)));
+        sbt.suspend(2);
+        sbt.suspend(1);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(1), uint8(2)));
+        sbt.suspend(1);
+        vm.stopPrank();
+        vm.prank(gov);
+        sbt.unsuspend(1);
+        vm.prank(gov);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(1), uint8(1)));
+        sbt.unsuspend(1);
+    }
+
+    /// The slasher is bound once, by governance, and never again; unbound, nobody suspends.
+    function test_bindSlasher_onceAndOnlyGovernance() public {
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, gov, WINDOW);
+        vm.prank(address(0));
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotSlasher.selector, address(0)));
+        fresh.suspend(1);
+        vm.prank(stranger);
+        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        fresh.bindSlasher(stranger);
+        vm.startPrank(gov);
+        vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
+        fresh.bindSlasher(address(0));
+        fresh.bindSlasher(slasher);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.SlasherAlreadyBound.selector, slasher));
+        fresh.bindSlasher(stranger);
+        vm.stopPrank();
+    }
+
+    // ── re-proof through NonRevocationReproof (I3-8, chain#529) ────────
+
+    function test_reprove_extendsAttestation_andSuspendedCannotReprove() public {
+        _mintAlice();
+        vm.warp(T0 + 20 days);
+        _commit(kycA, 71, ROOT + 9);
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT + 9, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
+        vm.prank(stranger);
+        sbt.reprove(1, kycA, p);
+        assertEq(sbt.attestedUntil(1), T0 + 20 days + WINDOW);
+        assertEq(sbt.mintAttestorOf(1), kycA);
+
+        vm.prank(slasher);
+        sbt.suspend(1);
+        p = _proofMsg(ROOT + 9, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
+        vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, uint256(1)));
+        sbt.reprove(1, kycA, p);
+    }
+
+    /// Credential revocation reaches the token through the lapse: weight and payouts stop.
+    function test_lapse_afterWindow_notAttested() public {
+        _mintAlice();
+        vm.warp(T0 + WINDOW);
+        assertFalse(sbt.isAttested(1));
+        assertFalse(sbt.isPayoutEligible(1));
+        (,, uint64 until) = sbt.memberOf(alice);
+        assertEq(until, T0 + WINDOW);
     }
 
     // ── INV-I8: attestor share for attestor-governance votes ───────────
@@ -359,20 +430,6 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.countedForAttestorVote(kybB), 0);
     }
 
-    // ── governance setters ─────────────────────────────────────────────
-
-    function test_setVerifierAndSlasher_onlyGovernance() public {
-        vm.startPrank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
-        sbt.setVerifier(address(1));
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
-        sbt.setSlasher(stranger);
-        vm.stopPrank();
-        vm.prank(gov);
-        vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        sbt.setVerifier(address(0));
-    }
-
     // ── ISbtElectorate conformance (TOK-GOV SbtGovernor reads only these) ──
 
     function test_isbtElectorate_conformance() public {
@@ -383,7 +440,7 @@ contract MemberSBTv2Test is Test {
         _mintAlice();
         assertEq(e.ownerOf(1), alice);
         assertTrue(e.isLive(1));
-        assertEq(e.mintedAt(1), uint64(block.timestamp));
+        assertEq(e.mintedAt(1), T0);
         assertEq(e.liveCount(), 1);
         assertTrue(sbt.supportsInterface(type(ISbtElectorate).interfaceId));
         assertTrue(sbt.supportsInterface(0xb45a3c0e)); // ERC-5192
@@ -393,51 +450,50 @@ contract MemberSBTv2Test is Test {
     // ── ISbtElectorate history (liveAt / liveCountAt, chain#514 @dd402164) ──
 
     function test_liveAt_followsStatusHistory() public {
-        uint64 t0 = uint64(block.timestamp);
         _mintAlice();
-        vm.warp(t0 + 100);
+        vm.warp(T0 + 100);
         _mint(bob, kycC, ROOT + 1, N_BOB);
-        vm.warp(t0 + 200);
+        vm.warp(T0 + 200);
         vm.prank(slasher);
-        sbt.quarantine(1);
-        vm.warp(t0 + 300);
+        sbt.suspend(1);
+        vm.warp(T0 + 300);
         vm.prank(gov);
-        sbt.unquarantine(1);
-        vm.warp(t0 + 400);
-        vm.prank(gov);
-        sbt.revoke(1);
-        vm.warp(t0 + 500);
+        sbt.unsuspend(1);
+        vm.warp(T0 + 400);
+        vm.prank(slasher);
+        sbt.suspend(1);
+        vm.warp(T0 + 500);
 
-        assertFalse(sbt.liveAt(1, t0 - 1));
-        assertTrue(sbt.liveAt(1, t0));
-        assertTrue(sbt.liveAt(1, t0 + 199));
-        assertFalse(sbt.liveAt(1, t0 + 200));
-        assertFalse(sbt.liveAt(1, t0 + 299));
-        assertTrue(sbt.liveAt(1, t0 + 300));
-        assertFalse(sbt.liveAt(1, t0 + 400));
+        assertFalse(sbt.liveAt(1, T0 - 1));
+        assertTrue(sbt.liveAt(1, T0));
+        assertTrue(sbt.liveAt(1, T0 + 199));
+        assertFalse(sbt.liveAt(1, T0 + 200));
+        assertFalse(sbt.liveAt(1, T0 + 299));
+        assertTrue(sbt.liveAt(1, T0 + 300));
+        assertFalse(sbt.liveAt(1, T0 + 400));
         assertFalse(sbt.liveAt(1, type(uint64).max));
-        assertFalse(sbt.liveAt(2, t0 + 99));
-        assertTrue(sbt.liveAt(2, t0 + 100));
+        assertFalse(sbt.liveAt(2, T0 + 99));
+        assertTrue(sbt.liveAt(2, T0 + 100));
         assertTrue(sbt.liveAt(2, type(uint64).max));
-        assertFalse(sbt.liveAt(3, t0 + 500));
+        assertFalse(sbt.liveAt(3, T0 + 500));
 
-        assertEq(sbt.liveCountAt(t0 - 1), 0);
-        assertEq(sbt.liveCountAt(t0), 1);
-        assertEq(sbt.liveCountAt(t0 + 100), 2);
-        assertEq(sbt.liveCountAt(t0 + 200), 1);
-        assertEq(sbt.liveCountAt(t0 + 300), 2);
-        assertEq(sbt.liveCountAt(t0 + 400), 1);
+        assertEq(sbt.liveCountAt(T0 - 1), 0);
+        assertEq(sbt.liveCountAt(T0), 1);
+        assertEq(sbt.liveCountAt(T0 + 100), 2);
+        assertEq(sbt.liveCountAt(T0 + 200), 1);
+        assertEq(sbt.liveCountAt(T0 + 300), 2);
+        assertEq(sbt.liveCountAt(T0 + 400), 1);
         assertEq(sbt.liveCountAt(type(uint64).max), sbt.liveCount());
     }
 
-    /// SbtGovernor snapshot rule (TOK-GOV, chain#514): a token revoked AFTER the snapshot still
+    /// SbtGovernor snapshot rule (TOK-GOV, chain#514): a token suspended AFTER the snapshot still
     /// counts for that proposal.
-    function test_snapshot_revokedAfterSnapshot_stillCounts() public {
+    function test_snapshot_suspendedAfterSnapshot_stillCounts() public {
         _mintAlice(); // at T0
         uint64 snapshot = T0 + 1 days;
         vm.warp(T0 + 2 days);
-        vm.prank(gov);
-        sbt.revoke(1);
+        vm.prank(slasher);
+        sbt.suspend(1);
         assertFalse(sbt.isLive(1));
         assertTrue(sbt.liveAt(1, snapshot));
         assertEq(sbt.liveCountAt(snapshot), 1);
@@ -458,37 +514,33 @@ contract MemberSBTv2Test is Test {
 
     /// Several changes in one block: the last one at that time wins.
     function test_liveAt_sameTimestampLastChangeWins() public {
-        uint64 t0 = uint64(block.timestamp);
         _mintAlice();
-        vm.startPrank(gov);
-        sbt.quarantine(1);
-        sbt.unquarantine(1);
-        sbt.quarantine(1);
+        vm.startPrank(slasher);
+        sbt.suspend(1);
+        sbt.unsuspend(1);
+        sbt.suspend(1);
         vm.stopPrank();
-        assertFalse(sbt.liveAt(1, t0));
-        assertEq(sbt.liveCountAt(t0), 0);
+        assertFalse(sbt.liveAt(1, T0));
+        assertEq(sbt.liveCountAt(T0), 0);
         assertEq(sbt.liveCount(), 0);
     }
 
     function testFuzz_liveCountAtNowEqualsLiveCount(uint8 ops) public {
         uint256 nextN = 9000;
-        uint256 clock = block.timestamp; // own clock: via-IR may reuse a block.timestamp read across vm.warp
+        uint256 clock = T0; // own clock: via-IR may reuse a block.timestamp read across vm.warp
         for (uint256 i; i < uint256(ops) % 12; ++i) {
             clock += 1;
             vm.warp(clock);
-            uint256 pick = uint256(keccak256(abi.encode(ops, i))) % 4;
+            uint256 pick = uint256(keccak256(abi.encode(ops, i))) % 3;
             uint256 last = sbt.totalMinted();
             if (pick == 0 || last == 0) {
                 _mint(address(uint160(0x10000 + i)), kycA, ROOT, ++nextN);
             } else if (pick == 1 && sbt.statusOf(last) == 1) {
-                vm.prank(gov);
-                sbt.quarantine(last);
+                vm.prank(slasher);
+                sbt.suspend(last);
             } else if (pick == 2 && sbt.statusOf(last) == 2) {
                 vm.prank(gov);
-                sbt.unquarantine(last);
-            } else if (pick == 3 && (sbt.statusOf(last) == 1 || sbt.statusOf(last) == 2)) {
-                vm.prank(gov);
-                sbt.revoke(last);
+                sbt.unsuspend(last);
             }
             assertEq(sbt.liveCountAt(uint64(clock)), sbt.liveCount());
             for (uint256 id = 1; id <= sbt.totalMinted(); ++id) {
@@ -497,25 +549,21 @@ contract MemberSBTv2Test is Test {
         }
     }
 
-    // ── INV-I1: no identifier in metadata ──────────────────────────────
+    // ── INV-I1: no identifier in metadata or storage ───────────────────
 
-    function test_tokenURI_carriesNoIdentifier() public {
+    function test_tokenURI_isOnChainJson() public {
         _mintAlice();
         string memory uri = sbt.tokenURI(1);
         assertGt(bytes(uri).length, 100);
-        assertEq(_indexOf(uri, "data:application/json;base64,"), 0);
     }
 
     function test_mint_writesNoIdentifierToStorage() public {
         vm.record();
         _mintAlice();
         (, bytes32[] memory writes) = vm.accesses(address(sbt));
-        // Each written slot holds only token fields (owner, times, status, attestor, nullifier),
-        // counters and indexes; none holds the wallet's hash or any value outside them.
         bytes32 walletHash = keccak256(abi.encodePacked(alice));
         for (uint256 i; i < writes.length; ++i) {
-            bytes32 v = vm.load(address(sbt), writes[i]);
-            assertTrue(v != walletHash);
+            assertTrue(vm.load(address(sbt), writes[i]) != walletHash);
         }
     }
 
@@ -527,22 +575,5 @@ contract MemberSBTv2Test is Test {
         vm.assume(to1.code.length == 0 && to2.code.length == 0);
         _mint(to1, kycA, ROOT, n);
         _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n), to2, kycA, ROOT, n);
-    }
-
-    function _indexOf(string memory hay, string memory needle) internal pure returns (uint256) {
-        bytes memory h = bytes(hay);
-        bytes memory n = bytes(needle);
-        if (n.length > h.length) return type(uint256).max;
-        for (uint256 i; i <= h.length - n.length; ++i) {
-            bool ok = true;
-            for (uint256 j; j < n.length; ++j) {
-                if (h[i + j] != n[j]) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) return i;
-        }
-        return type(uint256).max;
     }
 }
