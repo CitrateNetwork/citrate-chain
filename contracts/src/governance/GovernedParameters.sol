@@ -86,6 +86,7 @@ contract GovernedParameters {
     error NothingToRollBack(bytes32 id);
     error ZeroSunset();
     error RoleOverlap(address account);
+    error SunsetNotSealed();
 
     constructor(address governor_, Init[] memory params, address emergency_) {
         // PBA-L2-002: refuses zero and the CREATE2 factory.
@@ -95,7 +96,10 @@ contract GovernedParameters {
         if (emergency_ != address(0)) {
             PrivilegedSunset s = governor.sunset();
             if (address(s) == address(0)) revert ZeroSunset();
-            if (emergency_ == s.activator() || emergency_ == governor.guardian()) revert RoleOverlap(emergency_);
+            if (!s.isSealed()) revert SunsetNotSealed();
+            if (emergency_ == s.activator() || emergency_ == governor.guardian() || emergency_ == s.ceremonyDeployer()) {
+                revert RoleOverlap(emergency_);
+            }
         }
         bool sawFee = false;
         for (uint256 i; i < params.length; ++i) {
