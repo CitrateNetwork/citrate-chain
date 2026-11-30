@@ -46,6 +46,8 @@ JDK 21.0.13, 3 workers. Rerun after review TOK-REV-2 (exact tally, behavioural c
 | | SbtGovernance_snaplive.negative.cfg (liveness judged at the vote only: Suspend, Open, Reinstate, Vote) | violated CountedLiveAtSnapshot | caught | |
 | | SbtGovernance_stilllive.negative.cfg (liveness judged at the snapshot only: Open, Suspend, Vote) | violated CountedLiveAtVote | caught | |
 | | SbtGovernance_lapse.negative.cfg (a lapsed proof keeps the token live: Open, Tick past d, Vote) | violated CountedLiveAtVote | caught | |
+| | SbtGovernance_snaplapse.negative.cfg (snapshot electorate by status only: Tick past d, Open, Reprove, Vote) | violated CountedLiveAtSnapshot | caught | |
+| | SbtGovernance_countlapse.negative.cfg (live count by status only, cap stays 2 after a lapse: Delegate, Tick past d, Reprove, Reprove, Delegate) | violated DelegationCapped | caught | |
 | | SbtGovernance_fallback.negative.cfg (snapshot delegator votes over a live delegate: Delegate, Open, Vote) | violated FallbackOnlyWhenDelegateGone | caught | |
 | | SbtGovernance_recount.negative.cfg (fallback voter not checked against tokens already counted: Delegate, Suspend delegate, Open, Vote, Vote) | violated TallyExact | caught | |
 | | SbtGovernance_bounds.negative.cfg | violated ParamWithinBounds | caught | |
@@ -73,7 +75,9 @@ JDK 21.0.13, 3 workers. Rerun after review TOK-REV-2 (exact tally, behavioural c
   vote; a snapshot delegator votes itself only when its delegate is no longer live; the cap
   binds at Delegate (live count then) and per proposal (electorate at its snapshot); GM is
   recorded by an action up to the fixed backstop and the roles end at min(GM, backstop) + 12
-  months. Each of the eight new negatives was also run with `Mutation = "none"` and all its
+  months. The snapshot, electorate and live-count invariants compare against design-rule
+  copies (liveAtOpenD, elecAtOpenD, LiveCountD), never the implementation's own sets
+  (TOK-REV-7 on #518). Each of the ten new negatives was also run with `Mutation = "none"` and all its
   other constants kept: every control finishes with "No error has been found" (largest:
   propcap 110,968 distinct states), so each violation comes from its seeded bug.
 - Not modelled: later delegator additions to a cast vote (SbtGovernor.countDelegated) and

@@ -36,14 +36,15 @@ ASSUME ExtInit \in ExtLive
 ASSUME Mutation \in {"none", "balance_weighted", "no_hop_check", "no_bounds", "no_sunset",
                      "no_floor", "no_cap", "no_age", "no_timelock", "no_step",
                      "no_proposal_cap", "no_snapshot_live", "no_still_live", "fallback_any",
-                     "fallback_recount", "no_backstop", "gm_after_backstop", "no_lapse"}
+                     "fallback_recount", "no_backstop", "gm_after_backstop", "no_lapse",
+                     "snap_no_lapse", "count_no_lapse"}
 
-VARIABLES minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
-          elecAtOpen, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
+VARIABLES minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen,
+          liveAtOpenD, agedAtOpen, elecAtOpen, elecAtOpenD, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
           gmAt, emergencyLate, capBreach, badDirect, staleCount, fellBack, now, steps
 
-vars == <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen, agedAtOpen,
-          elecAtOpen, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
+vars == <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen,
+          liveAtOpenD, agedAtOpen, elecAtOpen, elecAtOpenD, snapDeleg, counted, carried, tally, param, queued, lastChange, supplyParam,
           gmAt, emergencyLate, capBreach, badDirect, staleCount, fellBack, now, steps>>
 
 Month == 30
@@ -58,7 +59,14 @@ Fresh(k) == now < provedAt[k] + RevocationTimeLimitDays
 LiveD(k) == k \in live /\ Fresh(k)
 LiveI(k) == k \in live /\ (Fresh(k) \/ Mutation = "no_lapse")
 LiveSet == {k \in SBT : LiveI(k)}
-LiveCount == ext + Cardinality(LiveSet)
+LiveSetD == {k \in SBT : LiveD(k)}
+\* The implementation's snapshot set and live count; two seeded bugs keep a lapsed token in
+\* them (status only). The design versions decide the invariants (TOK-REV-7 on #518): a lapse
+\* is time-based, so a stored counter that does not drop is exactly what they must catch.
+SnapSet == IF Mutation = "snap_no_lapse" THEN live ELSE LiveSet
+LiveCount == IF Mutation = "count_no_lapse" THEN ext + Cardinality(live)
+             ELSE ext + Cardinality(LiveSet)
+LiveCountD == ext + Cardinality(LiveSetD)
 ShareCap(n) == (DelegationCapBps * n) \div 10000
 \* The rule (INV-V4) and what the code enforces; one seeded bug drops the floor.
 CapFor(n) == Max(Floor, ShareCap(n))
@@ -93,8 +101,10 @@ Init ==
     /\ delegAt = [k \in SBT |-> 0]
     /\ opened = [p \in Proposals |-> FALSE]
     /\ liveAtOpen = [p \in Proposals |-> {}]
+    /\ liveAtOpenD = [p \in Proposals |-> {}]
     /\ agedAtOpen = [p \in Proposals |-> {}]
     /\ elecAtOpen = [p \in Proposals |-> 0]
+    /\ elecAtOpenD = [p \in Proposals |-> 0]
     /\ snapDeleg = [p \in Proposals |-> [k \in SBT |-> None]]
     /\ counted = [p \in Proposals |-> {}]
     /\ carried = [p \in Proposals |-> [k \in SBT |-> 0]]
@@ -115,7 +125,7 @@ Init ==
 Step == steps' = steps + 1
 
 \* Unchanged by every action that touches neither proposals nor governance state.
-PropVars == <<opened, liveAtOpen, agedAtOpen, elecAtOpen, snapDeleg, counted, carried, tally,
+PropVars == <<opened, liveAtOpen, liveAtOpenD, agedAtOpen, elecAtOpen, elecAtOpenD, snapDeleg, counted, carried, tally,
               badDirect, staleCount, fellBack>>
 GovVars == <<param, queued, lastChange, supplyParam, gmAt, emergencyLate>>
 
@@ -188,7 +198,7 @@ Delegate(k, j) ==
     /\ (Mutation = "no_cap" \/ Cardinality(Incoming(j)) < EnforcedCapFor(LiveCount))
     /\ delegate' = [delegate EXCEPT ![k] = j]
     /\ delegAt' = [delegAt EXCEPT ![k] = now]
-    /\ capBreach' = (capBreach \/ Cardinality(Incoming(j)) >= CapFor(LiveCount))
+    /\ capBreach' = (capBreach \/ Cardinality(Incoming(j)) >= CapFor(LiveCountD))
     /\ Step
     /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, now>>
     /\ UNCHANGED PropVars
@@ -207,9 +217,11 @@ Revoke(k) ==
 Open(p) ==
     /\ ~opened[p]
     /\ opened' = [opened EXCEPT ![p] = TRUE]
-    /\ liveAtOpen' = [liveAtOpen EXCEPT ![p] = LiveSet]
+    /\ liveAtOpen' = [liveAtOpen EXCEPT ![p] = SnapSet]
+    /\ liveAtOpenD' = [liveAtOpenD EXCEPT ![p] = LiveSetD]
     /\ agedAtOpen' = [agedAtOpen EXCEPT ![p] = {k \in SBT : Aged(k)}]
     /\ elecAtOpen' = [elecAtOpen EXCEPT ![p] = LiveCount]
+    /\ elecAtOpenD' = [elecAtOpenD EXCEPT ![p] = LiveCountD]
     /\ snapDeleg' = [snapDeleg EXCEPT ![p] =
                         [k \in SBT |-> IF ActiveDeleg(k) THEN delegate[k] ELSE None]]
     /\ Step
@@ -253,7 +265,7 @@ Vote(p, k, D) ==
     /\ fellBack' = (fellBack \/ IsFallback(p, k))
     /\ Step
     /\ UNCHANGED <<minted, live, ext, mintedAt, provedAt, salt, delegate, delegAt, opened, liveAtOpen,
-                   agedAtOpen, elecAtOpen, snapDeleg, capBreach, now>>
+                   liveAtOpenD, agedAtOpen, elecAtOpen, elecAtOpenD, snapDeleg, capBreach, now>>
     /\ UNCHANGED GovVars
 
 StepOk(v) == Mutation = "no_step" \/ (v - param <= ParamStep /\ param - v <= ParamStep)
@@ -348,10 +360,11 @@ TypeOK ==
 \* voter plus the snapshot delegators it carried, each token once). Any weighting other than
 \* one per token, or a token counted twice, breaks it, whatever the balances.
 TallyExact == \A p \in Proposals : tally[p] = Cardinality(counted[p])
-\* INV-V2: votes on a proposal never exceed the tokens live at its snapshot (the electorate).
-TallyAtMostElectorate == \A p \in Proposals : tally[p] <= Cardinality(liveAtOpen[p])
-\* Liveness is judged at the snapshot: every counted token was live then ...
-CountedLiveAtSnapshot == \A p \in Proposals : counted[p] \subseteq liveAtOpen[p]
+\* INV-V2: votes on a proposal never exceed the tokens live at its snapshot (the electorate),
+\* judged by the design rule (status and a proof younger than d).
+TallyAtMostElectorate == \A p \in Proposals : tally[p] <= Cardinality(liveAtOpenD[p])
+\* Liveness is judged at the snapshot: every counted token was live then (design rule) ...
+CountedLiveAtSnapshot == \A p \in Proposals : counted[p] \subseteq liveAtOpenD[p]
 \* ... and was still live (status and a proof younger than d) when its vote was cast: a lapsed
 \* or quarantined token's vote never counts until it re-proves.
 CountedLiveAtVote == ~staleCount
@@ -364,7 +377,7 @@ DelegationAcyclic ==
 DelegationCapped == ~capBreach
 \* ... and no voter carries more delegators than the cap at its proposal's electorate, even
 \* when the live count fell after the delegations were made.
-ProposalCapped == \A p \in Proposals, k \in SBT : carried[p][k] <= CapFor(elecAtOpen[p])
+ProposalCapped == \A p \in Proposals, k \in SBT : carried[p][k] <= CapFor(elecAtOpenD[p])
 \* INV-V4: every counted token was at least VoterMinSbtAgeDays old at the snapshot.
 OnlyAgedVote == \A p \in Proposals : counted[p] \subseteq agedAtOpen[p]
 \* A token delegating at the snapshot votes itself only once its delegate is no longer live.
