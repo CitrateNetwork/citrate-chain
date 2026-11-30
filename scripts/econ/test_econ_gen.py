@@ -93,58 +93,104 @@ class EconConfig(unittest.TestCase):
     def test_open_items_have_no_value_in_any_consumer(self):
         out = eg.render(ROOT)
         rs = out["core/economics/src/generated.rs"]
-        self.assertNotIn("LOYALTY", rs)
-        self.assertNotIn("GOVERNANCE_TIMELOCK", rs)
-        # Named open keys reach Rust only as None, and no other consumer carries them.
-        for line in rs.splitlines():
-            if any(n in line for n in ("STALENESS", "PER_UPDATE", "TIMELOCK")) and not line.startswith("///"):
-                self.assertTrue(line.endswith(": Option<u128> = None;") or line.lstrip().startswith('("'),
-                                line)
-        for rel in ("specs/tla/tok1b/generated/EconConstants.tla",):
-            for key in eg.open_keys(self.cfg):
-                self.assertNotIn(key.upper(), out[rel])
+        tla = out["specs/tla/tok1b/generated/EconConstants.tla"]
+        js = out["economics/generated/canonical.json"]
+        keys = eg.open_keys(self.cfg)
+        self.assertTrue(keys)
+        for key in keys:
+            name = key.upper()
+            # Rust: only the None constant and its OPEN_CONSTANTS entry; never a number.
+            self.assertIn(f"pub const {name}: Option<u128> = None;", rs)
+            self.assertNotIn(f"pub const {name}: u128", rs)
+            self.assertNotIn(name, tla)
+            doc = __import__("json").loads(js)
+            sec = next(x for x in sorted(doc["config"], key=len, reverse=True) if key.startswith(x + "_"))
+            self.assertNotIn(key[len(sec) + 1:], doc["config"][sec])
+            self.assertNotIn("value", keys[key])
 
-    # Consumer asks (E1-1, E1-3, E2-1, E2-4, E2-5, C2-4, I2-2; 2026-11-30): named [open] keys, no values.
-    def test_named_open_keys_requested(self):
-        self.assertTrue({"oracle_staleness_seconds", "oracle_max_move_bps_per_update",
-                         "emission_topup_trigger_floor_min", "emission_topup_trigger_floor_max",
-                         "emission_clock_median_window", "grant_pool_grant_salt",
-                         "grant_pool_unbonding_seconds", "committee_evidence_window_seconds",
-                         "attestor_mint_epoch_seconds", "attestor_mint_cap_per_epoch",
-                         "attestor_governance_share_cap_bps", "treasury_timelock_seconds"}
-                        <= set(eg.open_keys(self.cfg)))
-        rs = eg.render(ROOT)["core/economics/src/generated.rs"]
-        for key in eg.open_keys(self.cfg):
-            self.assertIn(f"pub const {key.upper()}: Option<u128> = None;", rs)
+    # Owner values, 2026-11-30 06:45Z (Q10, Q6): moved out of [open] into their sections.
+    def test_owner_values_0645z(self):
+        c = self.cfg
+        self.assertEqual(c["oracle"]["staleness_seconds"], 900)
+        self.assertEqual(c["oracle"]["max_move_bps_per_update"], 500)
+        self.assertEqual(c["grant_pool"]["grant_salt"], 200)
+        self.assertEqual(c["grant_pool"]["unbonding_seconds"], 1_814_400)
+        self.assertEqual(c["committee"]["evidence_window_seconds"], 1_209_600)
+        self.assertEqual(c["committee"]["checkpoint_step_seconds"], 12)
+        self.assertEqual(c["committee"]["committee_size"], 51_000)
+        self.assertEqual(c["committee"]["quorum_bps"], 6_730)
+        self.assertEqual((c["attestor"]["mint_epoch_seconds"], c["attestor"]["mint_cap_per_epoch"],
+                          c["attestor"]["governance_share_cap_bps"]), (3_600, 500, 3_300))
+        g = c["governance"]
+        self.assertEqual((g["timelock_seconds"], g["quorum_bps"], g["voting_period_seconds"],
+                          g["reveal_period_seconds"], g["execution_window_seconds"],
+                          g["emergency_pause_max_seconds"]),
+                         (1_209_600, 2_000, 604_800, 172_800, 1_209_600, 259_200))
+        self.assertEqual(c["emission"]["clock_median_window"], 11)
+        f = c["fees"]
+        self.assertEqual((f["marketplace_fee_min_bps"], f["marketplace_fee_step_bps"],
+                          f["buy_and_burn_max_delay_seconds"], f["buy_and_burn_band_bps"]),
+                         (0, 100, 86_400, 200))
+        self.assertEqual(c["staking"]["loyalty_multiplier_bps"], 10_000)
+        self.assertEqual(c["units"]["calendar"], "julian")
+        self.assertEqual((c["weight"]["stake_factor_curve"], c["weight"]["institution_pool_clamp"],
+                          c["weight"]["total_weight_basis"]), ("sqrt_q16_16", "pro_rata", "previous_epoch"))
+        self.assertFalse(any("base_stake" in k for k in c["weight"]))
+        self.assertFalse(any("base_stake" in n for n in c["open"]["names"]))
+        # Still open: the security-floor bounds are ceremony inputs (never in a repo file) and the
+        # treasury timelock awaits an owner value.
+        self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
+                                                "emission_topup_trigger_floor_max",
+                                                "treasury_timelock_seconds"})
+        for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
+            self.assertNotIn(k, c["emission"])
+
+    def test_owner_value_relations_bite(self):
+        cases = [
+            (lambda c: c["grant_pool"].update(unbonding_seconds=1_209_600), "must exceed"),
+            (lambda c: c["committee"].update(quorum_bps=6_666), "above 2/3"),
+            (lambda c: c["emission"].update(clock_median_window=10), "must be odd"),
+            (lambda c: c["governance"].update(quorum_bps=3_300), "below attestor"),
+            (lambda c: c["fees"].update(marketplace_fee_step_bps=0), "must be >= 1"),
+            (lambda c: c["fees"].update(marketplace_fee_min_bps=1_100), "lower bound"),
+            (lambda c: c["governance"].update(timelock_seconds=0), "must be >= 1"),
+            (lambda c: c["oracle"].pop("staleness_seconds"), "staleness_seconds: missing"),
+            (lambda c: c["units"].update(calendar="gregorian"), "Julian"),
+        ]
+        for mutate, needle in cases:
+            with self.subTest(needle=needle):
+                self.bad(mutate, needle)
 
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
-            c["open"]["key"]["oracle_staleness_seconds"]["value"] = 600
+            c["open"]["key"]["emission_topup_trigger_floor_min"]["value"] = 600
         self.bad(give_value, "values come only from the owner")
 
         def numeric_field(c):
-            c["open"]["key"]["oracle_staleness_seconds"]["unit"] = 600
+            c["open"]["key"]["emission_topup_trigger_floor_min"]["unit"] = 600
         self.bad(numeric_field, "values come only from the owner")
 
     def test_open_key_cannot_shadow_a_set_constant(self):
         def shadow(c):
-            c["open"]["key"]["oracle_min_venues"] = dict(
-                c["open"]["key"]["oracle_staleness_seconds"])
+            c["open"]["key"]["oracle_staleness_seconds"] = dict(
+                c["open"]["key"]["emission_topup_trigger_floor_min"])
         self.bad(shadow, "cannot shadow")
 
     def test_open_key_needs_section_and_metadata(self):
+        tmpl = lambda c: dict(c["open"]["key"]["emission_topup_trigger_floor_min"])
+
         def no_section(c):
-            c["open"]["key"]["price_band_bps"] = dict(c["open"]["key"]["oracle_staleness_seconds"])
+            c["open"]["key"]["price_band_bps"] = tmpl(c)
         self.bad(no_section, "must start with a section name")
 
         def no_meaning(c):
-            c["open"]["key"]["oracle_staleness_seconds"].pop("meaning")
+            c["open"]["key"]["emission_topup_trigger_floor_min"].pop("meaning")
         self.bad(no_meaning, "text fields")
 
         self.bad(lambda c: c["open"].pop("names"), "open.names")
 
         def upper(c):
-            c["open"]["key"]["ORACLE_X"] = dict(c["open"]["key"]["oracle_staleness_seconds"])
+            c["open"]["key"]["ORACLE_X"] = tmpl(c)
         self.bad(upper, "lower_snake_case")
 
     # Mutation-tested (agentile refactor-mutate): every validation check has a case that

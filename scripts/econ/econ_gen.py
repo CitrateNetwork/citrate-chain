@@ -149,7 +149,35 @@ def validate(cfg: dict) -> None:
     if sched[-1]["cumulative_base_salt"] > max_salt * alloc["EMISSION_POOL"] // BPS:
         raise EconError("emission: schedule table exceeds the emission pool (INV-E4)")
 
+    validate_owner_values(cfg)
     validate_open(cfg)
+
+
+def validate_owner_values(cfg: dict) -> None:
+    """Relations between the owner's 2026-11-30 06:45Z values; each check names its invariant."""
+    gp, c, g, f, a = cfg["grant_pool"], cfg["committee"], cfg["governance"], cfg["fees"], cfg["attestor"]
+    if _req_int(gp, "unbonding_seconds", "grant_pool", 1) <= _req_int(c, "evidence_window_seconds", "committee", 1):
+        raise EconError("grant_pool.unbonding_seconds must exceed committee.evidence_window_seconds (INV-G3, INV-C3)")
+    _req_int(gp, "grant_salt", "grant_pool", 1)
+    if 3 * _req_int(c, "quorum_bps", "committee", 1) <= 2 * BPS or c["quorum_bps"] > BPS:
+        raise EconError("committee.quorum_bps must be above 2/3 and at most 10,000 (INV-C2)")
+    _req_int(c, "checkpoint_step_seconds", "committee", 1)
+    if _req_int(cfg["emission"], "clock_median_window", "emission", 1) % 2 == 0:
+        raise EconError("emission.clock_median_window must be odd (a median needs one) (INV-E1)")
+    for k in ("timelock_seconds", "voting_period_seconds", "reveal_period_seconds",
+              "execution_window_seconds", "emergency_pause_max_seconds"):
+        _req_int(g, k, "governance", 1)
+    if not 0 < _req_int(g, "quorum_bps", "governance", 1) < _req_int(a, "governance_share_cap_bps", "attestor", 1) <= BPS:
+        raise EconError("governance.quorum_bps must sit below attestor.governance_share_cap_bps (INV-I8)")
+    if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
+            or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
+        raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    for k in ("staleness_seconds", "max_move_bps_per_update"):
+        _req_int(cfg["oracle"], k, "oracle", 1)
+    for k in ("mint_epoch_seconds", "mint_cap_per_epoch"):
+        _req_int(a, k, "attestor", 1)
+    if cfg["units"].get("calendar") != "julian":
+        raise EconError("units.calendar: only the Julian year is defined (seconds_per_year = 365.25 days)")
 
 
 OPEN_KEY_FIELDS = ("unit", "invariants", "meaning", "consumers")
@@ -223,8 +251,9 @@ def _flat(cfg: dict) -> list[tuple[str, object]]:
     """(SECTION_KEY, value) for every scalar, in file order, skipping tables handled elsewhere."""
     out = []
     for sec in ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
-                "committee", "fees", "governance", "oracle", "genesis", "tla"):
-        for k, v in cfg[sec].items():
+                "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
+                "genesis", "tla"):
+        for k, v in cfg.get(sec, {}).items():
             if isinstance(v, (bool, int)):
                 out.append((f"{sec}_{k}".upper(), v))
     return out
