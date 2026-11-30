@@ -56,6 +56,10 @@ abstract contract GrantedStakeHandler is Test {
     /// Slash `amount` (the pool may take more, e.g. the whole bond). Returns the amount it took.
     function _slash(uint256 id, uint256 amount) internal virtual returns (bool ok, uint256 taken);
     function _topUp(uint256 amount) internal virtual returns (bool);
+    /// The pool's INV-G4 year window for the current block (default: 365-day years from time 0).
+    function _year() internal view virtual returns (uint256) {
+        return block.timestamp / 365 days;
+    }
     /// A non-authorised caller tries value-moving path `which` on token `id`. True = it succeeded.
     function _attack(address caller, uint256 id, uint8 which) internal virtual returns (bool);
 
@@ -113,7 +117,7 @@ abstract contract GrantedStakeHandler is Test {
         vm.deal(address(this), address(this).balance + amount);
         if (!_topUp(amount)) return;
         funded += amount;
-        uint256 y = block.timestamp / 365 days;
+        uint256 y = _year();
         toppedUpInYear[y] += amount;
         if (toppedUpInYear[y] > supply() / 100) topUpCapBreaches++;
     }
