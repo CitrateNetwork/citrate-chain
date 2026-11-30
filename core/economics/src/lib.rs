@@ -27,6 +27,8 @@ pub mod r1007;
 pub mod revenue_sharing;
 pub mod rewards;
 pub mod slashing;
+/// TOK1B ECON-S1 E1-3: the security top-up ceiling (TOK1B genesis only).
+pub mod tok1b_topup;
 pub mod token;
 pub mod unified_economics;
 
