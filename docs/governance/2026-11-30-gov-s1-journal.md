@@ -34,8 +34,9 @@ status: active
 
 ## G1-5 delegation limits and sealed ballots
 
-- The 0.1% cap is read literally (received <= floor(0.1% x live tokens)), so a network with
-  fewer than 1,000 live tokens has no delegation at all. Flagged to the owner; a test pins it.
+- The 0.1% cap read literally gave no delegation below 1,000 live tokens. Flagged to the owner,
+  who decided (2026-11-30, paper G.7 in citrate-compliance#13): cap = max(5, floor(0.1% x live
+  tokens)), the floor a named constant in salt-economics.toml.
 - A lapsed delegation stops counting at its expiry time with no transaction; the target's
   delegator count is corrected by a permissionless `prune` or on the delegator's next
   delegation. The stale count only ever over-states, so it can block a delegation but never let
