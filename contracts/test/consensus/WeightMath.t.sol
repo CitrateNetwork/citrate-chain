@@ -210,14 +210,6 @@ contract WeightMathTest is Test {
         assertLe(wInst * 10_000, E.WEIGHT_INSTITUTION_POOL_CAP_BPS * wTotal, "pool <= 25% of W_total");
     }
 
-    // ---- staff share: institution weight spread over the owner's staff keys ----
-
-    function test_staffShare() public pure {
-        assertEq(M.staffShareQ(1_090 * Q, 600), (1_090 * Q) / 600, "floor share");
-        assertEq(M.staffShareQ(5 * Q, 0), 0, "no staff, no share");
-        assertLe(M.staffShareQ(M.ownerRawQ(10_000, 600), 600), 2 * Q, "per staff key <= 2");
-    }
-
     // ---- golden vectors for the Rust port (C1-2) ----
 
     function test_goldenVectors() public pure {

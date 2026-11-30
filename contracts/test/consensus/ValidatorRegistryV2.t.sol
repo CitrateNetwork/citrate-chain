@@ -4,20 +4,27 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {
     ValidatorRegistryV2,
-    IMemberSBTv2View,
-    IAttestationFreshness,
-    IValidatorStake,
+    IMemberSBTv2,
+    INodeGrantPool,
     IAttestorScopes
 } from "../../src/consensus/ValidatorRegistryV2.sol";
 import {WeightMath as M} from "../../src/consensus/WeightMath.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 
-// Test fixtures for the four X5/X8/I3-8 sources. Test-only: the registry has no default
-// source and refuses a zero address, so nothing here can reach a deployment.
-contract FixtureSBT is IMemberSBTv2View {
+// Test fixtures for MemberSBTv2 (chain#530) and NodeGrantPool (chain#528), the two contracts the
+// registry binds in block 0. Test-only: the registry has no default source and refuses an
+// unpaired one, so nothing here can reach a deployment.
+contract FixtureSBT is IMemberSBTv2 {
     mapping(uint256 => address) public holder;
     mapping(uint256 => bool) public live;
+    mapping(uint256 => uint64) public until;
+    mapping(uint256 => bool) public suspended;
     uint256 public next = 1;
+    address public immutable slasher;
+
+    constructor(address slasher_) {
+        slasher = slasher_;
+    }
 
     function mint(address to) external returns (uint256 id) {
         id = next++;
@@ -29,6 +36,11 @@ contract FixtureSBT is IMemberSBTv2View {
         live[id] = l;
     }
 
+    /// Freshness lives on the SBT (TOK-ID2 06:30Z).
+    function set(uint256 id, uint64 u) external {
+        until[id] = u;
+    }
+
     function ownerOf(uint256 id) external view returns (address) {
         require(holder[id] != address(0) && live[id], "not minted or revoked");
         return holder[id];
@@ -37,34 +49,69 @@ contract FixtureSBT is IMemberSBTv2View {
     function isLive(uint256 id) external view returns (bool) {
         return live[id];
     }
-}
-
-contract FixtureFreshness is IAttestationFreshness {
-    mapping(uint256 => uint64) public until;
-
-    function set(uint256 id, uint64 u) external {
-        until[id] = u;
-    }
 
     function attestedUntil(uint256 id) external view returns (uint64) {
         return until[id];
     }
+
+    function suspend(uint256 id) external {
+        require(msg.sender == slasher, "not slasher");
+        require(live[id], "not active");
+        live[id] = false;
+        suspended[id] = true;
+    }
 }
 
-contract FixtureStake is IValidatorStake {
-    mapping(uint256 => uint256) public s;
-    uint256 public constant S_MIN = 10_000 ether;
+contract FixturePool is INodeGrantPool {
+    struct B {
+        uint8 status;
+        uint256 granted;
+    }
 
+    mapping(uint256 => B) public bonds;
+    mapping(uint256 => uint256) public released;
+    mapping(uint256 => bytes32) public slashedWith;
+    uint256 public constant S_MIN = 10_000 ether;
+    address public immutable registry;
+
+    constructor(address registry_) {
+        registry = registry_;
+    }
+
+    /// An Active bond of v grains (granted + self stake as one figure here).
     function set(uint256 id, uint256 v) external {
-        s[id] = v;
+        bonds[id] = B(1, v);
+    }
+
+    function setStatus(uint256 id, uint8 st) external {
+        bonds[id].status = st;
+    }
+
+    function bondOf(uint256 id) external view returns (uint8, address, uint256, uint256, uint64) {
+        B memory b = bonds[id];
+        return (b.status, address(0), b.granted, 0, 0);
     }
 
     function stakeOf(uint256 id) external view returns (uint256) {
-        return s[id];
+        B memory b = bonds[id];
+        return b.status == 1 ? b.granted : 0;
     }
 
     function minStake() external pure returns (uint256) {
         return S_MIN;
+    }
+
+    function release(uint256 id) external {
+        require(msg.sender == registry, "not registry");
+        require(bonds[id].status == 1, "bad status");
+        bonds[id].status = 2;
+        released[id] += 1;
+    }
+
+    function slash(uint256 id, bytes32 evidence) external {
+        require(msg.sender == registry, "not registry");
+        bonds[id].status = 4;
+        slashedWith[id] = evidence;
     }
 }
 
@@ -93,8 +140,8 @@ contract ValidatorRegistryV2Test is Test {
 
     ValidatorRegistryV2 internal reg;
     FixtureSBT internal sbt;
-    FixtureFreshness internal fresh;
-    FixtureStake internal stk;
+    FixtureSBT internal fresh; // the same contract: freshness lives on the SBT
+    FixturePool internal stk;
     FixtureAttestors internal att;
 
     address internal kyb = address(0xA77E);
@@ -108,14 +155,16 @@ contract ValidatorRegistryV2Test is Test {
 
     function setUp() public {
         vm.warp(1_900_000_000);
-        sbt = new FixtureSBT();
-        fresh = new FixtureFreshness();
-        stk = new FixtureStake();
         att = new FixtureAttestors();
         att.set(kyb, 2);
-        reg = new ValidatorRegistryV2(address(this), fresh, stk, att);
-        vm.roll(0);
+        reg = new ValidatorRegistryV2(address(this), att);
+        sbt = new FixtureSBT(address(reg));
+        fresh = sbt;
+        stk = new FixturePool(address(reg));
+        vm.roll(1_234); // the ceremony runs on a devnet that has already mined blocks
         reg.bindMemberSbt(address(sbt));
+        reg.bindGrantPool(address(stk));
+        reg.seal();
         _ed25519(true);
     }
 
@@ -473,28 +522,66 @@ contract ValidatorRegistryV2Test is Test {
 
     function test_constructorRefusesZeroSources() public {
         vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
-        new ValidatorRegistryV2(address(0), fresh, stk, att);
+        new ValidatorRegistryV2(address(0), att);
         vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
-        new ValidatorRegistryV2(address(this), IAttestationFreshness(address(0)), stk, att);
+        new ValidatorRegistryV2(address(this), IAttestorScopes(address(0)));
     }
 
-    /// One-time bind (TOK1B lead, X7 addendum 6): once, by the ceremony deployer, in block 0.
-    function test_bindMemberSbtOnceByDeployerInBlockZero() public {
+    /// One-time binds, then seal (A2C-12; BLOCK-0 DEPLOY METHOD; TOK-GEN-B BIND/SEAL interface):
+    /// MemberSBTv2 (also the freshness source) and NodeGrantPool, each once, by the immutable
+    /// ceremony deployer, only to a peer that names this registry back, at any block height; seal()
+    /// only after both; after seal nothing binds. Neither constructor takes the other's address.
+    function test_bindsOnceThenSealAtAnyHeight() public {
         assertEq(address(reg.sbt()), address(sbt));
-        vm.expectRevert(ValidatorRegistryV2.SbtAlreadyBound.selector);
-        reg.bindMemberSbt(address(0xBEEF)); // second bind
-        ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), fresh, stk, att);
-        vm.expectRevert(ValidatorRegistryV2.SbtNotBound.selector);
+        assertEq(address(reg.freshness()), address(sbt), "freshness is the SBT");
+        assertEq(address(reg.grantPool()), address(stk));
+        assertTrue(reg.sealed());
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        reg.bindMemberSbt(address(sbt));
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        reg.bindGrantPool(address(stk));
+        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        reg.seal();
+
+        vm.roll(987_654); // RED (TOK-REV-6): a devnet far past block 0 must still bind
+        ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), att);
+        vm.expectRevert(ValidatorRegistryV2.NotBound.selector);
         r2.isAttested(1); // unbound: every SBT read refuses
+        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        r2.seal(); // nothing bound yet
+        FixtureSBT s2 = new FixtureSBT(address(r2));
+        FixturePool p2 = new FixturePool(address(r2));
         vm.prank(address(0xBAD));
         vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
-        r2.bindMemberSbt(address(sbt)); // non-deployer
-        vm.roll(1);
-        vm.expectRevert(ValidatorRegistryV2.NotBlockZero.selector);
-        r2.bindMemberSbt(address(sbt)); // after block 0
-        vm.roll(0);
+        r2.bindMemberSbt(address(s2)); // non-deployer
+        vm.prank(address(0xBAD));
+        vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
+        r2.bindGrantPool(address(p2));
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(sbt)));
+        r2.bindMemberSbt(address(sbt)); // an SBT whose slasher is another registry
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(stk)));
+        r2.bindGrantPool(address(stk)); // a pool whose registry is another registry
         vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
         r2.bindMemberSbt(address(0));
+        r2.bindMemberSbt(address(s2));
+        vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
+        r2.bindMemberSbt(address(s2)); // second bind
+        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        r2.seal(); // the pool is still missing
+        r2.bindGrantPool(address(p2));
+        vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
+        r2.bindGrantPool(address(p2));
+        vm.prank(address(0xBAD));
+        vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
+        r2.seal();
+        r2.seal();
+        assertTrue(r2.sealed());
+        assertEq(address(r2.freshness()), address(s2));
+    }
+
+    function test_constructorRefusesTheCreate2FactoryAsDeployer() public {
+        vm.expectRevert();
+        new ValidatorRegistryV2(0x4e59b44847b379578588920cA78FbF26c0B4956C, att);
     }
 
     function test_registerNodeDigestBindsEveryField() public view {
@@ -588,5 +675,64 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(reg.individualWeight(ka), 0, "lapsed: no individual weight");
         assertEq(reg.ownerStaffCount(OWNER), 0, "lapsed staff: not counted");
         assertEq(reg.ownerRaw(OWNER), 0);
+    }
+    // ───────────── NodeGrantPool bond and exit (A2C-03, #547 exitEff) ─────────────
+
+    function test_weightReadsTheActiveBond() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 400);
+        _ownNode(k, alice);
+        assertEq(reg.individualWeight(k), 2 * Q);
+        stk.setStatus(k, 2); // Unbonding
+        assertEq(reg.individualWeight(k), 0, "no weight without an Active bond");
+        stk.setStatus(k, 4); // Suspended
+        assertEq(reg.individualWeight(k), 0);
+    }
+
+    function test_exitKeepsWeightUntilEffectiveThenReleases() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        _ownNode(k, alice);
+        uint256 epoch = E.COMMITTEE_EPOCH_SECONDS;
+        vm.prank(alice);
+        reg.requestExit(k);
+        uint64 eff = reg.exitEffectiveAt(k);
+        assertEq(eff, ((vm.getBlockTimestamp() / epoch) + 2) * epoch, "end of the next epoch");
+        assertEq(reg.individualWeight(k), Q, "still signs until exitEff");
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.ExitNotEffective.selector, k, eff));
+        reg.finalizeExit(k);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.ExitPending.selector, k));
+        reg.requestExit(k);
+        vm.warp(eff);
+        assertEq(reg.individualWeight(k), 0, "no weight from exitEff on");
+        reg.finalizeExit(k); // permissionless
+        assertEq(stk.released(k), 1, "NodeGrantPool.release called once, by the registry");
+        assertEq(reg.exitEffectiveAt(k), 0);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NoExitPending.selector, k));
+        reg.finalizeExit(k);
+    }
+
+    function test_exitRefusals() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotTokenHolder.selector, k));
+        reg.requestExit(k);
+        vm.prank(alice);
+        reg.requestExit(k);
+        stk.setStatus(k, 2); // already unbonding in the pool
+        vm.warp(reg.exitEffectiveAt(k));
+        reg.finalizeExit(k);
+        assertEq(stk.released(k), 0, "nothing to release: no call");
+    }
+
+    /// A2C-22: attested while block.timestamp < attestedUntil, as MemberSBTv2.
+    function test_attestedIsStrictlyBeforeAttestedUntil() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        fresh.set(k, uint64(vm.getBlockTimestamp()));
+        assertFalse(reg.isAttested(k), "at attestedUntil: lapsed");
+        fresh.set(k, uint64(vm.getBlockTimestamp() + 1));
+        assertTrue(reg.isAttested(k));
     }
 }
