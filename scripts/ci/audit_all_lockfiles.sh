@@ -32,6 +32,14 @@
 #           --lock is not a fix: the two commd lockfiles hold no crypto-bigint,
 #           so a per-lockfile run reports them as a stale ignore. #377 makes
 #           the guard check every tracked lockfile with a repo-wide stale test.
+#   RUSTSEC-2026-0620  curve25519-dalek < 5.1.0: wrong Edwards/Ristretto scalar
+#           multiplication in the AVX-512 (IFMA) backend only. 4.1.3 compiles that
+#           backend only on a nightly rustc; every shipped build is on the exact
+#           stable rust-toolchain.toml. 5.1.0 needs ed25519-dalek 3 / x25519-dalek 3
+#           (and a snow release off ^4.1.3), an owner-reviewed migration. Expiry
+#           2027-02-28. Guards: scripts/ci/check_dalek_avx512.py (build files and
+#           lockfiles, blocking in cargo-audit.yml and security-audit.yml) and
+#           scripts/ci/probe_dalek_backend.py (compiled rlib, dalek-0620.yml).
 #
 # Usage: audit_all_lockfiles.sh              # audit every tracked Cargo.lock
 #        audit_all_lockfiles.sh --self-test  # prove the gate still flags a
@@ -50,6 +58,7 @@ IGNORES=(
   RUSTSEC-2025-0055
   RUSTSEC-2026-0220
   RUSTSEC-2026-0387@2027-01-31
+  RUSTSEC-2026-0620@2027-02-28
 )
 
 if ! command -v cargo-audit >/dev/null 2>&1; then
