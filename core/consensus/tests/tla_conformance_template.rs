@@ -45,6 +45,41 @@ fn parse_cfg_reads_the_finality_gating_cfg() {
 }
 
 #[test]
+fn parse_cfg_reads_block_style_lists() {
+    // TOK-REV-2 on #540: TOK1B cfgs list invariants one per line under a bare
+    // INVARIANTS / INVARIANT keyword; a parser that reads only same-line names makes
+    // every gating check vacuous.
+    let c = parse_cfg(
+        "M.cfg",
+        "\\* SPEC: M\n\\* EXPECT: pass\nSPECIFICATION Spec\nCONSTANTS\n    A = 3\nINVARIANTS\n    TypeOK\n    Inv1\n\n    \\* comment between\n    Inv2\nINVARIANT\n    Inv3\nPROPERTIES\n    Live\nCONSTRAINT Bound\n    NotAnInvariant\n",
+    );
+    assert_eq!(
+        c.invariants,
+        vec!["TypeOK", "Inv1", "Inv2", "Inv3"],
+        "{c:?}"
+    );
+    assert_eq!(c.properties, vec!["Live"]);
+    assert_eq!(c.constants.len(), 1, "{c:?}");
+    let inline = parse_cfg("I.cfg", "CONSTANT N = 3\nCONSTANTS\n    M <- Small\n");
+    assert_eq!(inline.constants.get("N").map(String::as_str), Some("3"));
+    assert_eq!(inline.constants.get("M").map(String::as_str), Some("Small"));
+    // With block-style cfgs the gating rules still bite.
+    let set = [
+        c.clone(),
+        parse_cfg(
+            "M_bad.negative.cfg",
+            "\\* SPEC: M\n\\* EXPECT: violated Inv9\nINVARIANTS\n    Inv9\n",
+        ),
+    ];
+    let p = gating_problems(&set, "M");
+    assert!(
+        p.iter()
+            .any(|x| x.contains("not checked by any passing cfg")),
+        "{p:?}"
+    );
+}
+
+#[test]
 fn parse_cfg_reads_headers_constants_and_lists() {
     let c = parse_cfg(
         "M_x.negative.cfg",

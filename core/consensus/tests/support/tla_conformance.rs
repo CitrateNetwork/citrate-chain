@@ -167,7 +167,16 @@ pub fn parse_cfg(file: &str, text: &str) -> Cfg {
         properties: vec![],
         constants: BTreeMap::new(),
     };
-    let mut in_constants = false;
+    // The keyword section a continuation line belongs to: TLC cfgs list names either on
+    // the keyword's line or one per line below it (block style, as the TOK1B cfgs do).
+    #[derive(PartialEq)]
+    enum Section {
+        Constants,
+        Invariants,
+        Properties,
+        Other,
+    }
+    let mut section = Section::Other;
     for raw in text.lines() {
         let line = raw.trim();
         if let Some(v) = line.strip_prefix("\\* SPEC:") {
@@ -188,41 +197,54 @@ pub fn parse_cfg(file: &str, text: &str) -> Cfg {
             continue;
         }
         let mut words = line.split_whitespace();
-        match words.next() {
-            Some("CONSTANTS") | Some("CONSTANT") => {
-                in_constants = true;
-                continue;
-            }
-            Some("INVARIANT") | Some("INVARIANTS") => {
-                in_constants = false;
-                cfg.invariants.extend(words.map(str::to_string));
-                continue;
-            }
-            Some("PROPERTY") | Some("PROPERTIES") => {
-                in_constants = false;
-                cfg.properties.extend(words.map(str::to_string));
-                continue;
-            }
+        let first = words.next();
+        let keyword = match first {
+            Some("CONSTANTS") | Some("CONSTANT") => Some(Section::Constants),
+            Some("INVARIANT") | Some("INVARIANTS") => Some(Section::Invariants),
+            Some("PROPERTY") | Some("PROPERTIES") => Some(Section::Properties),
             Some("SPECIFICATION")
             | Some("INIT")
             | Some("NEXT")
             | Some("SYMMETRY")
             | Some("CONSTRAINT")
+            | Some("CONSTRAINTS")
+            | Some("ACTION_CONSTRAINT")
+            | Some("ACTION_CONSTRAINTS")
             | Some("VIEW")
-            | Some("CHECK_DEADLOCK") => {
-                in_constants = false;
-                continue;
+            | Some("CHECK_DEADLOCK")
+            | Some("POSTCONDITION")
+            | Some("ALIAS") => Some(Section::Other),
+            _ => None,
+        };
+        let is_keyword = keyword.is_some();
+        // Names on the keyword's own line, or the whole line in a continuing section.
+        let names: Vec<&str> = match keyword {
+            Some(k) => {
+                section = k;
+                words.collect()
             }
-            _ => {}
-        }
-        if in_constants {
-            let (name, value) = match (line.split_once("<-"), line.split_once('=')) {
-                (Some((n, v)), _) => (n, v),
-                (None, Some((n, v))) => (n, v),
-                (None, None) => continue,
-            };
-            cfg.constants
-                .insert(name.trim().to_string(), value.trim().to_string());
+            None => line.split_whitespace().collect(),
+        };
+        match section {
+            Section::Invariants => cfg.invariants.extend(names.iter().map(|n| n.to_string())),
+            Section::Properties => cfg.properties.extend(names.iter().map(|n| n.to_string())),
+            Section::Constants => {
+                // `CONSTANT N = 3` on the keyword's line, or `N = 3` below it.
+                let body = if is_keyword {
+                    line.split_once(char::is_whitespace)
+                        .map_or("", |(_, r)| r.trim())
+                } else {
+                    line
+                };
+                let (name, value) = match (body.split_once("<-"), body.split_once('=')) {
+                    (Some((n, v)), _) => (n, v),
+                    (None, Some((n, v))) => (n, v),
+                    (None, None) => continue,
+                };
+                cfg.constants
+                    .insert(name.trim().to_string(), value.trim().to_string());
+            }
+            Section::Other => {}
         }
     }
     cfg
