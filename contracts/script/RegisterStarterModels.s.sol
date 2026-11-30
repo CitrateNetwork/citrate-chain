@@ -33,17 +33,25 @@ import {IModelRegistry} from "../src/interfaces/IModelRegistry.sol";
  * The wallet's Settings → AI Configuration → Download surfaces every
  * registered model + its IPFS CID; users can then download via IPFS.
  */
+
+interface ModelRegistryFee {
+    function REGISTRATION_FEE() external view returns (uint256);
+}
+
 contract RegisterStarterModels is Script {
     /// @notice ModelRegistry on chain id 40204, read from the canonical
     ///         address book so the script never pins a pre-reroll address.
     ///   jq -r '.contracts.ModelRegistry' contracts/addresses/40204.json
+    /// @notice ModelRegistry.REGISTRATION_FEE() of the target registry.
+    function _fee(address registry) internal view returns (uint256) {
+        return ModelRegistryFee(registry).REGISTRATION_FEE();
+    }
+
     function registryAddr() public view returns (address) {
         string memory book = vm.readFile(string.concat(vm.projectRoot(), "/addresses/40204.json"));
         return vm.parseJsonAddress(book, ".contracts.ModelRegistry");
     }
 
-    /// @notice Per-call fee charged by ModelRegistry.registerModel.
-    uint256 public constant REGISTRATION_FEE = 0.1 ether;
 
     /// @notice Compact description of one artifact to register. We use this
     ///         shape (rather than the full ModelMetadata struct) because the
@@ -247,7 +255,9 @@ contract RegisterStarterModels is Script {
                 tags:        m.tags
             });
 
-            try registry.registerModel{value: REGISTRATION_FEE}(
+            // The fee is read from the registry itself (0.1 SALT on r1007, 0.0001 SALT on the
+            // TOK1B genesis), never copied here (SALT SUPPLY SCALE).
+            try registry.registerModel{value: _fee(address(registry))}(
                 m.name,
                 m.framework,
                 m.version,
