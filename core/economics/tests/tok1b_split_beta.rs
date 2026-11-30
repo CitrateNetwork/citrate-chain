@@ -8,7 +8,7 @@
 
 use citrate_economics::generated as g;
 use citrate_economics::tok1b_split::{
-    allocate_beta, beta_pool, identity_cap, split, BetaClaim, SplitError, TierTable,
+    allocate_beta, beta_pool, identity_cap, period_payout, split, BetaClaim, SplitError, TierTable,
 };
 
 fn grains(salt: u128) -> u128 {
@@ -46,6 +46,45 @@ fn split_is_exact_for_every_amount() {
             "{total}"
         );
     }
+}
+
+/// Owner decision 2026-11-30 05:20Z (Q16): the participation share is not paid. Only the
+/// consensus share leaves the emission pool; the pool balance keeps the participation share,
+/// period after period, and a pool too small for the consensus share is refused.
+#[test]
+fn participation_share_stays_unpaid_in_the_pool() {
+    let pool0 = g::ALLOCATION
+        .iter()
+        .find(|(id, _, _)| *id == "EMISSION_POOL")
+        .map(|(_, _, w)| *w)
+        .expect("emission pool bucket");
+    let period = grains(g::EMISSION_SCHEDULE_SALT[0]);
+    let mut pool = pool0;
+    let mut retained = 0u128;
+    let mut paid = 0u128;
+    for _ in 0..5 {
+        let (p, after) = period_payout(period, pool).expect("payout");
+        let s = split(period).expect("split");
+        assert_eq!(p.consensus_paid, s.consensus);
+        assert_eq!(p.participation_retained, s.participation);
+        assert!(p.participation_retained > 0);
+        // The pool falls by the consensus share only: it keeps the participation share.
+        assert_eq!(after, pool - s.consensus);
+        assert_eq!(after, pool - period + p.participation_retained);
+        retained += p.participation_retained;
+        paid += p.consensus_paid;
+        pool = after;
+    }
+    assert_eq!(
+        pool + paid,
+        pool0,
+        "nothing but the consensus share left the pool"
+    );
+    assert_eq!(pool, pool0 - 5 * period + retained);
+    assert_eq!(
+        period_payout(period, split(period).expect("split").consensus - 1),
+        Err(SplitError::PoolBelowPayout)
+    );
 }
 
 /// INV-E9; Emission_betacap.negative.cfg: no identity's cumulative beta exceeds

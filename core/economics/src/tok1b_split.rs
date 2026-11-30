@@ -4,7 +4,10 @@
 // beta tier accounting, TOK1B genesis only.
 //
 //   * INV-E6: consensus = floor(total x CONSENSUS_SHARE_BPS / 10,000), participation = the
-//     rest, so the two sum to the emission exactly (Emission.tla SplitExact).
+//     rest, so the two sum to the emission exactly (Emission.tla SplitExact). Owner decision
+//     2026-11-30 05:20Z (Q16): only the consensus share is paid; the participation share
+//     stays unpaid in the emission pool, with no payee and no transfer, until its duties
+//     exist (CONS-S2, I3-9). See `period_payout`.
 //   * INV-E9: a beta release is allocated by work-contribution tier; no identity's cumulative
 //     beta exceeds BETA_PER_IDENTITY_CAP_BPS of the beta pool, the fixed maximum beta release
 //     BETA_RELEASE_PER_MONTH x BETA_DURATION_MAX_MONTHS (planset 03 INV-E9 and the toml:
@@ -32,6 +35,8 @@ pub enum SplitError {
     DuplicateIdentity(u64),
     /// This release is larger than the whole beta pool.
     ReleaseAboveBetaPool,
+    /// The emission pool holds less than the consensus share to be paid.
+    PoolBelowPayout,
 }
 
 impl std::fmt::Display for SplitError {
@@ -43,6 +48,7 @@ impl std::fmt::Display for SplitError {
             Self::UnknownTier(t) => write!(f, "beta tier {t} is not in the table"),
             Self::DuplicateIdentity(id) => write!(f, "identity {id} claims twice"),
             Self::ReleaseAboveBetaPool => write!(f, "release above the beta pool"),
+            Self::PoolBelowPayout => write!(f, "emission pool below the consensus payout"),
         }
     }
 }
@@ -69,6 +75,37 @@ pub fn split(total: u128) -> Result<Split, SplitError> {
         consensus,
         participation,
     })
+}
+
+/// What a period's emission pays out of the emission pool, and what it leaves there.
+///
+/// Owner decision 2026-11-30 05:20Z (Q16): the participation share (INV-E6, 40%) stays
+/// UNPAID in the emission pool until its duties (verification and availability; CONS-S2,
+/// I3-9) exist. It has no payee and no transfer: this type carries no recipient for it, and
+/// the pool debit for the period is the consensus share only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodPayout {
+    /// Paid to the consensus recipients (block production and finality committees).
+    pub consensus_paid: u128,
+    /// Not paid and not moved: it remains in the emission pool's balance.
+    pub participation_retained: u128,
+}
+
+/// The payout of a period whose emission is `total`, from a pool holding `pool` grains:
+/// returns the payout and the pool balance after the period. Only the consensus share
+/// leaves the pool; the participation share stays in it (owner 2026-11-30 05:20Z).
+pub fn period_payout(total: u128, pool: u128) -> Result<(PeriodPayout, u128), SplitError> {
+    let s = split(total)?;
+    let pool_after = pool
+        .checked_sub(s.consensus)
+        .ok_or(SplitError::PoolBelowPayout)?;
+    Ok((
+        PeriodPayout {
+            consensus_paid: s.consensus,
+            participation_retained: s.participation,
+        },
+        pool_after,
+    ))
 }
 
 /// Beta tier multipliers in basis points, tier 0 first (an input, never a constant).
