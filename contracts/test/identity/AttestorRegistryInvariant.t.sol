@@ -92,7 +92,7 @@ contract AttestorRegistryHandler is Test {
     function addAttestor(uint256 ai, uint8 scopes) external {
         scopes = uint8(bound(scopes, 1, 3));
         vm.prank(gov);
-        try reg.addAttestor(_att(ai), scopes, CAP, 5000) {} catch {}
+        try reg.addAttestor(_att(ai), scopes, CAP, 3300) {} catch {}
     }
 
     function setScopes(uint256 ai, uint8 scopes) external {
@@ -120,11 +120,11 @@ contract AttestorRegistryInvariantTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, 1 hours);
+        reg = new AttestorRegistry(gov, 1 hours, 500, 3300);
         h = new AttestorRegistryHandler(reg, gov, minter, a0, a1);
         vm.startPrank(gov);
-        reg.addAttestor(a0, 1, 2, 5000);
-        reg.addAttestor(a1, 3, 2, 5000);
+        reg.addAttestor(a0, 1, 2, 3300);
+        reg.addAttestor(a1, 3, 2, 3300);
         reg.setMinter(1, minter);
         vm.stopPrank();
         targetContract(address(h));
