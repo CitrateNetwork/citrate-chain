@@ -533,7 +533,12 @@ impl Executor {
         if retained > pool_before {
             return Err(fail("retained total exceeds the pool balance".into()));
         }
-        let available = pool_before.saturating_sub(retained);
+        // Limited by the pool minus what is retained (never released twice), and by what is
+        // left of the EMISSION_POOL allocation, so a value sent into the pool can never push
+        // cumulative outflow past the allocation (that would reject every later block).
+        let available = pool_before
+            .saturating_sub(retained)
+            .min(rule.pool_allocation().saturating_sub(paid_out));
         let rel = rule
             .step(prev_clock, &window, available)
             .map_err(|e| fail(format!("emission rule: {e}")))?;
@@ -669,10 +674,18 @@ impl Executor {
             if vest.is_zero() {
                 continue;
             }
-            if self
+            // The vest is an EVM call: whatever its code sends into the pool is inflow, and
+            // nothing it runs may take value out of the pool.
+            let pool_pre = self.resident_account(&pool).balance;
+            let credited = self
                 .credit_validator_reward(p.reward_minter, p.registry, &r.proposer, vest, height)
-                .await?
-            {
+                .await?;
+            let pool_post = self.resident_account(&pool).balance;
+            let back = pool_post
+                .checked_sub(pool_pre)
+                .ok_or_else(|| fail("a vesting call debited the emission pool".into()))?;
+            inflow = inflow.saturating_add(to_u128(back, "pool inflow")?);
+            if credited {
                 minted = minted.saturating_add(to_u128(vest, "vest")?);
             }
         }

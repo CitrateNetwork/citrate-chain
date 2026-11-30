@@ -24,8 +24,10 @@
 //     for it;
 //   * E1-2 runtime supply check: the settlement keeps a tracked upper bound of total supply
 //     (it starts at the supply cap, block 0 being at the cap) and REJECTS the block if that
-//     bound would exceed the cap, if the pool debit differs from what recipients received,
-//     or if cumulative pool outflow would exceed the EMISSION_POOL allocation.
+//     bound would exceed the cap, or if the pool debit differs from what recipients
+//     received. The release is limited so cumulative pool outflow never exceeds the
+//     EMISSION_POOL allocation (a value sent into the pool cannot raise it); a settlement
+//     that would exceed it anyway is rejected.
 //
 // No rule installed (every genesis without a TOK1B emission profile, including r1005, r1006
 // and r1007): the legacy settlement runs unchanged.
@@ -76,7 +78,8 @@ pub trait Tok1bEmissionRule: Send + Sync + std::fmt::Debug {
     fn pool_allocation(&self) -> u128;
     /// One block's release: the clock moves from `prev_clock` over the `window` timestamps
     /// (oldest first, this block's last), limited by `pool_available` (the pool balance
-    /// minus what is retained). `consensus <= released <= pool_available` must hold.
+    /// minus what is retained, at most what is left of the allocation).
+    /// `consensus <= released <= pool_available` must hold.
     fn step(
         &self,
         prev_clock: u64,

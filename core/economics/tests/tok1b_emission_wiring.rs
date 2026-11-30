@@ -317,7 +317,7 @@ fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
 }
 
 #[test]
-fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
+fn a_block_over_the_supply_cap_is_rejected_and_outflow_stops_at_the_allocation() {
     let _l = lock();
     let _u = Uninstall;
     let rule = install();
@@ -332,22 +332,19 @@ fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     let err = settle(&e, 1, BETA_START + month(), EOA).expect_err("supply above the cap");
     assert!(format!("{err:?}").contains("cap"), "{err:?}");
 
-    // Cumulative outflow at the allocation: any further payout is rejected.
+    // Cumulative outflow at the allocation: blocks still settle (a value sent into the pool
+    // must not halt the chain), and nothing more is paid out.
     let e = pool_executor();
     let mut w = [0u8; 32];
     w[16..].copy_from_slice(&allocation().to_be_bytes());
     let mut k = [0u8; 32];
     k[24..].copy_from_slice(&slot::PAID_OUT.to_be_bytes());
     e.set_genesis_storage(&Address(POOL), k, w);
-    let mut res = Ok(());
     for i in 1..=6u64 {
-        res = settle(&e, i, BETA_START + 2 * month(), EOA);
-        if res.is_err() {
-            break;
-        }
+        settle(&e, i, BETA_START + 2 * month(), EOA).expect("settles, pays nothing");
     }
-    let err = res.expect_err("outflow above the EMISSION_POOL allocation");
-    assert!(format!("{err:?}").contains("allocation"), "{err:?}");
+    assert_eq!(balance(&e, EOA), 0);
+    assert_eq!(slot_value(&e, slot::PAID_OUT), Some(allocation()));
 
     // A pool holder with code is refused.
     let e = pool_executor();
