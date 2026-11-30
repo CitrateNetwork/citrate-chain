@@ -388,7 +388,7 @@ contract MemberSBTv2Test is Test {
         CitrateMembershipVerifier.MembershipProof memory p =
             _proofMsg(ROOT + 9, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
         vm.prank(stranger);
-        sbt.reprove(1, kycA, p);
+        sbt.reprove(1, p);
         assertEq(sbt.attestedUntil(1), T0 + 20 days + WINDOW);
         assertEq(sbt.mintAttestorOf(1), kycA);
 
@@ -396,7 +396,7 @@ contract MemberSBTv2Test is Test {
         sbt.suspend(1);
         p = _proofMsg(ROOT + 9, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, uint256(1)));
-        sbt.reprove(1, kycA, p);
+        sbt.reprove(1, p);
     }
 
     /// Credential revocation reaches the token through the lapse: weight and payouts stop.
@@ -407,6 +407,104 @@ contract MemberSBTv2Test is Test {
         assertFalse(sbt.isPayoutEligible(1));
         (,, uint64 until) = sbt.memberOf(alice);
         assertEq(until, T0 + WINDOW);
+    }
+
+    // ── owner 2026-11-30 05:20Z: a lapsed token does not vote until it re-proves ──
+
+    function _reproveNow(uint256 id, uint256 newRoot, uint256 n) internal {
+        _commit(kycA, newRoot + 1000, newRoot); // a fresh current root for the bound attestor
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(newRoot, n, ver.reproofMessage(address(sbt), id, sbt.reproofNonce(id)));
+        sbt.reprove(id, p);
+    }
+
+    /// A lapsed token is out of the electorate of a new proposal (isLive, liveAt, liveCountAt).
+    function test_lapse_excludedFromNewProposalElectorate() public {
+        _mintAlice();
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        uint64 lapse = T0 + WINDOW;
+        vm.warp(lapse + 1 days);
+        // exact without a sync for the token itself
+        assertFalse(sbt.isLive(1));
+        assertFalse(sbt.liveAt(1, lapse + 1 days));
+        // the count follows on the permissionless sync
+        vm.prank(stranger);
+        assertTrue(sbt.syncAttestation(1));
+        assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
+        assertEq(sbt.liveCount(), 1); // bob lapses too but is not synced yet
+        vm.prank(stranger);
+        sbt.syncAttestation(2);
+        uint64 snapshot = lapse + 1 days;
+        vm.warp(snapshot + 1);
+        assertEq(sbt.liveCountAt(snapshot), 0);
+        assertFalse(sbt.liveAt(1, snapshot));
+        assertFalse(sbt.liveAt(2, snapshot));
+        assertEq(sbt.liveByAttestor(kycA), 0);
+        // the history before the lapse is unchanged
+        assertTrue(sbt.liveAt(1, T0 + 1 days));
+        assertEq(sbt.liveCountAt(T0 + 1 days), 2);
+    }
+
+    /// It rejoins after a re-proof (re-proof is allowed while lapsed; sync brings it back).
+    function test_lapse_rejoinsAfterReproof() public {
+        _mintAlice();
+        uint64 lapsedAt = T0 + WINDOW + 1 days;
+        vm.warp(lapsedAt);
+        sbt.syncAttestation(1);
+        assertFalse(sbt.isLive(1));
+        uint64 back = lapsedAt + 1 days;
+        vm.warp(back);
+        _reproveNow(1, ROOT + 50, N_ALICE);
+        assertTrue(sbt.isAttested(1));
+        assertFalse(sbt.isLive(1)); // still Lapsed: rejoining takes the (permissionless) sync
+        vm.prank(stranger);
+        assertTrue(sbt.syncAttestation(1));
+        assertEq(sbt.statusOf(1), 1);
+        assertEq(sbt.liveCount(), 1);
+        assertEq(sbt.liveByAttestor(kycA), 1);
+        assertTrue(sbt.liveAt(1, back));
+        assertEq(sbt.liveCountAt(back), 1);
+        assertEq(sbt.liveCountAt(lapsedAt), 0);
+    }
+
+    /// The sync is permissionless and idempotent; it never touches a suspended or unminted token.
+    function test_sync_permissionlessAndIdempotent() public {
+        _mintAlice();
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        // attested and active: nothing to do
+        vm.prank(stranger);
+        assertFalse(sbt.syncAttestation(1));
+        assertEq(sbt.liveCount(), 2);
+        vm.warp(T0 + WINDOW + 1);
+        vm.prank(stranger);
+        assertTrue(sbt.syncAttestation(1));
+        vm.prank(address(0xF00));
+        assertFalse(sbt.syncAttestation(1)); // second call: no change
+        assertEq(sbt.liveCount(), 1);
+        // suspended stays suspended; unminted is a no-op
+        vm.prank(slasher);
+        sbt.suspend(2);
+        assertFalse(sbt.syncAttestation(2));
+        assertEq(sbt.statusOf(2), 2);
+        assertFalse(sbt.syncAttestation(99));
+        assertEq(sbt.liveCount(), 0);
+        // batch form, same rules
+        uint256[] memory ids = new uint256[](3);
+        (ids[0], ids[1], ids[2]) = (1, 2, 99);
+        assertEq(sbt.syncAttestations(ids), 0);
+    }
+
+    /// Lifting a suspension of a token whose attestation lapsed meanwhile lands in Lapsed.
+    function test_unsuspend_ofLapsedToken_landsLapsed() public {
+        _mintAlice();
+        vm.prank(slasher);
+        sbt.suspend(1);
+        vm.warp(T0 + WINDOW + 1);
+        vm.prank(gov);
+        sbt.unsuspend(1);
+        assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
+        assertFalse(sbt.isLive(1));
+        assertEq(sbt.liveCount(), 0);
     }
 
     // ── INV-I8: attestor share for attestor-governance votes ───────────
@@ -466,7 +564,8 @@ contract MemberSBTv2Test is Test {
         assertFalse(sbt.liveAt(1, type(uint64).max));
         assertFalse(sbt.liveAt(2, T0 + 99));
         assertTrue(sbt.liveAt(2, T0 + 100));
-        assertTrue(sbt.liveAt(2, type(uint64).max));
+        assertTrue(sbt.liveAt(2, T0 + 500));
+        assertFalse(sbt.liveAt(2, T0 + 100 + WINDOW)); // past its attestation (owner 05:20Z)
         assertFalse(sbt.liveAt(3, T0 + 500));
 
         assertEq(sbt.liveCountAt(T0 - 1), 0);
