@@ -21,7 +21,13 @@ import difflib
 import hashlib
 import json
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (e.g. Ubuntu 22.04's 3.10): the API-compatible backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        sys.exit("econ_gen.py needs Python 3.11+ (tomllib) or the tomli package")
 from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
@@ -143,6 +149,43 @@ def validate(cfg: dict) -> None:
     if sched[-1]["cumulative_base_salt"] > max_salt * alloc["EMISSION_POOL"] // BPS:
         raise EconError("emission: schedule table exceeds the emission pool (INV-E4)")
 
+    validate_open(cfg)
+
+
+OPEN_KEY_FIELDS = ("unit", "invariants", "meaning", "consumers")
+
+
+def open_keys(cfg: dict) -> dict[str, dict]:
+    """Named [open.key.<section>_<name>] entries: metadata only, never a value."""
+    return cfg.get("open", {}).get("key", {})
+
+
+def validate_open(cfg: dict) -> None:
+    """A named open key carries no value: values come only from the owner. It names a real
+    section, does not shadow a constant that section already sets, and documents itself."""
+    if not isinstance(cfg.get("open", {}).get("names"), list):
+        raise EconError("open.names: missing free-text list")
+    flat = {name for name, _ in _flat(cfg)}
+    sections = sorted((k for k, v in cfg.items() if isinstance(v, dict) and k != "open"),
+                      key=len, reverse=True)
+    for key, meta in open_keys(cfg).items():
+        where = f"open.key.{key}"
+        if not isinstance(meta, dict):
+            raise EconError(f"{where}: must be a table")
+        if "value" in meta or any(isinstance(v, (bool, int, float)) for v in meta.values()):
+            raise EconError(f"{where}: carries a value; values come only from the owner "
+                            "(the owner-decision PR moves the key to its section)")
+        if sorted(meta) != sorted(OPEN_KEY_FIELDS) or not all(
+                isinstance(meta[f], str) and meta[f].strip() for f in OPEN_KEY_FIELDS):
+            raise EconError(f"{where}: needs exactly the text fields {list(OPEN_KEY_FIELDS)}")
+        if not key.isidentifier() or key != key.lower():
+            raise EconError(f"{where}: name must be lower_snake_case")
+        sec = next((x for x in sections if key.startswith(x + "_")), None)
+        if sec is None:
+            raise EconError(f"{where}: name must start with a section name and '_'")
+        if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
+            raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
+
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
     """Every whole-SALT amount the specs see, by name."""
@@ -216,6 +259,8 @@ def emit_rust(cfg: dict, src: str) -> str:
              f"pub const GRAINS_PER_SALT: u128 = {_rs_int(grain)};",
              f"pub const MAX_SUPPLY_GRAINS: u128 = {_rs_int(max_salt * grain)};", ""]
     for name, v in _flat(cfg):
+        if name == "COMMITTEE_QUORUM_NUM":
+            lines.append("/// INV-C2 is STRICT: quorum when signed * QUORUM_DEN > expected * QUORUM_NUM, never >=.")
         if isinstance(v, bool):
             lines.append(f"pub const {name}: bool = {'true' if v else 'false'};")
         else:
@@ -244,6 +289,39 @@ def emit_rust(cfg: dict, src: str) -> str:
               "#[rustfmt::skip]",
               f"pub const EMISSION_SCHEDULE_SALT: [u128; {len(sched)}] = ["]
     lines += [f"    {_rs_int(r['base_salt'])}," for r in sched]
+    lines += ["];", ""]
+    lines += ["/// A constant listed under [open] in salt-economics.toml: the owner has not set it.",
+              "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+              "pub struct OpenConstant(pub &'static str);",
+              "",
+              "impl core::fmt::Display for OpenConstant {",
+              "    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {",
+              "        write!(",
+              "            f,",
+              "            \"economics constant {} is [open]: no owner value yet\",",
+              "            self.0",
+              "        )",
+              "    }",
+              "}",
+              "",
+              "impl std::error::Error for OpenConstant {}",
+              "",
+              "/// Fail closed on an [open] constant: Err until the owner sets the value.",
+              "pub const fn require(value: Option<u128>, name: &'static str) -> Result<u128, OpenConstant> {",
+              "    match value {",
+              "        Some(v) => Ok(v),",
+              "        None => Err(OpenConstant(name)),",
+              "    }",
+              "}",
+              ""]
+    for key, meta in open_keys(cfg).items():
+        lines.append(f"/// [open] {meta['invariants']}, {meta['unit']}: {meta['meaning']}.")
+        lines.append(f"pub const {key.upper()}: Option<u128> = None;")
+    keys = list(open_keys(cfg))
+    lines += ["", "/// Every named [open] constant: (generated name, value). All None until the owner sets them.",
+              "#[rustfmt::skip]",
+              f"pub const OPEN_CONSTANTS: [(&str, Option<u128>); {len(keys)}] = ["]
+    lines += [f"    (\"{k.upper()}\", {k.upper()})," for k in keys]
     lines += ["];", ""]
     return "\n".join(lines)
 
@@ -289,8 +367,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("StakeFactorMax", w["stake_factor_max"], "INV-W2"),
         ("InstitutionPoolCapBps", w["institution_pool_cap_bps"], "INV-W4"),
         ("CommitteeSize", c["committee_size"], "INV-C1"),
-        ("QuorumNum", c["quorum_num"], "INV-C2"),
-        ("QuorumDen", c["quorum_den"], "INV-C2"),
+        ("QuorumNum", c["quorum_num"], "INV-C2: STRICT, signed * Den > expected * Num"),
+        ("QuorumDen", c["quorum_den"], "INV-C2: STRICT, never >="),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
         ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),
@@ -348,7 +426,10 @@ def emit_md(cfg: dict, src: str) -> str:
                 for t in cfg["staking"]["tier"]) + " |",
             f"| Team vesting | {cfg['vesting']['TEAM_VESTING']['vest_months']} months, {cfg['vesting']['TEAM_VESTING']['cliff_months']}-month cliff |",
             f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; a delegate receives at most max({g['delegation_cap_floor']}, {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs) |",
-            ""]
+            "", "## Open constants (no value until the owner sets one; consumers fail closed)", "",
+            "| Constant | Unit | Invariants | Meaning |", "|---|---|---|---|"]
+    out += [f"| `{k}` | {m['unit']} | {m['invariants']} | {m['meaning']} |" for k, m in open_keys(cfg).items()]
+    out.append("")
     return "\n".join(out)
 
 
@@ -359,6 +440,7 @@ def emit_json(cfg: dict, src: str) -> str:
         "source_sha256": hashlib.sha256(src.encode()).hexdigest(),
         "config": {k: v for k, v in cfg.items() if k != "open"},
         "open": cfg["open"]["names"],
+        "open_keys": open_keys(cfg),
         "derived": {
             "max_supply_grains": str(cfg["supply"]["max_supply_salt"] * grain),
             "allocation_salt": {k: v for k, v in salt_amounts(cfg).items() if k.startswith("allocation.")},
@@ -414,8 +496,11 @@ def emit_solidity(cfg: dict, src: str) -> str:
             f"{ind}uint256 internal constant STAKING_TIER_COUNT = {len(tiers)};", "",
             f"{ind}// Per beneficial owner institution cap (INV-W4), by registered institution count.",
             f"{ind}uint256 internal constant INSTITUTION_CAP_COUNT = {len(caps)};", "",
-            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).",
-            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};", ""]
+            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6): the listed",
+            f"{ind}// rows, then the floor epoch amount for every later epoch.",
+            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};",
+            f"{ind}uint256 internal constant EMISSION_FLOOR_EPOCH_SALT = "
+            f"{_rs_int(cfg['emission']['floor_salt_per_year'] * (cfg['emission']['halving_period_months'] // 12))};", ""]
 
     def getter(sig: str, rets: str, rows: list[str]) -> list[str]:
         body = [f"{ind}function {sig} internal pure returns ({rets}) {{"]
@@ -431,9 +516,12 @@ def emit_solidity(cfg: dict, src: str) -> str:
     out += getter("stakingTier(uint256 i)", "uint256 lockMonths, uint256 multiplierBps",
                   [f"if (i == {n}) return ({t['lock_months']}, {_rs_int(t['multiplier_bps'])});"
                    for n, t in enumerate(tiers)])
-    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT."]
-    out += getter("emissionScheduleSalt(uint256 i)", "uint256",
-                  [f"if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)])
+    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT (INV-E1, INV-E3). Past the rows",
+            f"{ind}///         listed, emission continues at the floor epoch amount; stopping at pool",
+            f"{ind}///         exhaustion (INV-E4) is the emission executor's job, not this table's.",
+            f"{ind}function emissionScheduleSalt(uint256 i) internal pure returns (uint256) {{"]
+    out += [f"{ind}{ind}if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)]
+    out += [f"{ind}{ind}return EMISSION_FLOOR_EPOCH_SALT;", f"{ind}}}"]
     out += ["", f"{ind}/// @notice INV-W4 cap in bps of total weight for a beneficial owner when",
             f"{ind}///         nInstitutions institutions are registered.",
             f"{ind}function institutionCapBps(uint256 nInstitutions) internal pure returns (uint256) {{"]
