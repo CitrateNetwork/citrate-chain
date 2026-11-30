@@ -9,10 +9,10 @@ name: RUSTSEC-2026-0620 backend probe
 #   * root: the node, CLI and wallet-core workspace on the job's `stable`
 #     install, which rust-toolchain.toml (exact 1.96.0) overrides, as every
 #     shipped build does. Must show the AVX2 backend and no IFMA code.
-#   * fuzz: the fuzz workspace on nightly with the serial backend forced, as
-#     fuzz.yml builds it. Must show the serial backend and no IFMA code.
+#   * fuzz: dalek-0620-fuzz.yml (its own workflow, so the serial backend can be forced
+#     for the whole file, as check_dalek_avx512.py requires of a nightly workflow).
 #
-# Each job first runs the probe's self-test, which forces the backend on (the
+# The job first runs the probe's self-test, which forces the backend on (the
 # bootstrap override plus a forced nightly cfg on stable; nightly without the
 # serial cfg) and fails unless the probe detects it, so a passing probe is not
 # a blind one.
@@ -55,25 +55,3 @@ jobs:
         run: python3 scripts/ci/probe_dalek_backend.py --self-test
       - name: Probe the root workspace build
         run: python3 scripts/ci/probe_dalek_backend.py
-
-  fuzz:
-    name: dalek-0620 fuzz (nightly, serial)
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      LOCAL_CI_PLATFORMS: linux
-      # Plain `cargo` in fuzz/ would pick rust-toolchain.toml (1.96.0); fuzz.yml
-      # runs `cargo +nightly`, so the probe selects nightly the same way.
-      RUSTUP_TOOLCHAIN: nightly
-      RUSTFLAGS: --cfg curve25519_dalek_backend="serial"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
-        with:
-          toolchain: nightly
-      - name: Probe self-test (nightly without the serial cfg must be detected)
-        run: python3 scripts/ci/probe_dalek_backend.py --dir fuzz --serial --self-test
-      - name: Probe the fuzz workspace build
-        run: python3 scripts/ci/probe_dalek_backend.py --dir fuzz --serial
