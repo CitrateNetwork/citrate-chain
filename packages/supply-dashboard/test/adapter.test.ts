@@ -22,14 +22,14 @@ test("pinned selectors are the keccak of the NodeGrantPool view signatures", () 
 test("the fixture book is marked and refused unless the caller allows fixtures", async () => {
   assert.equal(book.status, "fixture");
   const chain = new FixtureChain(econ, book, GENESIS_TS);
-  await assert.rejects(readSupplySnapshot(chain.transport(), book, econ, { scanBaseFee: true }), /fixture/);
+  await assert.rejects(readSupplySnapshot(chain.transport(), book, econ, { baseFeeBurned: chain.baseFeeBurned() }), /fixture/);
 });
 
 test("the node's chain id must equal the book's", async () => {
   const chain = new FixtureChain(econ, book, GENESIS_TS);
   const t = chain.transport();
   const lying = async (m: string, p: unknown[]) => (m === "eth_chainId" ? "0x1" : t(m, p));
-  await assert.rejects(readSupplySnapshot(lying, book, econ, { allowFixture: true, scanBaseFee: true }), /chain id/);
+  await assert.rejects(readSupplySnapshot(lying, book, econ, { allowFixture: true, baseFeeBurned: chain.baseFeeBurned() }), /chain id/);
 });
 
 test("the adapter only ever sends read methods, all at one pinned block", async () => {
@@ -41,7 +41,7 @@ test("the adapter only ever sends read methods, all at one pinned block", async 
     seen.push([m, p]);
     return t(m, p);
   };
-  const s = await readSupplySnapshot(spy, book, econ, { allowFixture: true, scanBaseFee: true });
+  const s = await readSupplySnapshot(spy, book, econ, { allowFixture: true, baseFeeBurned: chain.baseFeeBurned() });
   assert.equal(s.blockNumber, 1n);
   const allowed = new Set(["eth_chainId", "eth_blockNumber", "eth_getBalance", "eth_call", "eth_getBlockByNumber"]);
   for (const [m, p] of seen) {

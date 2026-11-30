@@ -16,7 +16,7 @@ async function fixtureView() {
   const chain = new FixtureChain(econ, book, econ.secondsPerYear);
   chain.mine(econ.secondsPerMonth, [release(book.holders.EMISSION_POOL, MEMBER_A, econ.beta.perMonthGrains)]);
   const t = chain.transport();
-  const snapshot = await readSupplySnapshot(t, book, econ, { allowFixture: true, scanBaseFee: true });
+  const snapshot = await readSupplySnapshot(t, book, econ, { allowFixture: true, baseFeeBurned: chain.baseFeeBurned() });
   const clock = await readClock(t, econ);
   return buildSupplyView({ econ, book, snapshot, clock, t0: null });
 }

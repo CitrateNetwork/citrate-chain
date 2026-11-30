@@ -18,7 +18,7 @@ route (`/supply`, crosswalk X16); the interface is posted in codex/LOG.md as
 | Max supply, bucket amounts, emission table, floor, split, beta release, vesting terms, grant | `src/canonical.json`, a byte copy of `economics/generated/canonical.json` (generated from `economics/salt-economics.toml`; `npm run sync-canonical:check` fails on drift) |
 | Bucket balances now | `eth_getBalance(holder, block)` for each holder in the address book |
 | Granted stake, member self-stake | `eth_call NodeGrantPool.totalGranted()` / `totalSelfStake()` |
-| Burned | `eth_getBalance(Burner)` plus base fees burned (indexer figure through the pinned block, or a scan of `baseFeePerGas x gasUsed`) |
+| Burned | `eth_getBalance(Burner)` plus base fees burned, a caller figure through the pinned block from a source covering every DAG block (no height walk: on the GHOSTDAG BlockDAG it misses sibling blocks); without it the read fails closed |
 | Beta start, default vest start | block 0 timestamp (`eth_getBlockByNumber 0x0`) |
 | Emission clock | median of the last `emission.clock_median_window` block timestamps (labelled derived; the node clock is max(previous, median)) |
 | Mainnet T0 | caller input from its governance record; `null` during the beta |

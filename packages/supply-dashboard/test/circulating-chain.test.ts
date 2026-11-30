@@ -14,7 +14,7 @@ const GENESIS_TS = econ.secondsPerYear; // any positive start; derived, not a li
 const H = book.holders;
 
 async function snap(chain: FixtureChain) {
-  return readSupplySnapshot(chain.transport(), book, econ, { allowFixture: true, scanBaseFee: true });
+  return readSupplySnapshot(chain.transport(), book, econ, { allowFixture: true, baseFeeBurned: chain.baseFeeBurned() });
 }
 
 test("chain: fixture block 0 holds exactly 1e27 grains and nothing circulates", async () => {

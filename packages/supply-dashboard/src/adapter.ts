@@ -3,8 +3,9 @@
 //   * eth_chainId: must equal the book's chain id;
 //   * eth_getBalance(holder, block) for each of the seven bucket holders and the Burner;
 //   * eth_call NodeGrantPool.totalGranted() / totalSelfStake() (contracts/src/econ/NodeGrantPool.sol);
-//   * eth_getBlockByNumber: the pinned block's timestamp, block 0's timestamp (the beta start),
-//     the last W timestamps (the emission clock), and, when scanning, baseFeePerGas x gasUsed.
+//   * eth_getBlockByNumber: the pinned block's timestamp, block 0's timestamp (the beta start)
+//     and the last W timestamps (the emission clock);
+//   * base fees burned: the caller's figure from a source covering every DAG block (see below).
 import type { Book } from "./book.ts";
 import type { Reading, SupplySnapshot } from "./circulating.ts";
 import { BUCKET_IDS, type BucketId, type Economics, type Source } from "./economics.ts";
@@ -15,10 +16,13 @@ export interface SnapshotOptions {
   readonly blockNumber?: bigint;
   /** Accept a book whose status is `fixture` (tests and local previews only). */
   readonly allowFixture?: boolean;
-  /** Cumulative base fees burned through `throughBlock`, from an indexer (X16). */
+  /**
+   * Cumulative base fees burned through `throughBlock`, from a source that covers EVERY block
+   * of the DAG (an indexer over all blocks, or a node counter; X16). A walk over block numbers
+   * is not offered: on the GHOSTDAG BlockDAG a height walk misses sibling blocks and would
+   * undercount the burn, overstating circulating supply.
+   */
   readonly baseFeeBurned?: { readonly grains: bigint; readonly throughBlock: bigint; readonly ref: string };
-  /** Sum baseFeePerGas x gasUsed over blocks 0..pinned by eth_getBlockByNumber (short chains). */
-  readonly scanBaseFee?: boolean;
 }
 
 interface RpcBlock {
@@ -74,18 +78,8 @@ export async function readSupplySnapshot(transport: Transport, book: Book, e: Ec
     const b = opts.baseFeeBurned;
     if (b.throughBlock !== n) throw new Error(`adapter: base fee figure runs through block ${b.throughBlock}, the snapshot is pinned at ${n}`);
     baseFeeBurned = { grains: b.grains, source: { kind: "indexer", ref: b.ref, throughBlock: toQuantity(b.throughBlock) } };
-  } else if (opts.scanBaseFee === true) {
-    let sum = 0n;
-    for (let i = 0n; i <= n; i++) {
-      const b = i === n ? pinned : await block(t, i);
-      sum += b.baseFeePerGas * b.gasUsed;
-    }
-    baseFeeBurned = {
-      grains: sum,
-      source: { kind: "derived", ref: "sum of baseFeePerGas x gasUsed, blocks 0..pinned", from: ["eth_getBlockByNumber"] },
-    };
   } else {
-    throw new Error("adapter: no base fee burned figure (pass baseFeeBurned from the indexer, or scanBaseFee)");
+    throw new Error("adapter: no base fee burned figure (pass baseFeeBurned from a source covering every DAG block)");
   }
 
   return { chainId, blockNumber: n, blockTimestamp: pinned.timestamp, bookStatus: book.status, holders, nodeGrantPool, burnerBalance, baseFeeBurned };

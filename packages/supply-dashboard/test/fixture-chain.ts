@@ -75,6 +75,13 @@ export class FixtureChain {
     return s;
   }
 
+  /** Base fees destroyed through the head, as an all-blocks indexer would report them. */
+  baseFeeBurned(): { grains: bigint; throughBlock: bigint; ref: string } {
+    let grains = 0n;
+    for (const b of this.blocks) grains += b.baseFeePerGas * b.gasUsed;
+    return { grains, throughBlock: this.head.number, ref: "test fixture: base fees of every fixture block" };
+  }
+
   at(n: bigint): Block {
     const b = this.blocks[Number(n)];
     if (b === undefined) throw new Error(`no block ${n}`);
