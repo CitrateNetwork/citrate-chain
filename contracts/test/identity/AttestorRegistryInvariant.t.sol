@@ -121,17 +121,14 @@ contract AttestorRegistryInvariantTest is Test {
         init[0] = AttestorRegistry.InitialAttestor(a0, 1, 2, 3300);
         init[1] = AttestorRegistry.InitialAttestor(a1, 3, 2, 3300);
         reg = new AttestorRegistry(
-            AttestorRegistry.Config({
-                governor: address(gov),
-                guardian: address(0x6A7D),
-                sunset: address(sunset),
-                mintEpochSeconds: 1 hours,
-                maxMintCap: 500,
-                maxGovCapBps: 3300
-            }),
-            minter,
+            address(this),
+            AttestorRegistry.Bounds({guardian: address(0x6A7D), mintEpochSeconds: 1 hours, maxMintCap: 500, maxGovCapBps: 3300}),
             init
         );
+        reg.bindGovernor(address(gov));
+        reg.bindSunset(address(sunset));
+        reg.bindMinter(minter);
+        reg.seal();
         h = new AttestorRegistryHandler(reg, gov, minter, a0, a1);
         targetContract(address(h));
     }
