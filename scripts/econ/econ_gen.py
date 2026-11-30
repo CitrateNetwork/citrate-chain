@@ -149,6 +149,43 @@ def validate(cfg: dict) -> None:
     if sched[-1]["cumulative_base_salt"] > max_salt * alloc["EMISSION_POOL"] // BPS:
         raise EconError("emission: schedule table exceeds the emission pool (INV-E4)")
 
+    validate_open(cfg)
+
+
+OPEN_KEY_FIELDS = ("unit", "invariants", "meaning", "consumers")
+
+
+def open_keys(cfg: dict) -> dict[str, dict]:
+    """Named [open.key.<section>_<name>] entries: metadata only, never a value."""
+    return cfg.get("open", {}).get("key", {})
+
+
+def validate_open(cfg: dict) -> None:
+    """A named open key carries no value: values come only from the owner. It names a real
+    section, does not shadow a constant that section already sets, and documents itself."""
+    if not isinstance(cfg.get("open", {}).get("names"), list):
+        raise EconError("open.names: missing free-text list")
+    flat = {name for name, _ in _flat(cfg)}
+    sections = sorted((k for k, v in cfg.items() if isinstance(v, dict) and k != "open"),
+                      key=len, reverse=True)
+    for key, meta in open_keys(cfg).items():
+        where = f"open.key.{key}"
+        if not isinstance(meta, dict):
+            raise EconError(f"{where}: must be a table")
+        if "value" in meta or any(isinstance(v, (bool, int, float)) for v in meta.values()):
+            raise EconError(f"{where}: carries a value; values come only from the owner "
+                            "(the owner-decision PR moves the key to its section)")
+        if sorted(meta) != sorted(OPEN_KEY_FIELDS) or not all(
+                isinstance(meta[f], str) and meta[f].strip() for f in OPEN_KEY_FIELDS):
+            raise EconError(f"{where}: needs exactly the text fields {list(OPEN_KEY_FIELDS)}")
+        if not key.isidentifier() or key != key.lower():
+            raise EconError(f"{where}: name must be lower_snake_case")
+        sec = next((x for x in sections if key.startswith(x + "_")), None)
+        if sec is None:
+            raise EconError(f"{where}: name must start with a section name and '_'")
+        if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
+            raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
+
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
     """Every whole-SALT amount the specs see, by name."""
@@ -253,6 +290,39 @@ def emit_rust(cfg: dict, src: str) -> str:
               f"pub const EMISSION_SCHEDULE_SALT: [u128; {len(sched)}] = ["]
     lines += [f"    {_rs_int(r['base_salt'])}," for r in sched]
     lines += ["];", ""]
+    lines += ["/// A constant listed under [open] in salt-economics.toml: the owner has not set it.",
+              "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+              "pub struct OpenConstant(pub &'static str);",
+              "",
+              "impl core::fmt::Display for OpenConstant {",
+              "    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {",
+              "        write!(",
+              "            f,",
+              "            \"economics constant {} is [open]: no owner value yet\",",
+              "            self.0",
+              "        )",
+              "    }",
+              "}",
+              "",
+              "impl std::error::Error for OpenConstant {}",
+              "",
+              "/// Fail closed on an [open] constant: Err until the owner sets the value.",
+              "pub const fn require(value: Option<u128>, name: &'static str) -> Result<u128, OpenConstant> {",
+              "    match value {",
+              "        Some(v) => Ok(v),",
+              "        None => Err(OpenConstant(name)),",
+              "    }",
+              "}",
+              ""]
+    for key, meta in open_keys(cfg).items():
+        lines.append(f"/// [open] {meta['invariants']}, {meta['unit']}: {meta['meaning']}.")
+        lines.append(f"pub const {key.upper()}: Option<u128> = None;")
+    keys = list(open_keys(cfg))
+    lines += ["", "/// Every named [open] constant: (generated name, value). All None until the owner sets them.",
+              "#[rustfmt::skip]",
+              f"pub const OPEN_CONSTANTS: [(&str, Option<u128>); {len(keys)}] = ["]
+    lines += [f"    (\"{k.upper()}\", {k.upper()})," for k in keys]
+    lines += ["];", ""]
     return "\n".join(lines)
 
 
@@ -356,7 +426,10 @@ def emit_md(cfg: dict, src: str) -> str:
                 for t in cfg["staking"]["tier"]) + " |",
             f"| Team vesting | {cfg['vesting']['TEAM_VESTING']['vest_months']} months, {cfg['vesting']['TEAM_VESTING']['cliff_months']}-month cliff |",
             f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; a delegate receives at most max({g['delegation_cap_floor']}, {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs) |",
-            ""]
+            "", "## Open constants (no value until the owner sets one; consumers fail closed)", "",
+            "| Constant | Unit | Invariants | Meaning |", "|---|---|---|---|"]
+    out += [f"| `{k}` | {m['unit']} | {m['invariants']} | {m['meaning']} |" for k, m in open_keys(cfg).items()]
+    out.append("")
     return "\n".join(out)
 
 
@@ -367,6 +440,7 @@ def emit_json(cfg: dict, src: str) -> str:
         "source_sha256": hashlib.sha256(src.encode()).hexdigest(),
         "config": {k: v for k, v in cfg.items() if k != "open"},
         "open": cfg["open"]["names"],
+        "open_keys": open_keys(cfg),
         "derived": {
             "max_supply_grains": str(cfg["supply"]["max_supply_salt"] * grain),
             "allocation_salt": {k: v for k, v in salt_amounts(cfg).items() if k.startswith("allocation.")},
