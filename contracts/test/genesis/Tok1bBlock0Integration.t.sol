@@ -74,6 +74,8 @@ contract Tok1bBlock0IntegrationTest is Test {
     address internal emergency = address(0xE3E3);
     address internal orchestrator = address(0x0C);
     address internal kycA = address(0xA1);
+    address internal kycB = address(0xB1);
+    address internal kycC = address(0xC1);
     address internal alice = address(0xA11CE);
     address internal bob = address(0xB0B);
     address internal carol = address(0xCA201);
@@ -111,8 +113,10 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.orchestrator = orchestrator;
         p.gasFunder = gasFunder;
         p.latestGm = BACKSTOP;
-        p.initialAttestors = new AttestorRegistry.InitialAttestor[](1);
+        p.initialAttestors = new AttestorRegistry.InitialAttestor[](3);
         p.initialAttestors[0] = AttestorRegistry.InitialAttestor(kycA, 1, 100, 3300);
+        p.initialAttestors[1] = AttestorRegistry.InitialAttestor(kycB, 1, 100, 3300);
+        p.initialAttestors[2] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 3300);
         p.semaphoreVerifier = address(sem);
         p.rootGrace = GRACE;
         p.stakingRewardPeriodSeconds = REWARD_PERIOD;
@@ -192,13 +196,17 @@ contract Tok1bBlock0IntegrationTest is Test {
     }
 
     function _mint(address to, uint256 nullifier) internal returns (uint256) {
+        return _mintBy(kycA, ROOT, to, nullifier);
+    }
+
+    function _mintBy(address att, uint256 root, address to, uint256 nullifier) internal returns (uint256) {
         CitrateMembershipVerifier.MembershipProof memory p;
         p.merkleTreeDepth = DEPTH;
-        p.merkleTreeRoot = ROOT;
+        p.merkleTreeRoot = root;
         p.nullifier = nullifier;
         p.scope = ver.sbtScope();
-        p.points[0] = sem.expected([ROOT, nullifier, _h(ver.mintMessage(address(sbt), to)), _h(p.scope)], DEPTH);
-        return sbt.mint(kycA, p, to);
+        p.points[0] = sem.expected([root, nullifier, _h(ver.mintMessage(address(sbt), to)), _h(p.scope)], DEPTH);
+        return sbt.mint(att, p, to);
     }
 
     function _members() internal {
@@ -507,6 +515,78 @@ contract Tok1bBlock0IntegrationTest is Test {
         );
         vm.warp(block.timestamp + 72 hours + 1);
         assertFalse(pauser.isPaused(address(pool)), "the pause expires on its own (owner Q9)");
+    }
+
+    // ───────────────────────────── 12: INV-I8 attestor cap (#567 on the real SBT) ─────────────
+
+    /// An Attestor-class proposal where one attestor (kycA) minted 4 of 10 live tokens (40%,
+    /// above the 33% cap): its counted weight is capped at the snapshot at
+    /// floor(3,300 bps x 10) = 3, through the REAL MemberSBTv2.countedForAttestorVoteAt and
+    /// AttestorRegistry.govCapBpsAt (TOK-GOV-B #567, TOK-ID2 #521/#530).
+    function test_12_attestorClassVoteCapsAnOverShareAttestor() public {
+        if (!_ready()) return;
+        address[3] memory att = [kycA, kycB, kycC];
+        uint256[3] memory n = [uint256(4), 3, 3];
+        _commit(kycB, 17, ROOT + 100);
+        _commit(kycC, 27, ROOT + 200);
+        uint256[] memory ids = new uint256[](10);
+        address[] memory holders = new address[](10);
+        address[] memory atts = new address[](10);
+        uint256[] memory nulls = new uint256[](10);
+        uint256 k;
+        for (uint256 a; a < 3; ++a) {
+            for (uint256 i; i < n[a]; ++i) {
+                holders[k] = address(uint160(0x7000 + k));
+                atts[k] = att[a];
+                nulls[k] = 9000 + k;
+                ids[k] = _mintBy(att[a], ROOT + 100 * a, holders[k], nulls[k]);
+                ++k;
+            }
+        }
+        assertEq(sbt.liveCount(), 10, "ten live members");
+        // Age past the voter age, each member re-proving against a fresh root of its attestor.
+        vm.warp(block.timestamp + gov.MIN_SBT_AGE() / 2);
+        for (uint256 a; a < 3; ++a) {
+            _commit(att[a], 50 + a, ROOT + 1000 + a);
+        }
+        vm.warp(block.timestamp + GRACE + 1);
+        for (uint256 i; i < 10; ++i) {
+            uint256 aIdx = atts[i] == kycA ? 0 : atts[i] == kycB ? 1 : 2;
+            uint256 root = ROOT + 1000 + aIdx;
+            CitrateMembershipVerifier.MembershipProof memory p;
+            p.merkleTreeDepth = DEPTH;
+            p.merkleTreeRoot = root;
+            p.nullifier = nulls[i];
+            p.scope = ver.sbtScope();
+            p.points[0] =
+                sem.expected([root, nulls[i], _h(ver.reproofMessage(address(sbt), ids[i], 0)), _h(p.scope)], DEPTH);
+            sbt.reprove(ids[i], p);
+        }
+        vm.warp(block.timestamp + gov.MIN_SBT_AGE() / 2 + 1);
+        assertEq(sbt.liveByAttestor(kycA), 4, "kycA minted 4 of the 10 live tokens (40%)");
+        assertEq(
+            sbt.countedForAttestorVoteAt(kycA, uint64(block.timestamp - 1)),
+            3,
+            "the SBT caps kycA's counted tokens at 33% of 10"
+        );
+        vm.prank(holders[0]);
+        uint256 id = gov.propose(ids[0], uint8(SbtGovernor.ProposalClass.Attestor), address(attestors), 0, "");
+        for (uint256 i; i < 10; ++i) {
+            bytes32 salt = bytes32(i + 1);
+            vm.prank(holders[i]);
+            gov.commitVote(id, ids[i], keccak256(abi.encode(block.chainid, address(gov), id, ids[i], uint8(1), salt)));
+        }
+        vm.warp(block.timestamp + gov.votingPeriod() + 1);
+        uint256[] memory none = new uint256[](0);
+        for (uint256 i; i < 10; ++i) {
+            vm.prank(holders[i]);
+            gov.revealVote(id, ids[i], 1, bytes32(i + 1), none);
+        }
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(gov.attestorCounted(id, kycA), 3, "kycA's fourth ballot carries no weight (INV-I8)");
+        assertEq(gov.attestorCounted(id, kycB), 3);
+        assertEq(gov.attestorCounted(id, kycC), 3);
+        assertEq(forVotes, 9, "10 ballots, 9 counted: kycA capped at the snapshot");
     }
 
     // ───────────────────────────── 09: GenesisCheck assertions ─────────────────────────────
