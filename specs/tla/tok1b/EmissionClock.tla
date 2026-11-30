@@ -25,35 +25,41 @@
 \*
 \* E1-1 part 2 / E1-2 (the executor wiring, core/execution/src/executor/mergeset.rs
 \* settle_tok1b): the released amount is split (INV-E6); only the consensus share leaves the
-\* pool, the participation share is RETAINED in it (owner 2026-11-30 05:20Z, Q16). The
+\* pool, the participation share is RESERVED in it (owner 2026-11-30 05:20Z, Q16). The
 \* recipient of a block is an account without code ("eoa"), a contract that accepts the
 \* value through its own code ("code_accepts"), or one that refuses it ("code_refuses"): an
 \* account with code is paid by an EVM call, so its accounting records every grain it gets,
-\* and a refused share stays in the pool (retained). The release is limited by the pool minus
-\* the retained total, so retained grains are never released twice. Mutations:
+\* and a refused consensus share stays in the pool as FORFEITED, a total kept apart from the
+\* participation reserve. The release is limited by the pool minus both totals, so neither
+\* is released twice. (The executor also limits the release by the allocation minus
+\* everything released, which only binds after a value is sent into the pool; this model
+\* has no such inflow, so that bound never binds here.) Mutations:
 \*   balance_write     : a code account is credited by a balance write (its code never
 \*                       runs; a refusing contract is credited anyway)  -> NoStrandedPayout
 \*   pay_participation : the participation share is paid out too      -> ConsensusOnly
-\*   reserve_recycled  : the release is limited by the whole pool balance, so the retained
-\*                       share is released again at the tail (TOK-REV-7 on chain#537):
+\*   reserve_recycled  : the release is limited by the whole pool balance, so the reserve
+\*                       is released again at the tail (TOK-REV-7 on chain#537):
 \*                       more than the pool is released          -> PaidMatchesOwed
+\*   mixed_reserve     : a refused consensus share is added to the participation reserve
+\*                       (one total for both; TOK-REV-9 on chain#576) -> ReserveIsParticipation
 EXTENDS Naturals, Sequences, FiniteSets, EconConstants
 
 CONSTANTS InitialPool, Window, MaxTime, Drift, Mutation, Kinds
 ASSUME Kinds \subseteq {"eoa", "code_accepts", "code_refuses"} /\ Kinds # {}
 ASSUME Mutation \in {"none", "early_clock", "raw_timestamp", "mint", "balance_write",
-                     "pay_participation", "reserve_recycled"}
+                     "pay_participation", "reserve_recycled", "mixed_reserve"}
 ASSUME Window \in Nat /\ Window % 2 = 1
 
 \* mainnet: whether T0 has been set; t0: its value (meaningful only when mainnet).
 \* paidBeta/paidBase: RELEASED by the schedule; paidOut: left the pool to recipients;
-\* retained: released but kept in the pool; credited: what recipients' own accounting
-\* recorded (an account without code records its balance; a contract records what its code
-\* saw).
-VARIABLES now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
-          credited
-vars == <<now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
-          credited>>
+\* reserved: the participation share, kept in the pool; forfeited: consensus shares not paid,
+\* kept in the pool; credited: what recipients' own accounting recorded (an account without
+\* code records its balance; a contract records what its code saw); consReleased: a history
+\* variable, the consensus shares released so far.
+VARIABLES now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
+          forfeited, credited, consReleased
+vars == <<now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
+          forfeited, credited, consReleased>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
@@ -87,14 +93,14 @@ Init ==
     /\ mainnet = FALSE /\ t0 = 0
     /\ pool = InitialPool
     /\ paidBeta = 0 /\ paidBase = 0
-    /\ paidOut = 0 /\ retained = 0 /\ credited = 0
+    /\ paidOut = 0 /\ reserved = 0 /\ forfeited = 0 /\ credited = 0 /\ consReleased = 0
 
 \* Real time advances.
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
-    /\ UNCHANGED <<stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
-                   credited>>
+    /\ UNCHANGED <<stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
+                   forfeited, credited, consReleased>>
 
 \* A block with producer timestamp ts within Drift of real time, whose recipient is of kind k;
 \* releases the schedule delta and pays its consensus share.
@@ -103,7 +109,7 @@ Produce(ts, k) ==
         c2 == IF Mutation = "raw_timestamp" THEN ts ELSE Max(clock, Median(s2))
         db == Sub0(BetaOwed(c2, mainnet, t0), BetaOwed(clock, mainnet, t0))
         dB == Sub0(BaseOwed(c2, mainnet, t0), BaseOwed(clock, mainnet, t0))
-        avail == IF Mutation = "reserve_recycled" THEN pool ELSE pool - retained
+        avail == IF Mutation = "reserve_recycled" THEN pool ELSE pool - reserved - forfeited
         pb == Min(db, avail)
         pB == Min(dB, avail - pb)
         rel == pb + pB
@@ -118,7 +124,10 @@ Produce(ts, k) ==
        /\ paidBase' = paidBase + pB
        /\ pool' = IF Mutation = "mint" THEN pool ELSE pool - out
        /\ paidOut' = paidOut + out
-       /\ retained' = retained + (rel - out)
+       /\ reserved' = IF Mutation = "mixed_reserve" THEN reserved + (rel - out)
+                      ELSE reserved + (rel - cons)
+       /\ forfeited' = IF Mutation = "mixed_reserve" THEN forfeited ELSE forfeited + (cons - out)
+       /\ consReleased' = consReleased + cons
        /\ credited' = credited + rec
        /\ UNCHANGED <<now, mainnet, t0>>
 
@@ -126,7 +135,8 @@ Produce(ts, k) ==
 Activate ==
     /\ ~mainnet /\ clock >= BetaDurationMinMonths
     /\ mainnet' = TRUE /\ t0' = clock
-    /\ UNCHANGED <<now, stamps, clock, pool, paidBeta, paidBase, paidOut, retained, credited>>
+    /\ UNCHANGED <<now, stamps, clock, pool, paidBeta, paidBase, paidOut, reserved, forfeited,
+                   credited, consReleased>>
 
 Next ==
     \/ Tick
@@ -136,14 +146,19 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ pool \in Nat /\ paidBeta \in Nat /\ paidBase \in Nat /\ clock \in Nat
-          /\ paidOut \in Nat /\ retained \in Nat /\ credited \in Nat
+          /\ paidOut \in Nat /\ reserved \in Nat /\ forfeited \in Nat /\ credited \in Nat
+          /\ consReleased \in Nat
 
 \* INV-S1 (pool part) / INV-S3: every grain paid out left the pool; none was created.
 PoolConservation == pool + paidOut = InitialPool
-\* Every released grain is either paid out or retained in the pool.
-ReleaseSplit == paidBeta + paidBase = paidOut + retained
-\* INV-E6 with owner Q16: only the consensus share is ever paid out.
-ConsensusOnly == paidOut * 10000 <= (paidBeta + paidBase) * ConsensusShareBps
+\* Every released grain is paid out, reserved or forfeited.
+ReleaseSplit == paidBeta + paidBase = paidOut + reserved + forfeited
+\* INV-E6 with owner Q16: only the consensus share is ever paid out or forfeited.
+ConsensusOnly == (paidOut + forfeited) * 10000 <= (paidBeta + paidBase) * ConsensusShareBps
+\* The reserve is exactly the participation share released; the forfeited total holds only
+\* consensus shares (the two are kept apart, so the reserve can later follow its own rule).
+ReserveIsParticipation == reserved + consReleased = paidBeta + paidBase
+ForfeitIsConsensusOnly == paidOut + forfeited = consReleased
 \* Payout rule: every grain that left the pool is recorded by its recipient's own accounting
 \* (no reward stranded in a contract that cannot account for it).
 NoStrandedPayout == credited = paidOut
@@ -159,8 +174,8 @@ NoOverdraw == paidBeta + paidBase <= InitialPool /\ paidOut <= InitialPool
 
 \* Reachability probes (each has a cfg that must report it violated, so the passing runs above
 \* are known to cover an exhausted pool and a clock past the first halving after T0).
-\* (Released to exhaustion: the pool minus the retained total is empty.)
-PoolNeverEmpty == pool - retained > 0
+\* (Released to exhaustion: the pool minus the reserve and the forfeited total is empty.)
+PoolNeverEmpty == pool - reserved - forfeited > 0
 NeverPastFirstHalving == ~(mainnet /\ clock >= t0 + P)
 
 ====
