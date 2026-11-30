@@ -128,7 +128,12 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 
 /// Settle one accepting block C at `height` with timestamp `ts_secs`, whose selected parent
 /// (the one blue recipient) has `coinbase`.
-fn settle(e: &Executor, height: u64, ts_secs: u64, coinbase: [u8; 20]) -> Result<(), ExecutionError> {
+fn settle(
+    e: &Executor,
+    height: u64,
+    ts_secs: u64,
+    coinbase: [u8; 20],
+) -> Result<(), ExecutionError> {
     let sp = block(0x50, height.saturating_sub(1).max(1), ts_secs, coinbase);
     let c = block(0x60, height, ts_secs, [0x77; 20]);
     let members = [AcceptedBlock {
@@ -162,8 +167,7 @@ fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
     // Legacy: the coinbase and the treasury placeholder are credited by the emission
     // function (a mint), and the pool account is untouched.
     let e = pool_executor();
-    settle(&e, 5, BETA_START + month(), EOA)
-        .expect("legacy settlement");
+    settle(&e, 5, BETA_START + month(), EOA).expect("legacy settlement");
     assert_eq!(balance(&e, EOA), 1_000);
     assert_eq!(balance(&e, [0x11; 20]), 250);
     assert_eq!(balance(&e, POOL), allocation());
@@ -179,8 +183,7 @@ fn emission_is_debited_from_the_pool_and_never_minted() {
     // Eleven blocks one month apart: the median clock moves, the pool pays.
     let mut total_out: u128 = 0;
     for i in 1..=11u64 {
-        settle(&e, i, BETA_START + i * month(), EOA)
-            .expect("TOK1B settlement");
+        settle(&e, i, BETA_START + i * month(), EOA).expect("TOK1B settlement");
         let pool = balance(&e, POOL);
         let got = balance(&e, EOA);
         // Conservation: every grain the recipient holds left the pool.
@@ -191,7 +194,10 @@ fn emission_is_debited_from_the_pool_and_never_minted() {
     // No treasury skim and no legacy credit.
     assert_eq!(balance(&e, [0x11; 20]), 0);
     assert_eq!(slot_value(&e, slot::PAID_OUT), Some(total_out));
-    assert_eq!(slot_value(&e, slot::TRACKED_SUPPLY), Some(rule.supply_cap()));
+    assert_eq!(
+        slot_value(&e, slot::TRACKED_SUPPLY),
+        Some(rule.supply_cap())
+    );
 }
 
 #[test]
@@ -202,8 +208,7 @@ fn the_participation_share_stays_in_the_pool() {
     let e = pool_executor();
     // Window 11 starts full of beta-start stamps: six blocks move the median.
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), EOA)
-            .expect("TOK1B settlement");
+        settle(&e, i, BETA_START + 2 * month(), EOA).expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
     let retained = slot_value(&e, slot::RETAINED).expect("retained written");
@@ -228,17 +233,23 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
     let small: u128 = 1_000_000_000_000_000_000_000; // far below one month of beta release
     e.set_balance(&Address(POOL), U256::from(small));
     for i in 1..=24u64 {
-        settle(&e, i, BETA_START + i * month(), EOA)
-            .expect("TOK1B settlement");
+        settle(&e, i, BETA_START + i * month(), EOA).expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
     let retained = slot_value(&e, slot::RETAINED).expect("retained written");
-    assert_eq!(paid + retained, small, "the whole pool was released exactly once");
+    assert_eq!(
+        paid + retained,
+        small,
+        "the whole pool was released exactly once"
+    );
     assert!(paid * 10_000 <= small * g::EMISSION_CONSENSUS_SHARE_BPS);
-    assert_eq!(balance(&e, POOL), retained, "the retained share is still in the pool");
+    assert_eq!(
+        balance(&e, POOL),
+        retained,
+        "the retained share is still in the pool"
+    );
     // Further blocks release nothing more: the available balance is pool - retained = 0.
-    settle(&e, 25, BETA_START + 30 * month(), EOA)
-        .expect("TOK1B settlement");
+    settle(&e, 25, BETA_START + 30 * month(), EOA).expect("TOK1B settlement");
     assert_eq!(balance(&e, EOA), paid);
 }
 
@@ -255,8 +266,7 @@ fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
         vec![0x34, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00],
     );
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), recorder)
-            .expect("TOK1B settlement");
+        settle(&e, i, BETA_START + 2 * month(), recorder).expect("TOK1B settlement");
     }
     let held = balance(&e, recorder);
     assert!(held > 0, "the contract was paid");
@@ -283,18 +293,20 @@ fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
     let refuser = [0xC2; 20];
     e.set_code(&Address(refuser), vec![0x60, 0x00, 0x60, 0x00, 0xfd]);
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), refuser)
-            .expect("TOK1B settlement");
+        settle(&e, i, BETA_START + 2 * month(), refuser).expect("TOK1B settlement");
     }
     assert_eq!(balance(&e, refuser), 0, "never credited past its code");
-    assert_eq!(balance(&e, POOL), allocation(), "the share stayed in the pool");
+    assert_eq!(
+        balance(&e, POOL),
+        allocation(),
+        "the share stayed in the pool"
+    );
     let retained = slot_value(&e, slot::RETAINED).expect("retained written");
     assert!(retained > 0);
     // A reserved precompile address is never paid either.
     let mut pre = [0u8; 20];
     pre[19] = 0x01;
-    settle(&e, 7, BETA_START + 3 * month(), pre)
-        .expect("TOK1B settlement");
+    settle(&e, 7, BETA_START + 3 * month(), pre).expect("TOK1B settlement");
     assert_eq!(balance(&e, pre), 0);
 }
 
@@ -311,8 +323,7 @@ fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     let mut k = [0u8; 32];
     k[24..].copy_from_slice(&slot::TRACKED_SUPPLY.to_be_bytes());
     e.set_genesis_storage(&Address(POOL), k, w);
-    let err = settle(&e, 1, BETA_START + month(), EOA)
-        .expect_err("supply above the cap");
+    let err = settle(&e, 1, BETA_START + month(), EOA).expect_err("supply above the cap");
     assert!(format!("{err:?}").contains("cap"), "{err:?}");
 
     // Cumulative outflow at the allocation: any further payout is rejected.
@@ -335,8 +346,7 @@ fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     // A pool holder with code is refused.
     let e = pool_executor();
     e.set_code(&Address(POOL), vec![0x00]);
-    settle(&e, 1, BETA_START + month(), EOA)
-        .expect_err("pool holder with code");
+    settle(&e, 1, BETA_START + month(), EOA).expect_err("pool holder with code");
 }
 
 #[test]
@@ -346,16 +356,14 @@ fn the_clock_never_goes_back() {
     let _rule = install();
     let e = pool_executor();
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 3 * month(), EOA)
-            .expect("settle");
+        settle(&e, i, BETA_START + 3 * month(), EOA).expect("settle");
     }
     let c1 = slot_value(&e, slot::CLOCK).expect("clock");
     assert!(c1 > u128::from(BETA_START));
     let paid = balance(&e, EOA);
     // Producers stamp earlier times: the median may fall, the clock does not, nothing pays.
     for i in 7..=12u64 {
-        settle(&e, i, BETA_START + month(), EOA)
-            .expect("settle");
+        settle(&e, i, BETA_START + month(), EOA).expect("settle");
     }
     assert_eq!(slot_value(&e, slot::CLOCK), Some(c1));
     assert_eq!(balance(&e, EOA), paid);

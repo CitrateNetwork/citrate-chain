@@ -337,13 +337,17 @@ impl Tok1bRule {
         let params = EmissionParams::tok1b().map_err(RuleError::Params)?;
         if let Some(t0) = profile.mainnet_t0_secs {
             let min_months = u64::try_from(g::BETA_DURATION_MIN_MONTHS).map_err(|_| {
-                RuleError::Params(EmissionError::ConstantOutOfRange("BETA_DURATION_MIN_MONTHS"))
+                RuleError::Params(EmissionError::ConstantOutOfRange(
+                    "BETA_DURATION_MIN_MONTHS",
+                ))
             })?;
             let earliest = params
                 .seconds_per_month
                 .checked_mul(min_months)
                 .and_then(|d| profile.beta_start_secs.checked_add(d))
-                .ok_or(RuleError::Params(EmissionError::Overflow("minimum beta end")))?;
+                .ok_or(RuleError::Params(EmissionError::Overflow(
+                    "minimum beta end",
+                )))?;
             if t0 < earliest {
                 return Err(RuleError::T0BeforeMinimumBeta { t0, earliest });
             }
@@ -428,8 +432,8 @@ impl citrate_execution::tok1b_settlement::Tok1bEmissionRule for Tok1bRule {
 /// nothing (the legacy settlement); a profile the rule refuses is an error (the node must
 /// not start).
 pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Result<bool, RuleError> {
-    let profile =
-        genesis.and_then(|g| citrate_consensus::tok1b_profile::emission_profile_for_genesis(chain_id, g));
+    let profile = genesis
+        .and_then(|g| citrate_consensus::tok1b_profile::emission_profile_for_genesis(chain_id, g));
     match profile {
         None => {
             citrate_execution::tok1b_settlement::set_tok1b_emission_rule(None);

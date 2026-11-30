@@ -537,8 +537,7 @@ impl Executor {
         let rel = rule
             .step(prev_clock, &window, available)
             .map_err(|e| fail(format!("emission rule: {e}")))?;
-        if rel.new_clock < prev_clock || rel.consensus > rel.released || rel.released > available
-        {
+        if rel.new_clock < prev_clock || rel.consensus > rel.released || rel.released > available {
             return Err(fail(format!(
                 "emission rule returned an invalid release {rel:?} (clock {prev_clock}, \
                  available {available})"
@@ -643,8 +642,8 @@ impl Executor {
                         paid = paid.saturating_add(share);
                     }
                     PayoutRoute::EvmCall => {
-                        if let Some(received) = self
-                            .tok1b_pay_code_account(&pool, &to, share, header, value_semantics)?
+                        if let Some(received) =
+                            self.tok1b_pay_code_account(&pool, &to, share, header, value_semantics)?
                         {
                             paid = paid.saturating_add(share);
                             inflow = inflow.saturating_add(received);
