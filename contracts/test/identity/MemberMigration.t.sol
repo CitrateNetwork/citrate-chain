@@ -9,6 +9,7 @@ import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
 import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
+import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S3 I3-5 migration test: holders of CitrateMemberSBT (v1, r1007) and coop
 ///         MembershipSBT re-prove into MemberSBT v2 on the TOK1B genesis. Plan:
@@ -44,15 +45,26 @@ contract MemberMigrationTest is Test {
         coop = new MembershipSBT(address(kyc), none, address(this), address(this));
 
         // TOK1B genesis contracts.
-        reg = new AttestorRegistry(gov, 3600, 500, 3300); // owner 2026-11-30 06:45Z
+        ClassGovernorHarness regGov = new ClassGovernorHarness();
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](2);
+        init[0] = AttestorRegistry.InitialAttestor(kycA, 1, 100, 3300);
+        init[1] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 3300);
+        reg = new AttestorRegistry(
+            AttestorRegistry.Config({
+                governor: address(regGov),
+                guardian: address(0x6A7D),
+                sunset: address(new SunsetHarness()),
+                mintEpochSeconds: 3600, // owner 2026-11-30 06:45Z
+                maxMintCap: 500,
+                maxGovCapBps: 3300
+            }),
+            address(0),
+            init
+        );
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, 1 hours);
         v2 = new MemberSBTv2(reg, ver, gov, 30 days, slasher);
-        vm.startPrank(gov);
-        reg.addAttestor(kycA, 1, 100, 3300);
-        reg.addAttestor(kycC, 1, 100, 3300);
-        reg.setMinter(1, address(v2));
-        vm.stopPrank();
+        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setMinter, (uint8(1), address(v2))));
         uint256[] memory c = new uint256[](1);
         c[0] = 7;
         vm.prank(kycA);
