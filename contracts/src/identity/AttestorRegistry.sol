@@ -67,6 +67,11 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         uint64 lastRevocationAt;
     }
 
+    struct RootState {
+        bool known; // ever posted
+        uint64 supersededAt; // 0 while current; else when a later root replaced it
+    }
+
     struct Leaf {
         bool added;
         bool revoked;
@@ -77,8 +82,7 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
-    /// root -> 0 unknown; 1 current; otherwise supersededAt + 1 (so time 0 stays representable)
-    mapping(address => mapping(uint8 => mapping(uint256 => uint256))) private _rootState;
+    mapping(address => mapping(uint8 => mapping(uint256 => RootState))) private _rootState;
     mapping(address => mapping(uint8 => mapping(uint256 => Leaf))) private _leaves;
     mapping(uint8 => mapping(uint256 => bool)) private _nullifierUsed;
     mapping(address => mapping(uint256 => uint32)) private _mintsInEpoch;
@@ -267,10 +271,8 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         view
         returns (bool known, uint64 supersededAt)
     {
-        uint256 s = _rootState[attestor][credScope][root];
-        if (s == 0) return (false, 0);
-        if (s == 1) return (true, 0);
-        return (true, uint64(s - 2));
+        RootState storage r = _rootState[attestor][credScope][root];
+        return (r.known, r.supersededAt);
     }
 
     /// @inheritdoc IMembershipRootSource
@@ -350,11 +352,11 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     /// @dev A root is posted once; the previous current root is stamped superseded now.
     function _postRoot(address attestor, uint8 scope, Tree storage t, uint256 newRoot) internal {
         _requireField(newRoot);
-        mapping(uint256 => uint256) storage st = _rootState[attestor][scope];
-        if (st[newRoot] != 0) revert RootAlreadyUsed(newRoot);
+        mapping(uint256 => RootState) storage st = _rootState[attestor][scope];
+        if (st[newRoot].known) revert RootAlreadyUsed(newRoot);
         uint256 old = t.root;
-        if (old != 0) st[old] = uint256(block.timestamp) + 2;
-        st[newRoot] = 1;
+        if (old != 0) st[old].supersededAt = uint64(block.timestamp);
+        st[newRoot].known = true;
         t.root = newRoot;
     }
 
