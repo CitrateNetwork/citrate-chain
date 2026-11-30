@@ -57,21 +57,32 @@ class Fixture:
         return git(self.root, "rev-parse", "HEAD")
 
     def freeze(self, signed: bool = True) -> str:
+        """Tag HEAD. The freeze is the tag; the manifest does not need the commit recorded."""
         sha = git(self.root, "rev-parse", "HEAD")
         git(self.root, "tag", "-a", "audit-freeze/x", "-m", "freeze\n\n" + (SIG if signed else ""))
-        self.man["freeze"]["commit"] = sha
-        self.write()
-        self.commit("record the freeze commit")
         return sha
 
-    def errs(self, gate: bool = False) -> list[str]:
-        return caf.run(self.root, gate)
+    def edit_frozen(self, msg: str, text: str = "b\n") -> str:
+        (self.root / "frozen/A.sol").write_text(text)
+        return self.commit(msg)
+
+    def add_row(self, **kw) -> None:
+        self.reg["findings"].append(row(**kw))
+        self.write()
+        self.commit("register " + kw.get("id", "TOK1B-AUD-001"))
+
+    def errs(self, gate: bool = False, **kw) -> list[str]:
+        return caf.run(self.root, gate, **kw)
 
 
 def row(**kw):
     base = {"id": "TOK1B-AUD-001", "title": "t", "source": "A2-1", "severity": "high", "status": "open"}
     base.update(kw)
     return base
+
+
+def has(errs, text):
+    return any(text in e for e in errs)
 
 
 class AuditFreezeTripwire(unittest.TestCase):
@@ -83,7 +94,9 @@ class AuditFreezeTripwire(unittest.TestCase):
 
     def test_clean_unfrozen_tree_passes_check_and_fails_gate(self):
         self.assertEqual(self.f.errs(), [])
-        self.assertTrue(any("freeze.commit is null" in e for e in self.f.errs(gate=True)))
+        g = self.f.errs(gate=True)
+        self.assertTrue(has(g, "no active freeze tag"))
+        self.assertTrue(has(g, "allowed_signers is null"))
 
     def test_the_committed_files_pass_check(self):
         self.assertEqual(caf.run(REPO, False), [])
@@ -91,7 +104,7 @@ class AuditFreezeTripwire(unittest.TestCase):
     def test_malformed_rows_fail(self):
         self.f.reg["findings"] = [row(id="bad"), row(severity="huge", id="TOK1B-AUD-002"),
                                   row(id="TOK1B-AUD-003", status="fixed", red_test="tests/none.sol", fix_commit="x"),
-                                  row(id="TOK1B-AUD-004", status="accepted", accepted_by="lead", evidence="e"),
+                                  row(id="TOK1B-AUD-004", status="accepted", severity="info", accepted_by="lead", evidence="e"),
                                   row(id="TOK1B-AUD-004")]
         self.f.write()
         e = " | ".join(self.f.errs())
@@ -100,52 +113,114 @@ class AuditFreezeTripwire(unittest.TestCase):
             self.assertIn(want, e)
 
     def test_open_high_finding_fails_gate_only(self):
+        self.f.add_row()
         self.f.freeze()
-        self.f.reg["findings"] = [row()]
-        self.f.write()
         self.assertEqual(self.f.errs(), [])
-        self.assertTrue(any("still open" in e for e in self.f.errs(gate=True)))
+        self.assertTrue(has(self.f.errs(gate=True), "still open"))
 
-    def test_fixed_high_with_red_test_passes_gate(self):
+    def test_fixed_high_does_not_block_the_gate(self):
+        self.f.add_row(status="fixed", red_test="tests/red.t.sol::test_x", fix_commit="a" * 40)
         self.f.freeze()
-        self.f.reg["findings"] = [row(status="fixed", red_test="tests/red.t.sol::test_x", fix_commit="a" * 40)]
-        self.f.write()
-        self.f.commit("register")
-        self.assertEqual(self.f.errs(gate=True), [])
+        g = self.f.errs(gate=True)
+        self.assertFalse(has(g, "still open") or has(g, "no active freeze"))
 
     def test_unsigned_or_moved_tag_fails(self):
         self.f.freeze(signed=False)
-        self.assertTrue(any("annotated, signed tag" in e for e in self.f.errs()))
+        self.assertTrue(has(self.f.errs(), "annotated, signed tag"))
         self.f.man["freeze"]["commit"] = "b" * 40
         self.f.write()
-        self.assertTrue(any("points at" in e for e in self.f.errs()))
+        self.assertTrue(has(self.f.errs(), "points at"))
 
     def test_missing_tag_fails(self):
         self.f.man["freeze"]["commit"] = git(self.f.root, "rev-parse", "HEAD")
         self.f.write()
-        self.assertTrue(any("not found" in e for e in self.f.errs()))
+        self.assertTrue(has(self.f.errs(), "not found"))
 
     def test_post_freeze_change_needs_a_register_trailer(self):
         self.f.freeze()
-        (self.f.root / "frozen/A.sol").write_text("b\n")
-        self.f.commit("sneak a change in")
-        self.assertTrue(any("without a `Remediates" in e for e in self.f.errs()))
+        self.f.edit_frozen("sneak a change in")
+        self.assertTrue(has(self.f.errs(), "without a `Remediates"))
 
-    def test_post_freeze_change_naming_an_unknown_id_fails_and_a_known_id_passes(self):
+    def test_trailer_must_name_a_row_that_predates_the_commit(self):
         self.f.freeze()
-        (self.f.root / "frozen/A.sol").write_text("b\n")
-        self.f.commit("fix\n\nRemediates: TOK1B-AUD-009")
-        self.assertTrue(any("not in the register" in e for e in self.f.errs()))
-        self.f.reg["findings"] = [row(id="TOK1B-AUD-009", status="fixed", red_test="tests/red.t.sol",
-                                      fix_commit=git(self.f.root, "rev-parse", "HEAD"))]
-        self.f.write()
-        self.f.commit("register the fix")
+        self.f.edit_frozen("fix\n\nRemediates: TOK1B-AUD-009")
+        self.assertTrue(has(self.f.errs(), "not in the register before that commit"))
+
+    def test_row_registered_first_then_fix_passes(self):
+        self.f.freeze()
+        self.f.add_row(id="TOK1B-AUD-009")
+        self.f.edit_frozen("fix\n\nRemediates: TOK1B-AUD-009")
         self.assertEqual(self.f.errs(), [])
+
+    def test_dodge_self_issued_row_in_the_same_commit_fails(self):
+        self.f.freeze()
+        self.f.reg["findings"] = [row(id="TOK1B-AUD-010", severity="info", status="open")]
+        self.f.write()
+        self.f.edit_frozen("fix\n\nRemediates: TOK1B-AUD-010")
+        self.assertTrue(has(self.f.errs(), "not in the register before that commit"))
+
+    def test_dodge_citing_an_accepted_row_fails(self):
+        self.f.freeze()
+        self.f.add_row(id="TOK1B-AUD-011", severity="info", status="accepted", accepted_by="owner", evidence="e")
+        self.f.edit_frozen("change\n\nRemediates: TOK1B-AUD-011")
+        self.assertTrue(has(self.f.errs(), "not open or fixed"))
+
+    def test_dodge_nulling_or_renaming_the_freeze_at_head_fails(self):
+        self.f.freeze()
+        self.f.man["freeze"]["tag"] = "audit-freeze/other"
+        self.f.write()
+        self.f.edit_frozen("reopen")
+        e = self.f.errs()
+        self.assertTrue(has(e, "manifest at HEAD names"))
+        self.assertTrue(has(e, "without a `Remediates"))
+
+    def test_dodge_shrinking_the_scope_fails(self):
+        self.f.freeze()
+        self.f.man["freeze"]["scope"] = ["elsewhere/"]
+        self.f.write()
+        self.f.edit_frozen("reopen")
+        e = self.f.errs()
+        self.assertTrue(has(e, "dropped frozen paths"))
+        self.assertTrue(has(e, "without a `Remediates"))
+
+    def test_editing_the_checker_after_the_freeze_needs_a_trailer(self):
+        self.f.freeze()
+        (self.f.root / "verification").mkdir()
+        (self.f.root / "verification/check_audit_freeze.py").write_text("print('ok')\n")
+        self.f.commit("weaken the checker")
+        self.assertTrue(has(self.f.errs(), "without a `Remediates"))
 
     def test_out_of_scope_change_after_freeze_passes(self):
         self.f.freeze()
         (self.f.root / "tests/red.t.sol").write_text("u\n")
         self.f.commit("test only")
+        self.assertEqual(self.f.errs(), [])
+
+    def test_freeze_off_the_branch_fails_unless_allowed(self):
+        git(self.f.root, "checkout", "-q", "-b", "side")
+        (self.f.root / "side.txt").write_text("s\n")
+        self.f.commit("side")
+        self.f.freeze()
+        git(self.f.root, "checkout", "-q", "main")
+        self.assertTrue(has(self.f.errs(), "not an ancestor"))
+        self.assertFalse(has(self.f.errs(allow_unrelated=True), "not an ancestor"))
+
+    def test_head_override_limits_the_history_checked(self):
+        self.f.freeze()
+        good = git(self.f.root, "rev-parse", "HEAD")
+        self.f.edit_frozen("unregistered change")
+        self.assertTrue(has(self.f.errs(), "without a `Remediates"))
+        self.assertEqual(self.f.errs(head=good), [])
+
+    def test_genesis_coverage_flags_a_deployed_contract_outside_scope(self):
+        (self.f.root / "contracts/src/x").mkdir(parents=True)
+        (self.f.root / "contracts/src/x/Foo.sol").write_text("pragma solidity ^0.8.0;\ncontract Foo {}\n")
+        (self.f.root / "spec.sol").write_text("bytes memory c = type(Foo).creationCode;\n")
+        self.f.man["genesis"]["deploy_specs"] = ["spec.sol"]
+        self.f.write()
+        self.assertTrue(has(self.f.errs(), "deploys Foo (contracts/src/x/Foo.sol), outside freeze.scope"))
+        self.f.man["freeze"]["scope"].append("contracts/src/x/")
+        self.f.write()
         self.assertEqual(self.f.errs(), [])
 
     def test_genesis_pin_mismatch_fails_and_match_passes(self):
@@ -163,12 +238,12 @@ class AuditFreezeTripwire(unittest.TestCase):
     def test_pins_without_a_hash_fail(self):
         self.f.man["genesis"] = {"hash": None, "pins": [{"file": "book.json", "json_path": "genesisHash"}]}
         self.f.write()
-        self.assertTrue(any("pins are listed" in e for e in self.f.errs()))
+        self.assertTrue(has(self.f.errs(), "pins are listed"))
 
     def test_tag_must_follow_the_cv13_convention(self):
         self.f.man["freeze"]["tag"] = "v060-contracts-freeze"
         self.f.write()
-        self.assertTrue(any("audit-freeze/<name>" in e for e in self.f.errs()))
+        self.assertTrue(has(self.f.errs(), "audit-freeze/<name>"))
 
 
 if __name__ == "__main__":

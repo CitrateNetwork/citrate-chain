@@ -39,6 +39,10 @@ jobs:
         # audits/AUDIT_FREEZE.json + audits/REMEDIATION_REGISTER.json. `check` on every PR;
         # `gate` (no open critical/high, freeze tagged) is run for G6 g6-freeze and before the
         # genesis build. Unit tests: verification/tests/test_audit_freeze.py (step below).
+        env:
+          # On a PR, check the PR's own commits, not GitHub's synthetic merge (which would list
+          # main's frozen-scope merges as untrailed commits). On push, HEAD.
+          AUDIT_FREEZE_HEAD: ${{ github.event.pull_request.head.sha || 'HEAD' }}
         run: python3 verification/check_audit_freeze.py check
       - name: Claims tripwire (unit tests)
         run: python3 -m unittest discover -s verification/tests -v
