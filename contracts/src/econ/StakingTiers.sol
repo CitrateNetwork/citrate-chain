@@ -85,8 +85,7 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
         if (periodFinish > block.timestamp) total += (periodFinish - block.timestamp) * rateScaled;
         rateScaled = total / rewardPeriodSeconds;
         // The integer remainder of the rate (under one grain) is carried in whole grains.
-        // `%` is exactly total - rateScaled * rewardPeriodSeconds, without dividing first.
-        carry = (total % rewardPeriodSeconds) / ACC;
+        carry = (total - rateScaled * rewardPeriodSeconds) / ACC;
         periodFinish = uint64(block.timestamp + rewardPeriodSeconds);
         lastUpdate = uint64(block.timestamp);
         emit RewardNotified(msg.sender, msg.value, carry);
@@ -103,9 +102,8 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
         } else {
             uint256 inc = streamed / totalWeight;
             accPerWeight += inc;
-            // What the floored increment leaves undistributed goes back to carry
-            // (`%` is exactly streamed - inc * totalWeight).
-            carry += (streamed % totalWeight) / ACC;
+            // What the floored increment leaves undistributed goes back to carry.
+            carry += (streamed - inc * totalWeight) / ACC;
         }
         lastUpdate = uint64(t);
     }

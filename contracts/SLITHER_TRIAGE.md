@@ -126,9 +126,10 @@ The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 pu
 
 **Run**: slither 0.11.3, `slither . --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/econ/**` and the four `src/lib` files they import, with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Build host 2. (`slither .` on the whole repo stops with an SSA AssertionError elsewhere.) Result: 0 High, 3 Medium, Low `timestamp` only. The four `unused-return` Mediums the internal audit saw (`InitialAdmin.check`) are fixed by assigning the result; three `incorrect-equality` Mediums on zero checks were rewritten as `> 0`.
 
-### E1-E3. `divide-before-multiply` (Medium, 3) in `StakingTiers.notifyReward` and `StakingTiers._update`: FIXED
+### E1-E3. `divide-before-multiply` (Medium, 3) in `StakingTiers.notifyReward` and `StakingTiers._update`
 
-- The remainders are now computed with `%` (`total % rewardPeriodSeconds`, `streamed % totalWeight`), which is exactly what the old `total - rateScaled * period` / `streamed - inc * totalWeight` computed, so the carry semantics are unchanged and no multiply follows a division (TOK-REV-6/9 on #544: fixed, not triaged).
+- **What Slither sees**: `rateScaled = total / rewardPeriodSeconds` then `rateScaled * rewardPeriodSeconds`; `inc = streamed / totalWeight` then `inc * totalWeight`.
+- **Disposition**: 🟢 **FALSE-POSITIVE / design**. Each multiply recomputes what the floored division actually distributes, so the remainder (`total - rateScaled * period`, `streamed - inc * totalWeight`) is carried into the next stream instead of being lost or overpaid. Evidence: `testFuzz_neverPaysMoreThanReceived` and `testFuzz_principalNeverReduced` (5,000 runs) and the solvency asserts in `test/econ/StakingTiers.t.sol`.
 
 ### Low `timestamp`
 
