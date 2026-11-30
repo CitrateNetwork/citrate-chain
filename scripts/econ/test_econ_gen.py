@@ -93,8 +93,57 @@ class EconConfig(unittest.TestCase):
     def test_open_items_have_no_value_in_any_consumer(self):
         out = eg.render(ROOT)
         rs = out["core/economics/src/generated.rs"]
-        for name in ("TIMELOCK", "STALENESS", "PER_UPDATE", "LOYALTY"):
+        for name in ("TIMELOCK", "LOYALTY"):
             self.assertNotIn(name, rs)
+        # Named open keys reach Rust only as None, and no other consumer carries them.
+        for line in rs.splitlines():
+            if ("STALENESS" in line or "PER_UPDATE" in line) and not line.startswith("///"):
+                self.assertTrue(line.endswith(": Option<u128> = None;") or line.lstrip().startswith('("'),
+                                line)
+        for rel in ("specs/tla/tok1b/generated/EconConstants.tla",):
+            for key in eg.open_keys(self.cfg):
+                self.assertNotIn(key.upper(), out[rel])
+
+    # Consumer asks (E1-1, E1-3, E2-1, E2-4, C2-4; 2026-11-30): named [open] keys, no values.
+    def test_named_open_keys_requested(self):
+        self.assertTrue({"oracle_staleness_seconds", "oracle_max_move_bps_per_update",
+                         "emission_topup_trigger_floor_min", "emission_topup_trigger_floor_max",
+                         "emission_clock_median_window", "grant_pool_grant_salt",
+                         "grant_pool_unbonding_seconds", "committee_evidence_window_seconds"}
+                        <= set(eg.open_keys(self.cfg)))
+        rs = eg.render(ROOT)["core/economics/src/generated.rs"]
+        for key in eg.open_keys(self.cfg):
+            self.assertIn(f"pub const {key.upper()}: Option<u128> = None;", rs)
+
+    def test_open_key_with_a_value_is_refused(self):
+        def give_value(c):
+            c["open"]["key"]["oracle_staleness_seconds"]["value"] = 600
+        self.bad(give_value, "values come only from the owner")
+
+        def numeric_field(c):
+            c["open"]["key"]["oracle_staleness_seconds"]["unit"] = 600
+        self.bad(numeric_field, "values come only from the owner")
+
+    def test_open_key_cannot_shadow_a_set_constant(self):
+        def shadow(c):
+            c["open"]["key"]["oracle_min_venues"] = dict(
+                c["open"]["key"]["oracle_staleness_seconds"])
+        self.bad(shadow, "cannot shadow")
+
+    def test_open_key_needs_section_and_metadata(self):
+        def no_section(c):
+            c["open"]["key"]["price_band_bps"] = dict(c["open"]["key"]["oracle_staleness_seconds"])
+        self.bad(no_section, "must start with a section name")
+
+        def no_meaning(c):
+            c["open"]["key"]["oracle_staleness_seconds"].pop("meaning")
+        self.bad(no_meaning, "text fields")
+
+        self.bad(lambda c: c["open"].pop("names"), "open.names")
+
+        def upper(c):
+            c["open"]["key"]["ORACLE_X"] = dict(c["open"]["key"]["oracle_staleness_seconds"])
+        self.bad(upper, "lower_snake_case")
 
     # Mutation-tested (agentile refactor-mutate): every validation check has a case that
     # only that check refuses. Each entry: (mutation, expected message fragment).

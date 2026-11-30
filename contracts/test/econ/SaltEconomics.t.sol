@@ -82,14 +82,25 @@ contract SaltEconomicsTest is Test {
         assertLe(cum * 1 ether, E.ALLOCATION_EMISSION_POOL_GRAINS, "INV-E4: within the pool");
     }
 
-    // F6 INV-F1: burn + stakers + treasury = fee, exactly, for a fee that divides evenly.
-    function testFuzz_feeSplitExact(uint96 jobValue) public pure {
+    // INV-E3: past the listed rows emission continues at the floor epoch amount (never reverts).
+    function testFuzz_emissionContinuesAtFloor(uint256 i) public pure {
+        i = bound(i, E.EMISSION_SCHEDULE_COUNT, type(uint256).max);
+        uint256 floorEpoch = E.EMISSION_FLOOR_SALT_PER_YEAR * (E.EMISSION_HALVING_PERIOD_MONTHS / 12);
+        assertEq(E.EMISSION_FLOOR_EPOCH_SALT, floorEpoch);
+        assertEq(E.emissionScheduleSalt(6), floorEpoch);
+        assertEq(E.emissionScheduleSalt(i), floorEpoch);
+    }
+
+    // F6 INV-F1: the three shares are whole bps of the fee and together never exceed it; the
+    // rounding dust is under 3 grains (the E2-2 fee router assigns it).
+    function testFuzz_feeSplitBoundedDust(uint96 jobValue) public pure {
         assertEq(E.FEES_BURN_SHARE_BPS + E.FEES_STAKERS_SHARE_BPS + E.FEES_TREASURY_SHARE_BPS, BPS);
         uint256 fee = uint256(jobValue) * E.FEES_MARKETPLACE_FEE_BPS / BPS;
         uint256 burn = fee * E.FEES_BURN_SHARE_BPS / BPS;
         uint256 stakers = fee * E.FEES_STAKERS_SHARE_BPS / BPS;
-        uint256 treasury = fee - burn - stakers;
-        assertEq(burn + stakers + treasury, fee);
+        uint256 treasury = fee * E.FEES_TREASURY_SHARE_BPS / BPS;
+        assertLe(burn + stakers + treasury, fee);
+        assertLt(fee - (burn + stakers + treasury), 3);
         assertLe(E.FEES_MARKETPLACE_FEE_BPS, E.FEES_MARKETPLACE_FEE_MAX_BPS, "INV-P1 bound");
         assertTrue(E.FEES_BASE_FEE_BURNED, "INV-F3");
     }
