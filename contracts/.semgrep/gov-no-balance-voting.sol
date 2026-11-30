@@ -16,23 +16,23 @@ contract BalanceWeightedGovernor {
     IVotes votes;
 
     function castVote(uint256 id, address voter) external view returns (uint256 w) {
-        // ruleid: gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
+        // ruleid: gov-dir-call-allowlist, gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
         w = token.balanceOf(voter);
         // ruleid: gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
         w += voter.balance;
-        // ruleid: gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
+        // ruleid: gov-dir-call-allowlist, gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
         w += votes.getPastVotes(voter, id);
-        // ruleid: gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
+        // ruleid: gov-dir-call-allowlist, gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
         w += votes.getVotes(voter);
     }
 
     function _tally(address registry, address voter) internal view returns (uint256) {
-        // ruleid: gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
+        // ruleid: gov-dir-call-allowlist, gov-dir-no-balance-or-stake-read, gov-vote-fn-no-balance-or-stake
         return IStake(registry).stakeOf(voter);
     }
 
     function quorumOf() external view returns (uint256) {
-        // ruleid: gov-dir-no-balance-or-stake-read
+        // ruleid: gov-dir-call-allowlist, gov-dir-no-balance-or-stake-read
         return token.totalSupply();
     }
 
@@ -49,6 +49,46 @@ contract BalanceWeightedGovernor {
     }
 }
 
+// Review probes (TOK-REV-2 on #512), each refused by the allowlist rules.
+interface IWeight {
+    function weightOf(address) external view returns (uint256);
+}
+
+contract Dodges {
+    IWeight helper;
+    IERC20 token;
+    mapping(address => uint256) locked;
+
+    function cast(address voter) external view returns (uint256 w) {
+        // ruleid: gov-dir-call-allowlist
+        w = helper.weightOf(voter);
+        // ruleid: gov-dir-no-low-level
+        assembly { w := balance(voter) }
+        // ruleid: gov-dir-no-low-level, gov-dir-call-allowlist
+        (bool ok, bytes memory r) = address(token).staticcall(abi.encodeWithSelector(0x70a08231, voter));
+        ok;
+        r;
+    }
+
+    function lock(uint256 amount) external {
+        // ruleid: gov-dir-call-allowlist
+        token.transferFrom(msg.sender, address(this), amount);
+        locked[msg.sender] += amount;
+    }
+
+    function notExecute(address t) external {
+        // ruleid: gov-dir-no-low-level
+        (bool ok,) = t.call("");
+        ok;
+    }
+
+    function execute(address t) external {
+        // ok: gov-dir-no-low-level
+        (bool ok,) = t.call("");
+        ok;
+    }
+}
+
 interface IStake {
     function stakeOf(address) external view returns (uint256);
 }
@@ -58,7 +98,7 @@ contract SbtWeighted {
     mapping(uint256 => uint256) delegatorCount;
 
     function castVote(uint256 id, uint256 tokenId) external view returns (uint256 w) {
-        // ok: gov-dir-no-balance-or-stake-read
+        // ok: gov-dir-no-balance-or-stake-read, gov-dir-call-allowlist
         require(sbt.isLive(tokenId) && sbt.mintedAt(tokenId) + 30 days <= id, "age");
         // ok: gov-vote-fn-no-balance-or-stake
         w = 1 + delegatorCount[tokenId];

@@ -16,7 +16,54 @@
 # Run (from contracts/):
 #   semgrep --metrics=off --test --config .semgrep/gov-no-balance-voting.yml .semgrep/gov-no-balance-voting.sol
 #   semgrep --metrics=off --error --config .semgrep/gov-no-balance-voting.yml src
+# Allowlist (review TOK-REV-2 on #512): under src/governance/ the only external reads are the SBT
+# electorate and the governance contracts' own views, so an indirect read through a helper, Yul,
+# a raw selector call or a lock-to-vote token transfer is refused by construction, not by name.
+# Every governance contract deployed in the TOK1B block 0 must live under src/governance/
+# (GenesisCheck T2-6 condition, requested of TOK-SPEC). The TreasuryGovernor exclusion below
+# hides exactly 4 findings today (lockVotes); the PR that deletes the exclusion must remove
+# TreasuryGovernor from the genesis set in the same change, or this step goes red.
 rules:
+  - id: gov-dir-call-allowlist
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B G1-4 (INV-V2, INV-F2): governance code may call only the SBT electorate (ownerOf,
+      isLive, mintedAt, liveCount, liveAt, liveCountAt) and the governance views (isExecuting,
+      sunset, guardian, activator, privilegedActive, expiresAt). Any other external call could
+      reach a balance or a stake.
+    patterns:
+      - pattern: $C.$M(...)
+      - metavariable-regex:
+          metavariable: $M
+          regex: ^(?!(ownerOf|isLive|mintedAt|liveCount|liveAt|liveCountAt|isExecuting|sunset|guardian|activator|privilegedActive|expiresAt|check|encode|encodePacked|encodeCall|encodeWithSelector|push|pop|call)$).*
+      - metavariable-regex:
+          metavariable: $C
+          regex: ^(?!(abi|E|InitialAdmin|this)$).*
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-dir-no-low-level
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: no assembly, staticcall or delegatecall in governance code, and a low-level call
+      only in SbtGovernor.execute (the proposal's own call).
+    pattern-either:
+      - pattern-regex: \bassembly\s*(\("[^"]*"\)\s*)?\{
+      - pattern: $X.staticcall(...)
+      - pattern: $X.delegatecall(...)
+      - patterns:
+          - pattern-regex: \.call\s*[({]
+          - pattern-not-inside: |
+              function execute(...) { ... }
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
   - id: gov-dir-no-balance-or-stake-read
     languages: [solidity]
     severity: ERROR
