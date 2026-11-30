@@ -17,6 +17,7 @@ import {Burner} from "../../src/lib/Burner.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {SignalBoundSemaphoreVerifier} from "../identity/fixtures/SignalBoundSemaphoreVerifier.sol";
 import {Tok1bCeremony} from "../../script/lib/Tok1bCeremony.sol";
+import {DeployTok1bGenesis} from "../../script/DeployTok1bGenesis.s.sol";
 
 /// @title TOK1B block-0 INTEGRATION test (GEN-S1 N1-3 part 2; internal audit A2C-03, P1)
 /// @notice The block-0 contracts were each tested against stand-ins of the others. This test
@@ -494,5 +495,41 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(sunset.activator(), address(gov), "mainnet is recorded by a governance proposal");
         assertEq(address(gov.electorate()), address(sbt), "the electorate is MemberSBTv2");
         assertEq(pauser.governor(), address(gov), "only the governor re-arms a pause");
+    }
+
+    // ───────────────────────────── 10: the phase book (X22 rule) ─────────────────────────────
+
+    /// An absent contract is refused, never written as the zero address.
+    function test_10a_theBookRefusesAnAbsentContract() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        Tok1bCeremony.Run memory empty;
+        vm.expectRevert(bytes("book: PrivilegedSunset is absent"));
+        script.bookJson(deployer, empty);
+    }
+
+    /// The ceremony's book names every block-0 contract at its CREATE2 address, none zero.
+    function test_10b_theBookHasEveryContractAndNoZeroAddress() public {
+        _ready();
+        if (bytes(run.failure).length != 0) return;
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        string memory book = script.bookJson(deployer, run);
+        assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
+        string[10] memory n = Tok1bCeremony.names();
+        address[10] memory a = Tok1bCeremony.addresses(run);
+        for (uint256 i; i < n.length; ++i) {
+            assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
+        }
+    }
+
+    /// The script refuses any backstop but the owner's.
+    function test_10c_theScriptRefusesAnotherBackstop() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(deployer));
+        vm.setEnv("TOK1B_GUARDIAN", vm.toString(guardian));
+        vm.setEnv("TOK1B_EMERGENCY", vm.toString(emergency));
+        vm.setEnv("TOK1B_ORCHESTRATOR", vm.toString(orchestrator));
+        vm.setEnv("GENESIS_MAINNET_BACKSTOP_TIMESTAMP", "1830211200");
+        vm.expectRevert();
+        script.params();
     }
 }
