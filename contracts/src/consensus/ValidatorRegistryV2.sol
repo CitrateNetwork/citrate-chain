@@ -178,6 +178,9 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => bytes32) public institutionBarEvidence; // the evidence record that barred it
     mapping(bytes32 => bool) public usedEvidence;
     bytes32 public genesisHash;
+    /// When genesisHash was written (recordGenesisHash or the governance recovery); the evidence
+    /// window never closes before this time plus COMMITTEE_EVIDENCE_WINDOW_SECONDS.
+    uint64 public genesisHashSetAt;
 
     mapping(uint256 => KeySet) private _keys;
     mapping(bytes32 => bool) public consensusKeyUsed; // keccak256(kind, key): a key binds once, ever (INV-C5)
@@ -694,6 +697,7 @@ contract ValidatorRegistryV2 {
         bytes32 h = blockhash(0);
         if (h == bytes32(0)) revert GenesisHashUnavailable();
         genesisHash = h;
+        genesisHashSetAt = uint64(block.timestamp);
         emit GenesisHashRecorded(h);
     }
 
@@ -763,6 +767,7 @@ contract ValidatorRegistryV2 {
         if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
         if (h == bytes32(0)) revert ZeroId();
         genesisHash = h;
+        genesisHashSetAt = uint64(block.timestamp);
         emit GenesisHashSetByGovernance(h);
     }
 
@@ -784,15 +789,22 @@ contract ValidatorRegistryV2 {
         emit InstitutionBarLifted(ownerGroup, evidenceId);
     }
 
-    /// Evidence-age limit at the registry (defense in depth beside #547's verifier; overall lead's
-    /// decision 2026-11-30): a vote's epoch is floor(unix time / COMMITTEE_EPOCH_SECONDS), the
-    /// registry's epoch convention (X7); evidence is accepted until the end of the later vote's
-    /// epoch plus the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days).
+    /// Evidence-age limit at the registry (defense in depth beside #547's verifier).
+    /// Epoch convention (TOK1B lead decision, owner-confirmed 2026-11-30, TOK-REV-10 P1 on #548): on
+    /// the TOK1B profile a checkpoint vote's epoch is floor(block timestamp / COMMITTEE_EPOCH_SECONDS),
+    /// the one-hour epochs of the economics spec (H.3). The TOK1B node's vote binding must fill the
+    /// epoch that way (C2-2); r1005-r1007 votes, which carry a snapshot height, never reach this
+    /// registry. Evidence is accepted until the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days)
+    /// after the LATER of the end of the later vote's epoch and genesisHashSetAt, so a late
+    /// governance recovery of the genesis hash leaves early equivocations slashable (TOK-REV-10 P2).
     function _requireFresh(bytes calldata voteA, bytes calldata voteB) private view {
         uint64 ea = EquivocationEvidence.parse(voteA).epoch;
         uint64 eb = EquivocationEvidence.parse(voteB).epoch;
         uint64 e = ea > eb ? ea : eb;
-        uint256 until = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        uint256 start = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS;
+        uint256 setAt = genesisHashSetAt;
+        if (setAt > start) start = setAt;
+        uint256 until = start + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
         if (block.timestamp > until) revert EvidenceTooOld(e, until);
     }
 
