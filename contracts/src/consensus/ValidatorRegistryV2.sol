@@ -61,7 +61,10 @@ contract ValidatorRegistryV2 {
     /// @notice The 0x0120 ed25519-verify precompile: input pubkey(32) || sig(64) || message, output 1 if valid.
     address public constant ED25519_VERIFY = address(0x0120);
 
-    IMemberSBTv2View public immutable sbt;
+    /// @notice MemberSBT v2, bound once in block 0 by the ceremony deployer (MemberSBT v2 also
+    ///         needs this registry's address, so neither can take the other at construction).
+    IMemberSBTv2View public sbt;
+    address public immutable ceremonyDeployer;
     IAttestationFreshness public immutable freshness;
     IValidatorStake public immutable stake;
     IAttestorScopes public immutable attestors;
@@ -111,6 +114,7 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => uint256[]) private _ownerStaff;   // tokens bound as staff of the owner's institutions
     mapping(uint256 => uint256) private _staffIndexPlusOne;
 
+    event MemberSbtBound(address indexed sbt);
     event InstitutionRegistered(bytes32 indexed instId, bytes32 indexed beneficialOwner, address admin, address attestor);
     event InstitutionRetired(bytes32 indexed instId);
     event InstitutionOwnerChanged(bytes32 indexed instId, bytes32 indexed fromOwner, bytes32 indexed toOwner);
@@ -121,6 +125,10 @@ contract ValidatorRegistryV2 {
     event NodeRemoved(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId);
 
     error ZeroAddress();
+    error SbtAlreadyBound();
+    error SbtNotBound();
+    error NotCeremonyDeployer();
+    error NotBlockZero();
     error ZeroId();
     error NotKybAttestor();
     error InstitutionExists(bytes32 instId);
@@ -139,15 +147,31 @@ contract ValidatorRegistryV2 {
     error NotNodeController(bytes32 nodeId);
     error BadNodeClass(uint8 nodeClass);
 
-    constructor(IMemberSBTv2View sbt_, IAttestationFreshness freshness_, IValidatorStake stake_, IAttestorScopes attestors_) {
+    constructor(
+        address ceremonyDeployer_,
+        IAttestationFreshness freshness_,
+        IValidatorStake stake_,
+        IAttestorScopes attestors_
+    ) {
         if (
-            address(sbt_) == address(0) || address(freshness_) == address(0) || address(stake_) == address(0)
+            ceremonyDeployer_ == address(0) || address(freshness_) == address(0) || address(stake_) == address(0)
                 || address(attestors_) == address(0)
         ) revert ZeroAddress();
-        sbt = sbt_;
+        ceremonyDeployer = ceremonyDeployer_;
         freshness = freshness_;
         stake = stake_;
         attestors = attestors_;
+    }
+
+    /// @notice One-time bind of MemberSBT v2: exactly once, by the ceremony deployer, in block 0.
+    ///         Immutable afterwards (GenesisCheck asserts the two contracts name each other).
+    function bindMemberSbt(address sbt_) external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
+        if (block.number != 0) revert NotBlockZero();
+        if (address(sbt) != address(0)) revert SbtAlreadyBound();
+        if (sbt_ == address(0)) revert ZeroAddress();
+        sbt = IMemberSBTv2View(sbt_);
+        emit MemberSbtBound(sbt_);
     }
 
     // ───────────────────────────── institutions ─────────────────────────────
@@ -277,7 +301,7 @@ contract ValidatorRegistryV2 {
         if ((instId != bytes32(0)) != (nodeClass == uint8(NodeClass.InstitutionalFleet))) revert BadNodeClass(nodeClass);
         nodeId = nodeIdOf(nodeKey);
         if (nodeIdUsed[nodeId]) revert NodeKeyUsed(nodeId);
-        if (!sbt.isLive(tokenId)) revert TokenNotLive(tokenId);
+        if (!_sbt().isLive(tokenId)) revert TokenNotLive(tokenId);
         if (!_ed25519Verify(nodeKey, sig, abi.encodePacked(registerNodeDigest(tokenId, instId, nodeKey, nodeClass)))) {
             revert BadNodeSignature();
         }
@@ -351,7 +375,7 @@ contract ValidatorRegistryV2 {
 
     /// @notice Spec Attested(K): live and a fresh non-revocation re-proof (INV-W1, INV-I7).
     function isAttested(uint256 tokenId) public view returns (bool) {
-        return sbt.isLive(tokenId) && freshness.attestedUntil(tokenId) >= block.timestamp;
+        return _sbt().isLive(tokenId) && freshness.attestedUntil(tokenId) >= block.timestamp;
     }
 
     /// @notice Individual weight in Q16.16 (spec SpecInd). Holder-tier stake plays no part (INV-F2).
@@ -461,13 +485,18 @@ contract ValidatorRegistryV2 {
 
     // ─────────────────────────────── internals ───────────────────────────────
 
+    function _sbt() private view returns (IMemberSBTv2View s) {
+        s = sbt;
+        if (address(s) == address(0)) revert SbtNotBound();
+    }
+
     function _activeInst(bytes32 instId) private view returns (Institution storage inst) {
         inst = institutions[instId];
         if (!inst.active) revert InstitutionNotActive(instId);
     }
 
     function _isHolder(uint256 tokenId) private view returns (bool) {
-        try sbt.ownerOf(tokenId) returns (address holder) {
+        try _sbt().ownerOf(tokenId) returns (address holder) {
             return holder == msg.sender;
         } catch {
             return false;
