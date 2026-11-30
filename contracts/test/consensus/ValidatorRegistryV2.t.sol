@@ -164,8 +164,36 @@ contract ValidatorRegistryV2Test is Test {
 
     // ───────────── helpers ─────────────
 
+    address internal constant P256_VERIFIER = 0xc2b78104907F722DABAc4C69f826a522B2754De4;
+
     function _ed25519(bool ok) internal {
         vm.mockCall(address(0x0120), bytes(""), abi.encode(uint256(ok ? 1 : 0)));
+        vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(1)));
+    }
+
+    uint256 internal consensusKeySeq;
+
+    function _keyMaterial() internal returns (bytes32 ed, uint256[4] memory vrf, bytes memory bls) {
+        uint256 n = ++consensusKeySeq;
+        ed = keccak256(abi.encode("ed", n));
+        vrf[0] = 1_000 + 2 * n;
+        vrf[1] = 1_001 + 2 * n;
+        vrf[2] = 7;
+        vrf[3] = 9;
+        bls = abi.encodePacked(keccak256(abi.encode("bls", n)), bytes16(0));
+    }
+
+    /// Weight is castable only with a live key set (A2C-14): bind one on the token's node.
+    function _bindTokenKeys(uint256 id, address who, bytes32 node) internal {
+        (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
+        vm.prank(who);
+        reg.bindKeys(id, node, ed, new bytes(64), vrf, bls, new bytes(96));
+    }
+
+    function _bindInstKeys(bytes32 group, address instAdmin, bytes32 node) internal {
+        (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
+        vm.prank(instAdmin);
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, bls, new bytes(96));
     }
 
     /// A live, freshly attested member with stake `mult` x s_min (in 1/100 units).
@@ -183,9 +211,10 @@ contract ValidatorRegistryV2Test is Test {
         return keccak256(abi.encode("node-key", ++keySeq));
     }
 
-    function _ownNode(uint256 id, address who) internal returns (bytes32) {
+    function _ownNode(uint256 id, address who) internal returns (bytes32 n) {
         vm.prank(who);
-        return reg.registerNode(_nextKey(), _sig(), id, bytes32(0), HOME);
+        n = reg.registerNode(_nextKey(), _sig(), id, bytes32(0), HOME);
+        if (!reg.keySetOf(id).live) _bindTokenKeys(id, who, n);
     }
 
     function _instNode(bytes32 inst, address instAdmin, uint256 id) internal returns (bytes32) {
@@ -306,7 +335,13 @@ contract ValidatorRegistryV2Test is Test {
             staff[i] = _member(who, 100);
             _bindStaff(inst, instAdmin, staff[i], who);
         }
-        for (uint256 i; i < nNodes; ++i) _instNode(inst, instAdmin, staff[i % nStaff]);
+        bytes32 first;
+        for (uint256 i; i < nNodes; ++i) {
+            bytes32 n = _instNode(inst, instAdmin, staff[i % nStaff]);
+            if (i == 0) first = n;
+        }
+        (bytes32 group,,,,) = reg.institutions(inst);
+        if (nNodes > 0 && !reg.institutionKeySetOf(group).live) _bindInstKeys(group, instAdmin, first);
     }
 
     // ───────────── staff counting (spec Staff(i)) ─────────────
@@ -366,7 +401,9 @@ contract ValidatorRegistryV2Test is Test {
         _ownNode(k, alice);
         _institution(INST_A, OWNER, admin);
         _bindStaff(INST_A, admin, k, alice);
-        for (uint256 i; i < 10; ++i) _instNode(INST_A, admin, k);
+        bytes32 firstI = _instNode(INST_A, admin, k);
+        for (uint256 i; i < 9; ++i) _instNode(INST_A, admin, k);
+        _bindInstKeys(OWNER, admin, firstI); // institution weight is cast by the group's own key set
         (uint256[] memory ids, uint256[] memory iq,, uint256[] memory ow,,) = reg.computeWeights();
         assertEq(ow[0], 2 * Q, "the company holds 2 x 1 as institution weight");
         bool seen;
@@ -594,6 +631,8 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(reg.ownerRaw(OWNER) + reg.ownerRaw(OWNER2), 220 * Q, "split: 110 + 110");
         vm.prank(kyb);
         reg.setInstitutionOwner(INST_B, OWNER);
+        assertFalse(reg.institutionKeySetOf(OWNER2).live, "A2C-13: OWNER2's set signed on B; it is retired");
+        assertTrue(reg.institutionKeySetOf(OWNER).live, "the group's own set (on A) stays");
         assertEq(reg.ownerNodes(OWNER), 220);
         assertEq(reg.ownerNodes(OWNER2), 0);
         assertEq(reg.ownerStaffCount(OWNER), 130, "B's staff moved to the group");
