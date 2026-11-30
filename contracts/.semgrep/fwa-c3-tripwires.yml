@@ -34,7 +34,7 @@ rules:
     patterns:
       - pattern: $T.call($DATA)
       - pattern-not: $T.call(abi.encodePacked(...))
-      - pattern-not: $T.call{value: $V}(abi.encodePacked(...))
+      - pattern-not: '$T.call{value: $V}(abi.encodePacked(...))'
     paths:
       include:
         - "src/edu/Forwarder.sol"
