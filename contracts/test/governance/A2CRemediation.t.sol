@@ -7,6 +7,7 @@ import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters} from "../../src/governance/GovernedParameters.sol";
 import {FixtureElectorate, Box, ballotHashOf} from "./SbtGovernor.t.sol";
+import {GovernanceCeremony} from "./CeremonyBind.t.sol";
 
 /// @title Internal audit remediation for GOV-S1: A2C-05 (INV-I8), A2C-16, A2C-17
 /// @notice Remediates: A2C-05, A2C-16, A2C-17 (handoff/A2C_REPORT.md, TOK-A2C 2026-11-30).
@@ -221,17 +222,13 @@ contract A2CGovernorTest is Test {
 }
 
 /// @title A2C-16: multi-level rollback and the marketplace fee's full bounds
-contract A2CParametersTest is Test {
+contract A2CParametersTest is GovernanceCeremony {
     FixtureElectorate sbt;
     SbtGovernor gov;
     GovernedParameters params;
     PrivilegedSunset sunset;
     bytes32 FEE;
 
-    uint64 constant VOTING = 3 days;
-    uint64 constant REVEAL = 2 days;
-    uint64 constant TIMELOCK = 2 days;
-    uint64 constant WINDOW = 7 days;
     address bob = address(0xB0B);
     address guardian = address(0x6A2D);
     address emergency = address(0xE3E3);
@@ -241,9 +238,11 @@ contract A2CParametersTest is Test {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
         sbt.mint(K1, bob);
-        address activator = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        sunset = new PrivilegedSunset(activator, uint64(block.timestamp + 365 days));
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian, sunset);
+        // Block-0 ceremony path: CREATE2 factory, real initcodes, bind, seal.
+        sunset = PrivilegedSunset(_create2("PrivilegedSunset", _sunsetInit(address(this), uint64(block.timestamp + 365 days))));
+        gov = SbtGovernor(_create2("SbtGovernor", _govInit(ISbtElectorate(address(sbt)), guardian, sunset)));
+        sunset.bindGovernor(address(gov));
+        sunset.seal();
         FEE = keccak256("fees.marketplace_fee_bps");
         params = new GovernedParameters(address(gov), _fee(0, 100), emergency);
         vm.warp(vm.getBlockTimestamp() + 30 days);
