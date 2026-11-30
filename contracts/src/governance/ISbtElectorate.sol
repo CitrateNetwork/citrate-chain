@@ -27,7 +27,9 @@ interface ISbtElectorate {
     /// @notice The attestor that minted `tokenId`, the key of its attestor's live count (INV-I8).
     function mintAttestorOf(uint256 tokenId) external view returns (address);
 
-    /// @notice INV-I8: how many of `attestor`'s tokens may count in an attestor-governance vote now,
-    ///         min(live tokens it backed, its governance cap share of the live electorate).
-    function countedForAttestorVote(address attestor) external view returns (uint256);
+    /// @notice INV-I8: how many of `attestor`'s tokens may count in an attestor-governance vote,
+    ///         min(live tokens it backed, its governance cap share of the live electorate), with
+    ///         EVERY term as of time `t` (status changes and cap changes with time <= t applied),
+    ///         so nothing done after a proposal's snapshot moves it (TOK-REV-9 on #567).
+    function countedForAttestorVoteAt(address attestor, uint64 t) external view returns (uint256);
 }

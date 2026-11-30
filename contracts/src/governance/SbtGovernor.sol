@@ -512,15 +512,18 @@ contract SbtGovernor {
     }
 
     /// @dev One counted token's weight: 1, except on an Attestor-class proposal (INV-I8), where the
-    ///      tokens of one mint attestor count only up to min(the SBT's countedForAttestorVote now,
-    ///      floor(ATTESTOR_SHARE_CAP_BPS x the snapshot electorate)); a token past that cap is
+    ///      tokens of one mint attestor count only up to min(the SBT's countedForAttestorVoteAt
+    ///      the snapshot, floor(ATTESTOR_SHARE_CAP_BPS x the snapshot electorate)); every term is
+    ///      fixed at the snapshot, so a sync, suspension or cap change during the vote cannot move
+    ///      it. Within that cap ballots count first come (commit order is free; reveal order
+    ///      decides which of an over-cap attestor's ballots carry weight); a token past the cap is
     ///      still counted (it cannot vote again) but adds 0.
     function _weightOf(uint256 id, Proposal storage p, uint256 tokenId) internal returns (uint256) {
         if (p.class_ != ProposalClass.Attestor) return 1;
         address a = electorate.mintAttestorOf(tokenId);
         uint256 used = attestorCounted[id][a];
         uint256 cap = p.electorate * ATTESTOR_SHARE_CAP_BPS / BPS;
-        uint256 sbtCap = electorate.countedForAttestorVote(a);
+        uint256 sbtCap = electorate.countedForAttestorVoteAt(a, p.snapshot - 1);
         if (sbtCap < cap) cap = sbtCap;
         if (used >= cap) return 0;
         attestorCounted[id][a] = used + 1;

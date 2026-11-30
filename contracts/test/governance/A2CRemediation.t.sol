@@ -102,6 +102,7 @@ contract A2CGovernorTest is Test {
     /// The SBT's own counted share at the snapshot (countedForAttestorVoteAt) binds when it is lower.
     function test_attestorClassUsesSbtCountedShareWhenLower() public {
         sbt.setCountedForAttestor(ATT_A, 2);
+        _skip(1); // the snapshot reads the state once every change with time <= snapshot - 1 applied
         uint256 id = _proposeClass(SbtGovernor.ProposalClass.Attestor);
         for (uint256 k = 1; k <= 6; ++k) _sealedVote(id, k, FOR, _none());
         _revealAll(id);
