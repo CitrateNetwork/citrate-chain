@@ -114,7 +114,7 @@ ignore = [
     # Guards: scripts/ci/check_dalek_avx512.py (lockfiles, toolchains and
     # build flags; blocking in cargo-audit.yml and security-audit.yml)
     # and scripts/ci/probe_dalek_backend.py (builds the crate as CI does
-    # and fails on AVX-512 IFMA code in the rlib; dalek-0620.yml).
+    # and fails on AVX-512 IFMA code in the rlib; dalek-0620.yml and dalek-0620-fuzz.yml).
     "RUSTSEC-2026-0620",
 ]
 

@@ -1,0 +1,47 @@
+name: RUSTSEC-2026-0620 backend probe (fuzz, nightly)
+
+# The fuzz-workspace half of dalek-0620.yml: builds curve25519-dalek 4.1.3 on nightly with the
+# serial backend forced, as fuzz.yml does, and fails on AVX-512 IFMA code in the rlib
+# (scripts/ci/probe_dalek_backend.py --serial). Its self-test strips the serial cfg and must
+# detect the backend. A separate file because check_dalek_avx512.py requires a nightly
+# workflow to force the serial backend at workflow level, and the root probe must not.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dalek-0620-fuzz-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  # Plain `cargo` in fuzz/ would pick rust-toolchain.toml (1.96.0); fuzz.yml runs
+  # `cargo +nightly`, so the probe selects nightly the same way.
+  RUSTUP_TOOLCHAIN: nightly
+  RUSTFLAGS: --cfg curve25519_dalek_backend="serial"
+
+jobs:
+  fuzz:
+    name: dalek-0620 fuzz (nightly, serial)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      LOCAL_CI_PLATFORMS: linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
+        with:
+          toolchain: nightly
+      - name: Probe self-test (nightly without the serial cfg must be detected)
+        run: python3 scripts/ci/probe_dalek_backend.py --dir fuzz --serial --self-test
+      - name: Probe the fuzz workspace build
+        run: python3 scripts/ci/probe_dalek_backend.py --dir fuzz --serial
