@@ -4,7 +4,23 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
-import {FeeRouter, IFeeShareSink, ITreasuryDeposit} from "../../src/econ/FeeRouter.sol";
+import {FeeRouter, IFeeShareSink, ITreasuryDeposit, IGovernedFee} from "../../src/econ/FeeRouter.sol";
+
+/// @dev Test fixture: the GovernedParameters fee slot (chain#517 enforces bounds and steps;
+///      this fixture lets the test set any value to prove the router reads it and fails closed).
+contract FeeParamFixture is IGovernedFee {
+    bytes32 public constant MARKETPLACE_FEE_BPS = keccak256("fees.marketplace_fee_bps");
+    uint256 public v = E.FEES_MARKETPLACE_FEE_BPS;
+
+    function set(uint256 x) external {
+        v = x;
+    }
+
+    function value(bytes32 id) external view returns (uint256) {
+        require(id == MARKETPLACE_FEE_BPS, "unknown id");
+        return v;
+    }
+}
 
 /// @dev Test fixture: records what the staking contract (E2-3) is sent.
 contract SinkFixture is IFeeShareSink, ITreasuryDeposit {
@@ -67,22 +83,52 @@ contract FeeRouterTest is Test {
     FeeRouter internal router;
     address internal provider = makeAddr("provider");
     address internal poster = makeAddr("poster");
+    FeeParamFixture internal params;
 
     function setUp() public {
         burner = new Burner();
         stakers = new SinkFixture();
         treasury = new SinkFixture();
-        router = new FeeRouter(burner, stakers, treasury);
+        params = new FeeParamFixture();
+        router = new FeeRouter(burner, stakers, treasury, params);
         vm.deal(poster, E.MAX_SUPPLY_GRAINS);
     }
 
     function test_constructorRefusesZero() public {
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(Burner(payable(address(0))), stakers, treasury);
+        new FeeRouter(Burner(payable(address(0))), stakers, treasury, params);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(burner, IFeeShareSink(address(0)), treasury);
+        new FeeRouter(burner, IFeeShareSink(address(0)), treasury, params);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(burner, stakers, ITreasuryDeposit(address(0)));
+        new FeeRouter(burner, stakers, ITreasuryDeposit(address(0)), params);
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        new FeeRouter(burner, stakers, treasury, IGovernedFee(address(0)));
+    }
+
+    // A2C-09: the split reads the governed fee (owner 06:45Z: [0, 1500] bps) and fails closed.
+    function test_splitReadsGovernedFee() public {
+        assertEq(router.feeBps(), E.FEES_MARKETPLACE_FEE_BPS);
+        params.set(1500);
+        FeeRouter.Split memory s = router.split(1000);
+        assertEq(s.fee, 150);
+        assertEq(s.burn + s.stakers + s.treasury, s.fee);
+        params.set(0);
+        assertEq(router.split(1000).provider, 1000, "fee 0: provider takes all");
+        params.set(E.FEES_MARKETPLACE_FEE_MAX_BPS + 1);
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.FeeOutOfBounds.selector, E.FEES_MARKETPLACE_FEE_MAX_BPS + 1));
+        router.split(1000);
+        vm.deal(poster, 1000);
+        vm.prank(poster);
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.FeeOutOfBounds.selector, E.FEES_MARKETPLACE_FEE_MAX_BPS + 1));
+        router.settle{value: 1000}(bytes32("x"), provider);
+    }
+
+    function testFuzz_splitExactAtAnyGovernedRate(uint256 v, uint256 bps) public view {
+        v = bound(v, 0, E.MAX_SUPPLY_GRAINS);
+        bps = bound(bps, 0, E.FEES_MARKETPLACE_FEE_MAX_BPS);
+        FeeRouter.Split memory s = router.splitAt(v, bps);
+        assertEq(s.burn + s.stakers + s.treasury, s.fee);
+        assertEq(s.fee + s.provider, v);
     }
 
     // F6 "Fee split is exact": fee 0.10 V; 0.05 V burn, 0.025 V stakers, 0.025 V treasury.
