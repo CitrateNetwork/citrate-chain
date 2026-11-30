@@ -20,6 +20,12 @@
 (*     the deployer, then seal; GM is recorded only after seal, and the      *)
 (*     transitional roles are active only after seal.                       *)
 (*                                                                          *)
+(* Scope: delegation is any set D of delegators with no delegateAt history *)
+(* and no INV-V4 cap; SbtGovernance.tla covers delegation. SbtCap is the   *)
+(* SBT's counted share AT THE SNAPSHOT (countedForAttestorVoteAt); capNow  *)
+(* is its current value, which Sync lowers during the vote (permissionless *)
+(* syncAttestation of lapsed tokens, TOK-REV-9 on #567 and #571).          *)
+(*                                                                          *)
 (* Mutation selects a seeded bug for the *.negative.cfg files.              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
@@ -35,32 +41,37 @@ CONSTANTS
     Term,        \* 12 months, model time units
     MaxT,        \* model clock bound
     MaxSteps,
-    Mutation     \* "none" | "no_cap" | "voter_attestor" | "rollback_oldest" | "rollback_any" | "gm_before_seal"
+    Mutation     \* "none" | "no_cap" | "voter_attestor" | "live_cap" | "no_sbt_cap" | "rollback_oldest"
+                 \* | "rollback_any" | "gm_before_seal" | "gm_after_backstop" | "rollback_after_sunset"
 
 ASSUME AttestorOf \in [Tokens -> Attestors]
 ASSUME Lo <= Genesis /\ Genesis <= Hi /\ Step >= 1
 
 E == Cardinality(Tokens)
 Min(a, b) == IF a < b THEN a ELSE b
-CapOf(a) == Min(SbtCap[a], (CapBps * E) \div 10000)
+Share == (CapBps * E) \div 10000
+\* INV-I8 as the owner states it, fixed at the snapshot.
+CapAtSnapshot(a) == Min(SbtCap[a], Share)
 
 VARIABLES
     counted,     \* tokens counted on the Attestor-class proposal
     used,        \* [Attestors -> Nat]: weighted tokens per attestor (attestorCounted)
     tally,       \* total weight added
     w,           \* [Tokens -> 0..1]: weight each counted token added
+    capNow,      \* [Attestors -> Nat]: the SBT's CURRENT counted share (moved by Sync)
     value, hist, governed, lastMove,
     bound, sealed, gm,
     now, gmAt, rbAt,   \* clock, GM time, time of the last rollback (MaxT + 1 = none)
     steps
 
-vars == <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt, steps>>
+vars == <<counted, used, tally, w, capNow, value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt, steps>>
 
 Init ==
     /\ counted = {}
     /\ used = [a \in Attestors |-> 0]
     /\ tally = 0
     /\ w = [t \in Tokens |-> 0]
+    /\ capNow = SbtCap
     /\ value = Genesis
     /\ hist = <<>>
     /\ governed = {Genesis}
@@ -82,7 +93,13 @@ Abs(x, y) == IF x >= y THEN x - y ELSE y - x
 
 \* ---------------------------------------------------------------- INV-I8
 \* A voter casts and names delegators; each counted token adds _weightOf.
-WeightOf(t, u) == IF u[AttestorOf[t]] < CapOf(AttestorOf[t]) \/ Mutation = "no_cap" THEN 1 ELSE 0
+\* The cap the governor applies: the snapshot one (#567 @32e1e513), or a seeded bug.
+CapUsed(a) ==
+    CASE Mutation = "live_cap" -> Min(capNow[a], Share)
+      [] Mutation = "no_sbt_cap" -> Share
+      [] OTHER -> CapAtSnapshot(a)
+
+WeightOf(t, u) == IF u[AttestorOf[t]] < CapUsed(AttestorOf[t]) \/ Mutation = "no_cap" THEN 1 ELSE 0
 
 \* Count a set S (voter plus delegators) one token at a time, as the contract loops.
 RECURSIVE CountAll(_, _, _, _)
@@ -96,7 +113,7 @@ CountAll(S, u, wt, n) ==
 \* Seeded bug: the delegators are charged to the VOTER's attestor (or not charged at all).
 CastWrong(v, D) ==
     LET a == AttestorOf[v]
-        k == IF used[a] < CapOf(a) THEN 1 ELSE 0
+        k == IF used[a] < CapUsed(a) THEN 1 ELSE 0
     IN /\ used' = [used EXCEPT ![a] = @ + k]
        /\ w' = [t \in Tokens |-> IF t = v THEN k ELSE IF t \in D THEN 1 ELSE w[t]]
        /\ tally' = tally + k + Cardinality(D)
@@ -111,7 +128,7 @@ Cast(v, D) ==
                IN /\ used' = r[1]
                   /\ w' = r[2]
                   /\ tally' = tally + r[3]
-    /\ UNCHANGED <<value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt>>
+    /\ UNCHANGED <<capNow, value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt>>
 
 \* ---------------------------------------------------------------- A2C-16
 Set(to) ==
@@ -122,7 +139,7 @@ Set(to) ==
     /\ hist' = Append(hist, value)
     /\ governed' = governed \cup {to}
     /\ lastMove' = Abs(to, value)
-    /\ UNCHANGED <<counted, used, tally, w, bound, sealed, gm, now, gmAt, rbAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, bound, sealed, gm, now, gmAt, rbAt>>
 
 Rollback ==
     /\ RolesActive                    \* privilegedActive: sealed and before the sunset
@@ -138,18 +155,18 @@ Rollback ==
           /\ hist' = SubSeq(hist, 1, Len(hist) - 1)
     /\ lastMove' = Abs(value', value)
     /\ rbAt' = now
-    /\ UNCHANGED <<counted, used, tally, w, governed, bound, sealed, gm, now, gmAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, governed, bound, sealed, gm, now, gmAt>>
 
 \* ---------------------------------------------------------------- ceremony
 Bind ==
     /\ ~bound /\ ~sealed
     /\ bound' = TRUE
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, sealed, gm, now, gmAt, rbAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, value, hist, governed, lastMove, sealed, gm, now, gmAt, rbAt>>
 
 Seal ==
     /\ bound /\ ~sealed
     /\ sealed' = TRUE
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, gm, now, gmAt, rbAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, value, hist, governed, lastMove, bound, gm, now, gmAt, rbAt>>
 
 RecordGM ==
     /\ ~gm
@@ -158,12 +175,18 @@ RecordGM ==
     /\ now <= LatestGm \/ Mutation = "gm_after_backstop"
     /\ gm' = TRUE
     /\ gmAt' = now
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, now, rbAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, value, hist, governed, lastMove, bound, sealed, now, rbAt>>
+
+\* Anyone syncs a lapsed token of attestor a out of the live count during the vote.
+Sync(a) ==
+    /\ capNow[a] > 0
+    /\ capNow' = [capNow EXCEPT ![a] = @ - 1]
+    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt>>
 
 Tick ==
     /\ now < MaxT
     /\ now' = now + 1
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, gmAt, rbAt>>
+    /\ UNCHANGED <<counted, used, tally, w, capNow, value, hist, governed, lastMove, bound, sealed, gm, gmAt, rbAt>>
 
 Next ==
     /\ steps < MaxSteps
@@ -175,15 +198,16 @@ Next ==
        \/ Seal
        \/ RecordGM
        \/ Tick
+       \/ \E a \in Attestors : Sync(a)
 
 Spec == Init /\ [][Next]_vars
 
 StepBound == steps <= MaxSteps
 
 \* Model values for the cfgs: attestor A minted tokens 1..4, B minted 5..6; the SBT's own
-\* counted share is 3 for A and 1 for B.
+\* counted share at the snapshot is 1 for A (equal to the share cap) and 0 for B (strictly below).
 AttOfMC == [t \in Tokens |-> IF t <= 4 THEN "A" ELSE "B"]
-SbtCapMC == [a \in Attestors |-> IF a = "A" THEN 3 ELSE 1]
+SbtCapMC == [a \in Attestors |-> IF a = "A" THEN 1 ELSE 0]
 
 \* ---------------------------------------------------------------- invariants
 TypeOK ==
@@ -198,7 +222,13 @@ Weighted(a) == {t \in counted : AttestorOf[t] = a /\ w[t] = 1}
 
 \* INV-I8: the tokens one attestor minted add at most its cap of weight, delegators included.
 AttestorCap ==
-    \A a \in Attestors : Cardinality(Weighted(a)) <= CapOf(a)
+    \A a \in Attestors : Cardinality(Weighted(a)) <= CapAtSnapshot(a)
+
+\* No under-count either: an attestor's weighted tokens are exactly min(its counted tokens, its
+\* snapshot cap), whatever happens to its live count during the vote.
+NoUndercount ==
+    \A a \in Attestors :
+        Cardinality(Weighted(a)) = Min(Cardinality({t \in counted : AttestorOf[t] = a}), CapAtSnapshot(a))
 
 \* The contract's per-attestor counter (attestorCounted) is exactly that weight.
 CounterMatchesWeight ==
