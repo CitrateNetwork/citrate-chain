@@ -401,6 +401,23 @@ contract SbtGovernorTest is Test {
         gov.castVote(id, K2, FOR, _none());
     }
 
+    // Re-review #514: a delegate quarantined at the snapshot and reinstated during the vote cannot
+    // vote, so its snapshot delegators vote directly.
+    function test_delegateQuarantinedAtSnapshotThenReinstated() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        sbt.setLive(K1, false);
+        _skip(1);
+        uint256 id = _propose(K3, dave);
+        sbt.setLive(K1, true);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, K1));
+        gov.castVote(id, K1, FOR, _one(K2));
+        _vote(id, K2, carol, FOR, _none());
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 1);
+    }
+
     // Finding 2: the governor holds no SALT, so a proposal carrying value is refused up front.
     function test_valueProposalRefused() public {
         vm.prank(bob);
