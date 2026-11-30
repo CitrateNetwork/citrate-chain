@@ -408,4 +408,11 @@ contract EmergencySunsetTest is Test {
         assertEq(hi, 1_500);
         assertEq(step, 100);
     }
+
+    function test_rollbackUnknownIdRefused() public {
+        bytes32 nope = keccak256("nope");
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.UnknownParameter.selector, nope));
+        params.rollback(nope);
+    }
 }
