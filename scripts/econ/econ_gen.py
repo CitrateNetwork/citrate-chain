@@ -261,6 +261,15 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("ParticipationShareBps", e["participation_share_bps"], "INV-E6"),
         ("TopupMaxBpsOfBase", e["topup_max_bps_of_base"], "INV-E5"),
         ("TopupMinVenues", e["topup_min_venues"], "INV-E8"),
+        ("OracleMinVenues", cfg["oracle"]["min_venues"], "INV-O1"),
+        ("FullSetBelowMultiple", c["full_set_below_multiple"], "INV-C1"),
+        ("LivenessMissedSteps", c["liveness_missed_steps"], "INV-C6"),
+        ("StakeFactorMin", w["stake_factor_min"], "INV-W2"),
+        ("FleetFullCountNodes", w["fleet_full_count_nodes"], "INV-W3"),
+        ("FleetSqrtCoefficient", w["fleet_sqrt_coefficient"], "INV-W3"),
+        ("FleetStaffMultiplier", w["fleet_staff_multiplier"], "INV-W3"),
+        ("RevocationTimeLimitDays", cfg["identity"]["revocation_time_limit_days"], "INV-W1, INV-I7"),
+        ("NonceFloorMargin", cfg["genesis"]["nonce_floor_margin"], "INV-S4"),
         ("BetaPerMonth", a["beta.release_per_month"] // unit, "INV-E7"),
         ("BetaPerIdentityCapBps", cfg["beta"]["per_identity_cap_bps"], "INV-E9"),
         ("GrantTopupCapPerYear", a["grant_pool.topup_cap_per_year"] // unit, "INV-G4"),
@@ -288,6 +297,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         f'b = "{k}" -> Alloc_{k}' for k in cfg["allocation"]))
     body.append("\\* Base emission per halving epoch, model units (INV-E1, INV-E3).")
     body.append("EmissionSchedule == <<" + ", ".join(str(r["base_salt"] // unit) for r in sched) + ">>")
+    body.append("InstitutionCaps == <<" + ", ".join(f"<<{x['min_institutions']}, {x['cap_bps']}>>" for x in cfg["weight"]["institution_cap"]) + ">>  \\* INV-W4 (min institutions, cap bps)")
+    body.append("StakingTierLockMonths == <<" + ", ".join(str(t["lock_months"]) for t in cfg["staking"]["tier"]) + ">>")
     body.append("StakingTierMultBps == <<" + ", ".join(str(t["multiplier_bps"]) for t in cfg["staking"]["tier"]) + ">>")
     hdr = header(src, "\\*")
     return ("---- MODULE EconConstants ----\n" + hdr +
