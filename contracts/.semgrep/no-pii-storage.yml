@@ -1,0 +1,112 @@
+# TOK1B I3-7 (INV-I1): no personal data in contract storage or event logs.
+# Chain state may hold only hiding commitments, roots, nullifiers, tokens and counters, never
+# identity attributes, documents, biometrics or hashes of them (planset 03 INV-I1, paper H.4).
+# Wired into .github/workflows/solidity-ci.yml (blocking): `--test` proves each rule fires on
+# no-pii-storage.sol, then the tree under src/ must be clean.
+#
+# Run:  semgrep --metrics=off --error --config contracts/.semgrep/no-pii-storage.yml contracts/src
+#
+# Exclusions are the pre-TOK1B identity contracts that store an identifier or its hash. They are
+# NOT part of the TOK1B genesis (MemberSBT v2 replaces them; migration plan I3-5). Removing an
+# exclusion makes this tripwire fire on that file. Never add a new exclusion for a TOK1B contract.
+rules:
+  - id: tok1b-i3-7-pii-state-variable
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1: state variable `$X` looks like personal data (an identifier, contact
+      detail, birth date, document, biometric, or a hash or index of one). Chain state holds
+      only hiding commitments, roots, nullifiers and tokens. Keep identity data off chain
+      (citrate-identity) and prove facts with the membership circuit.
+    patterns:
+      - pattern-inside: |
+          contract $C { ... }
+      - pattern-not-inside: |
+          function $F(...) { ... }
+      - pattern-not-inside: |
+          struct $S { ... }
+      - pattern-not-inside: |
+          event $E(...);
+      - pattern-either:
+          - pattern: $T $X;
+          - pattern: $T $X = $V;
+      - metavariable-regex:
+          metavariable: $X
+          regex: &pii (?i)^_*(sub|oidcsub|subhash|sub_hash|.*bysub|.*forsub|email.*|.*email|phone.*|.*phone|mobile.*|dob|dateofbirth|.*birth.*|ssn|.*passport.*|nationalid.*|national_id.*|nationality|.*legalname|givenname|familyname|surname|fullname|firstname|lastname|middlename|homeaddress|postaladdress|streetaddress|postcode|zipcode|(.*_)?face(hash|template|embedding|vector|print|image|scan)?|.*biometric.*|.*selfie.*|document|documenthash|documentid|documentnumber|docnumber|.*idnumber|kycidentity|identityhash|identitytag|.*blindindex.*|dedup.*|.*taxid.*|.*driverlicen.*)$
+    paths:
+      include:
+        - "*.sol"
+      exclude: &legacy
+        # Pre-TOK1B: CitrateMemberSBT stores keccak256(OIDC sub) (subHash). Replaced by
+        # MemberSBT v2 at the TOK1B genesis (I3-3, I3-5).
+        - "**/core_membership/CitrateMemberSBT.sol"
+        # Pre-TOK1B vendored coop contracts key seats by a KYC identity tag. Replaced by the
+        # nullifier set (I3-5).
+        - "**/coop/MembershipSBT.sol"
+        - "**/KYCRegistry.sol"
+
+  - id: tok1b-i3-7-pii-struct-field
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1: struct field `$X` looks like personal data. Structs held in storage must
+      not carry identifiers, contact details, birth dates, documents, biometrics or hashes of them.
+    patterns:
+      - pattern-inside: |
+          struct $S { ... }
+      - pattern: $T $X;
+      - metavariable-regex:
+          metavariable: $X
+          regex: *pii
+    paths:
+      include:
+        - "*.sol"
+      exclude: *legacy
+
+  - id: tok1b-i3-7-pii-event-param
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1: event parameter `$X` looks like personal data. Event logs are permanent
+      public chain data; emit only token ids, nullifiers, roots and commitments.
+    patterns:
+      - pattern-either:
+          - pattern: event $E(..., $T $X, ...);
+          - pattern: event $E(..., $T indexed $X, ...);
+      - metavariable-regex:
+          metavariable: $X
+          regex: *pii
+    paths:
+      include:
+        - "*.sol"
+      exclude: *legacy
+
+  - id: tok1b-i3-7-pii-hash-of-string
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1: hashing the personal-data parameter `$P`. A hash of an identifier is still
+      the identifier (a dictionary attack reverses it). Commit with >= 128 bits of holder
+      randomness off chain and post only the commitment.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              function $F(..., string $P, ...) { ... }
+          - pattern-inside: |
+              function $F(..., string calldata $P, ...) { ... }
+          - pattern-inside: |
+              function $F(..., string memory $P, ...) { ... }
+          - pattern-inside: |
+              function $F(..., bytes calldata $P, ...) { ... }
+          - pattern-inside: |
+              function $F(..., bytes memory $P, ...) { ... }
+      - pattern-either:
+          - pattern: keccak256(<... $P ...>)
+          - pattern: sha256(<... $P ...>)
+      - metavariable-regex:
+          metavariable: $P
+          regex: *pii
+    paths:
+      include:
+        - "*.sol"
+      exclude: *legacy
