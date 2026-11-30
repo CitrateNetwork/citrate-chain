@@ -1498,21 +1498,36 @@ mod tests {
 
     #[test]
     fn tok1b_binding_check_uses_the_strict_signature_rule() {
-        let selector = VrfProposerSelector::production().with_tok1b_hardening(true);
         let prev = Hash::new([3; 32]);
         let payload = b"block hash bytes";
-
+        let bound = |seed: u8| -> [u8; 33] {
+            crate::ecvrf::derive_public_key(&[seed; 32])
+                .try_into()
+                .expect("33-byte key")
+        };
         let (key, sig) = identity_key_signature();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+        let honest = PublicKey::new(signing.verifying_key().to_bytes());
+        // Both proposers hold a bound VRF key, so the VRF passes and the signature decides.
+        let selector = VrfProposerSelector::production().with_tok1b_hardening(true);
+        selector.record_bound_vrf_keys(
+            0,
+            [(key, bound(0x44)), (honest, bound(0x21))]
+                .into_iter()
+                .collect(),
+        );
+
         let proof = selector
             .generate_vrf_proof(&[0x44; 32], &key, &prev, 7)
             .expect("vrf");
+        assert!(selector
+            .verify_vrf_math_at(&key, &proof, &prev, 10, 7)
+            .expect("math"));
         assert!(!selector
             .verify_vrf_with_block_signature_at(&key, &proof, &prev, 10, 7, payload, &sig)
             .expect("verify"));
 
         // An honest proposer passes the same check.
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
-        let honest = PublicKey::new(signing.verifying_key().to_bytes());
         let proof = selector
             .generate_vrf_proof(&[0x21; 32], &honest, &prev, 7)
             .expect("vrf");
