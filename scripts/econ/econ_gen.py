@@ -272,6 +272,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("NonceFloorMargin", cfg["genesis"]["nonce_floor_margin"], "INV-S4"),
         ("BetaPerMonth", a["beta.release_per_month"] // unit, "INV-E7"),
         ("BetaPerIdentityCapBps", cfg["beta"]["per_identity_cap_bps"], "INV-E9"),
+        ("BetaDurationMinMonths", cfg["beta"]["duration_min_months"], "E.9"),
+        ("BetaDurationMaxMonths", cfg["beta"]["duration_max_months"], "E.9"),
         ("GrantTopupCapPerYear", a["grant_pool.topup_cap_per_year"] // unit, "INV-G4"),
         ("MarketplaceFeeBps", f["marketplace_fee_bps"], "INV-F1"),
         ("MarketplaceFeeMaxBps", f["marketplace_fee_max_bps"], "INV-P1"),
