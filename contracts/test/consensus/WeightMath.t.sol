@@ -236,7 +236,7 @@ contract WeightMathTest is Test {
     // digests mean the three agree on all 512 + 1,024 + 512 + 64-owner cases bit for bit.
     // Domain: every input fits in 128 bits, as every protocol value does (stake <= 1e27).
 
-    bytes32 internal constant CONFORMANCE_DIGEST = 0x63098a40e4724b65e1913d5baa625a380f7f3b098894d9ed02cb2b1e482abdea;
+    bytes32 internal constant CONFORMANCE_DIGEST = 0x8bed9f5f0664c72b34185bde7f1219eff74b09a7672bfd05bbc10340dce70ffd;
 
     function _fold(uint256 acc, uint256 v) internal pure returns (uint256) {
         return uint256(keccak256(abi.encode(acc, v)));

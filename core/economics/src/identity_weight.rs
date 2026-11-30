@@ -58,11 +58,12 @@ pub fn stake_factor_q(stake: u128, s_min: u128) -> Result<u128, WeightError> {
     Ok(r.clamp(lo, hi))
 }
 
-/// fleet(N) = N for N <= 100, else 100 + 10 x isqrt(N - 100) (spec Fleet).
+/// fleet(N) = min(N, 100 + 10 x isqrt(N - 100)) for N > 100, else N (spec Fleet, owner ruling).
 pub fn fleet(n: u128) -> Result<u128, WeightError> {
     let full = g::WEIGHT_FLEET_FULL_COUNT_NODES;
     match n.checked_sub(full) {
-        Some(extra) if extra > 0 => add(full, mul(g::WEIGHT_FLEET_SQRT_COEFFICIENT, isqrt(extra))?),
+        // Owner ruling 2026-11-30 05:20Z: a fleet never counts more than its nodes.
+        Some(extra) if extra > 0 => Ok(add(full, mul(g::WEIGHT_FLEET_SQRT_COEFFICIENT, isqrt(extra))?)?.min(n)),
         _ => Ok(n),
     }
 }
@@ -236,7 +237,7 @@ mod tests {
     const S_MIN: u128 = 10_000 * 1_000_000_000_000_000_000;
 
     /// The digest pinned in WeightMath.t.sol CONFORMANCE_DIGEST.
-    const CONFORMANCE_DIGEST: &str = "63098a40e4724b65e1913d5baa625a380f7f3b098894d9ed02cb2b1e482abdea";
+    const CONFORMANCE_DIGEST: &str = "8bed9f5f0664c72b34185bde7f1219eff74b09a7672bfd05bbc10340dce70ffd";
 
     fn hex(b: &[u8; 32]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
@@ -259,7 +260,8 @@ mod tests {
         assert_eq!(stake_factor_q(3 * S_MIN, S_MIN), Ok(113_511));
         assert_eq!(stake_factor_q(S_MIN * 3 / 2, S_MIN), Ok(80_264));
         assert_eq!(fleet(10_000), Ok(1_090));
-        assert_eq!(fleet(101), Ok(110));
+        assert_eq!(fleet(101), Ok(101));
+        assert!((0..2_000u128).all(|n| fleet(n).expect("in domain") <= n));
         assert_eq!(fleet(1_000_100), Ok(10_100));
         assert_eq!(owner_raw_q(10_000, 600), Ok(71_434_240));
         assert_eq!(owner_raw_q(500, 1), Ok(2 * Q));
