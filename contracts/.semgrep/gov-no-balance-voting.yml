@@ -1,0 +1,89 @@
+# TOK1B GOV-S1 G1-4: no balance- or stake-weighted governance voting.
+#
+# White paper G.7 and INV-V2 / INV-F2 (planset 03): one live membership token, one vote; SALT
+# holdings and stake carry no votes. These rules fail CI if a governance vote weight could read a
+# token balance, a native balance, a stake or a token-vote checkpoint.
+#
+#   gov-dir-no-balance-or-stake-read   anything under src/governance/ (the SbtGovernor home)
+#   gov-dir-no-token-vote-import       ...nor import an ERC-20 / ERC20Votes / IVotes surface
+#   gov-vote-fn-no-balance-or-stake    repo-wide: a vote, tally, quorum, ballot or delegation
+#                                      function never reads a balance or a stake, and never
+#                                      takes value (lock-to-vote is stake-weighted voting)
+#
+# The only exclusion is TreasuryGovernor.sol, the token-weighted governor that G1-3 retires at the
+# new genesis; G1-3 deletes that exclusion. Add no other exclusion without an owner decision.
+#
+# Run (from contracts/):
+#   semgrep --metrics=off --test --config .semgrep/gov-no-balance-voting.yml .semgrep/gov-no-balance-voting.sol
+#   semgrep --metrics=off --error --config .semgrep/gov-no-balance-voting.yml src
+rules:
+  - id: gov-dir-no-balance-or-stake-read
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B G1-4 (INV-V2, INV-F2): governance code reads a balance, a stake or a token-vote
+      checkpoint. Votes are one live SBT, one vote, plus delegations by token id; SALT and stake
+      carry no votes. Read only the SBT electorate (ownerOf, isLive, mintedAt, liveCount).
+    pattern-either:
+      - pattern: $X.balance
+      - pattern: address(this).balance
+      - pattern: $T.balanceOf(...)
+      - pattern: $T.getVotes(...)
+      - pattern: $T.getPastVotes(...)
+      - pattern: $T.getPastTotalSupply(...)
+      - pattern: $T.totalSupply(...)
+      - pattern: $T.stakeOf(...)
+      - pattern: $T.stakedBalance(...)
+      - pattern: $T.stakes(...)
+      - pattern: $T.selfStake(...)
+      - pattern: $T.getStake(...)
+      - pattern: $T.lockedBalance(...)
+      - pattern: $T.votingPower(...)
+      - pattern: $T.getVotingPower(...)
+      - pattern: msg.value
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-dir-no-token-vote-import
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4 (INV-V2): governance code imports a token or token-vote interface. The SBT
+      governor must not be able to reach a balance at all.
+    pattern-regex: (?m)^[ \t]*import\s+[^;]*\b(IERC20|ERC20|ERC20Votes|IVotes|Votes|ERC721Votes|IERC5805|IERC6372|SaltSupply|WrappedSALT|LiquidStakingPool|ValidatorRegistry|MembershipStakeVault|MemberBond)\b[^;]*;
+    paths:
+      include:
+        - "**/src/governance/*.sol"
+        - "**/src/governance/**/*.sol"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-vote-fn-no-balance-or-stake
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B G1-4 (INV-V2, INV-F2): a vote, tally, quorum, ballot or delegation function reads a
+      balance, a stake or a token-vote checkpoint. Governance weight is one live SBT, one vote.
+    patterns:
+      - pattern-inside: |
+          function $F(...) { ... }
+      - metavariable-regex:
+          metavariable: $F
+          regex: (?i).*(vote|voting|tally|quorum|ballot|delegat|electorate).*
+      - pattern-either:
+          - pattern: $X.balance
+          - pattern: $T.balanceOf(...)
+          - pattern: $T.getVotes(...)
+          - pattern: $T.getPastVotes(...)
+          - pattern: $T.stakeOf(...)
+          - pattern: $T.stakedBalance(...)
+          - pattern: $T.stakes(...)
+          - pattern: $T.selfStake(...)
+          - pattern: $T.getStake(...)
+          - pattern: $T.lockedBalance(...)
+          - pattern: msg.value
+    paths:
+      exclude:
+        # Token-weighted governor retired at the new genesis by TOK1B G1-3, which removes this line.
+        - "**/src/TreasuryGovernor.sol"

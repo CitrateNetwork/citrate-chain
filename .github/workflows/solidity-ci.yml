@@ -104,6 +104,13 @@ jobs:
           # silently matching nothing), then must be clean on src/.
           semgrep --metrics=off --test --config .semgrep/pba-r2-tripwires.yml .semgrep/pba-r2-tripwires.sol
           semgrep --metrics=off --error --config .semgrep/pba-r2-tripwires.yml src
+      # TOK1B G1-4 (INV-V2, INV-F2): no balance- or stake-weighted governance voting. Same
+      # shape: the rules must fire on their fixture, then must be clean on src/. Blocking.
+      - name: TOK1B G1-4 no balance- or stake-weighted voting (semgrep)
+        working-directory: contracts
+        run: |
+          semgrep --metrics=off --test --config .semgrep/gov-no-balance-voting.yml .semgrep/gov-no-balance-voting.sol
+          semgrep --metrics=off --error --config .semgrep/gov-no-balance-voting.yml src
       # Compile first (serialized via FOUNDRY_THREADS=1 + swap) so the cache
       # is warm; keeps the heavy via-IR work in one observable step.
       - name: Build contracts (bounded concurrency)
