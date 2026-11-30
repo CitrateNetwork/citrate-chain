@@ -747,7 +747,7 @@ impl Executor {
     /// reverted or panicked (nothing moved; the share stays in the pool). Below the REVM
     /// value-semantics activation the call's balance changes would be dropped, so the share
     /// is not paid there either.
-    async fn tok1b_pay_code_account(
+    fn tok1b_pay_code_account(
         &self,
         pool: &Address,
         to: &Address,
