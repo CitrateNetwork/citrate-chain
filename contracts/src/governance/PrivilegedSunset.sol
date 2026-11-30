@@ -71,11 +71,11 @@ contract PrivilegedSunset {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
         if (isSealed) revert Sealed();
         if (activator != address(0)) revert AlreadyBound();
-        InitialAdmin.check(governor_);
-        if (governor_ == ceremonyDeployer) revert RoleOverlap(governor_);
-        if (address(IClassGovernor(governor_).sunset()) != address(this)) revert GovernorMismatch();
-        activator = governor_;
-        emit GovernorBound(governor_);
+        address g = InitialAdmin.check(governor_);
+        if (g == ceremonyDeployer) revert RoleOverlap(g);
+        if (address(IClassGovernor(g).sunset()) != address(this)) revert GovernorMismatch();
+        activator = g;
+        emit GovernorBound(g);
     }
 
     /// @notice End the ceremony: nothing can be bound after this, and the deployer has no power.
