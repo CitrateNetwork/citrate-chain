@@ -78,15 +78,33 @@ jobs:
             ~/.cargo/git
           key: rust-ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-ci-${{ runner.os }}-
-      # One step: the check and the seeded pair read the rendered components, so they must
-      # never run where the render did not (a runner or a local replay that skips cargo).
-      - name: Render the components, check they are declared, run the seeded pair
+      # One step: the checks read the components the cargo runs render, so they never run where
+      # the render did not (a runner or a local replay that skips cargo).
+      # Trusted run first (TOK-REV-6): on a PR, the BASE revision's checker and component test
+      # decide, so a PR cannot weaken the gate that checks it. When the PR changes the tooling,
+      # the base checker refuses it unless no consensus source outside the tooling changed.
+      - name: Render the components, run the trusted (base) and head checks, run the seeded pair
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           COMPONENTS: ${{ runner.temp }}/consensus-fp-components
+          TRUSTED: ${{ runner.temp }}/consensus-fp-components-base-test
+          BASE_FP: ${{ runner.temp }}/base-fp
         run: |
           set -euo pipefail
-          rm -f "$COMPONENTS"
+          rm -rf "$COMPONENTS" "$TRUSTED" "$BASE_FP"
+          test_rs=core/economics/tests/consensus_fingerprint.rs
+          if [ -n "${BASE:-}" ] && git cat-file -e "$BASE:scripts/ci/consensus_fingerprint.py" 2>/dev/null; then
+            mkdir -p "$BASE_FP"
+            git show "$BASE:scripts/ci/consensus_fingerprint.py" > "$BASE_FP/consensus_fingerprint.py"
+            git show "$BASE:$test_rs" > "$test_rs"
+            CONSENSUS_FP_OUT="$TRUSTED" cargo test --locked -p citrate-economics \
+              --test consensus_fingerprint -- --test-threads=1
+            git checkout -- "$test_rs"
+            python3 -I "$BASE_FP/consensus_fingerprint.py" trusted --chain "$GITHUB_WORKSPACE" \
+              --base "$BASE" --components "$TRUSTED"
+          else
+            echo "the base has no consensus fingerprint checker: this PR introduces it (head checker only)"
+          fi
           CONSENSUS_FP_OUT="$COMPONENTS" cargo test --locked -p citrate-economics \
             --test consensus_fingerprint -- --test-threads=1
           args=(check --components "$COMPONENTS")

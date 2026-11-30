@@ -24,6 +24,7 @@ genesis code the node calls; it writes `<component>|<line>` lines to $CONSENSUS_
 Usage:
   consensus_fingerprint.py check [--run-cargo | --components FILE] [--rev REV] [--base REV]
   consensus_fingerprint.py write [--run-cargo | --components FILE] [--rev REV]
+  consensus_fingerprint.py trusted --base REV --components FILE   (the BASE checker, on a PR)
   consensus_fingerprint.py --self-test                       synthetic repo, no build
   consensus_fingerprint.py --live-self-test --components FILE seeded pair on a clone of --chain
 Exit: 0 declared, 1 undeclared change or not fingerprintable, 2 usage or dirty checkout.
@@ -43,6 +44,11 @@ import tomllib
 DECLARATION = "consensus/FINGERPRINT.toml"
 SELF = "scripts/ci/consensus_fingerprint.py"
 COMPONENT_TEST = "core/economics/tests/consensus_fingerprint.rs"
+WORKFLOW = ".github/workflows/consensus-fingerprint.yml"
+# The fingerprint tooling. A PR that changes any of it is checked by the BASE revision's checker
+# and component test (`trusted`), which refuses the PR unless every consensus source outside the
+# tooling is unchanged: tooling changes land alone.
+TOOLING = (SELF, COMPONENT_TEST, WORKFLOW)
 SOURCE_TAG = "citrate-chain-consensus-src-v1"
 COMPONENT_TAG = "citrate-chain-fp-v1"
 
@@ -67,7 +73,7 @@ NODE_FILES = [
     "node/src/cold_resync.rs", "node/src/registry_sync.rs", "node/Cargo.toml", "node/build.rs",
 ]
 NODE_GLOB = re.compile(r"node/src/finality_[^/]*\.rs")
-FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST]
+FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST, WORKFLOW]
 OPTIONAL_FILES = ["rust-toolchain"]
 PREFIXES = ["scripts/genesis/"]
 CARGO_CONFIG = re.compile(r"(?:.*/)?\.cargo/config(?:\.toml)?")
@@ -481,6 +487,49 @@ def check(chain, rev, components, base=None, out=None):
     return 0
 
 
+def trusted(chain, rev, base, components_path, out=None):
+    """Run by the BASE revision's checker with components the BASE component test rendered on the
+    head tree. Tooling unchanged: the normal check. Tooling changed: refuse unless the consensus
+    sources outside the tooling are unchanged and the rendered components equal the base
+    declaration (the head declaration is then checked by the head's own checker)."""
+    out = out or sys.stdout
+    full, bfull = resolve(chain, rev), resolve(chain, base)
+    head_t, base_t = tree(chain, full), tree(chain, bfull)
+    changed = [t for t in TOOLING if head_t.get(t) != base_t.get(t)]
+    if not changed:
+        print("fingerprint tooling unchanged: the base checker runs the normal check", file=out)
+        return check(chain, rev, gather(chain, rev, components_path, False, extra_clean=(DECLARATION,)), base, out)
+    print(f"this PR changes the fingerprint tooling: {', '.join(changed)}", file=out)
+    _, _, hchosen, _ = compute_source(chain, full)
+    _, _, bchosen, _ = compute_source(chain, bfull)
+    moved = sorted(p for p in set(hchosen) | set(bchosen)
+                   if p not in TOOLING and hchosen.get(p) != bchosen.get(p))
+    bad = False
+    if moved:
+        bad = True
+        print("Refused: the tooling changes together with consensus sources. Land the tooling change alone, "
+              "then the consensus change against the new tooling:", file=out)
+        for p in moved:
+            print(f"  changed consensus source: {p}", file=out)
+    braw = show(chain, bfull, DECLARATION)
+    if braw is None:
+        raise Fail(f"the base {bfull[:12]} has the checker but no declaration")
+    _, blines = parse_declaration(braw, bfull[:12])
+    comps = read_components(components_path)
+    for n in sorted((set(blines) - {"source"}) | set(comps)):
+        if comps.get(n) != blines.get(n):
+            bad = True
+            print(f"Refused: {n} rendered by the base component test on this head differs from the base declaration:",
+                  file=out)
+            for line in difflib.unified_diff(blines.get(n, []), comps.get(n, []), "base declaration", "this head",
+                                             lineterm="", n=0):
+                print(f"  {line}", file=out)
+    if bad:
+        return 1
+    print("trusted: tooling-only change; consensus state equals the base declaration", file=out)
+    return 0
+
+
 def changed_source_paths(chain, base, chosen):
     try:
         bfull = resolve(chain, base)
@@ -546,6 +595,7 @@ def _fixture(d):
     _write(d, "README.md", "# chain\n")
     _write(d, SELF, open(os.path.abspath(__file__), encoding="utf-8").read())
     _write(d, COMPONENT_TEST, "// component test\n")
+    _write(d, WORKFLOW, "name: consensus-fingerprint\n")
     _git(d, "add", "-A")
     _git(d, "commit", "-q", "-m", "fixture")
 
@@ -670,6 +720,37 @@ def self_test():
         code, out = run("check", base=head)
         expect("lock bump outside the consensus closure passes", code == 0, out)
 
+        # 4b. The trusted run (the BASE checker) on PRs that change the fingerprint tooling.
+        tb = _git(d, "rev-parse", "HEAD")
+        _write(d, WORKFLOW, "name: consensus-fingerprint\n# edited\n")
+        _commit(d, "tooling only")
+        code, out = run("trusted", base=tb)
+        expect("trusted: a tooling-only change passes", code == 0 and "tooling-only" in out, out)
+        _write(d, SELF, "import sys\nsys.exit(0)\n")
+        _write(d, "core/consensus/src/lib.rs", "// citrate-consensus\npub const X: u64 = 9;\n")
+        _commit(d, "weakened checker plus a consensus change")
+        code, out = run("trusted", base=tb)
+        expect("trusted: a weakened checker with a consensus change FAILS",
+               code == 1 and "changed consensus source: core/consensus/src/lib.rs" in out, out)
+        _git(d, "checkout", "-q", tb, "--", ".")
+        _commit(d, "restore")
+        _write(d, COMPONENT_TEST, "// component test, weakened to render old lines\n")
+        _commit(d, "edited component test")
+        changed_p = _components_file(d, [(n, (["block_hash=0x77", "state_root=0x04"] if n == "genesis.r1007" else ls))
+                                         for n, ls in SAMPLE])
+        code, out = run("trusted", components=changed_p, base=tb)
+        os.remove(changed_p)
+        expect("trusted: a tooling change with a moved component FAILS", code == 1 and "genesis.r1007" in out, out)
+        _git(d, "checkout", "-q", tb, "--", ".")
+        _commit(d, "restore again")
+        _write(d, "core/consensus/src/lib.rs", "// citrate-consensus\npub const X: u64 = 8;\n")
+        _commit(d, "consensus change, tooling unchanged")
+        code, out = run("trusted", base=tb)
+        expect("trusted: tooling unchanged runs the normal check (undeclared FAILS)",
+               code == 1 and "UNDECLARED change to source" in out, out)
+        _git(d, "checkout", "-q", tb, "--", ".")
+        _commit(d, "restore once more")
+
         # 5. Rendered components: a changed genesis, a new profile, a missing component.
         def variant(items, label, needle):
             p = _components_file(d, items)
@@ -757,6 +838,15 @@ def live_self_test(chain, components):
         _commit(clone, "declare the seeded change")
         code, out = _run(["check", *args, "--base", full])
         expect("declared change PASSES", code == 0 and "declared in this PR: source" in out, out)
+        h1 = resolve(clone, "HEAD")
+        with open(os.path.join(clone, SELF), "w", encoding="utf-8", newline="\n") as f:
+            f.write("import sys\nsys.exit(0)\n")
+        with open(seed, "a", encoding="utf-8", newline="\n") as f:
+            f.write("// a second seeded change, behind a weakened checker\n")
+        _commit(clone, "weakened checker plus a consensus change")
+        code, out = _run(["trusted", *args, "--base", h1])
+        expect("a weakened PR checker is ignored: the base checker FAILS the change",
+               code == 1 and "changed consensus source: core/consensus/src/lib.rs" in out, out)
     if failures:
         for f in failures:
             print(f"--- {f}", file=sys.stderr)
@@ -767,7 +857,7 @@ def live_self_test(chain, components):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", nargs="?", choices=["check", "write"])
+    ap.add_argument("cmd", nargs="?", choices=["check", "write", "trusted"])
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--live-self-test", action="store_true", help="the seeded pair on a scratch clone of --chain (needs --components)")
     ap.add_argument("--chain", default=os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
@@ -796,6 +886,10 @@ def main(argv=None):
                 f.write(render(comps))
             print(f"wrote {DECLARATION} ({len(comps)} components)")
             return 0
+        if a.cmd == "trusted":
+            if not (a.base and a.components):
+                raise Fail("trusted needs --base and --components (rendered by the base component test)", 2)
+            return trusted(a.chain, a.rev, a.base, a.components)
         g = gather(a.chain, a.rev, a.components, a.run_cargo, extra_clean=(DECLARATION,))
         return check(a.chain, a.rev, g, a.base)
     except Fail as e:
