@@ -26,8 +26,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use blst::min_pk::{AggregateSignature, PublicKey as BlstPublicKey, SecretKey as BlstSecretKey};
 use blst::min_pk::Signature as BlstSignature;
+use blst::min_pk::{AggregateSignature, PublicKey as BlstPublicKey, SecretKey as BlstSecretKey};
 use blst::BLST_ERROR;
 use thiserror::Error;
 
@@ -228,7 +228,10 @@ pub fn verify_certificate(
 ) -> Result<u128, BlsError> {
     let want = bitmap_len(committee.len());
     if bitmap.len() != want {
-        return Err(BlsError::BitmapLength { got: bitmap.len(), want });
+        return Err(BlsError::BitmapLength {
+            got: bitmap.len(),
+            want,
+        });
     }
     let mut seen = HashSet::with_capacity(committee.len());
     if !committee.iter().all(|(k, _)| seen.insert(k.bytes)) {
@@ -274,7 +277,10 @@ mod tests {
     fn keygen_is_deterministic_and_needs_32_bytes() {
         assert_eq!(sk(1).public_key(), sk(1).public_key());
         assert_ne!(sk(1).public_key(), sk(2).public_key());
-        assert_eq!(BlsSecretKey::from_seed(&[1u8; 31]).err(), Some(BlsError::ShortSeed));
+        assert_eq!(
+            BlsSecretKey::from_seed(&[1u8; 31]).err(),
+            Some(BlsError::ShortSeed)
+        );
         assert_eq!(format!("{:?}", sk(1)), "BlsSecretKey(<redacted>)");
     }
 
@@ -310,9 +316,18 @@ mod tests {
             verify_possession(&a.public_key(), &inf_sig).err(),
             Some(BlsError::InvalidProofOfPossession)
         );
-        assert_eq!(aggregate(&[inf_sig]).err(), Some(BlsError::InvalidSignature));
-        assert_eq!(verify_possession(&[0xff; PUBLIC_KEY_LEN], &a.prove_possession()).err(), Some(BlsError::InvalidPublicKey));
-        assert_eq!(verify_possession(&a.public_key()[..47], &a.prove_possession()).err(), Some(BlsError::InvalidPublicKey));
+        assert_eq!(
+            aggregate(&[inf_sig]).err(),
+            Some(BlsError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_possession(&[0xff; PUBLIC_KEY_LEN], &a.prove_possession()).err(),
+            Some(BlsError::InvalidPublicKey)
+        );
+        assert_eq!(
+            verify_possession(&a.public_key()[..47], &a.prove_possession()).err(),
+            Some(BlsError::InvalidPublicKey)
+        );
         // The compression flag cleared: not the canonical 48-byte form.
         let mut uncompressed_flag = a.public_key();
         uncompressed_flag[0] &= 0x7f;
@@ -327,20 +342,35 @@ mod tests {
         let agg = aggregate(&sigs).expect("aggregate");
         let three: Vec<&PopVerifiedKey> = pks.iter().take(3).collect();
         assert!(verify_aggregate(MSG, &three, &agg).is_ok());
-        assert_eq!(verify_aggregate(b"other", &three, &agg).err(), Some(BlsError::AggregateMismatch));
+        assert_eq!(
+            verify_aggregate(b"other", &three, &agg).err(),
+            Some(BlsError::AggregateMismatch)
+        );
         let two: Vec<&PopVerifiedKey> = pks.iter().take(2).collect();
-        assert_eq!(verify_aggregate(MSG, &two, &agg).err(), Some(BlsError::AggregateMismatch));
+        assert_eq!(
+            verify_aggregate(MSG, &two, &agg).err(),
+            Some(BlsError::AggregateMismatch)
+        );
         let all: Vec<&PopVerifiedKey> = pks.iter().collect();
-        assert_eq!(verify_aggregate(MSG, &all, &agg).err(), Some(BlsError::AggregateMismatch));
+        assert_eq!(
+            verify_aggregate(MSG, &all, &agg).err(),
+            Some(BlsError::AggregateMismatch)
+        );
         assert_eq!(aggregate(&[]).err(), Some(BlsError::EmptyAggregate));
-        assert_eq!(verify_aggregate(MSG, &[], &agg).err(), Some(BlsError::EmptyAggregate));
+        assert_eq!(
+            verify_aggregate(MSG, &[], &agg).err(),
+            Some(BlsError::EmptyAggregate)
+        );
     }
 
     #[test]
     fn certificate_counts_weight_and_has_one_encoding() {
         let keys: Vec<BlsSecretKey> = (1..=9).map(sk).collect();
-        let committee: Vec<(PopVerifiedKey, u128)> =
-            keys.iter().zip(1u128..).map(|(k, w)| (verified(k), w)).collect();
+        let committee: Vec<(PopVerifiedKey, u128)> = keys
+            .iter()
+            .zip(1u128..)
+            .map(|(k, w)| (verified(k), w))
+            .collect();
         // Members 0, 2 and 8 sign: weights 1 + 3 + 9.
         let sigs: Vec<[u8; SIGNATURE_LEN]> = [0usize, 2, 8]
             .iter()
@@ -397,7 +427,10 @@ mod tests {
         // Test-only: build the PoP-verified type directly (PoP cost measured once below).
         let pks: Vec<PopVerifiedKey> = keys
             .iter()
-            .map(|k| PopVerifiedKey { bytes: k.public_key(), key: k.0.sk_to_pk() })
+            .map(|k| PopVerifiedKey {
+                bytes: k.public_key(),
+                key: k.0.sk_to_pk(),
+            })
             .collect();
         let sigs: Vec<[u8; SIGNATURE_LEN]> = keys.iter().map(|k| k.sign(MSG)).collect();
         println!("setup {} keys + sigs: {:?}", max, t.elapsed());
