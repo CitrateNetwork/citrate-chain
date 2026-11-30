@@ -39,6 +39,10 @@ pub const GENESIS_MAINNET_BACKSTOP_TIMESTAMP: CeremonyInput = CeremonyInput {
     value_public: true,
 };
 
+/// The G1-3 latest-mainnet backstop the owner set: 2027-12-31T23:59:59Z (owner 2026-11-30
+/// 05:20Z Q7/Q8; the value may appear in the repository). The ceremony input must equal it.
+pub const OWNER_MAINNET_BACKSTOP_TIMESTAMP: u64 = 1_830_297_599;
+
 /// Every input the TOK1B builder refuses to run without.
 pub const REQUIRED: [CeremonyInput; 3] = [
     EMISSION_TOPUP_TRIGGER_FLOOR_MIN,
@@ -92,7 +96,8 @@ fn read(
 
 impl CeremonyInputs {
     /// Read every [`REQUIRED`] input through `get`. Refuses a missing or empty input, a value
-    /// that is not a decimal integer, a floor range with min above max, and a zero backstop.
+    /// that is not a decimal integer, a zero floor minimum, a floor range with min above max,
+    /// and any backstop other than [`OWNER_MAINNET_BACKSTOP_TIMESTAMP`].
     /// A refusal names the input, never its value.
     pub fn read(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, GenesisError> {
         let min_s = read(get, &EMISSION_TOPUP_TRIGGER_FLOOR_MIN)?;
@@ -104,6 +109,9 @@ impl CeremonyInputs {
         let max: u128 = max_s
             .parse()
             .map_err(|_| pending(&EMISSION_TOPUP_TRIGGER_FLOOR_MAX, "not a decimal integer"))?;
+        if min == 0 {
+            return Err(pending(&EMISSION_TOPUP_TRIGGER_FLOOR_MIN, "zero"));
+        }
         if min > max {
             return Err(pending(
                 &EMISSION_TOPUP_TRIGGER_FLOOR_MAX,
@@ -116,8 +124,11 @@ impl CeremonyInputs {
                 "not a unix timestamp in seconds",
             )
         })?;
-        if backstop == 0 {
-            return Err(pending(&GENESIS_MAINNET_BACKSTOP_TIMESTAMP, "zero"));
+        if backstop != OWNER_MAINNET_BACKSTOP_TIMESTAMP {
+            return Err(pending(
+                &GENESIS_MAINNET_BACKSTOP_TIMESTAMP,
+                "not the owner's backstop 1830297599 (2027-12-31T23:59:59Z, owner 05:20Z)",
+            ));
         }
         Ok(Self {
             topup_trigger_floor_min: min,
@@ -174,10 +185,10 @@ pub(crate) mod tests {
                 EMISSION_TOPUP_TRIGGER_FLOOR_MAX.env,
                 SENTINEL_FLOOR.to_string(),
             ),
-            // 2027-12-31T00:00:00Z, the owner's backstop date (05:20Z; may be in the repo).
+            // 2027-12-31T23:59:59Z, the owner's backstop (05:20Z; the lead's value; public).
             (
                 GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env,
-                "1830211200".to_string(),
+                "1830297599".to_string(),
             ),
         ])
     }
@@ -189,7 +200,7 @@ pub(crate) mod tests {
     #[test]
     fn the_builder_inputs_read_when_every_one_is_entered() {
         let i = read_map(&sentinel_inputs()).expect("inputs");
-        assert_eq!(i.mainnet_backstop_timestamp(), 1_830_211_200);
+        assert_eq!(i.mainnet_backstop_timestamp(), 1_830_297_599);
         assert_eq!(i.topup_trigger_floor_bounds(), (424_242, 424_242));
     }
 
@@ -243,7 +254,7 @@ pub(crate) mod tests {
         let i = read_map(&sentinel_inputs()).expect("inputs");
         let dbg = format!("{i:?}");
         assert!(!dbg.contains(SENTINEL_FLOOR), "{dbg}");
-        assert!(dbg.contains("1830211200"), "the backstop is public: {dbg}");
+        assert!(dbg.contains("1830297599"), "the backstop is public: {dbg}");
         let manifest = i.manifest();
         assert_eq!(manifest.len(), REQUIRED.len());
         for (k, v) in &manifest {
@@ -251,7 +262,7 @@ pub(crate) mod tests {
         }
         assert!(manifest
             .iter()
-            .any(|(k, v)| *k == GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env && v == "1830211200"));
+            .any(|(k, v)| *k == GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env && v == "1830297599"));
         assert_eq!(
             manifest
                 .iter()
@@ -327,5 +338,24 @@ pub(crate) mod tests {
             scanned > 50,
             "the scan found the repository ({scanned} files)"
         );
+    }
+
+    /// chain#561 review (TOK-REV-6): a zero floor minimum is refused, and the backstop must be
+    /// the owner's 2027-12-31T23:59:59Z exactly (GenesisCheck pins it; owner 05:20Z).
+    #[test]
+    fn a_zero_floor_minimum_and_any_other_backstop_are_refused() {
+        let mut m = sentinel_inputs();
+        m.insert(EMISSION_TOPUP_TRIGGER_FLOOR_MIN.env, "0".to_string());
+        let e = read_map(&m).expect_err("zero minimum").to_string();
+        assert!(e.contains(EMISSION_TOPUP_TRIGGER_FLOOR_MIN.env), "{e}");
+        for other in ["1830211200", "1830297600", "1830297598", "4102444800"] {
+            let mut m = sentinel_inputs();
+            m.insert(GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env, other.to_string());
+            let e = read_map(&m)
+                .expect_err("not the owner's backstop")
+                .to_string();
+            assert!(e.contains(GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env), "{e}");
+        }
+        assert_eq!(OWNER_MAINNET_BACKSTOP_TIMESTAMP, 1_830_297_599);
     }
 }
