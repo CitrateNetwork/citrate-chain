@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import "forge-std/Script.sol";
+import "./ScriptEnv.sol";
 import "./lib/GenesisBook.sol";
 import "./lib/GenesisProfile.sol";
 import {Tok1bCeremony} from "./lib/Tok1bCeremony.sol";
@@ -23,14 +24,14 @@ import {AttestorRegistry} from "../src/identity/AttestorRegistry.sol";
 ///         hash-checked by the verifier step, only with C2-7 green), TOK1B_INITIAL_ATTESTOR,
 ///         TOK1B_INITIAL_ATTESTOR_CAP, TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS,
 ///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_STAKING_REWARD_PERIOD_SECONDS, TOK1B_BOOK_OUT.
-contract DeployTok1bGenesis is GenesisBook, GenesisProfile {
+contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
 
     string internal constant BACKSTOP_REQUIRED =
         "REQUIRED INPUT: GENESIS_MAINNET_BACKSTOP_TIMESTAMP must be 1830297599 (2027-12-31T23:59:59Z, lead decision 2026-11-30)";
 
     function params() public view returns (Tok1bCeremony.Params memory p) {
-        p.ceremonyDeployer = vm.envAddress("DEPLOYER_ADDRESS");
+        p.ceremonyDeployer = deployerAddress(); // ScriptEnv: CEREMONY_DEPLOYER_ADDRESS / DEPLOYER_ADDRESS
         p.guardian = vm.envAddress("TOK1B_GUARDIAN");
         p.emergency = vm.envAddress("TOK1B_EMERGENCY");
         p.orchestrator = vm.envAddress("TOK1B_ORCHESTRATOR");
