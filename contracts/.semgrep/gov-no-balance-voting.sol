@@ -2,14 +2,19 @@
 // Run: semgrep --metrics=off --test --config .semgrep/gov-no-balance-voting.yml .semgrep/gov-no-balance-voting.sol
 pragma solidity ^0.8.26;
 
-// ruleid: gov-dir-no-token-vote-import
+// ruleid: gov-dir-no-token-vote-import, gov-dir-closed-imports
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-// ruleid: gov-dir-no-token-vote-import
+// ruleid: gov-dir-no-token-vote-import, gov-dir-closed-imports
 import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
-// ruleid: gov-dir-no-token-vote-import
+// ruleid: gov-dir-no-token-vote-import, gov-dir-closed-imports
 import {SaltSupply} from "../src/lib/SaltSupply.sol";
-// ok: gov-dir-no-token-vote-import
-import {ISbtElectorate} from "../src/governance/ISbtElectorate.sol";
+// ok: gov-dir-no-token-vote-import, gov-dir-closed-imports
+import {ISbtElectorate} from "./ISbtElectorate.sol";
+// ok: gov-dir-closed-imports
+import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+// Review probe (f): a free function from outside src/governance/.
+// ruleid: gov-dir-closed-imports
+import {weightOf} from "../lib/W.sol";
 
 contract BalanceWeightedGovernor {
     IERC20 token;
@@ -89,23 +94,50 @@ contract Dodges {
     }
 }
 
+// Review probe (g): an inherited base outside the scanned set.
+// ruleid: gov-dir-no-inheritance
+contract G is WeightBase {
+}
+
+// Review probe (h): an allowlisted method name on an arbitrary target.
+interface IOracle {
+    function liveCountAt(address) external view returns (uint256);
+}
+
+contract H {
+    function tallyOf(address o, address voter) external view returns (uint256) {
+        // ruleid: gov-dir-call-allowlist
+        return IOracle(o).liveCountAt(voter);
+    }
+
+    function chained(address o) external view returns (bool) {
+        // ruleid: gov-dir-call-allowlist
+        return IOracle(o).sunset().privilegedActive();
+    }
+
+    function pushy(address o) external {
+        // ruleid: gov-dir-call-allowlist
+        IOracle(o).push(1);
+    }
+}
+
 interface IStake {
     function stakeOf(address) external view returns (uint256);
 }
 
 contract SbtWeighted {
-    ISbtElectorate sbt;
+    ISbtElectorate electorate;
     mapping(uint256 => uint256) delegatorCount;
 
     function castVote(uint256 id, uint256 tokenId) external view returns (uint256 w) {
         // ok: gov-dir-no-balance-or-stake-read, gov-dir-call-allowlist
-        require(sbt.isLive(tokenId) && sbt.mintedAt(tokenId) + 30 days <= id, "age");
+        require(electorate.isLive(tokenId) && electorate.mintedAt(tokenId) + 30 days <= id, "age");
         // ok: gov-vote-fn-no-balance-or-stake
         w = 1 + delegatorCount[tokenId];
     }
 
-    function electorate() external view returns (uint256) {
-        // ok: gov-vote-fn-no-balance-or-stake
-        return sbt.liveCount();
+    function electorateSize() external view returns (uint256) {
+        // ok: gov-vote-fn-no-balance-or-stake, gov-dir-call-allowlist
+        return electorate.liveCount();
     }
 }

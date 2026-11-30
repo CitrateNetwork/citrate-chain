@@ -28,21 +28,64 @@ rules:
     languages: [solidity]
     severity: ERROR
     message: >
-      TOK1B G1-4 (INV-V2, INV-F2): governance code may call only the SBT electorate (ownerOf,
-      isLive, mintedAt, liveCount, liveAt, liveCountAt) and the governance views (isExecuting,
-      sunset, guardian, activator, privilegedActive, expiresAt). Any other external call could
-      reach a balance or a stake.
+      TOK1B G1-4 (INV-V2, INV-F2): governance code may call only its own typed handles: the SBT
+      electorate (electorate.ownerOf / isLive / mintedAt / liveCount / liveAt / liveCountAt), the
+      governor (isExecuting, sunset, guardian), the sunset (privilegedActive, activator),
+      InitialAdmin.check, abi.*, storage-array push/pop and the proposal's own call. Any other
+      receiver or method could reach a balance or a stake.
     patterns:
       - pattern: $C.$M(...)
-      - metavariable-regex:
-          metavariable: $M
-          regex: ^(?!(ownerOf|isLive|mintedAt|liveCount|liveAt|liveCountAt|isExecuting|sunset|guardian|activator|privilegedActive|expiresAt|check|encode|encodePacked|encodeCall|encodeWithSelector|push|pop|call)$).*
-      - metavariable-regex:
-          metavariable: $C
-          regex: ^(?!(abi|E|InitialAdmin|this)$).*
+      - pattern-not: abi.$M(...)
+      - pattern-not: InitialAdmin.check(...)
+      - pattern-not: electorate.ownerOf(...)
+      - pattern-not: electorate.isLive(...)
+      - pattern-not: electorate.mintedAt(...)
+      - pattern-not: electorate.liveCount(...)
+      - pattern-not: electorate.liveAt(...)
+      - pattern-not: electorate.liveCountAt(...)
+      - pattern-not: governor.isExecuting(...)
+      - pattern-not: governor.sunset(...)
+      - pattern-not: governor.guardian(...)
+      # chained form: the parser does not unify a call receiver with pattern-not
+      - pattern-not-regex: governor\.sunset\(\)\.privilegedActive\(\)
+      - pattern-not: sunset.privilegedActive(...)
+      - pattern-not: sunset_.activator(...)
+      - pattern-not: s.activator(...)
+      - pattern-not: _proposals.push(...)
+      - pattern-not: _ids.push(...)
+      - pattern-not: _edges[$K].push(...)
+      # low-level calls: gov-dir-no-low-level allows one, inside execute()
+      - pattern-not: $T.call(...)
     paths:
       include:
         - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-dir-closed-imports
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: governance code imports only files under src/governance/ (as "./X.sol") and
+      src/lib/SaltEconomics.sol / src/lib/InitialAdmin.sol, so no helper or base outside the
+      scanned set can read a balance.
+    pattern-regex: (?m)^[ \t]*import\s+[^;]*["'](?!\./[A-Za-z0-9_]+\.sol["']|\.\./lib/(SaltEconomics|InitialAdmin)\.sol["'])[^"']*["'][ \t]*;
+    paths:
+      include:
+        - "**/src/governance/*.sol"
+        - "**/src/governance/**/*.sol"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-dir-no-inheritance
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: governance contracts inherit nothing, so no base outside the scanned set can
+      supply a weight.
+    pattern-regex: (?m)^[ \t]*(abstract[ \t]+)?contract[ \t]+[A-Za-z0-9_]+[ \t]+is\b
+    paths:
+      include:
+        - "**/src/governance/*.sol"
+        - "**/src/governance/**/*.sol"
         - "**/.semgrep/gov-no-balance-voting.sol"
 
   - id: gov-dir-no-low-level
