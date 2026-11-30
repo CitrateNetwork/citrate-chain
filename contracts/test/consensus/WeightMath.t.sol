@@ -222,4 +222,49 @@ contract WeightMathTest is Test {
         assertEq(M.ownerCapQ(10_000 * Q, 3), 6_553_600);
         assertEq(M.poolCapQ(300 * Q), 6_553_600);
     }
+    // ---- cross-language conformance digest (C1-2, gate g4-registry) ----
+    // Solidity, the Rust port (core/consensus identity_weight) and a Python reference each
+    // run the same keccak-seeded cases and fold every output into one digest. Equal pinned
+    // digests mean the three agree on all 512 + 1,024 + 512 + 64-owner cases bit for bit.
+    // Domain: every input fits in 128 bits, as every protocol value does (stake <= 1e27).
+
+    bytes32 internal constant CONFORMANCE_DIGEST = 0x8bed9f5f0664c72b34185bde7f1219eff74b09a7672bfd05bbc10340dce70ffd;
+
+    function _fold(uint256 acc, uint256 v) internal pure returns (uint256) {
+        return uint256(keccak256(abi.encode(acc, v)));
+    }
+
+    function test_conformanceDigest() public pure {
+        uint256 lo128 = type(uint128).max;
+        uint256 acc;
+        for (uint256 i; i < 512; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(uint256(1), i)));
+            uint256 sMin = (r >> 128) % 1e24 + 1;
+            uint256 stake = (r & lo128) % (5 * sMin + 1);
+            acc = _fold(acc, M.stakeFactorQ(stake, sMin));
+        }
+        for (uint256 i; i < 512; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(uint256(2), i)));
+            uint256 n = (r & lo128) % 1_000_000;
+            acc = _fold(acc, M.fleet(n));
+            acc = _fold(acc, M.ownerRawQ(n, (r >> 128) % 5_000));
+        }
+        for (uint256 i; i < 512; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(uint256(4), i)));
+            acc = _fold(acc, M.isqrt(r & lo128));
+        }
+        for (uint256 i; i < 64; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(uint256(3), i)));
+            uint256 lo = r & lo128;
+            uint256 k = lo % 16 + 1;
+            uint256[] memory raw = new uint256[](k);
+            for (uint256 j; j < k; ++j) {
+                uint256 rj = uint256(keccak256(abi.encode(r, j)));
+                raw[j] = M.ownerRawQ((rj & lo128) % 20_000, (rj >> 128) % 700);
+            }
+            uint256[] memory w = M.capAndScale((r >> 128) % (2_000_000 * Q), (lo >> 64) % 1_500 + 1, raw);
+            for (uint256 j; j < k; ++j) acc = _fold(acc, w[j]);
+        }
+        assertEq(bytes32(acc), CONFORMANCE_DIGEST, "Solidity = Python reference = Rust port");
+    }
 }
