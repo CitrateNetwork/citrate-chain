@@ -89,10 +89,15 @@ pub struct VrfProposerSelector {
     /// compressed form ([`crate::vrf_encoding`]). Captured from the process
     /// store at construction; `None` = not activated.
     canonical_encoding_height: Option<u64>,
-    /// TOK1B consensus hardening ([`crate::tok1b_hardening`]): the block signature in the
-    /// admission binding check uses the strict ed25519 rule. Captured from the process
-    /// store at construction.
+    /// TOK1B consensus hardening ([`crate::tok1b_hardening`]): the block VRF is RFC 9381
+    /// checked against the proposer's registry-bound VRF key, and the block signature uses
+    /// the strict ed25519 rule. Captured from the process store at construction.
     tok1b_hardening: bool,
+    /// TOK1B: per-snapshot map from proposer (ed25519) key to the SEC1 compressed P-256
+    /// VRF key bound to its tokenId in ValidatorRegistryV2, keyed by snapshot height S(E).
+    /// Data source: registry_sync's V2 view (`keySetOf(tokenId)` at state S(E)), through
+    /// [`Self::record_bound_vrf_keys`]. Bounded like the proposer-set history.
+    bound_vrf_keys: Arc<std::sync::RwLock<BTreeMap<u64, HashMap<PublicKey, [u8; 33]>>>>,
 }
 
 /// PSET-EPOCH: one epoch's materialised proposer set.
@@ -133,6 +138,7 @@ impl VrfProposerSelector {
             history: Arc::new(RwLock::new(BTreeMap::new())),
             canonical_encoding_height: crate::vrf_encoding::vrf_canonical_encoding_height(),
             tok1b_hardening: crate::tok1b_hardening::active(),
+            bound_vrf_keys: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -145,6 +151,35 @@ impl VrfProposerSelector {
     /// Whether the TOK1B hardening rules apply to this selector.
     pub fn tok1b_hardening(&self) -> bool {
         self.tok1b_hardening
+    }
+
+    /// TOK1B: record the registry-bound VRF keys of the snapshot at `snapshot_height`
+    /// (proposer ed25519 key -> 33-byte SEC1 compressed P-256 key). Replaces any earlier
+    /// map for that snapshot. Keeps the newest [`PROPOSER_SET_HISTORY_SNAPSHOTS`] maps.
+    pub fn record_bound_vrf_keys(&self, snapshot_height: u64, keys: HashMap<PublicKey, [u8; 33]>) {
+        let mut maps = self
+            .bound_vrf_keys
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        maps.insert(snapshot_height, keys);
+        while maps.len() > PROPOSER_SET_HISTORY_SNAPSHOTS {
+            maps.pop_first();
+        }
+    }
+
+    /// TOK1B: the VRF key bound to `pubkey` for a block at `height`: from the snapshot
+    /// that governs the height when this node holds it, otherwise from the newest snapshot
+    /// it holds. `None` when no map holds the proposer: such a block has no valid VRF.
+    pub fn bound_vrf_key(&self, pubkey: &PublicKey, height: u64) -> Option<[u8; 33]> {
+        let maps = self
+            .bound_vrf_keys
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map = self
+            .governing_snapshot(height)
+            .and_then(|s| maps.get(&s))
+            .or_else(|| maps.last_key_value().map(|(_, m)| m))?;
+        map.get(pubkey).copied()
     }
 
     /// PSET-EPOCH: attach the registry snapshot schedule (S(E) = E*`epoch` -
@@ -352,6 +387,17 @@ impl VrfProposerSelector {
         // Build alpha string binding (proposer, previous_vrf, slot)
         let alpha = Self::build_alpha(proposer_pubkey, previous_vrf, slot);
 
+        // TOK1B: RFC 9381 proof (81 bytes, no key inside), checked against the bound key.
+        if self.tok1b_hardening {
+            let (proof, beta) = crate::ecvrf::prove_rfc9381_from_seed(secret_key, &alpha)
+                .map_err(|e| VrfError::CryptoError(format!("ECVRF prove: {}", e)))?;
+            // VRF-PROOF-SOURCE: ecvrf::prove_rfc9381_from_seed output (RFC 9381).
+            return Ok(VrfProof {
+                proof: proof.to_bytes(),
+                output: Hash::from_bytes(&beta),
+            });
+        }
+
         // WP-S.2: Use ECVRF-P256-SHA256
         let (ecvrf_proof, beta) = crate::ecvrf::prove(secret_key, &alpha)
             .map_err(|e| VrfError::CryptoError(format!("ECVRF prove: {}", e)))?;
@@ -416,6 +462,9 @@ impl VrfProposerSelector {
         height: u64,
         slot: u64,
     ) -> Result<bool, VrfError> {
+        if self.tok1b_hardening {
+            return Ok(self.verify_tok1b_vrf(pubkey, proof, previous_vrf, height, slot));
+        }
         if proof.proof.len() == 114 {
             // WP-S.2: ECVRF-P256-SHA256 proof (pk_p256=33 + Gamma=33 + c=16 + s=32)
             self.verify_ecvrf_proof(pubkey, proof, previous_vrf, height, slot)
@@ -567,6 +616,29 @@ impl VrfProposerSelector {
             Ok(beta) => Ok(proof.output == Hash::from_bytes(&beta)),
             Err(_) => Ok(false),
         }
+    }
+
+    /// TOK1B block VRF: an 81-byte RFC 9381 proof (no key inside) that verifies under the
+    /// VRF key bound to the proposer in the registry, with output equal to the committed
+    /// output. No bound key, any other proof length, or any decode or math failure: invalid.
+    fn verify_tok1b_vrf(
+        &self,
+        pubkey: &PublicKey,
+        proof: &VrfProof,
+        previous_vrf: &Hash,
+        height: u64,
+        slot: u64,
+    ) -> bool {
+        if proof.proof.len() != crate::ecvrf::RFC9381_PROOF_LEN {
+            return false;
+        }
+        let Some(vrf_key) = self.bound_vrf_key(pubkey, height) else {
+            tracing::warn!("TOK1B: no registry-bound VRF key for the proposer at height {height}");
+            return false;
+        };
+        let alpha = Self::build_alpha(pubkey, previous_vrf, slot);
+        crate::ecvrf::verify_rfc9381(&vrf_key, &alpha, &proof.proof)
+            .is_ok_and(|beta| proof.output == Hash::from_bytes(&beta))
     }
 
     /// Legacy SHA3-based proof verification (backward compatibility).
@@ -1455,6 +1527,136 @@ mod tests {
                 &ed25519_sign_payload(&signing, payload),
             )
             .expect("verify"));
+    }
+
+    // ── TOK1B: block VRF checked under the registry-bound key ──────────────
+
+    /// A proposer: ed25519 identity from `seed`; its bound VRF key derives from the same
+    /// seed (`ecvrf::derive_public_key`), as the node binds it.
+    fn tok1b_proposer(seed: u8) -> ([u8; 32], ed25519_dalek::SigningKey, PublicKey, [u8; 33]) {
+        let secret = [seed; 32];
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
+        let pubkey = PublicKey::new(signing.verifying_key().to_bytes());
+        let vrf_key: [u8; 33] = crate::ecvrf::derive_public_key(&secret)
+            .try_into()
+            .expect("33-byte key");
+        (secret, signing, pubkey, vrf_key)
+    }
+
+    fn tok1b_selector(bound: &[(PublicKey, [u8; 33])]) -> VrfProposerSelector {
+        let selector = VrfProposerSelector::production().with_tok1b_hardening(true);
+        selector.record_bound_vrf_keys(0, bound.iter().copied().collect());
+        selector
+    }
+
+    fn tok1b_admit(
+        selector: &VrfProposerSelector,
+        signing: &ed25519_dalek::SigningKey,
+        pubkey: &PublicKey,
+        proof: &VrfProof,
+    ) -> bool {
+        let payload = b"block hash bytes";
+        selector
+            .verify_vrf_with_block_signature_at(
+                pubkey,
+                proof,
+                &Hash::new([3; 32]),
+                10,
+                7,
+                payload,
+                &ed25519_sign_payload(signing, payload),
+            )
+            .expect("verify")
+    }
+
+    #[test]
+    fn tok1b_admits_an_rfc9381_proof_under_the_bound_key() {
+        let (secret, signing, pubkey, vrf_key) = tok1b_proposer(0x21);
+        let selector = tok1b_selector(&[(pubkey, vrf_key)]);
+        let proof = selector
+            .generate_vrf_proof(&secret, &pubkey, &Hash::new([3; 32]), 7)
+            .expect("prove");
+        assert_eq!(proof.proof.len(), crate::ecvrf::RFC9381_PROOF_LEN);
+        assert!(tok1b_admit(&selector, &signing, &pubkey, &proof));
+    }
+
+    /// The grinding shape: the real proposer signs the block, but proves the VRF with a
+    /// key of its choosing (a valid proof under that key). Only the bound key counts.
+    #[test]
+    fn tok1b_refuses_a_valid_proof_under_an_unbound_key() {
+        let (_secret, signing, pubkey, vrf_key) = tok1b_proposer(0x21);
+        let selector = tok1b_selector(&[(pubkey, vrf_key)]);
+        for fresh in 1u8..=8 {
+            let other = [fresh.wrapping_mul(17).wrapping_add(0x40); 32];
+            let proof = selector
+                .generate_vrf_proof(&other, &pubkey, &Hash::new([3; 32]), 7)
+                .expect("prove");
+            assert!(
+                !tok1b_admit(&selector, &signing, &pubkey, &proof),
+                "key {fresh}"
+            );
+        }
+    }
+
+    #[test]
+    fn tok1b_refuses_a_proposer_with_no_bound_key() {
+        let (secret, signing, pubkey, _) = tok1b_proposer(0x21);
+        let (_, _, other_pubkey, other_key) = tok1b_proposer(0x22);
+        let selector = tok1b_selector(&[(other_pubkey, other_key)]);
+        let proof = selector
+            .generate_vrf_proof(&secret, &pubkey, &Hash::new([3; 32]), 7)
+            .expect("prove");
+        assert!(!tok1b_admit(&selector, &signing, &pubkey, &proof));
+        // No map recorded at all: fail closed.
+        let empty = VrfProposerSelector::production().with_tok1b_hardening(true);
+        assert!(!tok1b_admit(&empty, &signing, &pubkey, &proof));
+    }
+
+    #[test]
+    fn tok1b_refuses_pre_tok1b_proof_formats_even_from_the_bound_key() {
+        let (secret, signing, pubkey, vrf_key) = tok1b_proposer(0x21);
+        let selector = tok1b_selector(&[(pubkey, vrf_key)]);
+        let legacy = VrfProposerSelector::production()
+            .with_tok1b_hardening(false)
+            .generate_vrf_proof(&secret, &pubkey, &Hash::new([3; 32]), 7)
+            .expect("prove");
+        assert_eq!(legacy.proof.len(), 114);
+        assert!(!tok1b_admit(&selector, &signing, &pubkey, &legacy));
+        let sha3 = VrfProof {
+            proof: vec![0u8; 32],
+            output: Hash::new([0; 32]),
+        };
+        assert!(!tok1b_admit(&selector, &signing, &pubkey, &sha3));
+    }
+
+    #[test]
+    fn tok1b_refuses_a_wrong_output_or_a_wrong_signer() {
+        let (secret, signing, pubkey, vrf_key) = tok1b_proposer(0x21);
+        let (_, other_signing, _, _) = tok1b_proposer(0x22);
+        let selector = tok1b_selector(&[(pubkey, vrf_key)]);
+        let mut proof = selector
+            .generate_vrf_proof(&secret, &pubkey, &Hash::new([3; 32]), 7)
+            .expect("prove");
+        assert!(!tok1b_admit(&selector, &other_signing, &pubkey, &proof));
+        proof.output = Hash::new([0xEE; 32]);
+        assert!(!tok1b_admit(&selector, &signing, &pubkey, &proof));
+    }
+
+    /// With a snapshot schedule, the key of the snapshot governing the block's height
+    /// decides, so a rebinding in a later epoch does not change how earlier blocks judge.
+    #[test]
+    fn tok1b_bound_key_follows_the_governing_snapshot() {
+        let (_, _, pubkey, key_a) = tok1b_proposer(0x21);
+        let (_, _, _, key_b) = tok1b_proposer(0x31);
+        let selector = VrfProposerSelector::production()
+            .with_tok1b_hardening(true)
+            .with_snapshot_schedule(100, 10);
+        selector.record_bound_vrf_keys(90, [(pubkey, key_a)].into_iter().collect());
+        selector.record_bound_vrf_keys(190, [(pubkey, key_b)].into_iter().collect());
+        assert_eq!(selector.bound_vrf_key(&pubkey, 150), Some(key_a));
+        assert_eq!(selector.bound_vrf_key(&pubkey, 250), Some(key_b));
+        // Governing snapshot not held yet: the newest one this node holds.
+        assert_eq!(selector.bound_vrf_key(&pubkey, 350), Some(key_b));
     }
 
     /// No TOK1B genesis published in this process: selectors keep the existing rules.

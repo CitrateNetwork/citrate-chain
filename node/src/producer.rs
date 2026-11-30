@@ -182,6 +182,27 @@ fn generate_block_vrf(
     prev_vrf: &Hash,
     slot: u64,
 ) -> anyhow::Result<VrfProof> {
+    generate_block_vrf_with_rule(
+        prover,
+        signing_key,
+        proposer_pubkey,
+        prev_vrf,
+        slot,
+        citrate_consensus::tok1b_hardening::active(),
+    )
+}
+
+/// [`generate_block_vrf`] with the rule chosen by the caller. `tok1b`: an RFC 9381 proof
+/// (81 bytes, no key inside) under the node's VRF key `ecvrf::derive_public_key(seed)`,
+/// the key it binds in ValidatorRegistryV2; peers check it against that bound key.
+fn generate_block_vrf_with_rule(
+    prover: &VrfProver,
+    signing_key: &Ed25519SigningKey,
+    proposer_pubkey: &PublicKey,
+    prev_vrf: &Hash,
+    slot: u64,
+    tok1b: bool,
+) -> anyhow::Result<VrfProof> {
     let seed_bytes = signing_key.to_bytes();
 
     // Build alpha: proposer_pubkey(32) || prev_vrf(32) || slot(8) = 72 bytes
@@ -189,6 +210,23 @@ fn generate_block_vrf(
     alpha.extend_from_slice(proposer_pubkey.as_bytes());
     alpha.extend_from_slice(prev_vrf.as_bytes());
     alpha.extend_from_slice(&slot.to_le_bytes());
+
+    if tok1b {
+        let (proof, beta) = citrate_consensus::ecvrf::prove_rfc9381_from_seed(&seed_bytes, &alpha)
+            .map_err(|e| anyhow::anyhow!("ECVRF prove error: {e}"))?;
+        let pi = proof.to_bytes();
+        let own_key = citrate_consensus::ecvrf::derive_public_key(&seed_bytes);
+        let reverified = citrate_consensus::ecvrf::verify_rfc9381(&own_key, &alpha, &pi)
+            .map_err(|e| anyhow::anyhow!("ECVRF proof does not verify for this header: {e}"))?;
+        if reverified != beta {
+            anyhow::bail!("ECVRF proof output does not match the committed output");
+        }
+        // VRF-PROOF-SOURCE: ecvrf::prove_rfc9381_from_seed output (RFC 9381), self-verified.
+        return Ok(VrfProof {
+            proof: pi, // 81 bytes
+            output: Hash::from_bytes(&beta),
+        });
+    }
 
     // A block may only ever carry a real ECVRF proof. If proving fails there is no
     // valid block to build for this slot: the caller skips it. (A stand-in proof would
