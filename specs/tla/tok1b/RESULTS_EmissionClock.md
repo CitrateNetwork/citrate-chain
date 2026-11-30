@@ -32,3 +32,39 @@ Invariant to test map (core/economics/tests/tok1b_emission_clock.rs):
 | NoOverdraw, _exhaust | INV-E4 (safety) | emission_stops_exactly_at_pool_exhaustion |
 
 The top-up negative (Emission_topup.negative.cfg, INV-E5) maps to the E1-3 red test, not to this module: E1-1 has no top-up.
+
+## E1-1 part 2 and E1-2: the wired step (chain#576)
+
+The executor wiring (`core/execution/src/executor/mergeset.rs` `settle_tok1b`) changes the modelled step, so the module was extended and every configuration re-run. A block now releases the schedule delta, pays only the consensus share (INV-E6), keeps the participation share in the pool as a separate reserve (owner 2026-11-30 05:20Z, Q16), and keeps every consensus share it could not pay (a refusing contract) in the pool as a separate forfeited total. The release is limited by the pool minus both totals. The recipient of each block is nondeterministic over `Kinds` (an account without code, a contract that accepts through its code, a contract that refuses). New invariants: `ReleaseSplit`, `ConsensusOnly`, `NoStrandedPayout`, `ReserveIsParticipation`, `ForfeitIsConsensusOnly` (with the history variable `consReleased`); `PoolConservation` is now `pool + paidOut = InitialPool`, and `PaidMatchesOwed` is unchanged (it now reads "released", which is what the pool-minus-reserves limit keeps equal to the schedule).
+
+TLC 1.7.1 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5), Java 21, 4 workers, build host 2, 2026-11-30. Module sha256 ea60d8f9a767443fd734779392bc98658f3840d1083f6b64069f8fc7f03f197c; EconConstants.tla sha256 a1e11884538127c1c7f4c2c823bf7ae6fa17bcc2f3893dabac08869c7d265462 (the generated file of the stack). Runs with `-deadlock` (no deadlock check; `Produce` is always enabled).
+
+| Config | Kinds | EXPECT | Result | Distinct states |
+|---|---|---|---|---|
+| EmissionClock.cfg | eoa | pass | no error | 2,843,919 |
+| EmissionClock_payout.cfg (MaxTime 12) | all three | pass | no error | 797,307 |
+| EmissionClock_exhaust.cfg (small pool) | eoa | pass | no error | 2,843,307 |
+| EmissionClock_exhaust_refuse.cfg (small pool) | code_refuses | pass | no error | 2,843,307 |
+| EmissionClock_strand.negative.cfg | all three | violated NoStrandedPayout | violated NoStrandedPayout | 35 |
+| EmissionClock_participation.negative.cfg | all three | violated ConsensusOnly | violated ConsensusOnly | 25 |
+| EmissionClock_mixed.negative.cfg (MaxTime 12) | all three | violated ReserveIsParticipation | violated ReserveIsParticipation | 34 |
+| EmissionClock_recycle.negative.cfg (small pool) | eoa | violated PaidMatchesOwed | violated PaidMatchesOwed | 646,859 |
+| EmissionClock_mint.negative.cfg | all three | violated PoolConservation | violated PoolConservation | 25 |
+| EmissionClock_early.negative.cfg | all three | violated NoBaseBeforeT0 | violated NoBaseBeforeT0 | 26 |
+| EmissionClock_rawts.negative.cfg | all three | violated PaidMatchesOwed | violated PaidMatchesOwed | 47 |
+| EmissionClock_exhaust_probe.negative.cfg | eoa | violated PoolNeverEmpty | violated PoolNeverEmpty | 645,470 |
+| EmissionClock_halving_probe.negative.cfg | eoa | violated NeverPastFirstHalving | violated NeverPastFirstHalving | 815,924 |
+
+A run of the small-pool exhaustion with both kinds mixed block by block was stopped at depth 28 with no violation after 9,860,447 distinct states (the state space grows with every kind sequence); the two single-kind exhaustion runs above and EmissionClock_payout.cfg (every kind on every block, MaxTime 12) replace it.
+
+Spec negatives to tests (core/economics/tests/tok1b_emission_wiring.rs, the real executor settlement with the real rule):
+
+| Negative | Invariant | Test |
+|---|---|---|
+| strand (balance write to a code account) | NoStrandedPayout | a_reward_to_a_code_account_runs_its_code_and_is_not_stranded, a_code_account_that_refuses_leaves_the_reward_in_the_pool |
+| participation (the 40% paid) | ConsensusOnly | the_participation_share_stays_in_the_pool |
+| mixed (one total for reserve and forfeits) | ReserveIsParticipation | the_participation_share_stays_in_the_pool (forfeited stays 0 for a paid account), a_code_account_that_refuses_leaves_the_reward_in_the_pool (forfeited is consensus only) |
+| recycle (limit by the whole pool) | PaidMatchesOwed | at_exhaustion_the_retained_share_is_never_released_again, a_deposit_into_the_pool_never_raises_the_release_past_the_allocation |
+| mint | PoolConservation | emission_is_debited_from_the_pool_and_never_minted |
+
+Mutation runs of the Rust settlement at chain#576 77470ea7 (host 2): paying a code account by a balance write fails exactly the two payout tests; dropping the supply-cap check and limiting the release by the whole pool fails exactly the cap and exhaustion tests; adding forfeits to the participation reserve fails the refusing-contract test.
