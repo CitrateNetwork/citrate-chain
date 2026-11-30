@@ -64,6 +64,7 @@ pub const GENESIS_NONCE_FLOOR_MARGIN: u128 = 1000;
 pub const TLA_SUPPLY_UNIT_SALT: u128 = 100_000;
 
 /// Genesis buckets: (neutral identifier, basis points, grains). Sum = MAX_SUPPLY_GRAINS (INV-S2).
+#[rustfmt::skip]
 pub const ALLOCATION: [(&str, u128, u128); 7] = [
     ("EMISSION_POOL", 5000, 500_000_000_000_000_000_000_000_000),
     ("NODE_GRANT_POOL", 300, 30_000_000_000_000_000_000_000_000),
@@ -78,6 +79,7 @@ pub const TEAM_VESTING_VEST_MONTHS: u128 = 48;
 pub const TEAM_VESTING_CLIFF_MONTHS: u128 = 12;
 
 /// Staking tiers (INV-F5): (lock months, multiplier bps).
+#[rustfmt::skip]
 pub const STAKING_TIERS: [(u128, u128); 4] = [
     (0, 10_000),
     (3, 11_000),
@@ -86,6 +88,7 @@ pub const STAKING_TIERS: [(u128, u128); 4] = [
 ];
 
 /// Per beneficial owner institution cap (INV-W4): (min institutions, cap bps).
+#[rustfmt::skip]
 pub const INSTITUTION_CAPS: [(u128, u128); 3] = [
     (0, 100),
     (200, 50),
@@ -93,6 +96,7 @@ pub const INSTITUTION_CAPS: [(u128, u128); 3] = [
 ];
 
 /// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).
+#[rustfmt::skip]
 pub const EMISSION_SCHEDULE_SALT: [u128; 6] = [
     20_000_000,
     10_000_000,
