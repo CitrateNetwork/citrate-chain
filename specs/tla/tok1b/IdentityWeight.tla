@@ -9,12 +9,14 @@
 (* node. An individual's weight is                                         *)
 (*     w(K) = attest(K) x f(selfStake(K)),  f = clamp(sqrt(s / SMin), 1, 2) *)
 (* in fixed point with Q units per weight unit, however many nodes K runs. *)
-(* Institutions draw from a separate pool. For institution I with N live   *)
-(* nodes on its hardware and S distinct eligible staff operators:          *)
-(*     raw(I) = min(fleet(N), 2 x S) x Q,                                  *)
+(* Institutions draw from a separate pool. Weight is aggregated per        *)
+(* beneficial owner O (owner ruling on red-team P1-4, 2026-11-30): with N   *)
+(* live nodes on the hardware of all of O's registrations and S distinct   *)
+(* eligible staff operators across them,                                   *)
+(*     raw(O) = min(fleet(N), StaffMul x S) x Q,   StaffMul = 2,            *)
 (*     fleet(N) = N if N <= FleetFull else FleetFull + FleetMul x isqrt(N - FleetFull) *)
-(* aggregated per beneficial owner, capped per owner and as a pool, with no *)
-(* redistribution of clamped weight.                                       *)
+(* and one token is staff in at most one institution. raw(O) is capped per  *)
+(* owner and as a pool, with no redistribution of clamped weight.          *)
 (*                                                                         *)
 (* Cap base (a spec decision, flagged for the owner): the paper caps an    *)
 (* owner at cap(n_inst) x W_total and the pool at PoolBps of W_total, where *)
@@ -42,6 +44,11 @@
 (*               = "registration"  caps per institution registration, so   *)
 (*                 one owner splitting its fleet across registrations      *)
 (*                 escapes the owner cap (05 T2-2 negative)                *)
+(*   StaffBound  = "owner"  the design: the staff bound and fleet on the    *)
+(*                 owner's aggregate                                       *)
+(*               = "registration"  per registration, summed (pre-P1-4)     *)
+(*   StaffUnique = TRUE     the design: one token is staff in at most one   *)
+(*                 institution                                             *)
 (*   WeightPer   = "token"  the design: one weight per token               *)
 (*               = "node"   weight per node, so running more nodes raises  *)
 (*                 a person's weight (the pre-TOK1B registry's per-key rule) *)
@@ -66,7 +73,10 @@ CONSTANTS
     PoolBps,      \* institution pool share of total weight in bps (2500)
     D,            \* revocation time limit / proof freshness in epochs
     MaxEpoch,     \* bound on time for model checking
+    StaffMul,     \* staff multiplier (protocol: 2)
     AggregateBy,  \* "owner" | "registration"
+    StaffBound,   \* "owner" | "registration"
+    StaffUnique,  \* BOOLEAN
     WeightPer     \* "token" | "node"
 
 \* Beneficial-owner maps for the configs: every registration under one owner (the
@@ -77,6 +87,7 @@ DistinctOwners == [i \in Insts |-> i]
 ASSUME Q \in Nat \ {0} /\ SMin \in Nat \ {0} /\ D \in Nat /\ MaxEpoch \in Nat
 ASSUME PoolBps \in 1..9999
 ASSUME AggregateBy \in {"owner", "registration"} /\ WeightPer \in {"token", "node"}
+ASSUME StaffBound \in {"owner", "registration"} /\ StaffUnique \in BOOLEAN /\ StaffMul \in Nat \ {0}
 
 -----------------------------------------------------------------------------
 (* Integer arithmetic shared with the code (C1-1 implements the same steps) *)
@@ -169,18 +180,27 @@ WInd == SumF([k \in Persons |-> ImplInd(k)], Persons)
 
 InstNodes(i) == {n \in Nodes : Live(n) /\ hw[n] = i}
 Staff(i) == {k \in Persons : Attested(k) /\ \E n \in InstNodes(i) : op[n] = k}
-Raw(i) == Min(Fleet(Cardinality(InstNodes(i))), 2 * Cardinality(Staff(i))) * Q
+\* Per-registration raw weight (pre-P1-4 rule, kept for the mutation).
+Raw(i) == Min(Fleet(Cardinality(InstNodes(i))), StaffMul * Cardinality(Staff(i))) * Q
 
 ActiveInsts == {i \in Insts : InstNodes(i) # {}}
 Owners == {BenOwner[i] : i \in Insts}
 OwnerInsts(o) == {i \in Insts : BenOwner[i] = o}
+OwnerNodes(o) == UNION {InstNodes(i) : i \in OwnerInsts(o)}
+OwnerStaff(o) == UNION {Staff(i) : i \in OwnerInsts(o)}
+\* The specified raw weight of a beneficial owner (design, after P1-4).
+OwnerRawSpec(o) == Min(Fleet(Cardinality(OwnerNodes(o))), StaffMul * Cardinality(OwnerStaff(o))) * Q
+\* The implemented raw weight of an owner (mode switches AggregateBy, StaffBound).
+OwnerRaw(o) ==
+    IF AggregateBy = "owner" /\ StaffBound = "owner" THEN OwnerRawSpec(o)
+    ELSE SumF([i \in Insts |-> Raw(i)], OwnerInsts(o))
 
 OwnerCap == (CapBps(Cardinality(ActiveInsts)) * WInd) \div 10000
 PoolCap == (WInd * PoolBps) \div (10000 - PoolBps)
 
 \* Capping unit: a beneficial owner (design) or a single registration (mutation).
 Units == IF AggregateBy = "owner" THEN Owners ELSE Insts
-UnitRaw(u) == IF AggregateBy = "owner" THEN SumF([i \in Insts |-> Raw(i)], OwnerInsts(u)) ELSE Raw(u)
+UnitRaw(u) == IF AggregateBy = "owner" THEN OwnerRaw(u) ELSE Raw(u)
 Capped(u) == Min(UnitRaw(u), OwnerCap)
 CappedSum == SumF([u \in Units |-> Capped(u)], Units)
 UnitWeight(u) == IF CappedSum <= PoolCap THEN Capped(u) ELSE (Capped(u) * PoolCap) \div CappedSum
@@ -189,7 +209,6 @@ UnitWeight(u) == IF CappedSum <= PoolCap THEN Capped(u) ELSE (Capped(u) * PoolCa
 OwnerWeight(o) ==
     IF AggregateBy = "owner" THEN UnitWeight(o)
     ELSE SumF([i \in Insts |-> UnitWeight(i)], OwnerInsts(o))
-OwnerRaw(o) == SumF([i \in Insts |-> Raw(i)], OwnerInsts(o))
 
 WInst == SumF([o \in Owners |-> OwnerWeight(o)], Owners)
 WTotal == WInd + WInst
@@ -209,6 +228,7 @@ Init ==
 \* A verified person enrols a node, on own or employer hardware (declared, A-3).
 AddNode(n, k, h) ==
     /\ op[n] = None
+    /\ (StaffUnique /\ h \in Insts) => ~\E m \in Nodes : op[m] = k /\ hw[m] \in Insts \ {h}
     /\ op' = [op EXCEPT ![n] = k]
     /\ hw' = [hw EXCEPT ![n] = h]
     /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt>>
@@ -273,10 +293,9 @@ INV_W2 ==
         /\ ImplInd(k) = 0 \/ (Q <= ImplInd(k) /\ ImplInd(k) <= 2 * Q)
         /\ (Attested(k) /\ OwnNodes(k) # {}) => ImplInd(k) >= Q
 
-\* INV-W3: institution raw weight is exactly min(fleet(N), 2 x staff) in fixed point.
-INV_W3 ==
-    \A i \in Insts :
-        Raw(i) = Min(Fleet(Cardinality(InstNodes(i))), 2 * Cardinality(Staff(i))) * Q
+\* INV-W3: an owner's raw weight is exactly min(fleet(N), 2 x S) on its aggregate,
+\* N nodes and S distinct staff across all its registrations, in fixed point.
+INV_W3 == \A o \in Owners : OwnerRaw(o) = OwnerRawSpec(o)
 
 \* INV-W4: each beneficial owner <= cap(n_inst) x W_total; pool <= PoolBps of W_total;
 \* no owner is ever credited more than its own raw weight (no redistribution).
@@ -288,6 +307,9 @@ INV_W4 ==
 \* INV-W5: a natural person's individual weight is at most 2; nodes on employer
 \* hardware add nothing to it (they count to the employer's capped fleet).
 INV_W5 == \A k \in Persons : ImplInd(k) <= 2 * Q
+
+\* INV-W5 (P1-4): one token is staff in at most one institution.
+INV_W5_StaffOnce == \A k \in Persons : Cardinality({i \in Insts : k \in Staff(i)}) <= 1
 
 \* INV-F2: holder-tier stake gives no weight; self-stake acts only through f.
 INV_F2 ==
