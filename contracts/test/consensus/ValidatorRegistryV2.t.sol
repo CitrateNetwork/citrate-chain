@@ -18,6 +18,7 @@ contract FixtureSBT is IMemberSBTv2 {
     mapping(uint256 => bool) public live;
     mapping(uint256 => uint64) public until;
     mapping(uint256 => bool) public suspended;
+    mapping(uint256 => bool) public lapsed;
     uint256 public next = 1;
     address public immutable slasher;
 
@@ -53,10 +54,31 @@ contract FixtureSBT is IMemberSBTv2 {
         return until[id];
     }
 
+    /// MemberSBTv2 Lapsed status (out of the electorate until a re-proof).
+    function setLapsed(uint256 id, bool l) external {
+        lapsed[id] = l;
+        if (l) live[id] = false;
+    }
+
+    function reprove(uint256 id) external {
+        require(!suspended[id], "suspended is sticky");
+        lapsed[id] = false;
+        live[id] = true;
+    }
+
+    function statusOf(uint256 id) external view returns (uint8) {
+        if (holder[id] == address(0)) return 0;
+        if (suspended[id]) return 2;
+        if (lapsed[id]) return 3;
+        return live[id] ? 1 : 0;
+    }
+
+    /// As MemberSBTv2 (A2C-02): from Active or Lapsed only.
     function suspend(uint256 id) external {
         require(msg.sender == slasher, "not slasher");
-        require(live[id], "not active");
+        require((live[id] || lapsed[id]) && !suspended[id], "bad status");
         live[id] = false;
+        lapsed[id] = false;
         suspended[id] = true;
     }
 }

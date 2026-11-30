@@ -25,7 +25,10 @@ interface IAttestationFreshness {
 /// @notice The MemberSBTv2 surface the registry needs as its slasher (chain#530).
 interface IMemberSBTv2 is IMemberSBTv2View, IAttestationFreshness {
     function slasher() external view returns (address);
+    /// @dev Accepts Active (1) or Lapsed (3) (#530 A2C-02); anything else reverts.
     function suspend(uint256 tokenId) external;
+    /// @dev 0 None, 1 Active, 2 Suspended, 3 Lapsed (MemberSBTv2 STATUS_*).
+    function statusOf(uint256 tokenId) external view returns (uint8);
 }
 
 /// @notice NodeGrantPool (TOK1B E2-1, chain#528, interface X8 amendment 8): the registry reads the
@@ -105,6 +108,8 @@ contract ValidatorRegistryV2 {
     uint8 internal constant BOND_ACTIVE = 1;
     uint8 internal constant BOND_UNBONDING = 2;
     uint8 internal constant BOND_EXITED = 3;
+    uint8 internal constant SBT_ACTIVE = 1;
+    uint8 internal constant SBT_LAPSED = 3;
 
     /// @notice MemberSBT v2 (also the freshness source) and NodeGrantPool are bound once each by the
     ///         ceremony deployer, then the registry is sealed (BLOCK-0 DEPLOY METHOD): both peers name
@@ -239,6 +244,7 @@ contract ValidatorRegistryV2 {
     event InstitutionKeysUnbound(bytes32 indexed ownerGroup, bytes32 indexed nodeId);
     event GenesisHashRecorded(bytes32 genesisHash);
     event GovernorBound(address indexed governor);
+    event GenesisHashSetByGovernance(bytes32 genesisHash);
     event InstitutionBarLifted(bytes32 indexed ownerGroup, bytes32 indexed evidenceId);
     event EquivocationSlashed(
         bytes32 indexed edKey, bytes32 indexed evidenceId, uint8 kind, uint256 tokenId, bytes32 ownerGroup,
@@ -676,9 +682,14 @@ contract ValidatorRegistryV2 {
 
     // ─────────────────────── equivocation (C2-4 library, #547) ───────────────────────
 
-    /// @notice Permissionless, once, within the first 256 blocks: records blockhash(0), the genesis
-    ///         hash the checkpoint votes name.
+    /// @notice Permissionless, once, on the live chain after the seal, within the first 256 blocks:
+    ///         records blockhash(0), the genesis hash the checkpoint votes name. The genesis hash
+    ///         commits to the block-0 state, so it can never be written in the ceremony: the
+    ///         builder / GenesisCheck must assert genesisHash() == 0 in the block-0 alloc (a value
+    ///         recorded on the ceremony devnet would be that devnet's hash). If the 256-block
+    ///         window is missed, setGenesisHash is the governance-only recovery (TOK-REV-9 on #548).
     function recordGenesisHash() external {
+        if (!isSealed) revert NotSealed();
         if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
         bytes32 h = blockhash(0);
         if (h == bytes32(0)) revert GenesisHashUnavailable();
@@ -725,8 +736,11 @@ contract ValidatorRegistryV2 {
                 pool.slash(t, evidenceId);
                 bondSlashed = true;
             }
+            // Suspend from Active OR Lapsed (TOK-REV-9 on #548): a lapse, which the holder can
+            // trigger, never evades the suspension (#530 A2C-02).
             IMemberSBTv2 m = _sbt();
-            if (m.isLive(t)) {
+            uint8 st = m.statusOf(t);
+            if (st == SBT_ACTIVE || st == SBT_LAPSED) {
                 m.suspend(t);
                 suspended = true;
             }
@@ -737,6 +751,19 @@ contract ValidatorRegistryV2 {
             if (_instKeys[h.ownerGroup].live) _unbindInstKeys(h.ownerGroup);
         }
         emit EquivocationSlashed(edKey, evidenceId, h.kind, h.tokenId, h.ownerGroup, height, bondSlashed, suspended);
+    }
+
+    /// @notice Recovery when recordGenesisHash was missed: ONLY the bound SbtGovernor executing a
+    ///         passed Parameter- or Attestor-class proposal (sealed ballot, 14-day timelock, 20%
+    ///         quorum), only while the hash is unset, never zero.
+    function setGenesisHash(bytes32 h) external {
+        ISbtGovernorView g = governor;
+        if (msg.sender != address(g) || address(g) == address(0)) revert NotGovernanceProposal();
+        if (!g.isExecuting(1) && !g.isExecuting(2)) revert NotGovernanceProposal();
+        if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
+        if (h == bytes32(0)) revert ZeroId();
+        genesisHash = h;
+        emit GenesisHashSetByGovernance(h);
     }
 
     /// @notice Lifts an institution group's equivocation bar. ONLY by the bound SbtGovernor while it

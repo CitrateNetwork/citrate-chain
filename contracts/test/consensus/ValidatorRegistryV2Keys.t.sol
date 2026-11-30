@@ -620,4 +620,51 @@ contract ValidatorRegistryV2KeysTest is Test {
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (g, bytes32(0))));
         assertTrue(reg.tokenSlashed(ka));
     }
+    // ───────────── TOK-REV-9 on #548 ─────────────
+
+    /// RED TEST (P1): a lapsed equivocator is still suspended, and a later re-proof cannot revive it.
+    function test_lapsedEquivocatorIsSuspended() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        sbt.setLapsed(ka, true); // the holder let its attestation lapse
+        assertEq(sbt.statusOf(ka), 3);
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        assertTrue(sbt.suspended(ka), "suspended from Lapsed");
+        assertEq(sbt.statusOf(ka), 2);
+        vm.expectRevert(bytes("suspended is sticky"));
+        sbt.reprove(ka);
+    }
+
+    /// RED TEST (P2a): nothing records a genesis hash before the seal (the ceremony devnet state is
+    /// dumped into block 0; the builder also asserts the slot is zero).
+    function test_genesisHashNotRecordableBeforeSeal() public {
+        ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), att);
+        vm.roll(10);
+        vm.setBlockhash(0, keccak256("devnet-genesis"));
+        vm.expectRevert(ValidatorRegistryV2.NotSealed.selector);
+        r2.recordGenesisHash();
+        assertEq(r2.genesisHash(), bytes32(0), "block-0 state carries no genesis hash");
+    }
+
+    /// RED TEST (P2b): when the 256-block window is missed, only a Parameter/Attestor-class
+    /// governance proposal can set the hash, once, never to zero.
+    function test_missedGenesisWindowRecoversOnlyByGovernance() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        vm.roll(300);
+        vm.expectRevert(ValidatorRegistryV2.GenesisHashUnavailable.selector);
+        reg.recordGenesisHash();
+        bytes memory set = abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS));
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        reg.setGenesisHash(GENESIS); // anyone / the deployer
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        gov.execute(0, address(reg), set); // General class
+        vm.expectRevert(ValidatorRegistryV2.ZeroId.selector);
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (bytes32(0))));
+        gov.execute(2, address(reg), set); // Attestor class
+        assertEq(reg.genesisHash(), GENESIS);
+        vm.expectRevert(ValidatorRegistryV2.GenesisAlreadyRecorded.selector);
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (keccak256("other"))));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        assertTrue(reg.tokenSlashed(ka), "slashing works after the recovery");
+    }
 }
