@@ -626,21 +626,60 @@ contract AttestorRegistryTest is PauseCheck {
         reg.freezeAttestor(kycA);
     }
 
-    /// A removed attestor can still post revocations (A2C-07), never commits or mints.
-    function test_A2C07_removedAttestorCanStillRevoke() public {
+    /// RED TEST (TOK-REV-6/9 P2 on #521; TOK1B lead decision 2026-11-30): a removed attestor's key
+    /// can no longer revoke. Removal answers a compromised key, which could otherwise zero every
+    /// leaf and reset every member's payout clock. Governance revokes for it instead.
+    function test_removedAttestorCannotRevoke_governanceCan() public {
         _commit(kycA, KYC, 7, 99);
         _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
         vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.revoke(KYC, _one(7), 555);
-        (,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
-        assertTrue(revoked);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.commit(KYC, _one(8), 100);
-        // a stranger never could
+        // only an Attestor-class proposal revokes on its behalf
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
-        reg.revoke(KYC, _one(7), 556);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
+        reg.revokeFor(kycA, KYC, _one(7), 555);
+        _gov(abi.encodeCall(AttestorRegistry.revokeFor, (kycA, KYC, _one(7), 555)));
+        (,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
+        assertTrue(revoked);
+        assertEq(reg.commitmentRoot(kycA, KYC), 555);
+    }
+
+    /// RED TEST (same finding): a guardian-frozen attestor's key cannot revoke either.
+    function test_frozenAttestorCannotRevoke() public {
+        _commit(kycA, KYC, 7, 99);
+        vm.prank(guardian);
+        reg.freezeAttestor(kycA);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
+        reg.revoke(KYC, _one(7), 555);
+        assertEq(reg.lastRevocationAt(kycA, KYC), 0, "no payout clock reset");
+    }
+
+    /// RED TEST (TOK-REV-9 P3, A2K-06): revoking the last live leaf empties the tree. The root
+    /// becomes 0, the old root is superseded, and root 0 is never a known (provable) root.
+    function test_revokingTheLastLeafEmptiesTheTree() public {
+        _commit(kycA, KYC, 7, 99);
+        vm.prank(kycA);
+        reg.revoke(KYC, _one(7), 0);
+        assertEq(reg.commitmentRoot(kycA, KYC), 0);
+        (bool known0,) = reg.rootStatus(kycA, KYC, 0);
+        assertFalse(known0, "the empty root is never provable");
+        (bool known99, uint64 sup) = reg.rootStatus(kycA, KYC, 99);
+        assertTrue(known99);
+        assertEq(sup, uint64(block.timestamp), "the last root is superseded");
+    }
+
+    /// Root 0 is refused while any leaf is still live.
+    function test_zeroRootRefusedWhileLeavesRemain() public {
+        _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
+        vm.prank(kycA);
+        vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+        reg.revoke(KYC, _one(7), 0);
     }
 
     // ── named pause (A2C-08, IPausable #564): commit is AttestorRegistry's named function ──
