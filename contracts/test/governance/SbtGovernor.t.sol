@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import {Test} from "forge-std/Test.sol";
+import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
+import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
+
+/// @notice Test fixture: an in-memory electorate (test-only; MemberSBT v2 is ID-S3 I3-3).
+contract FixtureElectorate is ISbtElectorate {
+    mapping(uint256 => address) internal _owner;
+    mapping(uint256 => uint64) internal _minted;
+    mapping(uint256 => bool) internal _live;
+    uint256 internal _liveCount;
+
+    function mint(uint256 id, address to) external {
+        _owner[id] = to;
+        _minted[id] = uint64(block.timestamp);
+        _live[id] = true;
+        _liveCount++;
+    }
+
+    function setLive(uint256 id, bool on) external {
+        if (_live[id] == on) return;
+        _live[id] = on;
+        if (on) _liveCount++;
+        else _liveCount--;
+    }
+
+    function ownerOf(uint256 id) external view returns (address) { return _owner[id]; }
+    function isLive(uint256 id) external view returns (bool) { return _live[id]; }
+    function mintedAt(uint256 id) external view returns (uint64) { return _minted[id]; }
+    function liveCount() external view returns (uint256) { return _liveCount; }
+}
+
+/// @notice Target a passed proposal calls.
+contract Box {
+    uint256 public value;
+    address public lastCaller;
+
+    function set(uint256 v) external {
+        value = v;
+        lastCaller = msg.sender;
+    }
+}
+
+/// @title SbtGovernorTest: TOK1B GOV-S1 G1-1, BDD 04 F5, TLA+ SbtGovernance (T1-5)
+contract SbtGovernorTest is Test {
+    FixtureElectorate sbt;
+    SbtGovernor gov;
+    Box box;
+
+    uint64 constant VOTING = 3 days;
+    uint64 constant TIMELOCK = 2 days;
+    uint64 constant WINDOW = 7 days;
+    uint16 constant QUORUM_BPS = 2_000; // test value; the real one is [open] and set at genesis
+
+    address bob = address(0xB0B);
+    address carol = address(0xCA201);
+    address dave = address(0xDA7E);
+    uint256 constant K1 = 1; // Bob
+    uint256 constant K2 = 2; // Carol
+    uint256 constant K3 = 3; // Dave
+
+    uint8 constant AGAINST = 0;
+    uint8 constant FOR = 1;
+
+    function setUp() public {
+        vm.warp(1_000_000);
+        sbt = new FixtureElectorate();
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, TIMELOCK, WINDOW, QUORUM_BPS);
+        box = new Box();
+        sbt.mint(K1, bob);
+        sbt.mint(K2, carol);
+        sbt.mint(K3, dave);
+        _skip(1);
+    }
+
+    /// @dev via-IR may fold repeated block.timestamp reads in one test; read the cheatcode clock.
+    function _skip(uint256 secs) internal {
+        vm.warp(vm.getBlockTimestamp() + secs);
+    }
+
+    function _propose(uint256 proposer, address who) internal returns (uint256 id) {
+        vm.prank(who);
+        id = gov.propose(proposer, uint8(SbtGovernor.ProposalClass.General), address(box), 0,
+            abi.encodeCall(Box.set, (42)));
+    }
+
+    function _none() internal pure returns (uint256[] memory) {
+        return new uint256[](0);
+    }
+
+    function _one(uint256 a) internal pure returns (uint256[] memory l) {
+        l = new uint256[](1);
+        l[0] = a;
+    }
+
+    function _vote(uint256 id, uint256 k, address who, uint8 support, uint256[] memory dels) internal {
+        vm.prank(who);
+        gov.castVote(id, k, support, dels);
+    }
+
+    // F5 "Voting power ignores SALT holdings" (INV-V2, INV-F2).
+    function test_votingPowerIgnoresSaltHoldings() public {
+        vm.deal(bob, 1_000_000 ether);
+        vm.deal(carol, 0);
+        uint256 id = _propose(K1, bob);
+        _vote(id, K1, bob, FOR, _none());
+        _vote(id, K2, carol, AGAINST, _none());
+        (uint256 forVotes, uint256 againstVotes,) = gov.tally(id);
+        assertEq(forVotes, 1, "Bob: one vote");
+        assertEq(againstVotes, 1, "Carol: one vote");
+    }
+
+    function testFuzz_balanceNeverChangesWeight(uint96 b1, uint96 b2) public {
+        vm.deal(bob, b1);
+        vm.deal(carol, b2);
+        vm.deal(address(gov), b1);
+        uint256 id = _propose(K1, bob);
+        _vote(id, K1, bob, FOR, _none());
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 1);
+    }
+
+    // F5 "Delegation is by token id and revocable" (INV-V3).
+    function test_delegationByTokenIdAndRevocable() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id1 = _propose(K1, bob);
+        _vote(id1, K1, bob, FOR, _one(K2));
+        (uint256 forVotes,,) = gov.tally(id1);
+        assertEq(forVotes, 2, "K1 votes with weight 2");
+
+        vm.prank(carol);
+        gov.undelegate(K2);
+        _skip(1);
+        uint256 id2 = _propose(K1, bob);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotDelegatedAtSnapshot.selector, K2, K1));
+        gov.castVote(id2, K1, FOR, _one(K2));
+        _vote(id2, K1, bob, FOR, _none());
+        _vote(id2, K2, carol, FOR, _none());
+        (forVotes,,) = gov.tally(id2);
+        assertEq(forVotes, 2, "after revoke: K1 weight 1, K2 votes itself");
+    }
+
+    // F5 "Delegation never forms a cycle" and one hop (INV-V3).
+    function test_delegationCycleReverts() public {
+        vm.prank(bob);
+        gov.delegate(K1, K2);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegateIsDelegating.selector, K1));
+        gov.delegate(K2, K1);
+    }
+
+    function test_oneHopOnly() public {
+        vm.prank(bob);
+        gov.delegate(K1, K2); // K2 now carries a delegator
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.HasDelegators.selector, K2));
+        gov.delegate(K2, K3);
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegateIsDelegating.selector, K1));
+        gov.delegate(K3, K1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.AlreadyDelegating.selector, K1));
+        gov.delegate(K1, K3);
+    }
+
+    function test_selfDelegationReverts() public {
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.SelfDelegation.selector, K1));
+        gov.delegate(K1, K1);
+    }
+
+    // Snapshot at proposal: a delegation made after the proposal opened does not count.
+    function test_delegationAfterSnapshotDoesNotCount() public {
+        uint256 id = _propose(K1, bob);
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotDelegatedAtSnapshot.selector, K2, K1));
+        gov.castVote(id, K1, FOR, _one(K2));
+        // ...and Carol, not delegating at the snapshot, still votes herself.
+        _vote(id, K2, carol, AGAINST, _none());
+    }
+
+    // A revocation after the snapshot does not move a vote on that proposal.
+    function test_revocationAfterSnapshotKeepsSnapshot() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        _skip(1);
+        vm.prank(carol);
+        gov.undelegate(K2);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegatedAtSnapshot.selector, K2));
+        gov.castVote(id, K2, FOR, _none());
+        _vote(id, K1, bob, FOR, _one(K2));
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 2);
+    }
+
+    // INV-V2: every token counts at most once per proposal.
+    function test_noDoubleCount() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        uint256[] memory twice = new uint256[](2);
+        twice[0] = K2;
+        twice[1] = K2;
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.AlreadyCounted.selector, id, K2));
+        gov.castVote(id, K1, FOR, twice);
+        _vote(id, K1, bob, FOR, _one(K2));
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.AlreadyCounted.selector, id, K1));
+        gov.castVote(id, K1, FOR, _none());
+    }
+
+    function test_delegatorCountedLaterInChunks() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        vm.prank(dave);
+        gov.delegate(K3, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        _vote(id, K1, bob, FOR, _one(K2));
+        vm.prank(bob);
+        gov.countDelegated(id, K1, _one(K3));
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 3);
+    }
+
+    function test_onlyHolderActsForToken() public {
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotTokenHolder.selector, K1, carol));
+        gov.delegate(K1, K2);
+        uint256 id = _propose(K1, bob);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotTokenHolder.selector, K1, carol));
+        gov.castVote(id, K1, FOR, _none());
+    }
+
+    function test_nonLiveTokenCannotVoteOrBeCounted() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        sbt.setLive(K2, false);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, K2));
+        gov.castVote(id, K1, FOR, _one(K2));
+    }
+
+    function test_tokenMintedAfterSnapshotCannotVote() public {
+        uint256 id = _propose(K1, bob);
+        sbt.mint(4, address(0x4));
+        vm.prank(address(0x4));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, 4));
+        gov.castVote(id, 4, FOR, _none());
+    }
+
+    // Lifecycle: quorum, timelock (INV-P2), execution window.
+    function test_passQueueExecuteAfterTimelock() public {
+        uint256 id = _propose(K1, bob);
+        _vote(id, K1, bob, FOR, _none());
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.queue(id);
+        _skip(VOTING + 1);
+        gov.queue(id);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.execute(id);
+        _skip(TIMELOCK);
+        gov.execute(id);
+        assertEq(box.value(), 42);
+        assertEq(box.lastCaller(), address(gov));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.execute(id);
+    }
+
+    function test_belowQuorumDefeated() public {
+        for (uint256 i = 10; i < 20; ++i) sbt.mint(i, address(uint160(i)));
+        _skip(1);
+        uint256 id = _propose(K1, bob); // electorate 13, quorum ceil(2.6) = 3
+        _vote(id, K1, bob, FOR, _none());
+        _vote(id, K2, carol, FOR, _none());
+        _skip(VOTING + 1);
+        assertEq(uint8(gov.state(id)), uint8(SbtGovernor.ProposalState.Defeated));
+    }
+
+    function test_executionWindowExpires() public {
+        uint256 id = _propose(K1, bob);
+        _vote(id, K1, bob, FOR, _none());
+        _skip(VOTING + 1);
+        gov.queue(id);
+        _skip(TIMELOCK + WINDOW + 1);
+        assertEq(uint8(gov.state(id)), uint8(SbtGovernor.ProposalState.Expired));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.execute(id);
+    }
+
+    function test_votingClosedAfterPeriod() public {
+        uint256 id = _propose(K1, bob);
+        _skip(VOTING + 1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.WrongState.selector, id));
+        gov.castVote(id, K1, FOR, _none());
+    }
+
+    // Parameter and attestor votes need commit-reveal (G1-5); until then they cannot be proposed.
+    function test_parameterAndAttestorClassesRefused() public {
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.ClassNotEnabled.selector, uint8(1)));
+        gov.propose(K1, uint8(SbtGovernor.ProposalClass.Parameter), address(box), 0, "");
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.ClassNotEnabled.selector, uint8(2)));
+        gov.propose(K1, uint8(SbtGovernor.ProposalClass.Attestor), address(box), 0, "");
+    }
+
+    function test_constructorRejectsZeroParameters() public {
+        ISbtElectorate e = ISbtElectorate(address(sbt));
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(ISbtElectorate(address(0)), VOTING, TIMELOCK, WINDOW, QUORUM_BPS);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, 0, TIMELOCK, WINDOW, QUORUM_BPS);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, VOTING, 0, WINDOW, QUORUM_BPS);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, VOTING, TIMELOCK, 0, QUORUM_BPS);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 0);
+        vm.expectRevert(SbtGovernor.BadConfig.selector);
+        new SbtGovernor(e, VOTING, TIMELOCK, WINDOW, 10_001);
+    }
+}
