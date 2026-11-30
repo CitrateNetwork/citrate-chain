@@ -30,6 +30,8 @@ RevocationTimeLimitDays == 30  \* INV-W1, INV-I7
 NonceFloorMargin        == 1000  \* INV-S4
 BetaPerMonth            == 10  \* INV-E7
 BetaPerIdentityCapBps   == 50  \* INV-E9
+BetaDurationMinMonths   == 4  \* E.9
+BetaDurationMaxMonths   == 6  \* E.9
 GrantTopupCapPerYear    == 100  \* INV-G4
 MarketplaceFeeBps       == 1000  \* INV-F1
 MarketplaceFeeMaxBps    == 1500  \* INV-P1

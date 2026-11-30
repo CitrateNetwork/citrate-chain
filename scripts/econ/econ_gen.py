@@ -219,6 +219,7 @@ def emit_rust(cfg: dict, src: str) -> str:
         else:
             lines.append(f"pub const {name}: u128 = {_rs_int(v)};")
     lines += ["", "/// Genesis buckets: (neutral identifier, basis points, grains). Sum = MAX_SUPPLY_GRAINS (INV-S2).",
+              "#[rustfmt::skip]",
               f"pub const ALLOCATION: [(&str, u128, u128); {len(cfg['allocation'])}] = ["]
     for k, bps in cfg["allocation"].items():
         lines.append(f"    (\"{k}\", {_rs_int(bps)}, {_rs_int(max_salt * bps // BPS * grain)}),")
@@ -228,14 +229,17 @@ def emit_rust(cfg: dict, src: str) -> str:
               f"pub const TEAM_VESTING_CLIFF_MONTHS: u128 = {v['cliff_months']};", ""]
     tiers = cfg["staking"]["tier"]
     lines += ["/// Staking tiers (INV-F5): (lock months, multiplier bps).",
+              "#[rustfmt::skip]",
               f"pub const STAKING_TIERS: [(u128, u128); {len(tiers)}] = ["]
     lines += [f"    ({t['lock_months']}, {_rs_int(t['multiplier_bps'])})," for t in tiers]
     caps = cfg["weight"]["institution_cap"]
     lines += ["];", "", "/// Per beneficial owner institution cap (INV-W4): (min institutions, cap bps).",
+              "#[rustfmt::skip]",
               f"pub const INSTITUTION_CAPS: [(u128, u128); {len(caps)}] = ["]
     lines += [f"    ({_rs_int(c['min_institutions'])}, {c['cap_bps']})," for c in caps]
     sched = emission_schedule(cfg)
     lines += ["];", "", "/// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).",
+              "#[rustfmt::skip]",
               f"pub const EMISSION_SCHEDULE_SALT: [u128; {len(sched)}] = ["]
     lines += [f"    {_rs_int(r['base_salt'])}," for r in sched]
     lines += ["];", ""]
@@ -272,6 +276,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("NonceFloorMargin", cfg["genesis"]["nonce_floor_margin"], "INV-S4"),
         ("BetaPerMonth", a["beta.release_per_month"] // unit, "INV-E7"),
         ("BetaPerIdentityCapBps", cfg["beta"]["per_identity_cap_bps"], "INV-E9"),
+        ("BetaDurationMinMonths", cfg["beta"]["duration_min_months"], "E.9"),
+        ("BetaDurationMaxMonths", cfg["beta"]["duration_max_months"], "E.9"),
         ("GrantTopupCapPerYear", a["grant_pool.topup_cap_per_year"] // unit, "INV-G4"),
         ("MarketplaceFeeBps", f["marketplace_fee_bps"], "INV-F1"),
         ("MarketplaceFeeMaxBps", f["marketplace_fee_max_bps"], "INV-P1"),
