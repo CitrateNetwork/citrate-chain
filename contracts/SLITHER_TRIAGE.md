@@ -143,15 +143,7 @@ TOK1B class-C bar: no new High or Medium. TOK-A2C's Slither 0.11.3 run (solc 0.8
 | Id | Detector | Location | Disposition | Rationale |
 |---|---|---|---|---|
 | TOK1B-I3-3-EQ | incorrect-equality | `_record` (assert on push results) | FIXED | The assert was removed. |
-| TOK1B-I3-3-UR | unused-return (x5) | `_record` (2), `_onAttested` (1), `_enterLive` and `_leaveLive` (`_liveByAttestorHistory`, 1 each): `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
+| TOK1B-I3-3-UR | unused-return (x5) | `_record` (2), `_onAttested` (1), `_enterLive` and `_leaveLive` (`_liveByAttestorHistory`, 1 each): `Checkpoints.Trace208.push` | FIXED | Every push's (previous, new) pair is bound and emitted (`LiveCheckpointed`, `AttestorLiveCheckpointed`, `AttestedUntilCheckpointed`); no return value is dropped (TOK-REV-9 P1 on #530). |
 | TOK1B-I3-3-RE | reentrancy-no-eth | `mint` (state written after `registry.consumeMint`) | FIXED | `registry.consumeMint` is now the last statement (checks, effects, interactions). `verify` is a view (staticcall). The callees are immutable: the verifier and the registry. |
 
-TOK-ID2 base-vs-head re-run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, closure of the changed contracts, base #521 @05a23904 vs head #530 @4e1a25a6. New High: 2 `incorrect-return` in the vendored `SemaphoreVerifier` (covered by T1-T3 above). New Medium: only `unused-return` on `Checkpoints.push` (TOK1B-I3-3-UR). No other new High or Medium.
-
-## TOK1B identity contracts (AttestorRegistry, chain#521): Medium triage (2026-11-30)
-
-TOK-ID2 base-vs-head run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, base origin/main vs the #521 head, closure of the changed contracts.
-
-| Id | Detector | Location | Disposition | Rationale |
-|---|---|---|---|---|
-| TOK1B-I2-2-UR | unused-return (x2) | `_addAttestor` and `setGovCapBps`: `_govCapHistory[attestor].push` (OZ `Checkpoints.Trace208.push`) | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the cap just written and the previous one is not needed; the write happens whatever the return value. OZ Votes ignores them the same way. |
+TOK-ID2 base-vs-head re-run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, closure of the changed contracts, base #521 @05a23904 vs head #530 @4e1a25a6. New High: 2 `incorrect-return` in the vendored `SemaphoreVerifier` (covered by T1-T3 above). New Medium at that head: only `unused-return` on `Checkpoints.push` (TOK1B-I3-3-UR), since FIXED; see the re-run below.

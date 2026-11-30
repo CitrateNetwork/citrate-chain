@@ -63,7 +63,8 @@ interface IGuardianSunset {
 ///         Guardian (A2C-07). Until the PrivilegedSunset expiry the guardian may FREEZE an
 ///         attestor at once: no commits, no mints, and its roots stop verifying (hasScope false).
 ///         Only an Attestor-class proposal unfreezes (or removes) it. A frozen or removed
-///         attestor can still revoke its own commitments: revocation only ever removes members.
+///         attestor's key cannot revoke (its roots already stop verifying); an Attestor-class
+///         proposal revokes on its behalf with `revokeFor` (TOK1B lead decision 2026-11-30).
 contract AttestorRegistry is IAttestorRegistry {
     using Checkpoints for Checkpoints.Trace208;
     // ── scopes (single bits of the scope bitmap) ───────────────────────
@@ -199,6 +200,8 @@ contract AttestorRegistry is IAttestorRegistry {
     event ScopesSet(address indexed attestor, uint8 scopes);
     event MintCapSet(address indexed attestor, uint32 mintCap);
     event GovCapSet(address indexed attestor, uint16 govCapBps);
+    /// The gov-cap checkpoint written for `attestor` (previous and new value, from Checkpoints.push).
+    event GovCapCheckpointed(address indexed attestor, uint256 previousBps, uint256 currentBps);
     event MinterSet(uint8 indexed scope, address indexed minter);
     event AttestorFrozenByGuardian(address indexed attestor);
     event AttestorUnfrozen(address indexed attestor);
@@ -319,11 +322,11 @@ contract AttestorRegistry is IAttestorRegistry {
         a.scopes = scopes;
         a.mintCap = cap;
         a.govCapBps = govCap;
-        _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
+        _recordGovCap(attestor, govCap);
         emit AttestorAdded(attestor, scopes, cap, govCap);
     }
 
-    /// @notice Removes an attestor: its roots freeze; no commits, revocations or mints through it.
+    /// @notice Removes an attestor: its roots freeze; no commits, revocations or mints by its key.
     function removeAttestor(address attestor) external onlyAttestorClass {
         Attestor storage a = _attestors[attestor];
         if (!a.active) revert NotActiveAttestor(attestor);
@@ -346,7 +349,7 @@ contract AttestorRegistry is IAttestorRegistry {
     function setGovCapBps(address attestor, uint16 govCap) external onlyAttestorClass {
         if (govCap > maxGovCapBps) revert InvalidGovCap();
         _requireKnown(attestor).govCapBps = govCap;
-        _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
+        _recordGovCap(attestor, govCap);
         emit GovCapSet(attestor, govCap);
     }
 
@@ -372,7 +375,7 @@ contract AttestorRegistry is IAttestorRegistry {
     // ── guardian (A2C-07) ──────────────────────────────────────────────
 
     /// @notice Freezes `attestor` at once (no commits, no mints, roots stop verifying). Guardian
-    ///         only, and only until the PrivilegedSunset expiry. Revocation stays open.
+    ///         only, and only until the PrivilegedSunset expiry. Its key cannot revoke while frozen (revokeFor).
     function freezeAttestor(address attestor) external {
         if (msg.sender != guardian) revert NotGuardian(msg.sender);
         if (!isSealed) revert NotSealed();
@@ -414,15 +417,37 @@ contract AttestorRegistry is IAttestorRegistry {
     }
 
     /// @notice Revokes the caller's own commitments in `scope` (their leaves are zeroed in the
-    ///         off-chain tree) and posts the tree's new root.
-    /// @dev A frozen or removed attestor may still revoke (A2C-07): it only ever removes members.
+    ///         off-chain tree) and posts the tree's new root. Only an active, unfrozen attestor:
+    ///         removal and freezing answer a compromised key, which must not be able to zero every
+    ///         leaf or reset every member's payout clock (TOK-REV-6/9 on #521; TOK1B lead decision
+    ///         2026-11-30). Its roots already stop verifying; revocations for it go through
+    ///         `revokeFor` (Attestor-class proposal). Revoking the last live leaf posts root 0, the
+    ///         empty tree, which is never a known root (A2K-06).
     function revoke(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
         _requireSingleScope(scope);
+        Attestor storage a = _attestors[msg.sender];
+        if (!a.active) revert NotActiveAttestor(msg.sender);
+        if (a.frozen) revert AttestorFrozen(msg.sender);
+        _revoke(msg.sender, scope, commitments, newRoot);
+    }
+
+    /// @notice Revokes `attestor`'s commitments in `scope` on its behalf (a removed or frozen
+    ///         attestor, or a sanctions revocation). Attestor-class proposal only.
+    function revokeFor(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot)
+        external
+        onlyAttestorClass
+    {
+        _requireSingleScope(scope);
+        _requireKnown(attestor);
+        _revoke(attestor, scope, commitments, newRoot);
+    }
+
+    function _revoke(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot) internal {
         uint256 n = commitments.length;
         if (n == 0) revert EmptyBatch();
 
-        Tree storage t = _trees[msg.sender][scope];
-        mapping(uint256 => Leaf) storage leaves = _leaves[msg.sender][scope];
+        Tree storage t = _trees[attestor][scope];
+        mapping(uint256 => Leaf) storage leaves = _leaves[attestor][scope];
         bytes32 h = t.revLog;
         for (uint256 i; i < n; ++i) {
             uint256 c = commitments[i];
@@ -435,8 +460,12 @@ contract AttestorRegistry is IAttestorRegistry {
         t.revoked += n;
         t.revLog = h;
         t.lastRevocationAt = uint64(block.timestamp);
-        _postRoot(msg.sender, scope, t, newRoot);
-        emit CommitmentsRevoked(msg.sender, scope, commitments, newRoot, h);
+        if (newRoot == 0 && t.count <= t.revoked) { // revoked never exceeds count: the tree is empty
+            _postEmptyRoot(attestor, scope, t);
+        } else {
+            _postRoot(attestor, scope, t, newRoot);
+        }
+        emit CommitmentsRevoked(attestor, scope, commitments, newRoot, h);
     }
 
     // ── minter ─────────────────────────────────────────────────────────
@@ -560,6 +589,14 @@ contract AttestorRegistry is IAttestorRegistry {
         t.root = newRoot;
     }
 
+    /// Every leaf is revoked: the tree is empty. The last root is superseded and the root is 0,
+    /// which is never marked known, so no proof can name it (A2K-06).
+    function _postEmptyRoot(address attestor, uint8 scope, Tree storage t) internal {
+        uint256 old = t.root;
+        if (old != 0) _rootState[attestor][scope][old].supersededAt = uint64(block.timestamp);
+        t.root = 0;
+    }
+
     function _requireActiveInScope(address attestor, uint8 scope) internal view {
         _requireSingleScope(scope);
         Attestor storage a = _attestors[attestor];
@@ -583,6 +620,13 @@ contract AttestorRegistry is IAttestorRegistry {
 
     function _requireScopes(uint8 scopes) internal pure {
         if (scopes == 0 || (scopes & ~ALL_SCOPES) != 0) revert InvalidScope();
+    }
+
+    /// Writes the cap checkpoint and emits both values Checkpoints.push returns, so none is
+    /// dropped (TOK-REV-9 P1 on #521: fixed, not triaged).
+    function _recordGovCap(address attestor, uint16 govCap) internal {
+        (uint208 previous, uint208 current) = _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
+        emit GovCapCheckpointed(attestor, previous, current);
     }
 
     function _requireField(uint256 x) internal pure {
