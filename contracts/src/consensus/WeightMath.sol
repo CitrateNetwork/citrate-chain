@@ -104,7 +104,7 @@ library WeightMath {
         uint256 pool = poolCapQ(wIndQ);
         uint256 len = rawQ.length;
         w = new uint256[](len);
-        uint256 sum;
+        uint256 sum = 0;
         for (uint256 i; i < len; ++i) {
             uint256 c = rawQ[i] < cap ? rawQ[i] : cap;
             w[i] = c;
