@@ -2,6 +2,8 @@
 pragma solidity ^0.8.26;
 
 import {InitialAdmin} from "../lib/InitialAdmin.sol";
+import {IPausable} from "../governance/IPausable.sol";
+import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 import {IAttestorRegistry} from "./IAttestorRegistry.sol";
 import {IMembershipRootSource} from "./zk/IMembershipRootSource.sol";
 
@@ -51,14 +53,19 @@ interface IGuardianSunset {
 ///         Block-0 deploy method (lead decision 2026-11-30 ~09:00Z). SbtGovernor, PrivilegedSunset
 ///         and MemberSBT v2 all depend (directly or not) on this contract, so none of them is a
 ///         constructor argument. The immutable `ceremonyDeployer` binds each once (`bindGovernor`,
-///         `bindSunset`, `bindMinter`), then calls `seal()`, after which it has no power at all.
-///         Nothing governed (setters, freeze) works before the seal.
+///         `bindSunset`, `bindMinter`, `bindPause`), then calls `seal()`, after which it has no
+///         power at all. Nothing governed (setters, freeze) and no commit works before the seal.
+///
+///         Named pause (A2C-08, IPausable): `commit` is this contract's named function; while the
+///         EmergencyPause holds it (at most 72 h, auto-expiring, ends at the sunset) no new
+///         commitments land. Revocations and mints are not paused.
 ///
 ///         Guardian (A2C-07). Until the PrivilegedSunset expiry the guardian may FREEZE an
 ///         attestor at once: no commits, no mints, and its roots stop verifying (hasScope false).
 ///         Only an Attestor-class proposal unfreezes (or removes) it. A frozen or removed
 ///         attestor can still revoke its own commitments: revocation only ever removes members.
 contract AttestorRegistry is IAttestorRegistry {
+    using Checkpoints for Checkpoints.Trace208;
     // ── scopes (single bits of the scope bitmap) ───────────────────────
 
     uint8 public constant SCOPE_KYC_INDIVIDUAL = 1;
@@ -138,8 +145,12 @@ contract AttestorRegistry is IAttestorRegistry {
     IAttestorClassGovernor public governor;
     /// @notice PrivilegedSunset, bound once by the ceremonyDeployer.
     IGuardianSunset public sunset;
+    /// @notice EmergencyPause (IPausable), bound once by the ceremonyDeployer.
+    IPausable public pause;
     /// @notice True once every bind is done; nothing can be bound after.
     bool public isSealed;
+    /// INV-I8 cap per attestor over time (govCapBpsAt), for countedForAttestorVoteAt (#567).
+    mapping(address => Checkpoints.Trace208) private _govCapHistory;
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
@@ -194,6 +205,7 @@ contract AttestorRegistry is IAttestorRegistry {
     event GovernorBound(address indexed governor);
     event SunsetBound(address indexed sunset);
     event RegistrySealed();
+    event PauseBound(address indexed pause);
     event CommitmentsAdded(
         address indexed attestor,
         uint8 indexed scope,
@@ -260,11 +272,19 @@ contract AttestorRegistry is IAttestorRegistry {
         _setMinter(SCOPE_KYC_INDIVIDUAL, kycMinter);
     }
 
+    /// @notice Binds the EmergencyPause (IPausable) that may hold `commit`.
+    function bindPause(IPausable pause_) external onlyCeremonyUnsealed {
+        if (address(pause_) == address(0)) revert ZeroAddress();
+        if (address(pause) != address(0)) revert AlreadyBound();
+        pause = pause_;
+        emit PauseBound(address(pause_));
+    }
+
     /// @notice Ends the ceremony: every bind must be done; the deployer keeps no power.
     function seal() external onlyCeremonyUnsealed {
         if (
             address(governor) == address(0) || address(sunset) == address(0)
-                || minterOf[SCOPE_KYC_INDIVIDUAL] == address(0)
+                || minterOf[SCOPE_KYC_INDIVIDUAL] == address(0) || address(pause) == address(0)
         ) revert BindMissing();
         isSealed = true;
         emit RegistrySealed();
@@ -299,6 +319,7 @@ contract AttestorRegistry is IAttestorRegistry {
         a.scopes = scopes;
         a.mintCap = cap;
         a.govCapBps = govCap;
+        _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
         emit AttestorAdded(attestor, scopes, cap, govCap);
     }
 
@@ -325,6 +346,7 @@ contract AttestorRegistry is IAttestorRegistry {
     function setGovCapBps(address attestor, uint16 govCap) external onlyAttestorClass {
         if (govCap > maxGovCapBps) revert InvalidGovCap();
         _requireKnown(attestor).govCapBps = govCap;
+        _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
         emit GovCapSet(attestor, govCap);
     }
 
@@ -368,6 +390,8 @@ contract AttestorRegistry is IAttestorRegistry {
     /// @notice Appends a batch of identity commitments to the caller's tree for `scope` and posts
     ///         the tree's new root. INV-I4: caller must be active and hold `scope`.
     function commit(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
+        if (!isSealed) revert NotSealed();
+        if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
         _requireActiveInScope(msg.sender, scope);
         uint256 n = commitments.length;
         if (n == 0) revert EmptyBatch();
@@ -473,6 +497,12 @@ contract AttestorRegistry is IAttestorRegistry {
     /// @inheritdoc IAttestorRegistry
     function govCapBps(address attestor) external view returns (uint16) {
         return _attestors[attestor].govCapBps;
+    }
+
+    /// @inheritdoc IAttestorRegistry
+    function govCapBpsAt(address attestor, uint64 t) external view returns (uint16) {
+        uint48 k = t > type(uint48).max ? type(uint48).max : uint48(t);
+        return uint16(_govCapHistory[attestor].upperLookup(k));
     }
 
     function commitmentRoot(address attestor, uint8 scope) external view returns (uint256) {

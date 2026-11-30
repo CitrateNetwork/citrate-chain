@@ -2,6 +2,8 @@
 pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {PauseCheck} from "../helpers/PauseSwitch.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {IMembershipRootSource} from "../../src/identity/zk/IMembershipRootSource.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
@@ -10,10 +12,11 @@ import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarne
 ///         (T2-3) or the BDD scenario of planset 04 F2. Revocation model: Semaphore v4 unchanged
 ///         (TOK-ZK, chain#525): a revoked leaf is zeroed off chain and the new commitment root is
 ///         posted; IMembershipRootSource is what the verifier reads.
-contract AttestorRegistryTest is Test {
+contract AttestorRegistryTest is PauseCheck {
     AttestorRegistry internal reg;
 
     ClassGovernorHarness internal gov;
+    IPausable internal pauseIface;
     SunsetHarness internal sunset;
     address internal guardian = address(0x6A7D);
     uint8 internal constant ATTESTOR_CLASS = 2;
@@ -37,6 +40,7 @@ contract AttestorRegistryTest is Test {
         vm.warp(1_800_000_000);
         gov = new ClassGovernorHarness();
         sunset = new SunsetHarness();
+        pauseIface = _deployPauseSwitch();
         reg = _newRegistry(EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
         KYC = reg.SCOPE_KYC_INDIVIDUAL();
         KYB = reg.SCOPE_KYB_ORG();
@@ -52,6 +56,7 @@ contract AttestorRegistryTest is Test {
         r.bindGovernor(address(gov));
         r.bindSunset(address(sunset));
         r.bindMinter(minter);
+        r.bindPause(pauseIface);
         r.seal();
     }
 
@@ -551,7 +556,15 @@ contract AttestorRegistryTest is Test {
         vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
         r.bindMinter(address(0));
         r.bindMinter(minter);
+        vm.expectRevert(AttestorRegistry.BindMissing.selector); // bindPause is required too
         r.seal();
+        vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
+        r.bindPause(IPausable(address(0)));
+        r.bindPause(pauseIface);
+        vm.expectRevert(AttestorRegistry.AlreadyBound.selector);
+        r.bindPause(pauseIface);
+        r.seal();
+        assertEq(address(r.pause()), address(pauseIface));
         assertTrue(r.isSealed());
         assertEq(address(r.governor()), address(gov));
         assertEq(address(r.sunset()), address(sunset));
@@ -628,6 +641,58 @@ contract AttestorRegistryTest is Test {
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(KYC, _one(7), 556);
+    }
+
+    // ── named pause (A2C-08, IPausable #564): commit is AttestorRegistry's named function ──
+
+    function test_commit_isNamedPauseTarget() public {
+        assertPauseBlocks(address(reg), kycA, abi.encodeCall(AttestorRegistry.commit, (KYC, _one(7), 99)));
+        // unpaused it commits
+        _commit(kycA, KYC, 7, 99);
+        assertEq(reg.commitmentRoot(kycA, KYC), 99);
+    }
+
+    /// Only commit is named: revocations and mints still work while the registry is paused.
+    function test_pause_doesNotBlockRevokeOrMint() public {
+        _commit(kycA, KYC, 7, 99);
+        pauseSwitch.set(address(reg), true);
+        vm.prank(kycA);
+        reg.revoke(KYC, _one(7), 555);
+        vm.prank(minter);
+        reg.consumeMint(KYC, kycA, 42);
+        assertTrue(reg.isNullifierUsed(KYC, 42));
+    }
+
+    function test_commit_beforeSeal_reverts() public {
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](1);
+        init[0] = AttestorRegistry.InitialAttestor(kycA, KYC, 3, 3300);
+        AttestorRegistry r = new AttestorRegistry(
+            address(this),
+            AttestorRegistry.Bounds({guardian: guardian, mintEpochSeconds: EPOCH, maxMintCap: MAX_MINT_CAP, maxGovCapBps: MAX_GOV_CAP_BPS}),
+            init
+        );
+        vm.prank(kycA);
+        vm.expectRevert(AttestorRegistry.NotSealed.selector);
+        r.commit(KYC, _one(7), 99);
+    }
+
+    // ── govCapBpsAt: the INV-I8 cap as of time t (for countedForAttestorVoteAt, #567) ──
+
+    function test_govCapBpsAt_history() public {
+        uint64 t0 = uint64(block.timestamp);
+        assertEq(reg.govCapBpsAt(kycA, t0), 3300);
+        assertEq(reg.govCapBpsAt(kycA, t0 - 1), 0); // not yet an attestor
+        vm.warp(t0 + 100);
+        _gov(abi.encodeCall(AttestorRegistry.setGovCapBps, (kycA, uint16(1000))));
+        vm.warp(t0 + 200);
+        _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
+        vm.warp(t0 + 300);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kycA, KYC, uint32(3), uint16(2000))));
+        assertEq(reg.govCapBpsAt(kycA, t0 + 99), 3300);
+        assertEq(reg.govCapBpsAt(kycA, t0 + 100), 1000);
+        assertEq(reg.govCapBpsAt(kycA, t0 + 299), 1000);
+        assertEq(reg.govCapBpsAt(kycA, t0 + 300), 2000);
+        assertEq(reg.govCapBpsAt(kycA, type(uint64).max), reg.govCapBps(kycA));
     }
 
     // ── fuzz ───────────────────────────────────────────────────────────
