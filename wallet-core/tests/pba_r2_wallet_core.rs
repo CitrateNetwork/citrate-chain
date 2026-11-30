@@ -47,7 +47,7 @@ fn pba_l4_004_native_recipient_length_table() {
 /// paths aligned (the audit's "length table on both paths" tripwire).
 #[test]
 fn pba_l4_004_secp_recipient_length_table() {
-    let sk = k256::ecdsa::SigningKey::from_bytes((&[7u8; 32]).into()).expect("key");
+    let sk = citrate_wallet_core::Secp256k1Key::from_slice(&[7u8; 32]).expect("key");
     for bad in [1usize, 19, 21, 32] {
         let r = TransactionBuilder::new()
             .to(&hex_of(bad))

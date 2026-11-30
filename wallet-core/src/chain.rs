@@ -157,7 +157,7 @@ impl TransactionBuilder {
     /// derivation and the `SignedTransaction` wrapper.
     pub fn sign_secp256k1(
         self,
-        signing_key: &k256::ecdsa::SigningKey,
+        signing_key: &crate::secp::Secp256k1Key,
         nonce: u64,
     ) -> Result<SignedTransaction, WalletError> {
         let fields = crate::tx::LegacyTxFields {
@@ -171,16 +171,9 @@ impl TransactionBuilder {
 
         let signed = crate::tx::sign_eip155_legacy_tx(signing_key, &fields, self.chain_id)?;
 
-        // Derive the EVM address from the public key (display only).
-        let verifying_key = signing_key.verifying_key();
-        let pubkey_bytes = k256::EncodedPoint::from(verifying_key);
-        let pubkey_uncompressed = pubkey_bytes.as_bytes();
-        // EVM address = Keccak256(pubkey[1..65])[12..32]
-        let mut address_hasher = Keccak256::new();
-        address_hasher.update(pubkey_uncompressed.get(1..).unwrap_or_default()); // Skip 0x04 prefix
-        let address_hash: [u8; 32] = address_hasher.finalize().into();
-        let [_, _, _, _, _, _, _, _, _, _, _, _, from @ ..] = address_hash;
-        let from_addr = hex::encode(from);
+        // Derive the EVM address from the public key (display only):
+        // Keccak256(pubkey[1..65])[12..32].
+        let from_addr = hex::encode(signing_key.address_bytes());
 
         Ok(SignedTransaction {
             hash: hex::encode(signed.hash),
@@ -903,8 +896,8 @@ mod tests {
     #[test]
     fn test_t0_02_eip155_signed_transaction_matches_spec_vector() {
         let private_key = [0x46u8; 32];
-        let key = k256::ecdsa::SigningKey::from_bytes(&private_key.into())
-            .expect("valid EIP-155 vector key");
+        let key =
+            crate::secp::Secp256k1Key::from_slice(&private_key).expect("valid EIP-155 vector key");
 
         let tx = TransactionBuilder::new()
             .to("0x3535353535353535353535353535353535353535")
@@ -927,7 +920,7 @@ mod tests {
 
     #[test]
     fn test_t0_02_secp256k1_rejects_non_20_byte_to_address() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let err = TransactionBuilder::new()
             .to("0xabc")
             .value(100)
@@ -939,7 +932,7 @@ mod tests {
 
     #[test]
     fn test_secp256k1_sign_produces_valid_tx() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx = TransactionBuilder::new()
             .to("0xdead000000000000000000000000000000000000")
             .value(1_000_000_000_000_000_000) // 1 SALT
@@ -958,7 +951,7 @@ mod tests {
 
     #[test]
     fn test_secp256k1_sign_deterministic() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx1 = TransactionBuilder::new()
             .to("0xdead000000000000000000000000000000000000")
             .value(100)
@@ -978,8 +971,8 @@ mod tests {
 
     #[test]
     fn test_secp256k1_different_keys_different_from() {
-        let key1 = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-        let key2 = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key1 = crate::secp::Secp256k1Key::random();
+        let key2 = crate::secp::Secp256k1Key::random();
 
         let tx1 = TransactionBuilder::new()
             .value(0)
@@ -995,7 +988,7 @@ mod tests {
 
     #[test]
     fn test_secp256k1_eip155_v_value() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx = TransactionBuilder::new()
             .chain_id(40204)
             .sign_secp256k1(&key, 0)
@@ -1015,7 +1008,7 @@ mod tests {
 
     #[test]
     fn test_secp256k1_rlp_encoded_output() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx = TransactionBuilder::new()
             .to("0xdead000000000000000000000000000000000000")
             .value(1000)
@@ -1035,15 +1028,16 @@ mod tests {
 
     #[test]
     fn test_secp256k1_from_address_is_keccak_derived() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx = TransactionBuilder::new()
             .value(0)
             .sign_secp256k1(&key, 0)
             .expect("sign");
 
-        // Independently derive the address
-        let vk = key.verifying_key();
-        let pubkey_point = k256::EncodedPoint::from(vk);
+        // Independently derive the address (k256 as the oracle).
+        let oracle =
+            k256::ecdsa::SigningKey::from_slice(&key.secret_bytes()[..]).expect("same scalar");
+        let pubkey_point = oracle.verifying_key().to_encoded_point(false);
         let pubkey_bytes = pubkey_point.as_bytes();
         let mut hasher = Keccak256::new();
         hasher.update(&pubkey_bytes[1..]); // Skip 0x04
@@ -1055,7 +1049,7 @@ mod tests {
 
     #[test]
     fn test_secp256k1_contract_creation_empty_to() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = crate::secp::Secp256k1Key::random();
         let tx = TransactionBuilder::new()
             .value(0)
             .data(vec![0x60, 0x60, 0x60, 0x40]) // Minimal bytecode
