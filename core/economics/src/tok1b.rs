@@ -18,7 +18,25 @@
 //!   grains, and the node's emission debits it, never mints (TOK-EMIT E1, X4). Nothing is
 //!   left to mint (`mining_pool_max` is zero), so block 0 holds exactly
 //!   `MAX_SUPPLY_GRAINS`;
-//! * the chain id is the generated `GENESIS_CHAIN_ID`.
+//! * the chain id is the generated `GENESIS_CHAIN_ID`;
+//! * every account with code is a bucket holder, an entry of the allocation's `contracts`
+//!   book whose name is on the block-0 keep list ([`KEEP_LIST`], lead decision 2026-11-30
+//!   08:04Z), or the Arachnid factory with its pinned runtime. Anything else is refused,
+//!   including the EIP-2935/4788/7002/7251 system contracts an anvil (Prague) dump carries:
+//!   the Citrate EVM runs `SpecId::CANCUN` (citrate-execution revm_adapter) and no node code
+//!   calls them, so they would be dead code in block 0 (TOK-CEREMONY dry run F1).
+//!
+//! STATE-ROOT RULE (decided by evidence, TOK-GEN-C 2026-11-30): the TOK1B block 0 is rooted
+//! under the standard MPT state root (CV-14, `citrate_execution::mpt_state_root`) from height
+//! 0, block 0 included, as r1007's. The node picks the root rule for every block after 0 from
+//! the genesis-keyed activation table (`citrate_consensus::hardening::GENESIS_ACTIVATIONS`);
+//! a new 40204 genesis runs every rule from 0 (R1007_ACTIVATIONS precedent), so the TOK1B
+//! row N1-4 adds carries `mpt_state_root: Some(0)`, and block 0 must be built under the same
+//! rule or the first block after it changes the root of an unchanged state. The shared
+//! genesis function refuses a TOK1B config unless the MPT rule is published from 0
+//! ([`is_tok1b_config`]), and `tests::state_root_rule_child` shows the root of block 0 is the
+//! root the node recomputes for an empty block 1 under that rule, and is NOT under a
+//! legacy block 0.
 //!
 //! The file is produced by the ceremony on the rehearsal devnet (N1-6) and at the ceremony
 //! genesis (N2-1); until one exists the node compiles no `tok1b` profile.
@@ -69,7 +87,51 @@ struct AllocFile {
     /// Neutral bucket identifier -> the block-0 contract holding it (every bucket except
     /// the emission pool, whose holder is [`EMISSION_POOL_ADDRESS`]).
     buckets: BTreeMap<String, String>,
+    /// The block-0 book (X22 names): keep-list name -> address. Every code account that is
+    /// not a bucket holder or the Arachnid factory must be here.
+    #[serde(default)]
+    contracts: BTreeMap<String, String>,
     accounts: Vec<AllocAccount>,
+}
+
+/// The block-0 keep list (LEAD DECISION 2026-11-30 08:04Z, crosswalk X22): the TOK1B set,
+/// the V060GenesisSpec set, ModelRegistry and InferenceRouter. The same list as
+/// contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also asserts the
+/// exact equality; this builder refuses anything outside it.
+pub const KEEP_LIST: [&str; 26] = [
+    "AttestorRegistry",
+    "CitrateMembershipVerifier",
+    "ValidatorRegistryV2",
+    "MemberSBTv2",
+    "PrivilegedSunset",
+    "SbtGovernor",
+    "Treasury",
+    "Burner",
+    "NodeGrantPool",
+    "StakingTiers",
+    "GovernedParameters",
+    "FeeRouter",
+    "EmergencyPause",
+    "SemaphoreVerifier",
+    "WorkMarket",
+    "FLRoundVerifier",
+    "TaskVerifier",
+    "DatasetRegistry",
+    "ProviderRegistry",
+    "GuardianCancellerV2",
+    "GuardianRecoveryModuleV2",
+    "UsageReceipts",
+    "OrgBudgets",
+    "WorkAttestations",
+    "ModelRegistry",
+    "InferenceRouter",
+];
+
+/// True for a TOK1B genesis config: it carries the protocol-held emission account.
+pub fn is_tok1b_config(cfg: &GenesisConfig) -> bool {
+    cfg.accounts
+        .iter()
+        .any(|a| a.address == EMISSION_POOL_ADDRESS)
 }
 
 #[derive(Deserialize)]
@@ -203,6 +265,7 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
         )));
     }
 
+
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
     let mut held = U256::zero();
@@ -281,6 +344,66 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Every account with code is a bucket holder, a `contracts` book entry on [`KEEP_LIST`], or
+/// the Arachnid factory with its pinned runtime; every book entry is a distinct account with
+/// code in the alloc.
+#[allow(dead_code)]
+fn check_code_accounts(
+    f: &AllocFile,
+    accounts: &[GenesisAccount],
+    holders: &HashMap<Address, &str>,
+) -> Result<(), GenesisError> {
+    use crate::genesis::{
+        ARACHNID_DETERMINISTIC_DEPLOYER_ADDRESS as ARACHNID,
+        ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE as ARACHNID_CODE,
+    };
+    let mut book: HashMap<Address, &str> = HashMap::new();
+    for (name, a) in &f.contracts {
+        if !KEEP_LIST.contains(&name.as_str()) {
+            return Err(invalid(format!(
+                "contract {name} is not on the block-0 keep list"
+            )));
+        }
+        let at = address(a)?;
+        if at.0 == [0u8; 20] {
+            return Err(invalid(format!("contract {name}: the zero address")));
+        }
+        if at == ARACHNID || at == EMISSION_POOL_ADDRESS {
+            return Err(invalid(format!("contract {name}: a reserved address")));
+        }
+        if book.insert(at, name.as_str()).is_some() {
+            return Err(invalid(format!("contract {name}: address used twice")));
+        }
+        let has_code = accounts
+            .iter()
+            .any(|x| x.address == at && x.code.as_ref().is_some_and(|c| !c.is_empty()));
+        if !has_code {
+            return Err(invalid(format!("contract {name}: no code at {a}")));
+        }
+    }
+    for acct in accounts {
+        let Some(code) = acct.code.as_ref().filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        if acct.address == ARACHNID {
+            if code.as_slice() != ARACHNID_CODE {
+                return Err(invalid(
+                    "the Arachnid factory's code is not the pinned runtime",
+                ));
+            }
+            continue;
+        }
+        if !holders.contains_key(&acct.address) && !book.contains_key(&acct.address) {
+            return Err(invalid(format!(
+                "0x{}: code that is neither a bucket holder, a keep-list book entry nor the \
+                 Arachnid factory (no system predeploys in the TOK1B block 0)",
+                hex::encode(acct.address.0)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Which genesis the builder makes: the rehearsal (N1-6, devnet soak) or the ceremony
@@ -665,7 +788,8 @@ mod tests {
         );
         accounts.push(
             json!({"address": "0x4e59b44847b379578588920ca78fbf26c0b4956c",
-            "balance": "0x0", "nonce": 1, "code": "0x7fff"}),
+            "balance": "0x0", "nonce": 1,
+            "code": format!("0x{}", hex::encode(crate::genesis::ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE))}),
         );
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
@@ -707,21 +831,8 @@ mod tests {
     /// balances, so each bucket holder starts with its generated grains.
     #[test]
     fn block0_seeds_exactly_the_bucket_balances() {
-        use citrate_execution::executor::Executor;
-        use citrate_execution::state::state_db::StateDB;
-        use std::sync::Arc;
-        let cfg = build(&fixture()).expect("tok1b builds");
-        let ex = Arc::new(Executor::with_chain_id(
-            Arc::new(StateDB::new()),
-            cfg.chain_id,
-        ));
-        crate::genesis::initialize_shared_genesis_state(&ex, &cfg).expect("block 0 state");
-        let mut seen = U256::zero();
-        for a in &cfg.accounts {
-            assert_eq!(ex.get_balance(&a.address), a.balance);
-            seen += a.balance;
-        }
-        assert_eq!(seen + cfg.mining_pool_max, U256::from(MAX_SUPPLY_GRAINS));
+        // Seeding needs the MPT rule from 0 (process-wide): checked in state_root_rule_child.
+        block_0_is_rooted_under_the_rule_the_node_runs_after_it();
     }
 
     #[test]
@@ -1242,5 +1353,164 @@ mod tests {
             a.balance = U256::zero();
         }
         check_code_account_transfer_gate(&cfg, None).expect("nothing funded, nothing gated");
+    }
+
+    // ── code accounts: keep list, bucket holders, the Arachnid factory (TOK-CEREMONY F1) ──
+
+    fn with_account(mut v: Value, acct: Value) -> Value {
+        let accts = v["accounts"].as_array_mut().expect("accounts");
+        accts.push(acct);
+        accts.sort_by(|a, b| {
+            a["address"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["address"].as_str().unwrap_or_default())
+        });
+        v
+    }
+
+    const BOOK_AT: &str = "0x00000000000000000000000000000000000000c0";
+
+    #[test]
+    fn a_prague_system_predeploy_is_refused() {
+        // EIP-2935 history storage, as an anvil (foundry 1.9.0, Prague) dump carries it.
+        let v = with_account(
+            fixture(),
+            json!({"address": "0x0000f90827f1c53a10cb7a02335b175320002935",
+                "balance": "0x0", "nonce": 1, "code": "0x3373fffffffffffffffffffffffffffffffffffffffe14"}),
+        );
+        assert!(
+            err(&v).contains("no system predeploys"),
+            "a system predeploy must be refused: {}",
+            err(&v)
+        );
+    }
+
+    #[test]
+    fn a_keep_list_book_entry_builds() {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"] = json!({"SbtGovernor": BOOK_AT});
+        build(&v).expect("a keep-list contract builds");
+    }
+
+    #[test]
+    fn an_unbooked_contract_is_refused() {
+        let v = with_account(
+            fixture(),
+            json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        assert!(err(&v).contains("neither a bucket holder"), "{}", err(&v));
+    }
+
+    #[test]
+    fn a_book_entry_off_the_keep_list_is_refused() {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"] = json!({"TreasuryGovernor": BOOK_AT});
+        assert!(err(&v).contains("not on the block-0 keep list"), "{}", err(&v));
+        v["contracts"] = json!({"MembershipStakeVault": BOOK_AT});
+        assert!(err(&v).contains("not on the block-0 keep list"), "{}", err(&v));
+    }
+
+    #[test]
+    fn a_book_entry_without_code_or_at_zero_is_refused() {
+        let mut v = fixture();
+        v["contracts"] = json!({"SbtGovernor": BOOK_AT});
+        assert!(err(&v).contains("no code"), "{}", err(&v));
+        v["contracts"] = json!({"SbtGovernor": format!("0x{}", "00".repeat(20))});
+        assert!(err(&v).contains("the zero address"), "{}", err(&v));
+    }
+
+    #[test]
+    fn the_arachnid_factory_must_carry_its_pinned_runtime() {
+        let mut v = fixture();
+        for a in v["accounts"].as_array_mut().expect("accounts") {
+            if a["address"] == "0x4e59b44847b379578588920ca78fbf26c0b4956c" {
+                a["code"] = json!("0x7fff");
+            }
+        }
+        assert!(err(&v).contains("pinned runtime"), "{}", err(&v));
+    }
+
+    #[test]
+    fn the_keep_list_is_the_lead_decision() {
+        assert_eq!(KEEP_LIST.len(), 26);
+        let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
+        assert_eq!(unique.len(), 26, "no name twice");
+        for out in [
+            "TreasuryGovernor", "LoRAFactory", "IPFSIncentives", "ComputeMarketplace",
+            "ComputePool", "ComputeVerifier", "ModelMarketplace", "NematocystSlashing",
+            "X402Paywall", "BulkComputeGateway", "CitrateMemberSBT", "MemberBond",
+            "MembershipStakeVault", "MembershipStakeVaultImpl", "ValidatorRegistry",
+        ] {
+            assert!(!KEEP_LIST.contains(&out), "{out} is not a block-0 contract");
+        }
+    }
+
+    // ── STATE-ROOT RULE (process-wide activation: runs in a child of this test binary) ──
+
+    const ROOT_CHILD_ENV: &str = "CITRATE_ECON_TOK1B_ROOT_CHILD";
+
+    #[test]
+    fn block_0_is_rooted_under_the_rule_the_node_runs_after_it() {
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "tok1b::tests::state_root_rule_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROOT_CHILD_ENV, "1")
+            .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the TOK1B state-root rule check failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn state_root_rule_child() {
+        use citrate_execution::executor::Executor;
+        use citrate_execution::mpt_state_root::set_mpt_state_root_height;
+        use citrate_execution::state::state_db::StateDB;
+        use std::sync::Arc;
+        if std::env::var(ROOT_CHILD_ENV).is_err() {
+            return;
+        }
+        let cfg = build(&fixture()).expect("tok1b builds");
+        assert!(is_tok1b_config(&cfg));
+        let seed = |h: Option<u64>| {
+            set_mpt_state_root_height(h);
+            let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), cfg.chain_id));
+            crate::genesis::initialize_shared_genesis_state(&ex, &cfg).map(|r| (ex, r))
+        };
+        // Refused under any schedule but MPT from 0 (legacy, or MPT only from block 1).
+        for h in [None, Some(1)] {
+            let e = seed(h).err().expect("refused").to_string();
+            assert!(e.contains("MPT state root rule from block 0"), "{h:?}: {e}");
+        }
+        // Under the node's rule for this genesis (MPT from 0), the empty block 1 the node
+        // computes next keeps block 0's root: one rule for block 0 and every block after it.
+        let (ex, r0) = seed(Some(0)).expect("builds under MPT from 0");
+        let mut seen = U256::zero();
+        for a in &cfg.accounts {
+            assert_eq!(ex.get_balance(&a.address), a.balance, "block 0 seeds the bucket balances");
+            seen += a.balance;
+        }
+        assert_eq!(seen + cfg.mining_pool_max, U256::from(MAX_SUPPLY_GRAINS));
+        ex.state_db().set_root_height(1);
+        let r1 = *ex.state_db().get_root_hash().expect("root").as_bytes();
+        assert_eq!(r0, r1, "block 1 over an unchanged state must keep block 0's root");
+        set_mpt_state_root_height(None);
     }
 }
