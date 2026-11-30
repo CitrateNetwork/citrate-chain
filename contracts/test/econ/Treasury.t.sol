@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
-import {Treasury} from "../../src/econ/Treasury.sol";
+import {Treasury, IPrivilegedSunset} from "../../src/econ/Treasury.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {NodeGrantPool, IGrantEligibility} from "../../src/econ/NodeGrantPool.sol";
 
@@ -15,6 +15,15 @@ contract AllEligible is IGrantEligibility {
 
     function identityOf(uint256 tokenId) external pure returns (bytes32) {
         return keccak256(abi.encode(tokenId));
+    }
+}
+
+/// @dev Test fixture: the G1-3 PrivilegedSunset switch.
+contract SunsetFixture is IPrivilegedSunset {
+    bool public privilegedActive = true;
+
+    function end() external {
+        privilegedActive = false;
     }
 }
 
@@ -33,31 +42,37 @@ contract ReenteringRecipient {
     }
 }
 
-/// @title TreasuryTest: TOK1B ECON-S2 E2-5 (INV-T1 accounting, INV-T2)
-/// @notice White paper v0.4 G.5, G.7 (treasury controller through a timelocked contract,
-///         spending under the treasury policy). Mechanism only: categories are ids that
-///         governance registers; the contract names no purpose.
+/// @title TreasuryTest: TOK1B ECON-S2 E2-5 (INV-T1 accounting and caps, INV-T2, INV-P5 guardian)
+/// @notice White paper v0.4 G.5, G.7. The controller is the governance timelock (A2C-04);
+///         categories are ids that governance registers with a yearly cap; the contract names
+///         no purpose.
 contract TreasuryTest is Test {
     bytes32 internal constant CAT_A = keccak256("category-a");
     bytes32 internal constant CAT_POOL = keccak256("category-grant-pool");
-    uint64 internal constant DELAY = uint64(E.UNITS_SECONDS_PER_DAY * 7);
+    // Owner 2026-11-30 06:45Z: the treasury timelock is the governance timelock, 1,209,600 s
+    // (14 d). Constructor input until the generated constants carry governance.timelock_seconds.
+    uint64 internal constant DELAY = uint64(E.UNITS_SECONDS_PER_DAY * 14);
+    // Caps are fractions of the generated bucket (SALT SUPPLY SCALE), test values only.
+    uint256 internal constant CAP_A = E.ALLOCATION_TREASURY_GRAINS / 100;
 
-    address internal governance = makeAddr("governance");
-    address internal controller = makeAddr("controller");
+    address internal governance = makeAddr("governor-timelock");
+    address internal guardian = makeAddr("guardian");
     address internal payee = makeAddr("payee");
     address internal stranger = makeAddr("stranger");
+    SunsetFixture internal sunset;
     Treasury internal t;
 
     function setUp() public {
-        t = new Treasury(governance, controller, DELAY);
+        sunset = new SunsetFixture();
+        t = new Treasury(governance, governance, guardian, sunset, DELAY);
         // Block 0 funds the treasury with the TREASURY bucket (GEN-S1 N1-3 wires this).
         vm.deal(address(t), E.ALLOCATION_TREASURY_GRAINS);
         vm.prank(governance);
-        t.setCategory(CAT_A, address(0), bytes4(0), true);
+        t.setCategory(CAT_A, address(0), bytes4(0), CAP_A, true);
     }
 
     function _propose(bytes32 cat, address to, uint256 amount) internal returns (uint256 id) {
-        vm.prank(controller);
+        vm.prank(governance);
         id = t.propose(cat, to, amount);
     }
 
@@ -65,23 +80,33 @@ contract TreasuryTest is Test {
 
     function test_constructorRefusesZero() public {
         vm.expectRevert(Treasury.ZeroAddress.selector);
-        new Treasury(address(0), controller, DELAY);
+        new Treasury(address(0), address(0), guardian, sunset, DELAY);
         vm.expectRevert(Treasury.ZeroAddress.selector);
-        new Treasury(governance, address(0), DELAY);
+        new Treasury(governance, governance, address(0), sunset, DELAY);
+        vm.expectRevert(Treasury.ZeroAddress.selector);
+        new Treasury(governance, governance, guardian, IPrivilegedSunset(address(0)), DELAY);
         vm.expectRevert(Treasury.ZeroDelay.selector);
-        new Treasury(governance, controller, 0);
+        new Treasury(governance, governance, guardian, sunset, 0);
     }
 
-    /// PBA-L2-002: neither role may be the CREATE2 factory.
+    /// A2C-04: the controller must be the governance timelock itself.
+    function test_controllerMustBeTheGovernanceTimelock() public {
+        vm.expectRevert(abi.encodeWithSelector(Treasury.ControllerNotTimelock.selector, stranger, governance));
+        new Treasury(governance, stranger, guardian, sunset, DELAY);
+        assertEq(t.controller(), t.governance());
+    }
+
+    /// PBA-L2-002: no role may be the CREATE2 factory.
     function test_constructorRefusesFactory() public {
         address f = InitialAdmin.CREATE2_FACTORY;
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new Treasury(f, controller, DELAY);
+        new Treasury(f, f, guardian, sunset, DELAY);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new Treasury(governance, f, DELAY);
-        vm.prank(governance);
-        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        t.setController(f);
+        new Treasury(governance, governance, f, sunset, DELAY);
+    }
+
+    function test_ownerTimelockIsFourteenDays() public view {
+        assertEq(t.delay(), 1_209_600);
     }
 
     function test_acceptsDepositsFromAnyone() public {
@@ -96,46 +121,43 @@ contract TreasuryTest is Test {
 
     // ---------------------------------------------------------------- categories (governance)
 
-    function test_onlyGovernanceSetsCategoriesAndController() public {
-        vm.prank(controller);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, controller));
-        t.setCategory(CAT_A, address(0), bytes4(0), false);
-        vm.prank(controller);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, controller));
-        t.setController(stranger);
-        vm.prank(governance);
-        vm.expectRevert(Treasury.ZeroAddress.selector);
-        t.setController(address(0));
+    function test_onlyGovernanceSetsCategories() public {
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, stranger));
+        t.setCategory(CAT_A, address(0), bytes4(0), CAP_A, false);
         vm.prank(governance);
         vm.expectRevert(Treasury.ZeroCategory.selector);
-        t.setCategory(bytes32(0), address(0), bytes4(0), true);
+        t.setCategory(bytes32(0), address(0), bytes4(0), CAP_A, true);
         vm.prank(governance);
         vm.expectRevert(Treasury.SelectorNeedsTarget.selector);
-        t.setCategory(CAT_POOL, address(0), NodeGrantPool.topUp.selector, true);
+        t.setCategory(CAT_POOL, address(0), NodeGrantPool.topUp.selector, CAP_A, true);
+        vm.prank(governance);
+        vm.expectRevert(Treasury.ZeroCap.selector);
+        t.setCategory(CAT_POOL, address(0), bytes4(0), 0, true);
     }
 
-    function test_proposeNeedsEnabledCategory() public {
-        vm.prank(controller);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.CategoryDisabled.selector, CAT_POOL));
-        t.propose(CAT_POOL, payee, 1);
-    }
-
-    function test_proposeOnlyController() public {
+    function test_proposeOnlyTheTimelock() public {
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, stranger));
         t.propose(CAT_A, payee, 1);
-        vm.prank(controller);
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, guardian));
+        t.propose(CAT_A, payee, 1);
+        vm.prank(governance);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.CategoryDisabled.selector, CAT_POOL));
+        t.propose(CAT_POOL, payee, 1);
+        vm.prank(governance);
         vm.expectRevert(Treasury.ZeroAmount.selector);
         t.propose(CAT_A, payee, 0);
-        vm.prank(controller);
+        vm.prank(governance);
         vm.expectRevert(Treasury.ZeroAddress.selector);
         t.propose(CAT_A, address(0), 1);
     }
 
-    // ---------------------------------------------------------------- the timelock (INV-T2)
+    // ---------------------------------------------------------------- the delay (INV-T2)
 
-    function test_spendWaitsOutTheTimelock() public {
-        uint256 amount = E.ALLOCATION_TREASURY_GRAINS / 1000;
+    function test_spendWaitsOutTheDelayThenAnyoneExecutes() public {
+        uint256 amount = CAP_A / 2;
         uint256 id = _propose(CAT_A, payee, amount);
         (bytes32 cat, address to, uint256 amt, uint64 eta, Treasury.State st) = t.spendOf(id);
         assertEq(cat, CAT_A);
@@ -143,80 +165,104 @@ contract TreasuryTest is Test {
         assertEq(amt, amount);
         assertEq(eta, uint64(block.timestamp) + DELAY);
         assertEq(uint8(st), uint8(Treasury.State.Queued));
-
         vm.warp(eta - 1);
-        vm.prank(controller);
         vm.expectRevert(abi.encodeWithSelector(Treasury.TooEarly.selector, eta));
         t.execute(id);
-
         vm.warp(eta);
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, stranger));
-        t.execute(id);
-        vm.prank(controller);
         t.execute(id);
         assertEq(payee.balance, amount);
         assertEq(t.spentIn(CAT_A), amount, "outflow accounted by category (INV-T1)");
-        vm.prank(controller);
         vm.expectRevert(abi.encodeWithSelector(Treasury.BadState.selector, id, Treasury.State.Executed));
         t.execute(id);
     }
 
     function test_executeRefusesWhenShort() public {
-        uint256 id = _propose(CAT_A, payee, E.ALLOCATION_TREASURY_GRAINS + 1);
+        vm.prank(governance);
+        t.setCategory(CAT_POOL, address(0), bytes4(0), E.MAX_SUPPLY_GRAINS, true);
+        uint256 id = _propose(CAT_POOL, payee, E.ALLOCATION_TREASURY_GRAINS + 1);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(controller);
         vm.expectRevert(
-            abi.encodeWithSelector(Treasury.Insufficient.selector, E.ALLOCATION_TREASURY_GRAINS, E.ALLOCATION_TREASURY_GRAINS + 1)
+            abi.encodeWithSelector(
+                Treasury.Insufficient.selector, E.ALLOCATION_TREASURY_GRAINS, E.ALLOCATION_TREASURY_GRAINS + 1
+            )
         );
         t.execute(id);
     }
 
-    function test_cancelByControllerOrGovernanceOnly() public {
+    // ---------------------------------------------------------------- per-category caps (A2C-04)
+
+    function test_categoryCapPerYear() public {
+        uint256 a = _propose(CAT_A, payee, CAP_A);
+        uint256 b = _propose(CAT_A, payee, 1);
+        vm.warp(block.timestamp + DELAY);
+        t.execute(a);
+        vm.expectRevert(
+            abi.encodeWithSelector(Treasury.CategoryCapExceeded.selector, CAT_A, uint256(0), CAP_A, uint256(1), CAP_A)
+        );
+        t.execute(b);
+        vm.warp(block.timestamp + E.UNITS_SECONDS_PER_YEAR);
+        t.execute(b);
+        assertEq(t.spentInYear(CAT_A, 1), 1);
+        assertEq(t.spentIn(CAT_A), CAP_A + 1);
+    }
+
+    // ---------------------------------------------------------------- cancel (INV-P5 guardian)
+
+    function test_cancelByGovernanceOrGuardianUntilSunset() public {
         uint256 a = _propose(CAT_A, payee, 1);
         uint256 b = _propose(CAT_A, payee, 1);
+        uint256 c = _propose(CAT_A, payee, 1);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, stranger));
         t.cancel(a);
-        vm.prank(controller);
+        vm.prank(guardian);
         t.cancel(a);
         vm.prank(governance);
         t.cancel(b);
+        sunset.end();
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, guardian));
+        t.cancel(c);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(controller);
         vm.expectRevert(abi.encodeWithSelector(Treasury.BadState.selector, a, Treasury.State.Cancelled));
         t.execute(a);
-        vm.prank(governance);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.BadState.selector, b, Treasury.State.Cancelled));
-        t.cancel(b);
+        t.execute(c);
+        assertEq(payee.balance, 1);
     }
 
-    function test_disablingACategoryStopsQueuedSpends() public {
+    // ---------------------------------------------------------------- generations (A2C-20)
+
+    function test_disableThenReenableDoesNotReviveQueuedSpends() public {
         uint256 id = _propose(CAT_A, payee, 1);
         vm.prank(governance);
-        t.setCategory(CAT_A, address(0), bytes4(0), false);
+        t.setCategory(CAT_A, address(0), bytes4(0), CAP_A, false);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(controller);
         vm.expectRevert(abi.encodeWithSelector(Treasury.CategoryDisabled.selector, CAT_A));
         t.execute(id);
+        vm.prank(governance);
+        t.setCategory(CAT_A, address(0), bytes4(0), CAP_A, true);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.StaleCategory.selector, CAT_A, uint32(1), uint32(3)));
+        t.execute(id);
+        assertEq(payee.balance, 0);
     }
 
     function test_retargetingACategoryCannotRedirectAQueuedSpend() public {
         vm.prank(governance);
-        t.setCategory(CAT_POOL, payee, bytes4(0), true);
+        t.setCategory(CAT_POOL, payee, bytes4(0), CAP_A, true);
         uint256 id = _propose(CAT_POOL, address(0), 5);
         vm.prank(governance);
-        t.setCategory(CAT_POOL, stranger, bytes4(0), true);
+        t.setCategory(CAT_POOL, stranger, bytes4(0), CAP_A, true);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(controller);
+        vm.expectRevert(abi.encodeWithSelector(Treasury.StaleCategory.selector, CAT_POOL, uint32(1), uint32(2)));
         t.execute(id);
-        assertEq(payee.balance, 5, "paid to the target fixed at proposal");
         assertEq(stranger.balance, 0);
+        assertEq(payee.balance, 0);
     }
 
     function test_fixedTargetIgnoresTo() public {
         vm.prank(governance);
-        t.setCategory(CAT_POOL, payee, bytes4(0), true);
+        t.setCategory(CAT_POOL, payee, bytes4(0), CAP_A, true);
         uint256 id = _propose(CAT_POOL, stranger, 5);
         (, address to,,,) = t.spendOf(id);
         assertEq(to, payee);
@@ -227,21 +273,8 @@ contract TreasuryTest is Test {
         uint256 id = _propose(CAT_A, address(r), 1);
         r.arm(t, id);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(governance);
-        t.setController(address(r));
-        vm.prank(address(r));
         vm.expectRevert(Treasury.PaymentFailed.selector);
         t.execute(id);
-    }
-
-    function test_governanceRotatesController() public {
-        vm.prank(governance);
-        t.setController(stranger);
-        vm.prank(controller);
-        vm.expectRevert(abi.encodeWithSelector(Treasury.Unauthorized.selector, controller));
-        t.propose(CAT_A, payee, 1);
-        vm.prank(stranger);
-        t.propose(CAT_A, payee, 1);
     }
 
     // ---------------------------------------------------------------- grant pool replenishment (INV-G4)
@@ -249,26 +282,24 @@ contract TreasuryTest is Test {
     function test_grantPoolTopUpThroughTheTimelockIsCapped() public {
         NodeGrantPool pool = new NodeGrantPool(
             governance,
-            controller,
+            makeAddr("orchestrator"),
             makeAddr("registry"),
             address(t),
             new AllEligible(),
             new Burner(),
             E.ALLOCATION_NODE_GRANT_POOL_GRAINS / 30_000,
-            uint64(E.UNITS_SECONDS_PER_DAY)
+            uint64(E.UNITS_SECONDS_PER_DAY),
+            uint64(E.UNITS_SECONDS_PER_DAY / 2)
         );
-        vm.prank(governance);
-        t.setCategory(CAT_POOL, address(pool), NodeGrantPool.topUp.selector, true);
         uint256 cap = pool.topUpCapPerYear();
-
+        vm.prank(governance);
+        t.setCategory(CAT_POOL, address(pool), NodeGrantPool.topUp.selector, 2 * cap, true);
         uint256 ok = _propose(CAT_POOL, address(0), cap);
         uint256 over = _propose(CAT_POOL, address(0), 1);
         vm.warp(block.timestamp + DELAY);
-        vm.prank(controller);
         t.execute(ok);
         assertEq(pool.available(), cap);
         assertEq(t.spentIn(CAT_POOL), cap);
-        vm.prank(controller);
         vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.TopUpCapExceeded.selector, uint256(0), cap, uint256(1)));
         t.execute(over);
     }

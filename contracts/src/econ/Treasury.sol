@@ -1,25 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
+import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 import {ReentrancyGuard} from "../lib/ReentrancyGuard.sol";
 import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
+/// @notice PrivilegedSunset (TOK1B GOV-S1 G1-3, chain#519): the guardian's on-chain end.
+interface IPrivilegedSunset {
+    function privilegedActive() external view returns (bool);
+}
+
 /// @title Treasury: the timelocked treasury contract (TOK1B ECON-S2 E2-5)
-/// @notice White paper v0.4 G.5 and G.7 (privileged roles: "Treasury controller ... through a
-///         timelocked contract; spend under the treasury policy"); INV-T2 (treasury SALT sits in
-///         a timelocked contract, no EOA holds it) and INV-T1 (outflows follow the published
-///         policy categories; this contract records them per category); crosswalk X9. Replaces
-///         the treasury EOA at the TOK1B genesis; block 0 credits the TREASURY bucket here
-///         (GEN-S1 N1-3).
+/// @notice White paper v0.4 G.5 and G.7 (treasury controller through a timelocked contract,
+///         spending under the treasury policy); INV-T2 (treasury SALT sits in a timelocked
+///         contract, no EOA holds it) and INV-T1 (outflows follow the published policy
+///         categories; recorded per category and capped per category per year); crosswalk X9.
+///         Replaces the treasury EOA at the TOK1B genesis; block 0 credits the TREASURY bucket
+///         here (GEN-S1 N1-3).
 ///
-///         Mechanism only. `governance` (the SbtGovernor executor, GOV-S1) registers spending
-///         categories by id, may rotate the controller and may cancel a queued spend. The
-///         `controller` proposes a spend in an enabled category; it executes no earlier than
-///         `delay` seconds later. A category may fix its target and a call selector (for
-///         example NodeGrantPool.topUp, where the pool enforces the INV-G4 cap); then the
-///         proposal's `to` is ignored. The target and selector are copied into the spend at
-///         proposal, so re-registering a category cannot redirect a queued spend; disabling it
-///         stops every queued spend in it. The contract names no category purpose.
+///         The controller IS the governance timelock (TOK1B lead ruling, internal audit A2C-04):
+///         the constructor refuses any other controller, so every spend starts as a passed
+///         SbtGovernor proposal and then waits `delay` more seconds here, during which
+///         governance, or the guardian until its sunset (INV-P5), may cancel it. Execution
+///         after the delay is permissionless.
+///
+///         Categories are ids that governance registers, each with an optional fixed target
+///         and selector (for example NodeGrantPool.topUp, where the pool enforces the INV-G4
+///         cap) and a per-year cap in grains. Every change to a category starts a new
+///         generation: spends queued under an earlier generation can never execute, so
+///         disabling and re-enabling a category, or retargeting it, cannot revive or redirect a
+///         queued spend (A2C-20). Years are 365.25-day windows from deployment. The contract
+///         names no category purpose and holds no strategy.
 ///
 ///         Native SALT only. Not upgradeable.
 contract Treasury is ReentrancyGuard {
@@ -34,31 +45,41 @@ contract Treasury is ReentrancyGuard {
         address target;
         bytes4 selector;
         bool enabled;
+        uint32 generation;
+        uint256 capPerYear;
     }
 
     struct Spend {
         bytes32 category;
         address to;
         bytes4 selector;
+        uint32 generation;
         uint64 eta;
         State state;
         uint256 amount;
     }
 
     address public immutable governance;
-    /// @notice Timelock, seconds. Genesis-builder input (salt-economics.toml
-    ///         `governance.timelock_seconds` is [open]).
+    /// @notice Equal to `governance` by construction (A2C-04).
+    address public immutable controller;
+    address public immutable guardian;
+    IPrivilegedSunset public immutable sunset;
+    /// @notice Delay after a passed proposal, seconds: the governance timelock, 1,209,600 s
+    ///         (14 d) per the owner 2026-11-30 06:45Z. Genesis-builder input until the generated
+    ///         constants carry `governance.timelock_seconds`.
     uint64 public immutable delay;
+    uint64 public immutable deployedAt;
 
-    address public controller;
     mapping(bytes32 => Category) public categories;
     mapping(bytes32 => uint256) public spentIn;
+    mapping(bytes32 => mapping(uint256 => uint256)) public spentInYear;
     uint256 public spendCount;
     mapping(uint256 => Spend) internal _spends;
 
     event Deposited(address indexed from, uint256 amount);
-    event CategorySet(bytes32 indexed id, address target, bytes4 selector, bool enabled);
-    event ControllerSet(address indexed previous, address indexed next);
+    event CategorySet(
+        bytes32 indexed id, address target, bytes4 selector, uint256 capPerYear, bool enabled, uint32 generation
+    );
     event SpendQueued(uint256 indexed id, bytes32 indexed category, address to, uint256 amount, uint64 eta);
     event SpendExecuted(uint256 indexed id, bytes32 indexed category, address to, uint256 amount);
     event SpendCancelled(uint256 indexed id, address indexed by);
@@ -67,9 +88,13 @@ contract Treasury is ReentrancyGuard {
     error ZeroAmount();
     error ZeroDelay();
     error ZeroCategory();
+    error ZeroCap();
+    error ControllerNotTimelock(address controller, address governance);
     error SelectorNeedsTarget();
     error Unauthorized(address caller);
     error CategoryDisabled(bytes32 id);
+    error StaleCategory(bytes32 id, uint32 spendGeneration, uint32 categoryGeneration);
+    error CategoryCapExceeded(bytes32 id, uint256 year, uint256 spent, uint256 amount, uint256 cap);
     error BadState(uint256 id, State state);
     error TooEarly(uint64 eta);
     error Insufficient(uint256 balance, uint256 amount);
@@ -80,16 +105,20 @@ contract Treasury is ReentrancyGuard {
         _;
     }
 
-    constructor(address governance_, address controller_, uint64 delay_) {
-        if (governance_ == address(0) || controller_ == address(0)) revert ZeroAddress();
+    constructor(address governance_, address controller_, address guardian_, IPrivilegedSunset sunset_, uint64 delay_) {
+        if (
+            governance_ == address(0) || controller_ == address(0) || guardian_ == address(0)
+                || address(sunset_) == address(0)
+        ) revert ZeroAddress();
+        if (controller_ != governance_) revert ControllerNotTimelock(controller_, governance_);
         if (delay_ == 0) revert ZeroDelay();
-        // Block 0 deploys through the CREATE2 ceremony: refuse the factory as either role.
-        InitialAdmin.check(governance_);
-        InitialAdmin.check(controller_);
-        governance = governance_;
-        controller = controller_;
+        // Block 0 deploys through the CREATE2 ceremony: refuse the factory as any role.
+        governance = InitialAdmin.check(governance_);
+        controller = governance;
+        guardian = InitialAdmin.check(guardian_);
+        sunset = sunset_;
         delay = delay_;
-        emit ControllerSet(address(0), controller_);
+        deployedAt = uint64(block.timestamp);
     }
 
     // ------------------------------------------------------------------ intake
@@ -104,26 +133,26 @@ contract Treasury is ReentrancyGuard {
 
     // ------------------------------------------------------------------ governance
 
-    /// @notice Register, change or disable a spending category. `target` zero means any
-    ///         recipient (plain transfer); a non-zero `selector` needs a target.
-    function setCategory(bytes32 id, address target, bytes4 selector, bool enabled) external only(governance) {
+    /// @notice Register, change or disable a category. `target` zero means any recipient
+    ///         (plain transfer); a non-zero `selector` needs a target; an enabled category
+    ///         needs a non-zero yearly cap. Every call starts a new generation.
+    function setCategory(bytes32 id, address target, bytes4 selector, uint256 capPerYear, bool enabled)
+        external
+        only(governance)
+    {
         if (id == bytes32(0)) revert ZeroCategory();
         if (selector != bytes4(0) && target == address(0)) revert SelectorNeedsTarget();
-        categories[id] = Category({target: target, selector: selector, enabled: enabled});
-        emit CategorySet(id, target, selector, enabled);
-    }
-
-    function setController(address next) external only(governance) {
-        if (next == address(0)) revert ZeroAddress();
-        InitialAdmin.check(next);
-        emit ControllerSet(controller, next);
-        controller = next;
+        if (enabled && capPerYear == 0) revert ZeroCap();
+        uint32 gen = categories[id].generation + 1;
+        categories[id] =
+            Category({target: target, selector: selector, enabled: enabled, generation: gen, capPerYear: capPerYear});
+        emit CategorySet(id, target, selector, capPerYear, enabled, gen);
     }
 
     // ------------------------------------------------------------------ spending
 
-    function propose(bytes32 category, address to, uint256 amount) external returns (uint256 id) {
-        if (msg.sender != controller) revert Unauthorized(msg.sender);
+    /// @notice Queue a spend; only the controller, which is the governance timelock.
+    function propose(bytes32 category, address to, uint256 amount) external only(controller) returns (uint256 id) {
         Category memory c = categories[category];
         if (!c.enabled) revert CategoryDisabled(category);
         if (amount == 0) revert ZeroAmount();
@@ -131,19 +160,34 @@ contract Treasury is ReentrancyGuard {
         if (to == address(0)) revert ZeroAddress();
         id = ++spendCount;
         uint64 eta = uint64(block.timestamp) + delay;
-        _spends[id] =
-            Spend({category: category, to: to, selector: c.selector, eta: eta, state: State.Queued, amount: amount});
+        _spends[id] = Spend({
+            category: category,
+            to: to,
+            selector: c.selector,
+            generation: c.generation,
+            eta: eta,
+            state: State.Queued,
+            amount: amount
+        });
         emit SpendQueued(id, category, to, amount, eta);
     }
 
+    /// @notice Execute a queued spend after its delay. Permissionless.
     function execute(uint256 id) external nonReentrant {
-        if (msg.sender != controller) revert Unauthorized(msg.sender);
         Spend storage s = _spends[id];
         if (s.state != State.Queued) revert BadState(id, s.state);
         if (block.timestamp < s.eta) revert TooEarly(s.eta);
-        if (!categories[s.category].enabled) revert CategoryDisabled(s.category);
+        Category storage c = categories[s.category];
+        if (!c.enabled) revert CategoryDisabled(s.category);
+        if (s.generation != c.generation) revert StaleCategory(s.category, s.generation, c.generation);
+        uint256 year = currentYear();
+        uint256 spent = spentInYear[s.category][year];
+        if (spent + s.amount > c.capPerYear) {
+            revert CategoryCapExceeded(s.category, year, spent, s.amount, c.capPerYear);
+        }
         if (address(this).balance < s.amount) revert Insufficient(address(this).balance, s.amount);
         s.state = State.Executed;
+        spentInYear[s.category][year] = spent + s.amount;
         spentIn[s.category] += s.amount;
         emit SpendExecuted(id, s.category, s.to, s.amount);
         if (s.selector == bytes4(0)) {
@@ -160,8 +204,11 @@ contract Treasury is ReentrancyGuard {
         }
     }
 
+    /// @notice Cancel a queued spend: governance, or the guardian until its sunset (INV-P5).
     function cancel(uint256 id) external {
-        if (msg.sender != controller && msg.sender != governance) revert Unauthorized(msg.sender);
+        if (msg.sender != governance && !(msg.sender == guardian && sunset.privilegedActive())) {
+            revert Unauthorized(msg.sender);
+        }
         Spend storage s = _spends[id];
         if (s.state != State.Queued) revert BadState(id, s.state);
         s.state = State.Cancelled;
@@ -169,6 +216,10 @@ contract Treasury is ReentrancyGuard {
     }
 
     // ------------------------------------------------------------------ views
+
+    function currentYear() public view returns (uint256) {
+        return (block.timestamp - deployedAt) / E.UNITS_SECONDS_PER_YEAR;
+    }
 
     function spendOf(uint256 id)
         external
