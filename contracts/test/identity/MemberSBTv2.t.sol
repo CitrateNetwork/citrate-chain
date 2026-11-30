@@ -7,7 +7,6 @@ import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
 import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
 import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
-import {Governable} from "../../src/lib/Governable.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
@@ -49,21 +48,24 @@ contract MemberSBTv2Test is Test {
         init[1] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 2500);
         init[2] = AttestorRegistry.InitialAttestor(kybB, 2, 100, 3300);
         reg = new AttestorRegistry(
-            AttestorRegistry.Config({
-                governor: address(regGov),
+            address(this), // ceremonyDeployer (block-0 deploy method)
+            AttestorRegistry.Bounds({
                 guardian: address(0x6A7D),
-                sunset: address(new SunsetHarness()),
                 mintEpochSeconds: 3600, // owner 2026-11-30 06:45Z
                 maxMintCap: 500,
                 maxGovCapBps: 3300
             }),
-            address(0),
             init
         );
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, GRACE);
-        sbt = new MemberSBTv2(reg, ver, gov, WINDOW, slasher);
-        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setMinter, (uint8(1), address(sbt))));
+        sbt = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        reg.bindGovernor(address(regGov));
+        reg.bindSunset(address(new SunsetHarness()));
+        reg.bindMinter(address(sbt));
+        reg.seal();
+        sbt.bindGovernor(gov);
+        sbt.seal();
         _commit(kycA, 7, ROOT);
         _commit(kycC, 8, ROOT + 1);
     }
@@ -134,6 +136,8 @@ contract MemberSBTv2Test is Test {
         new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW, slasher);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevocationLimitOutOfBounds.selector, uint64(0)));
         new MemberSBTv2(reg, ver, gov, 0, slasher);
+        vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
+        new MemberSBTv2(reg, ver, address(0), WINDOW, slasher);
     }
 
     // ── BDD F2: member mints with a zero-knowledge proof ───────────────
@@ -517,6 +521,117 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
         assertFalse(sbt.isLive(1));
         assertEq(sbt.liveCount(), 0);
+    }
+
+    // ── block-0 deploy method (lead 2026-11-30 ~09:00Z; TOK-REV-6) ──────
+
+    function test_bindGovernor_onlyCeremonyDeployerOnceThenSeal() public {
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        assertEq(fresh.ceremonyDeployer(), address(this));
+        assertFalse(fresh.isSealed());
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotCeremonyDeployer.selector, stranger));
+        fresh.bindGovernor(gov);
+        vm.expectRevert(MemberSBTv2.BindMissing.selector);
+        fresh.seal();
+        fresh.bindGovernor(gov);
+        vm.expectRevert(MemberSBTv2.GovernanceAlreadyBound.selector);
+        fresh.bindGovernor(stranger);
+        fresh.seal();
+        assertTrue(fresh.isSealed());
+        assertEq(fresh.governance(), gov);
+        vm.expectRevert(MemberSBTv2.Sealed.selector);
+        fresh.seal();
+        vm.expectRevert(MemberSBTv2.Sealed.selector);
+        fresh.bindGovernor(stranger);
+        // the deployer is not governance
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotStatusAuthority.selector, address(this)));
+        fresh.unsuspend(1);
+    }
+
+    function test_mint_beforeSeal_reverts() public {
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT, N_ALICE, ver.mintMessage(address(fresh), alice));
+        vm.expectRevert(MemberSBTv2.NotSealed.selector);
+        fresh.mint(kycA, p, alice);
+    }
+
+    /// The real block-0 path: Arachnid CREATE2 factory, real initcodes, every address predicted
+    /// BEFORE any of the contracts exists (no cyclic constructor argument), then the binds and the
+    /// seals, then a member mints. ValidatorRegistryV2 is represented by a slasher address that is
+    /// itself a CREATE2 prediction, deployed after MemberSBTv2.
+    function test_ceremony_create2_noCycle_bindsThenSeals() public {
+        address factory = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+        vm.etch(
+            factory,
+            hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3"
+        );
+        bytes32 salt = keccak256("citrate.v2.test");
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](1);
+        init[0] = AttestorRegistry.InitialAttestor(kycA, 1, 500, 3300);
+        bytes memory regCode = abi.encodePacked(
+            type(AttestorRegistry).creationCode,
+            abi.encode(
+                address(this),
+                AttestorRegistry.Bounds({guardian: address(0x6A7D), mintEpochSeconds: 3600, maxMintCap: 500, maxGovCapBps: 3300}),
+                init
+            )
+        );
+        address regAddr = _predict(factory, salt, regCode);
+        bytes memory semCode = type(SignalBoundSemaphoreVerifier).creationCode;
+        address semAddr = _predict(factory, salt, semCode);
+        bytes memory verCode =
+            abi.encodePacked(type(CitrateMembershipVerifier).creationCode, abi.encode(semAddr, regAddr, GRACE));
+        address verAddr = _predict(factory, salt, verCode);
+        bytes memory slasherCode = type(ClassGovernorHarness).creationCode; // VR2 stand-in
+        address slasherAddr = _predict(factory, keccak256("vr2"), slasherCode);
+        bytes memory sbtCode = abi.encodePacked(
+            type(MemberSBTv2).creationCode, abi.encode(regAddr, verAddr, address(this), WINDOW, slasherAddr)
+        );
+        address sbtAddr = _predict(factory, salt, sbtCode);
+
+        assertEq(_deploy(factory, salt, regCode), regAddr);
+        assertEq(_deploy(factory, salt, semCode), semAddr);
+        assertEq(_deploy(factory, salt, verCode), verAddr);
+        assertEq(_deploy(factory, salt, sbtCode), sbtAddr);
+        assertEq(_deploy(factory, keccak256("vr2"), slasherCode), slasherAddr);
+
+        AttestorRegistry r = AttestorRegistry(regAddr);
+        MemberSBTv2 m = MemberSBTv2(sbtAddr);
+        r.bindGovernor(address(regGov));
+        r.bindSunset(address(new SunsetHarness()));
+        r.bindMinter(sbtAddr);
+        r.seal();
+        m.bindGovernor(gov);
+        m.seal();
+        assertTrue(r.isSealed() && m.isSealed());
+        assertEq(m.slasher(), slasherAddr);
+        assertEq(r.minterOf(1), sbtAddr);
+
+        uint256[] memory c = new uint256[](1);
+        c[0] = 7;
+        vm.prank(kycA);
+        r.commit(1, c, ROOT);
+        CitrateMembershipVerifier.MembershipProof memory p;
+        p.merkleTreeDepth = DEPTH;
+        p.merkleTreeRoot = ROOT;
+        p.nullifier = N_ALICE;
+        p.scope = CitrateMembershipVerifier(verAddr).sbtScope();
+        p.points[0] = SignalBoundSemaphoreVerifier(semAddr).expected(
+            [ROOT, N_ALICE, _h(CitrateMembershipVerifier(verAddr).mintMessage(sbtAddr, alice)), _h(p.scope)], DEPTH
+        );
+        assertEq(m.mint(kycA, p, alice), 1);
+    }
+
+    function _predict(address factory, bytes32 salt, bytes memory initcode) internal pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), factory, salt, keccak256(initcode))))));
+    }
+
+    function _deploy(address factory, bytes32 salt, bytes memory initcode) internal returns (address a) {
+        (bool ok, bytes memory ret) = factory.call(abi.encodePacked(salt, initcode));
+        assertTrue(ok);
+        a = address(bytes20(ret));
     }
 
     // ── internal audit A2C-02 / A2C-15 (TOK-A2C, chain#530) ───────────
