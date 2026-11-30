@@ -469,9 +469,17 @@ pub fn verify_ed25519_strict(pubkey: &[u8; 32], message: &[u8], signature: &[u8;
     let Ok(key) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
-    if key.is_weak() {
+    let point = key.to_edwards();
+    // The key bytes are hashed into the challenge as given, so only the canonical
+    // encoding of the point is accepted (one key, one byte string).
+    if point.compress().to_bytes() != *pubkey {
         return false;
     }
+    // Prime order only: not small order, and no small-order component.
+    if key.is_weak() || !point.is_torsion_free() {
+        return false;
+    }
+    // Canonical S (< L), canonical R that is not of small order, cofactorless equation.
     key.verify_strict(message, &DalekSignature::from_bytes(signature))
         .is_ok()
 }
