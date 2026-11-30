@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {PrivilegedSunset} from "./PrivilegedSunset.sol";
 
 /// @notice The SbtGovernor surface this contract reads.
 interface IClassGovernor {
@@ -26,7 +27,11 @@ interface IClassGovernor {
 ///         salt-economics.toml and are constructor arguments, never guessed here.
 ///
 ///         Not governable, ever (INV-P4): the ids below are refused at construction, and no
-///         function can add an id later. The guardian and emergency rollback are G1-3.
+///         function can add an id later.
+///
+///         Emergency multisig (G1-3, INV-P5): may only roll a parameter back to its value before
+///         the last governed change (always within bounds), and only while PrivilegedSunset says
+///         the transitional roles are active (until GM + 12 months). It cannot set a new value.
 contract GovernedParameters {
     struct Param {
         uint256 value;
@@ -34,6 +39,8 @@ contract GovernedParameters {
         uint256 max;
         uint256 maxStep;
         bool exists;
+        bool hasPrevious;
+        uint256 previous;
     }
 
     struct Init {
@@ -52,10 +59,14 @@ contract GovernedParameters {
     bytes32 public constant ALLOCATION = keccak256("allocation");
 
     IClassGovernor public immutable governor;
+    /// @notice The emergency multisig (3 of 5); address(0) for none.
+    address public immutable emergency;
+    PrivilegedSunset public immutable sunset;
     mapping(bytes32 => Param) internal _params;
     bytes32[] internal _ids;
 
     event ParameterSet(bytes32 indexed id, uint256 from, uint256 to);
+    event ParameterRolledBack(bytes32 indexed id, uint256 from, uint256 to);
 
     error ZeroGovernor();
     error Immutable(bytes32 id);
@@ -68,10 +79,17 @@ contract GovernedParameters {
     error OutOfBounds(bytes32 id, uint256 value, uint256 min, uint256 max);
     error StepTooLarge(bytes32 id, uint256 from, uint256 to, uint256 maxStep);
     error NoChange(bytes32 id);
+    error NotEmergency(address caller);
+    error EmergencyExpired();
+    error NothingToRollBack(bytes32 id);
+    error ZeroSunset();
 
-    constructor(IClassGovernor governor_, Init[] memory params) {
+    constructor(IClassGovernor governor_, Init[] memory params, address emergency_, PrivilegedSunset sunset_) {
         if (address(governor_) == address(0)) revert ZeroGovernor();
+        if (emergency_ != address(0) && address(sunset_) == address(0)) revert ZeroSunset();
         governor = governor_;
+        emergency = emergency_;
+        sunset = sunset_;
         bool sawFee;
         for (uint256 i; i < params.length; ++i) {
             Init memory q = params[i];
@@ -84,7 +102,9 @@ contract GovernedParameters {
                 }
                 sawFee = true;
             }
-            _params[q.id] = Param({value: q.value, min: q.min, max: q.max, maxStep: q.maxStep, exists: true});
+            _params[q.id] = Param({
+                value: q.value, min: q.min, max: q.max, maxStep: q.maxStep, exists: true, hasPrevious: false, previous: 0
+            });
             _ids.push(q.id);
         }
         if (!sawFee) revert MissingRequired(MARKETPLACE_FEE_BPS);
@@ -104,7 +124,22 @@ contract GovernedParameters {
         uint256 delta = to > from ? to - from : from - to;
         if (delta > q.maxStep) revert StepTooLarge(id, from, to, q.maxStep);
         q.value = to;
+        q.previous = from;
+        q.hasPrevious = true;
         emit ParameterSet(id, from, to);
+    }
+
+    /// @notice Emergency rollback of `id` to its value before the last governed change.
+    function rollback(bytes32 id) external {
+        if (emergency == address(0) || msg.sender != emergency) revert NotEmergency(msg.sender);
+        if (!sunset.privilegedActive()) revert EmergencyExpired();
+        Param storage q = _params[id];
+        if (!q.exists) revert UnknownParameter(id);
+        if (!q.hasPrevious) revert NothingToRollBack(id);
+        uint256 from = q.value;
+        q.value = q.previous;
+        q.hasPrevious = false;
+        emit ParameterRolledBack(id, from, q.value);
     }
 
     function value(bytes32 id) external view returns (uint256) {
