@@ -31,6 +31,9 @@ CONSTANTS
     SbtCap,      \* [Attestors -> Nat]: MemberSBTv2.countedForAttestorVote
     CapBps,      \* 3300
     Lo, Hi, Step, Genesis,
+    LatestGm,    \* PrivilegedSunset.latestGm (backstop), model time units
+    Term,        \* 12 months, model time units
+    MaxT,        \* model clock bound
     MaxSteps,
     Mutation     \* "none" | "no_cap" | "voter_attestor" | "rollback_oldest" | "rollback_any" | "gm_before_seal"
 
@@ -48,9 +51,10 @@ VARIABLES
     w,           \* [Tokens -> 0..1]: weight each counted token added
     value, hist, governed, lastMove,
     bound, sealed, gm,
+    now, gmAt, rbAt,   \* clock, GM time, time of the last rollback (MaxT + 1 = none)
     steps
 
-vars == <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, steps>>
+vars == <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt, steps>>
 
 Init ==
     /\ counted = {}
@@ -64,7 +68,15 @@ Init ==
     /\ bound = FALSE
     /\ sealed = FALSE
     /\ gm = FALSE
+    /\ now = 0
+    /\ gmAt = 0
+    /\ rbAt = MaxT + 1
     /\ steps = 0
+
+\* PrivilegedSunset.expiresAt: GM + Term, or LatestGm + Term while GM is unrecorded.
+Expiry == (IF gm THEN gmAt ELSE LatestGm) + Term
+\* privilegedActive: only once sealed, only before the expiry.
+RolesActive == sealed /\ (now < Expiry \/ Mutation = "rollback_after_sunset")
 
 Abs(x, y) == IF x >= y THEN x - y ELSE y - x
 
@@ -99,7 +111,7 @@ Cast(v, D) ==
                IN /\ used' = r[1]
                   /\ w' = r[2]
                   /\ tally' = tally + r[3]
-    /\ UNCHANGED <<value, hist, governed, lastMove, bound, sealed, gm>>
+    /\ UNCHANGED <<value, hist, governed, lastMove, bound, sealed, gm, now, gmAt, rbAt>>
 
 \* ---------------------------------------------------------------- A2C-16
 Set(to) ==
@@ -110,10 +122,10 @@ Set(to) ==
     /\ hist' = Append(hist, value)
     /\ governed' = governed \cup {to}
     /\ lastMove' = Abs(to, value)
-    /\ UNCHANGED <<counted, used, tally, w, bound, sealed, gm>>
+    /\ UNCHANGED <<counted, used, tally, w, bound, sealed, gm, now, gmAt, rbAt>>
 
 Rollback ==
-    /\ sealed                         \* privilegedActive needs the seal
+    /\ RolesActive                    \* privilegedActive: sealed and before the sunset
     /\ Len(hist) > 0
     /\ \/ /\ Mutation \notin {"rollback_oldest", "rollback_any"}
           /\ value' = hist[Len(hist)]
@@ -125,25 +137,33 @@ Rollback ==
           /\ \E x \in Lo..Hi : Abs(x, value) <= Step /\ value' = x
           /\ hist' = SubSeq(hist, 1, Len(hist) - 1)
     /\ lastMove' = Abs(value', value)
-    /\ UNCHANGED <<counted, used, tally, w, governed, bound, sealed, gm>>
+    /\ rbAt' = now
+    /\ UNCHANGED <<counted, used, tally, w, governed, bound, sealed, gm, now, gmAt>>
 
 \* ---------------------------------------------------------------- ceremony
 Bind ==
     /\ ~bound /\ ~sealed
     /\ bound' = TRUE
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, sealed, gm>>
+    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, sealed, gm, now, gmAt, rbAt>>
 
 Seal ==
     /\ bound /\ ~sealed
     /\ sealed' = TRUE
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, gm>>
+    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, gm, now, gmAt, rbAt>>
 
 RecordGM ==
     /\ ~gm
     /\ bound
     /\ sealed \/ Mutation = "gm_before_seal"
+    /\ now <= LatestGm \/ Mutation = "gm_after_backstop"
     /\ gm' = TRUE
-    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed>>
+    /\ gmAt' = now
+    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, now, rbAt>>
+
+Tick ==
+    /\ now < MaxT
+    /\ now' = now + 1
+    /\ UNCHANGED <<counted, used, tally, w, value, hist, governed, lastMove, bound, sealed, gm, gmAt, rbAt>>
 
 Next ==
     /\ steps < MaxSteps
@@ -154,6 +174,7 @@ Next ==
        \/ Bind
        \/ Seal
        \/ RecordGM
+       \/ Tick
 
 Spec == Init /\ [][Next]_vars
 
@@ -193,4 +214,8 @@ EveryMoveOneStep == lastMove <= Step
 RollbackRestoresGoverned == value \in governed
 GmOnlyAfterSeal == gm => sealed
 SealOnlyAfterBind == sealed => bound
+\* INV-P5 with the backstop: the roles end by LatestGm + Term whatever happens, and no emergency
+\* rollback happens at or after the end.
+ExpiryBounded == Expiry <= LatestGm + Term
+RollbackBeforeSunset == rbAt <= MaxT => rbAt < Expiry
 =============================================================================
