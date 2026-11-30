@@ -45,7 +45,7 @@ stable() {
     mkdir -p "$t/$i"
     (cd "$1" && tar cf - economics scripts/econ) | (cd "$t/$i" && tar xf -)
     PYTHONHASHSEED=$i "$PY" "$GEN" --root "$t/$i" >/dev/null || rc=1
-    rm -rf "$t/$i/scripts" "$t/$i/economics/salt-economics.toml"
+    rm -rf "${t:?}/$i/scripts" "${t:?}/$i/economics/salt-economics.toml"
   done
   diff -r "$t/1" "$t/2" >/dev/null || { echo "parity: two generator runs differ (output is not byte-stable)"; rc=1; }
   rm -rf "${t:?}"
