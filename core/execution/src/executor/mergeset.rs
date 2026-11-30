@@ -500,7 +500,13 @@ impl Executor {
             Some(c) => u64::try_from(c).map_err(|_| fail("clock exceeds u64".into()))?,
             None => beta,
         };
-        let retained = self.tok1b_read_slot(&pool, slot::RETAINED)?.unwrap_or(0);
+        let participation = self
+            .tok1b_read_slot(&pool, slot::PARTICIPATION_RESERVED)?
+            .unwrap_or(0);
+        let forfeited = self.tok1b_read_slot(&pool, slot::FORFEITED)?.unwrap_or(0);
+        let retained = participation
+            .checked_add(forfeited)
+            .ok_or_else(|| fail("retained totals overflow".into()))?;
         let paid_out = self.tok1b_read_slot(&pool, slot::PAID_OUT)?.unwrap_or(0);
         let tracked = self
             .tok1b_read_slot(&pool, slot::TRACKED_SUPPLY)?
@@ -533,12 +539,17 @@ impl Executor {
         if retained > pool_before {
             return Err(fail("retained total exceeds the pool balance".into()));
         }
-        // Limited by the pool minus what is retained (never released twice), and by what is
-        // left of the EMISSION_POOL allocation, so a value sent into the pool can never push
-        // cumulative outflow past the allocation (that would reject every later block).
+        // Limited by the pool minus what is retained (the participation reserve and the
+        // forfeited shares are never released twice), and by what is left of the EMISSION_POOL
+        // allocation after everything released so far, so a value sent into the pool can never
+        // raise the release past the allocation (cumulative released <= allocation; paid out
+        // <= released).
+        let released_total = paid_out
+            .checked_add(retained)
+            .ok_or_else(|| fail("released total overflows".into()))?;
         let available = pool_before
             .saturating_sub(retained)
-            .min(rule.pool_allocation().saturating_sub(paid_out));
+            .min(rule.pool_allocation().saturating_sub(released_total));
         let rel = rule
             .step(prev_clock, &window, available)
             .map_err(|e| fail(format!("emission rule: {e}")))?;
@@ -555,15 +566,10 @@ impl Executor {
             .filter(|m| m.color.is_blue() && m.block.header.height > 0)
             .map(|m| m.block)
             .collect();
-        let shares = match EMISSION_ATTRIBUTION {
-            EmissionAttribution::SplitAmongBlues => {
-                split_equally(U256::from(rel.consensus), blues.len())
-            }
-            // The TOK1B release is one amount per accepting block; it is never multiplied.
-            EmissionAttribution::FullPerBlue => {
-                split_equally(U256::from(rel.consensus), blues.len())
-            }
-        };
+        // The TOK1B release is one amount per accepting block, split among its blue blocks;
+        // it does not follow the legacy `EMISSION_ATTRIBUTION` constant and is never
+        // multiplied.
+        let shares = split_equally(U256::from(rel.consensus), blues.len());
         let mut recipients: Vec<Recipient> = blues
             .iter()
             .zip(shares.iter())
@@ -731,16 +737,26 @@ impl Executor {
                 rule.supply_cap()
             )));
         }
-        let unpaid = rel
+        // The participation share (Q16) is reserved; the consensus shares not paid
+        // (ineligible coinbase, refused, reserved address) are forfeited. Both stay in the pool.
+        let participation_share = rel
             .released
+            .checked_sub(rel.consensus)
+            .ok_or_else(|| fail("consensus above the release".into()))?;
+        let forfeit = rel
+            .consensus
             .checked_sub(paid)
-            .ok_or_else(|| fail("paid more than released".into()))?;
-        let retained_after = retained
-            .checked_add(unpaid)
-            .ok_or_else(|| fail("retained total overflows".into()))?;
+            .ok_or_else(|| fail("paid more than the consensus share".into()))?;
+        let participation_after = participation
+            .checked_add(participation_share)
+            .ok_or_else(|| fail("participation reserve overflows".into()))?;
+        let forfeited_after = forfeited
+            .checked_add(forfeit)
+            .ok_or_else(|| fail("forfeited total overflows".into()))?;
 
         self.tok1b_write_slot(&pool, slot::CLOCK, u128::from(rel.new_clock));
-        self.tok1b_write_slot(&pool, slot::RETAINED, retained_after);
+        self.tok1b_write_slot(&pool, slot::PARTICIPATION_RESERVED, participation_after);
+        self.tok1b_write_slot(&pool, slot::FORFEITED, forfeited_after);
         self.tok1b_write_slot(&pool, slot::PAID_OUT, paid_out_after);
         self.tok1b_write_slot(&pool, slot::TRACKED_SUPPLY, tracked_after);
         self.tok1b_write_slot(&pool, slot::RING_HEAD, u128::from(next_head));

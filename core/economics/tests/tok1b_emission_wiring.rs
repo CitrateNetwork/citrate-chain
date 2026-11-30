@@ -67,8 +67,12 @@ fn profile() -> Tok1bEmissionProfile {
 }
 
 fn install() -> Arc<dyn Tok1bEmissionRule> {
+    install_with(profile())
+}
+
+fn install_with(p: Tok1bEmissionProfile) -> Arc<dyn Tok1bEmissionRule> {
     let rule: Arc<dyn Tok1bEmissionRule> =
-        Arc::new(Tok1bRule::from_profile(&profile()).expect("valid TOK1B profile"));
+        Arc::new(Tok1bRule::from_profile(&p).expect("valid TOK1B profile"));
     set_tok1b_emission_rule(Some(rule.clone()));
     rule
 }
@@ -156,6 +160,12 @@ fn slot_value(e: &Executor, n: u64) -> Option<u128> {
         .and_then(|b| ts::unword(&b))
 }
 
+/// Released but kept in the pool: the participation reserve plus the forfeited total.
+fn retained(e: &Executor) -> u128 {
+    slot_value(e, slot::PARTICIPATION_RESERVED).unwrap_or(0)
+        + slot_value(e, slot::FORFEITED).unwrap_or(0)
+}
+
 fn balance(e: &Executor, a: [u8; 20]) -> u128 {
     e.get_balance(&Address(a)).as_u128()
 }
@@ -217,7 +227,10 @@ fn the_participation_share_stays_in_the_pool() {
         settle(&e, i, BETA_START + 2 * month(), EOA).expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
-    let retained = slot_value(&e, slot::RETAINED).expect("retained written");
+    let reserve = slot_value(&e, slot::PARTICIPATION_RESERVED).expect("reserve written");
+    // An eligible account without code is paid in full: nothing is forfeited.
+    assert_eq!(slot_value(&e, slot::FORFEITED), Some(0));
+    let retained = reserve;
     let released = paid + retained;
     assert!(released > 0);
     // Consensus share = floor(released x bps / 10,000) per block, so paid <= 60% and the
@@ -242,7 +255,7 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
         settle(&e, i, BETA_START + i * month(), EOA).expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
-    let retained = slot_value(&e, slot::RETAINED).expect("retained written");
+    let retained = retained(&e);
     assert_eq!(
         paid + retained,
         small,
@@ -256,6 +269,38 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
     );
     // Further blocks release nothing more: the available balance is pool - retained = 0.
     settle(&e, 25, BETA_START + 30 * month(), EOA).expect("TOK1B settlement");
+    assert_eq!(balance(&e, EOA), paid);
+}
+
+/// A value sent into the pool never raises the release past the EMISSION_POOL allocation:
+/// at exhaustion everything released equals the allocation exactly, the deposit stays in the
+/// pool, and later blocks settle without paying (none is rejected).
+#[test]
+fn a_deposit_into_the_pool_never_raises_the_release_past_the_allocation() {
+    let _l = lock();
+    let _u = Uninstall;
+    let min = u64::try_from(g::BETA_DURATION_MIN_MONTHS).expect("fits");
+    let mut p = profile();
+    p.mainnet_t0_secs = Some(BETA_START + min * month());
+    let _rule = install_with(p);
+    let e = Executor::new(Arc::new(StateDB::new()));
+    let deposit: u128 = 7_000_000_000_000_000_000_000_000;
+    e.set_balance(&Address(POOL), U256::from(allocation() + deposit));
+    // Ten thousand years on: the schedule owes more than the whole allocation.
+    let far = BETA_START + 120_000 * month();
+    for i in 1..=8u64 {
+        settle(&e, i, far, EOA).expect("settles at exhaustion");
+    }
+    let paid = balance(&e, EOA);
+    assert_eq!(slot_value(&e, slot::PAID_OUT), Some(paid));
+    assert_eq!(
+        paid + retained(&e),
+        allocation(),
+        "released == allocation exactly"
+    );
+    assert!(paid * 10_000 <= allocation() * g::EMISSION_CONSENSUS_SHARE_BPS);
+    assert_eq!(balance(&e, POOL), allocation() + deposit - paid);
+    settle(&e, 9, far + month(), EOA).expect("no block is rejected after exhaustion");
     assert_eq!(balance(&e, EOA), paid);
 }
 
@@ -307,8 +352,12 @@ fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
         allocation(),
         "the share stayed in the pool"
     );
-    let retained = slot_value(&e, slot::RETAINED).expect("retained written");
-    assert!(retained > 0);
+    // The refused consensus share is forfeited; the participation share is reserved apart.
+    let forfeited = slot_value(&e, slot::FORFEITED).expect("forfeited written");
+    let reserve = slot_value(&e, slot::PARTICIPATION_RESERVED).expect("reserve written");
+    assert!(forfeited > 0 && reserve > 0);
+    let released = forfeited + reserve;
+    assert!(forfeited * 10_000 <= released * g::EMISSION_CONSENSUS_SHARE_BPS);
     // A reserved precompile address is never paid either.
     let mut pre = [0u8; 20];
     pre[19] = 0x01;

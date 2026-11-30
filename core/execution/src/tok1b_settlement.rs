@@ -13,14 +13,15 @@
 //   * the block's emission is the ONE time-based rule (`citrate_economics::tok1b_emission`,
 //     specs/tla/tok1b/EmissionClock.tla), released from the EMISSION_POOL holder;
 //   * only the consensus share (INV-E6) leaves the pool; the participation share stays in
-//     it (owner 2026-11-30 05:20Z, Q16), recorded as retained;
+//     it (owner 2026-11-30 05:20Z, Q16), recorded as the participation reserve, so its
+//     release can follow its own rule once its duties exist;
 //   * nothing is minted: every grain a recipient receives is debited from the pool holder
 //     in the same settlement (INV-S1), there is no treasury skim and no `block_subsidy`;
 //   * PAYOUT RULE: a native reward is written to a balance ONLY for an account without code.
 //     A recipient with code receives it through an EVM call from the pool holder (value,
 //     empty calldata), so the contract's own `receive()` / `fallback()` accounting runs; if
 //     that call reverts, or the recipient is a reserved precompile address, the share stays
-//     in the pool (retained). A reward is never stranded in a contract that cannot account
+//     in the pool (recorded as forfeited, apart from the participation reserve). A reward is never stranded in a contract that cannot account
 //     for it;
 //   * E1-2 runtime supply check: the settlement keeps a tracked upper bound of total supply
 //     (it starts at the supply cap, block 0 being at the cap) and REJECTS the block if that
@@ -34,7 +35,8 @@
 //
 // STATE (storage of the pool holder, a codeless protocol account; under the state root)
 //   slot 0  emission clock (seconds)
-//   slot 1  retained total (released but kept in the pool)
+//   slot 1  participation reserve (Q16: the participation share, released and kept)
+//   slot 5  forfeited total (consensus shares not paid: ineligible, refused, reserved)
 //   slot 2  paid-out total (left the pool to recipients)
 //   slot 3  tracked supply upper bound (grains)
 //   slot 4  ring head (index of the oldest timestamp)
@@ -78,7 +80,8 @@ pub trait Tok1bEmissionRule: Send + Sync + std::fmt::Debug {
     fn pool_allocation(&self) -> u128;
     /// One block's release: the clock moves from `prev_clock` over the `window` timestamps
     /// (oldest first, this block's last), limited by `pool_available` (the pool balance
-    /// minus what is retained, at most what is left of the allocation).
+    /// minus the participation reserve and the forfeited total, at most what is left of the
+    /// allocation after everything released so far).
     /// `consensus <= released <= pool_available` must hold.
     fn step(
         &self,
@@ -104,10 +107,11 @@ pub fn tok1b_emission_rule() -> Option<Arc<dyn Tok1bEmissionRule>> {
 /// Storage slot numbers of the emission state on the pool holder.
 pub mod slot {
     pub const CLOCK: u64 = 0;
-    pub const RETAINED: u64 = 1;
+    pub const PARTICIPATION_RESERVED: u64 = 1;
     pub const PAID_OUT: u64 = 2;
     pub const TRACKED_SUPPLY: u64 = 3;
     pub const RING_HEAD: u64 = 4;
+    pub const FORFEITED: u64 = 5;
     pub const RING_BASE: u64 = 16;
 }
 
@@ -150,7 +154,7 @@ pub enum PayoutRoute {
     Balance,
     /// Code: an EVM call from the pool holder, so the contract accounts for the value.
     EvmCall,
-    /// A reserved precompile address (the low 2^16 range): never paid; retained.
+    /// A reserved precompile address (the low 2^16 range): never paid; forfeited.
     Retain,
 }
 

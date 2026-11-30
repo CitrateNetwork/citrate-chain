@@ -652,6 +652,8 @@ async fn node_main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+            citrate_economics::tok1b_emission::init_for_genesis(chain_id, g)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::storage_root_hardening::init_for_genesis(
                 chain_id,
                 g,
