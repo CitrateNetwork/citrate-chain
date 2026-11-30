@@ -104,12 +104,14 @@ class EconConfig(unittest.TestCase):
             for key in eg.open_keys(self.cfg):
                 self.assertNotIn(key.upper(), out[rel])
 
-    # Consumer asks (E1-1, E1-3, E2-1, E2-4, C2-4; 2026-11-30): named [open] keys, no values.
+    # Consumer asks (E1-1, E1-3, E2-1, E2-4, C2-4, I2-2; 2026-11-30): named [open] keys, no values.
     def test_named_open_keys_requested(self):
         self.assertTrue({"oracle_staleness_seconds", "oracle_max_move_bps_per_update",
                          "emission_topup_trigger_floor_min", "emission_topup_trigger_floor_max",
                          "emission_clock_median_window", "grant_pool_grant_salt",
-                         "grant_pool_unbonding_seconds", "committee_evidence_window_seconds"}
+                         "grant_pool_unbonding_seconds", "committee_evidence_window_seconds",
+                         "attestor_mint_epoch_seconds", "attestor_mint_cap_per_epoch",
+                         "attestor_governance_share_cap_bps"}
                         <= set(eg.open_keys(self.cfg)))
         rs = eg.render(ROOT)["core/economics/src/generated.rs"]
         for key in eg.open_keys(self.cfg):

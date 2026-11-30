@@ -10,6 +10,7 @@
       "TEAM_VESTING": 500,
       "TREASURY": 1900
     },
+    "attestor": {},
     "beta": {
       "duration_max_months": 6,
       "duration_min_months": 4,
@@ -199,7 +200,6 @@
     "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
     "governance.quorum_and_thresholds_per_class",
     "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
-    "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
     "staking.loyalty_multiplier",
     "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
     "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
@@ -208,6 +208,24 @@
     "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)"
   ],
   "open_keys": {
+    "attestor_governance_share_cap_bps": {
+      "consumers": "I2-2 AttestorRegistry, SbtGovernor",
+      "invariants": "INV-I8",
+      "meaning": "largest share of the live electorate one attestor's mints may hold for attestor-governance votes",
+      "unit": "bps of the live electorate"
+    },
+    "attestor_mint_cap_per_epoch": {
+      "consumers": "I2-2 AttestorRegistry",
+      "invariants": "INV-I5",
+      "meaning": "most SBT mints one attestor may make in one mint epoch",
+      "unit": "mints per attestor per epoch"
+    },
+    "attestor_mint_epoch_seconds": {
+      "consumers": "I2-2 AttestorRegistry constructor (mintEpochSeconds), genesis builder",
+      "invariants": "INV-I5",
+      "meaning": "length of the epoch over which an attestor's mints are counted against its mint cap",
+      "unit": "seconds"
+    },
     "committee_evidence_window_seconds": {
       "consumers": "C2-4 equivocation evidence, E2-1 NodeGrantPool",
       "invariants": "INV-C3, INV-G3",
@@ -257,5 +275,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "c737eb95ab2f247c69be25ef3f1ba0546dc594bc7f44573cf7b39344fa35e3d1"
+  "source_sha256": "3f2dbd3edd6da8247f37391bc5e5aaddcd6931e24d8b40586cbad3528151d8cb"
 }

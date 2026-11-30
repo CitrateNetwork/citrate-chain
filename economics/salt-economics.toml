@@ -141,6 +141,10 @@ immutable = ["supply.max_supply_salt", "emission.halving_period_months", "alloca
 [oracle]
 min_venues = 3                     # INV-O1
 
+[attestor]
+# No value is fixed yet: the mint cap, its epoch and the governance share cap are named keys
+# under [open.key.attestor_*] below (INV-I5, INV-I8).
+
 [genesis]
 chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
 nonce_floor_margin = 1_000         # INV-S4 (02 s6)
@@ -166,7 +170,6 @@ names = [
   "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
   "governance.quorum_and_thresholds_per_class",
   "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
-  "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
   "staking.loyalty_multiplier",
   "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
   "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
@@ -175,8 +178,8 @@ names = [
   "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)",
 ]
 
-# Named open keys, requested 2026-11-30 by the consumers ECON-S1 E1-1/E1-3, ECON-S2 E2-1/E2-4
-# and CONS-S2 C2-4. No values.
+# Named open keys, requested 2026-11-30 by the consumers ECON-S1 E1-1/E1-3, ECON-S2 E2-1/E2-4,
+# CONS-S2 C2-4 and ID-S2 I2-2. No values.
 [open.key.oracle_staleness_seconds]
 unit = "seconds"
 invariants = "INV-O2, INV-E8"
@@ -224,3 +227,22 @@ unit = "seconds"
 invariants = "INV-C3, INV-G3"
 meaning = "how long equivocation evidence is accepted after the offence"
 consumers = "C2-4 equivocation evidence, E2-1 NodeGrantPool"
+
+# Requested 2026-11-30 by the consumer ID-S2 I2-2 (AttestorRegistry, chain#521).
+[open.key.attestor_mint_epoch_seconds]
+unit = "seconds"
+invariants = "INV-I5"
+meaning = "length of the epoch over which an attestor's mints are counted against its mint cap"
+consumers = "I2-2 AttestorRegistry constructor (mintEpochSeconds), genesis builder"
+
+[open.key.attestor_mint_cap_per_epoch]
+unit = "mints per attestor per epoch"
+invariants = "INV-I5"
+meaning = "most SBT mints one attestor may make in one mint epoch"
+consumers = "I2-2 AttestorRegistry"
+
+[open.key.attestor_governance_share_cap_bps]
+unit = "bps of the live electorate"
+invariants = "INV-I8"
+meaning = "largest share of the live electorate one attestor's mints may hold for attestor-governance votes"
+consumers = "I2-2 AttestorRegistry, SbtGovernor"
