@@ -3,8 +3,8 @@
 # every run by result_file_is_current. live = REVM 0x06-0x08 as the Citrate EVM
 # registers them; node = PrecompileExecutor (arkworks). Do not edit by hand.
 schema=1
-tested_commit=6905995d27fba56416328c60d05c921c009b2bba
-sources_sha256=7ed524d31bdeb7a791af3ed58d6073d8c46075cc0a5ecd23aded805511346072
+tested_commit=66747b2d4f52a4477211bb378c6665d36518f9f3
+sources_sha256=1d13cf4f692464bb7edf161bab9a73b4f9beb46caed6a9bcda298d4af24927f7
 revm_precompile=8.0.0
 substrate_bn=0.6.0
 ark_bn254=0.4.0
