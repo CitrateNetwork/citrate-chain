@@ -15,8 +15,11 @@
 (* eligible staff operators across them,                                   *)
 (*     raw(O) = min(fleet(N), StaffMul x S) x Q,   StaffMul = 2,            *)
 (*     fleet(N) = N if N <= FleetFull else FleetFull + FleetMul x isqrt(N - FleetFull) *)
-(* and one token is staff in at most one institution. raw(O) is capped per  *)
-(* owner and as a pool, with no redistribution of clamped weight.          *)
+(* and a token is bound as staff operator to at most one institution (the  *)
+(* registry refuses a second binding, INV-W6). raw(O) is capped per owner   *)
+(* and as a pool, with no redistribution of clamped weight. n_inst counts   *)
+(* registrations with at least one live node (a choice to confirm: H.3     *)
+(* says "registered"; empty shells would otherwise lower the cap).         *)
 (*                                                                         *)
 (* Cap base (a spec decision, flagged for the owner): the paper caps an    *)
 (* owner at cap(n_inst) x W_total and the pool at PoolBps of W_total, where *)
@@ -47,8 +50,14 @@
 (*   StaffBound  = "owner"  the design: the staff bound and fleet on the    *)
 (*                 owner's aggregate                                       *)
 (*               = "registration"  per registration, summed (pre-P1-4)     *)
-(*   StaffUnique = TRUE     the design: one token is staff in at most one   *)
-(*                 institution                                             *)
+(*   StaffUnique = TRUE     the design: a second staff binding is refused   *)
+(*                                                                         *)
+(* Honest bounds of the small models: Q = 4 (Q16.16 rounding is the C1-1    *)
+(* property test's job); FleetFull = FleetMul = 1 instead of 100 and 10    *)
+(* (the protocol constants are checked by the ASSUMEs and the fleet         *)
+(* config); 3 or 4 nodes; Stakes explore the two clamps of f and, in        *)
+(* IdentityWeight_loose.cfg, one interior point; D and MaxEpoch abstract    *)
+(* d = 30 days; INV-I7 is checked as a safety bound, without fairness.     *)
 (*   WeightPer   = "token"  the design: one weight per token               *)
 (*               = "node"   weight per node, so running more nodes raises  *)
 (*                 a person's weight (the pre-TOK1B registry's per-key rule) *)
@@ -140,9 +149,10 @@ VARIABLES
     selfStake,    \* [Persons -> Stakes]
     holderStake,  \* [Persons -> HolderStakes]
     proofAt,      \* [Persons -> -1..MaxEpoch]: epoch of the last non-revocation proof
-    revokedAt     \* [Persons -> -1..MaxEpoch]: epoch of revocation, -1 if live
+    revokedAt,    \* [Persons -> -1..MaxEpoch]: epoch of revocation, -1 if live
+    staffSet      \* [Persons -> SUBSET Insts]: institutions the token is bound to as staff
 
-vars == <<now, op, hw, selfStake, holderStake, proofAt, revokedAt>>
+vars == <<now, op, hw, selfStake, holderStake, proofAt, revokedAt, staffSet>>
 
 Epochs == -1..MaxEpoch
 
@@ -154,6 +164,7 @@ TypeOK ==
     /\ holderStake \in [Persons -> HolderStakes]
     /\ proofAt \in [Persons -> Epochs]
     /\ revokedAt \in [Persons -> Epochs]
+    /\ staffSet \in [Persons -> SUBSET Insts]
 
 -----------------------------------------------------------------------------
 (* Derived quantities *)
@@ -179,7 +190,7 @@ ImplInd(k) ==
 WInd == SumF([k \in Persons |-> ImplInd(k)], Persons)
 
 InstNodes(i) == {n \in Nodes : Live(n) /\ hw[n] = i}
-Staff(i) == {k \in Persons : Attested(k) /\ \E n \in InstNodes(i) : op[n] = k}
+Staff(i) == {k \in Persons : Attested(k) /\ i \in staffSet[k]}
 \* Per-registration raw weight (pre-P1-4 rule, kept for the mutation).
 Raw(i) == Min(Fleet(Cardinality(InstNodes(i))), StaffMul * Cardinality(Staff(i))) * Q
 
@@ -224,45 +235,58 @@ Init ==
     /\ holderStake \in [Persons -> HolderStakes]
     /\ proofAt = [k \in Persons |-> -1]
     /\ revokedAt = [k \in Persons |-> -1]
+    /\ staffSet = [k \in Persons |-> {}]
 
 \* A verified person enrols a node, on own or employer hardware (declared, A-3).
 AddNode(n, k, h) ==
     /\ op[n] = None
-    /\ (StaffUnique /\ h \in Insts) => ~\E m \in Nodes : op[m] = k /\ hw[m] \in Insts \ {h}
     /\ op' = [op EXCEPT ![n] = k]
     /\ hw' = [hw EXCEPT ![n] = h]
-    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt>>
+    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt, staffSet>>
 
 RemoveNode(n) ==
     /\ op[n] # None
     /\ op' = [op EXCEPT ![n] = None]
     /\ hw' = [hw EXCEPT ![n] = Self]
-    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt>>
+    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt, staffSet>>
 
 SetSelfStake(k, s) ==
     /\ selfStake' = [selfStake EXCEPT ![k] = s]
-    /\ UNCHANGED <<now, op, hw, holderStake, proofAt, revokedAt>>
+    /\ UNCHANGED <<now, op, hw, holderStake, proofAt, revokedAt, staffSet>>
 
 SetHolderStake(k, s) ==
     /\ holderStake' = [holderStake EXCEPT ![k] = s]
-    /\ UNCHANGED <<now, op, hw, selfStake, proofAt, revokedAt>>
+    /\ UNCHANGED <<now, op, hw, selfStake, proofAt, revokedAt, staffSet>>
 
 \* Non-revocation proof against the current roots: impossible once revoked.
 Prove(k) ==
     /\ revokedAt[k] = -1
     /\ proofAt' = [proofAt EXCEPT ![k] = now]
-    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, revokedAt>>
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, revokedAt, staffSet>>
 
 \* The attestor revokes the credential (sanctions designation, proven fraud).
 Revoke(k) ==
     /\ revokedAt[k] = -1
     /\ revokedAt' = [revokedAt EXCEPT ![k] = now]
-    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, proofAt>>
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, proofAt, staffSet>>
+
+\* The registry binds token k as a staff operator of institution i; with
+\* StaffUnique it refuses a second binding (INV-W6).
+BindStaff(k, i) ==
+    /\ i \notin staffSet[k]
+    /\ StaffUnique => staffSet[k] = {}
+    /\ staffSet' = [staffSet EXCEPT ![k] = @ \cup {i}]
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, proofAt, revokedAt>>
+
+UnbindStaff(k, i) ==
+    /\ i \in staffSet[k]
+    /\ staffSet' = [staffSet EXCEPT ![k] = @ \ {i}]
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, proofAt, revokedAt>>
 
 Tick ==
     /\ now < MaxEpoch
     /\ now' = now + 1
-    /\ UNCHANGED <<op, hw, selfStake, holderStake, proofAt, revokedAt>>
+    /\ UNCHANGED <<op, hw, selfStake, holderStake, proofAt, revokedAt, staffSet>>
 
 Next ==
     \/ \E n \in Nodes, k \in Persons, h \in Insts \cup {Self} : AddNode(n, k, h)
@@ -271,12 +295,16 @@ Next ==
     \/ \E k \in Persons, s \in HolderStakes : SetHolderStake(k, s)
     \/ \E k \in Persons : Prove(k)
     \/ \E k \in Persons : Revoke(k)
+    \/ \E k \in Persons, i \in Insts : BindStaff(k, i) \/ UnbindStaff(k, i)
     \/ Tick
 
 Spec == Init /\ [][Next]_vars
 
-\* Nodes are interchangeable, and so are registrations under one owner (SameOwner).
+\* Nodes are interchangeable. Registrations are interchangeable only while every
+\* one has the same beneficial owner (SameOwner): configs with DistinctOwners use
+\* SymmNodes, or TLC would under-explore.
 Symm == Permutations(Nodes) \cup Permutations(Insts)
+SymmNodes == Permutations(Nodes)
 
 -----------------------------------------------------------------------------
 (* Invariants, named after the white paper tags *)
@@ -293,9 +321,13 @@ INV_W2 ==
         /\ ImplInd(k) = 0 \/ (Q <= ImplInd(k) /\ ImplInd(k) <= 2 * Q)
         /\ (Attested(k) /\ OwnNodes(k) # {}) => ImplInd(k) >= Q
 
-\* INV-W3: an owner's raw weight is exactly min(fleet(N), 2 x S) on its aggregate,
-\* N nodes and S distinct staff across all its registrations, in fixed point.
-INV_W3 == \A o \in Owners : OwnerRaw(o) = OwnerRawSpec(o)
+\* INV-W3: W_owner(O) = min(fleet(N_O), 2 x S_O, cap(n_inst) x W_total), with N_O
+\* and S_O over all of O's registrations: the credited weight never exceeds the
+\* aggregate formula, and equals it (capped) whenever the pool cap does not bind.
+INV_W3 ==
+    \A o \in Owners :
+        /\ OwnerWeight(o) <= OwnerRawSpec(o)
+        /\ CappedSum <= PoolCap => OwnerWeight(o) = Min(OwnerRawSpec(o), OwnerCap)
 
 \* INV-W4: each beneficial owner <= cap(n_inst) x W_total; pool <= PoolBps of W_total;
 \* no owner is ever credited more than its own raw weight (no redistribution).
@@ -308,8 +340,8 @@ INV_W4 ==
 \* hardware add nothing to it (they count to the employer's capped fleet).
 INV_W5 == \A k \in Persons : ImplInd(k) <= 2 * Q
 
-\* INV-W5 (P1-4): one token is staff in at most one institution.
-INV_W5_StaffOnce == \A k \in Persons : Cardinality({i \in Insts : k \in Staff(i)}) <= 1
+\* INV-W6: each token is bound as staff operator to at most one institution.
+INV_W6 == \A k \in Persons : Cardinality(staffSet[k]) <= 1
 
 \* INV-F2: holder-tier stake gives no weight; self-stake acts only through f.
 INV_F2 ==
