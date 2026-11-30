@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @notice The SbtGovernor surface this contract reads.
 interface IClassGovernor {
@@ -57,7 +58,6 @@ contract GovernedParameters {
 
     event ParameterSet(bytes32 indexed id, uint256 from, uint256 to);
 
-    error ZeroGovernor();
     error Immutable(bytes32 id);
     error Duplicate(bytes32 id);
     error BadBounds(bytes32 id);
@@ -69,9 +69,9 @@ contract GovernedParameters {
     error StepTooLarge(bytes32 id, uint256 from, uint256 to, uint256 maxStep);
     error NoChange(bytes32 id);
 
-    constructor(IClassGovernor governor_, Init[] memory params) {
-        if (address(governor_) == address(0)) revert ZeroGovernor();
-        governor = governor_;
+    constructor(address governor_, Init[] memory params) {
+        // PBA-L2-002: refuses zero and the CREATE2 factory.
+        governor = IClassGovernor(InitialAdmin.check(governor_));
         bool sawFee;
         for (uint256 i; i < params.length; ++i) {
             Init memory q = params[i];
