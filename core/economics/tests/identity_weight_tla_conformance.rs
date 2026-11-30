@@ -17,7 +17,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use citrate_economics::identity_weight::{
-    cap_bps, compute_consensus_weights, owner_raw_q, stake_factor_q, OwnerInput, TokenInput, Q,
+    cap_bps, compute_consensus_weights, owner_raw_q, stake_factor_q, OwnerInput, Q,
 };
 
 // Small model, as in IdentityWeight.cfg: 4 persons, 3 registrations with registrations 0
@@ -180,7 +180,7 @@ impl Spec {
     }
 
     /// The registry inputs registry_sync would read, under the given aggregation mode.
-    fn registry_inputs(&self, mode: Mode) -> (Vec<TokenInput>, Vec<OwnerInput>, u128) {
+    fn registry_inputs(&self, mode: Mode) -> (Vec<u128>, Vec<OwnerInput>, u128) {
         let owners: Vec<OwnerInput> = (0..OWNERS)
             .map(|o| {
                 let insts: Vec<usize> = (0..INSTS).filter(|&i| BEN_OWNER[i] == o).collect();
@@ -204,27 +204,19 @@ impl Spec {
                 }
             })
             .collect();
-        let tokens: Vec<TokenInput> = (0..PERSONS)
-            .map(|k| TokenInput {
-                token_id: k as u128 + 1,
-                individual_q: self.individual(k),
-                counted_staff_of: (0..INSTS)
-                    .find(|&i| self.staff_of(i).contains(&k))
-                    .map(|i| BEN_OWNER[i]),
-            })
-            .collect();
+        let individual: Vec<u128> = (0..PERSONS).map(|k| self.individual(k)).collect();
         let n_active = (0..INSTS).filter(|&i| self.inst_nodes(i) > 0).count() as u128;
-        (tokens, owners, n_active)
+        (individual, owners, n_active)
     }
 
     /// Every invariant of IdentityWeight.tla on the real computation. Err names the first
     /// violated invariant.
     fn check(&self, mode: Mode) -> Result<(), &'static str> {
-        let (tokens, owners, n_active) = self.registry_inputs(mode);
-        let w = compute_consensus_weights(&tokens, &owners, n_active).expect("in domain");
+        let (individual, owners, n_active) = self.registry_inputs(mode);
+        let w = compute_consensus_weights(&individual, &owners, n_active).expect("in domain");
         let total = w.w_ind_q + w.w_inst_q;
         for k in 0..PERSONS {
-            let ind = tokens[k].individual_q;
+            let ind = individual[k];
             let fresh = self.proof_at[k] >= 0
                 && self.now - self.proof_at[k] <= D
                 && (self.revoked_at[k] == -1 || self.proof_at[k] < self.revoked_at[k]);
@@ -237,7 +229,8 @@ impl Spec {
             if self.attested(k) && self.own_nodes(k) > 0 && ind < Q {
                 return Err("INV_W2");
             }
-            if ind > 2 * Q || w.token_q[k] > ind + 2 * Q {
+            // Institution weight never lands on a person's token (TOK-REV-1 P1 on #524).
+            if ind > 2 * Q || w.token_q[k] != ind {
                 return Err("INV_W5");
             }
             let insts = (0..INSTS).filter(|&i| self.staff_of(i).contains(&k)).count();

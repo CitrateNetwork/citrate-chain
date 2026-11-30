@@ -27,8 +27,6 @@ pub enum WeightError {
     ZeroMinStake,
     /// An intermediate left the u128 domain.
     Overflow,
-    /// A token names an owner index outside the owner list.
-    BadOwnerIndex,
 }
 
 fn mul(a: u128, b: u128) -> Result<u128, WeightError> {
@@ -123,17 +121,6 @@ pub fn staff_share_q(owner_weight_q: u128, staff_count: u128) -> u128 {
     owner_weight_q.checked_div(staff_count).unwrap_or(0)
 }
 
-/// One token as registry_sync reads it from ValidatorRegistryV2.tokenSnapshot plus
-/// isCountedStaff / staffOf (data source: the registry contract at the snapshot block).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TokenInput {
-    pub token_id: u128,
-    /// individualWeight(tokenId), Q16.16.
-    pub individual_q: u128,
-    /// Index into the owner list when the token is counted staff of that owner's institution.
-    pub counted_staff_of: Option<usize>,
-}
-
 /// One beneficial owner as read from ValidatorRegistryV2.ownerSnapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerInput {
@@ -145,37 +132,29 @@ pub struct OwnerInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsensusWeights {
-    /// Per token, same order as the input: individual weight + staff share.
+    /// Per token, same order as the input: individual weight only. Institution weight is
+    /// never added to a person's token (planset 02 s3.2, BDD 04 F3, INV-W5).
     pub token_q: Vec<u128>,
-    /// Per owner, same order as the input: capped and scaled institution weight.
+    /// Per owner, same order as the input: capped and scaled institution weight. The key
+    /// that casts it is decided with the key binding (C1-3).
     pub owner_q: Vec<u128>,
     pub w_ind_q: u128,
     pub w_inst_q: u128,
 }
 
-/// The reference aggregation of ValidatorRegistryV2.computeWeights, step for step.
+/// The reference aggregation of ValidatorRegistryV2.computeWeights, step for step: the input
+/// is individualWeight per token (tokenSnapshot) and ownerSnapshot per beneficial owner.
 pub fn compute_consensus_weights(
-    tokens: &[TokenInput],
+    individual_q: &[u128],
     owners: &[OwnerInput],
     n_active_institutions: u128,
 ) -> Result<ConsensusWeights, WeightError> {
-    let w_ind_q = tokens.iter().try_fold(0u128, |acc, t| add(acc, t.individual_q))?;
+    let w_ind_q = individual_q.iter().try_fold(0u128, |acc, t| add(acc, *t))?;
     let raw: Vec<u128> = owners.iter().map(|o| o.raw_q).collect();
     let owner_q = cap_and_scale(w_ind_q, n_active_institutions, &raw)?;
     let w_inst_q = owner_q.iter().try_fold(0u128, |acc, w| add(acc, *w))?;
-    let token_q = tokens
-        .iter()
-        .map(|t| match t.counted_staff_of {
-            None => Ok(t.individual_q),
-            Some(j) => {
-                let w = owner_q.get(j).ok_or(WeightError::BadOwnerIndex)?;
-                let s = owners.get(j).ok_or(WeightError::BadOwnerIndex)?.staff;
-                add(t.individual_q, staff_share_q(*w, s))
-            }
-        })
-        .collect::<Result<Vec<u128>, WeightError>>()?;
     Ok(ConsensusWeights {
-        token_q,
+        token_q: individual_q.to_vec(),
         owner_q,
         w_ind_q,
         w_inst_q,
