@@ -19,4 +19,8 @@ interface IAttestorRegistry is IMembershipRootSource {
     /// @notice The attestor's governance cap, in basis points of the live electorate, for
     ///         attestor-governance votes (INV-I8).
     function govCapBps(address attestor) external view returns (uint16);
+
+    /// @notice The attestor's governance cap as of time `t` (every change with time <= t applied;
+    ///         0 before it was first added), for SbtGovernor's snapshot tally (#567).
+    function govCapBpsAt(address attestor, uint64 t) external view returns (uint16);
 }

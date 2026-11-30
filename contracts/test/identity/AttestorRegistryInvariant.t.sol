@@ -4,6 +4,8 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {PauseSwitch} from "../helpers/PauseSwitch.sol";
 
 /// @notice Random walks over the actions of specs/tla/tok1b/AttestorRegistry.tla (Commit,
 ///         Revoke, Mint, RemoveAttestor, AddAttestor, Tick). Ghosts record what the spec's
@@ -128,6 +130,7 @@ contract AttestorRegistryInvariantTest is Test {
         reg.bindGovernor(address(gov));
         reg.bindSunset(address(sunset));
         reg.bindMinter(minter);
+        reg.bindPause(IPausable(address(new PauseSwitch())));
         reg.seal();
         h = new AttestorRegistryHandler(reg, gov, minter, a0, a1);
         targetContract(address(h));
