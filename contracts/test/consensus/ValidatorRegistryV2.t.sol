@@ -115,6 +115,34 @@ contract FixturePool {
     }
 }
 
+/// SbtGovernor stand-in: exposes the three views the registry checks and executes one call as a
+/// passed proposal of a given class (isExecuting true only during that call).
+contract FixtureGovernor {
+    uint64 public timelockDelay;
+    uint16 public quorumBps;
+    uint8 private _executing; // class + 1
+
+    constructor(uint64 timelock_, uint16 quorum_) {
+        timelockDelay = timelock_;
+        quorumBps = quorum_;
+    }
+
+    function isExecuting(uint8 c) external view returns (bool) {
+        return _executing == c + 1;
+    }
+
+    function execute(uint8 class_, address target, bytes calldata data) external {
+        _executing = class_ + 1;
+        (bool ok, bytes memory ret) = target.call(data);
+        _executing = 0;
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+    }
+}
+
 contract FixtureAttestors is IAttestorScopes {
     mapping(address => uint8) public scopes;
 
@@ -142,6 +170,7 @@ contract ValidatorRegistryV2Test is Test {
     FixtureSBT internal sbt;
     FixtureSBT internal fresh; // the same contract: freshness lives on the SBT
     FixturePool internal stk;
+    FixtureGovernor internal gov;
     FixtureAttestors internal att;
 
     address internal kyb = address(0xA77E);
@@ -164,6 +193,8 @@ contract ValidatorRegistryV2Test is Test {
         vm.roll(1_234); // the ceremony runs on a devnet that has already mined blocks
         reg.bindMemberSbt(address(sbt));
         reg.bindGrantPool(address(stk));
+        gov = new FixtureGovernor(14 days, 2000);
+        reg.bindGovernor(address(gov));
         reg.seal();
         _ed25519(true);
     }
@@ -608,6 +639,15 @@ contract ValidatorRegistryV2Test is Test {
         r2.bindGrantPool(address(p2));
         vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
         r2.bindGrantPool(address(p2));
+        vm.expectRevert(ValidatorRegistryV2.BindMissing.selector);
+        r2.seal(); // the governor is still missing
+        FixtureGovernor weakT = new FixtureGovernor(14 days - 1, 2000);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(weakT)));
+        r2.bindGovernor(address(weakT)); // timelock below GOVERNANCE_TIMELOCK_SECONDS
+        FixtureGovernor weakQ = new FixtureGovernor(14 days, 1999);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(weakQ)));
+        r2.bindGovernor(address(weakQ)); // quorum below GOVERNANCE_QUORUM_BPS
+        r2.bindGovernor(address(new FixtureGovernor(14 days, 2000)));
         vm.prank(address(0xBAD));
         vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
         r2.seal();

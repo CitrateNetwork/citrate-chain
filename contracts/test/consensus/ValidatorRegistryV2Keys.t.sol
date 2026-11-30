@@ -3,7 +3,8 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
-import {FixtureSBT, FixturePool, FixtureAttestors} from "./ValidatorRegistryV2.t.sol";
+import {FixtureSBT, FixturePool, FixtureAttestors, FixtureGovernor} from "./ValidatorRegistryV2.t.sol";
+import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 
 /// @title ValidatorRegistryV2KeysTest: consensus key binding to tokenId (TOK1B CONS-S1 C1-3, chain half)
 /// @notice INV-C4 (aggregation key with proof of possession) and INV-C5 (each validator and VRF key
@@ -17,6 +18,7 @@ contract ValidatorRegistryV2KeysTest is Test {
     ValidatorRegistryV2 internal reg;
     FixtureSBT internal sbt;
     FixturePool internal stk;
+    FixtureGovernor internal gov;
     FixtureAttestors internal att;
 
     address internal alice = address(0xA11CE);
@@ -35,6 +37,8 @@ contract ValidatorRegistryV2KeysTest is Test {
         stk = new FixturePool(address(reg));
         reg.bindMemberSbt(address(sbt));
         reg.bindGrantPool(address(stk));
+        gov = new FixtureGovernor(14 days, 2000);
+        reg.bindGovernor(address(gov));
         reg.seal();
         _verifiers(true, true);
         ka = sbt.mint(alice);
@@ -440,7 +444,7 @@ contract ValidatorRegistryV2KeysTest is Test {
             bytes21("CITRATE-CHECKPOINT-V2"),
             _le64(uint64(block.chainid)),
             GENESIS,
-            _le64(1),
+            _le64(uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS)), // the vote's epoch (X7 convention)
             _le64(height),
             blockHash,
             bytes32(uint256(1)),
@@ -525,5 +529,95 @@ contract ValidatorRegistryV2KeysTest is Test {
         reg.recordGenesisHash();
         vm.expectRevert(ValidatorRegistryV2.GenesisAlreadyRecorded.selector);
         reg.recordGenesisHash();
+    }
+    // ───────────── overall lead's decisions (owner-delegated), 2026-11-30 ─────────────
+
+    /// (2) RED TEST: the registry refuses evidence older than the generated 14-day window
+    /// (COMMITTEE_EVIDENCE_WINDOW_SECONDS), counted from the end of the votes' epoch.
+    function test_evidenceTooOldIsRefusedAtTheRegistry() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        bytes memory va = _vote(5, "x");
+        bytes memory vb = _vote(5, "y");
+        uint256 e = block.timestamp / E.COMMITTEE_EPOCH_SECONDS;
+        uint256 until = (e + 1) * E.COMMITTEE_EPOCH_SECONDS + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        assertEq(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS, 14 days, "one generated constant");
+        vm.warp(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(e), until));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertFalse(reg.tokenSlashed(ka));
+        vm.warp(until); // the last accepted second
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    function _barGroup() internal returns (bytes32 nodeI, bytes32 evidenceId) {
+        (, nodeI,) = _institutionSetup();
+        _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
+        _recordGenesis();
+        reg.submitEquivocation(keccak256("ed-i"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        evidenceId = reg.institutionBarEvidence(OWNER);
+        assertTrue(evidenceId != bytes32(0));
+        assertTrue(reg.institutionSlashed(OWNER));
+    }
+
+    /// (1) RED TEST: no path but a passed Parameter- or Attestor-class SbtGovernor proposal,
+    /// citing the evidence record, clears the bar; never by time; nothing is restored.
+    function test_institutionBarLiftsOnlyByGovernanceProposal() public {
+        (bytes32 nodeI, bytes32 ev) = _barGroup();
+        bytes memory lift = abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (OWNER, ev));
+        // anyone, the ceremony deployer (this test), the institution admin
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        reg.liftInstitutionBar(OWNER, ev);
+        vm.prank(instAdmin);
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        reg.liftInstitutionBar(OWNER, ev);
+        // the governor itself, but not executing a proposal
+        vm.prank(address(gov));
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        reg.liftInstitutionBar(OWNER, ev);
+        // a General-class proposal
+        vm.expectRevert(ValidatorRegistryV2.NotGovernanceProposal.selector);
+        gov.execute(0, address(reg), lift);
+        // time never lifts it
+        vm.warp(block.timestamp + 3_650 days);
+        assertTrue(reg.institutionSlashed(OWNER), "no lift by time");
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.OwnerGroupSlashed.selector, OWNER));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-j"), new bytes(64), _vrf(950), _bls(keccak256("bls-j")), new bytes(96));
+        // the proposal must cite the evidence record that barred the group
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.WrongEvidence.selector, OWNER, bytes32(uint256(1))));
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (OWNER, bytes32(uint256(1)))));
+        // a Parameter-class proposal naming the group and citing the evidence lifts it
+        gov.execute(1, address(reg), lift);
+        assertFalse(reg.institutionSlashed(OWNER));
+        assertEq(reg.institutionBarEvidence(OWNER), bytes32(0));
+        // nothing restored: the old key set stays dead and its keys stay burned
+        assertFalse(reg.institutionKeySetOf(OWNER).live);
+        bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(951), _bls(keccak256("bls-k")), new bytes(96));
+        _bindInst(OWNER, nodeI, keccak256("ed-new"), 952, keccak256("bls-new"));
+        assertTrue(reg.institutionKeySetOf(OWNER).live, "a NEW key set after the lift");
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotBarred.selector, OWNER));
+        gov.execute(2, address(reg), lift); // nothing left to lift
+    }
+
+    function test_institutionBarLiftByAttestorClass() public {
+        (, bytes32 ev) = _barGroup();
+        gov.execute(2, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (OWNER, ev)));
+        assertFalse(reg.institutionSlashed(OWNER));
+    }
+
+    /// A token's slash has no lift path at all: governance cannot rebind a slashed token's keys.
+    function test_tokenSlashHasNoLiftPath() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        bytes32 g = bytes32(uint256(ka)); // even a lift naming the token id as a group does nothing
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotBarred.selector, g));
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (g, bytes32(0))));
+        assertTrue(reg.tokenSlashed(ka));
     }
 }
