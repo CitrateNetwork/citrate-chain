@@ -41,8 +41,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use citrate_consensus::crypto::registration_digest;
 use citrate_wallet_core::{sign_eip155_legacy_tx, LegacyTxFields};
+// The staker key signs on libsecp256k1 through wallet-core.
+use citrate_wallet_core::Secp256k1Key as Secp256k1SigningKey;
 use clap::Parser;
-use k256::ecdsa::SigningKey as Secp256k1SigningKey;
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 
@@ -309,12 +310,7 @@ fn encode_register_validator(proposer_pubkey: &[u8; 32], sig: &[u8; 64]) -> Vec<
 
 /// EVM address of a secp256k1 key: keccak256(uncompressed_pubkey[1..])[12..32].
 fn evm_address_of_secp256k1(key: &Secp256k1SigningKey) -> [u8; 20] {
-    let vk = key.verifying_key();
-    let point = vk.to_encoded_point(false);
-    let hash = keccak256(point.as_bytes().get(1..).unwrap_or_default());
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&hash[12..32]);
-    out
+    key.address_bytes()
 }
 
 fn keccak256(data: &[u8]) -> [u8; 32] {
