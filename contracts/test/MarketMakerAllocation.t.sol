@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Archive notice: superseded tokenomics experiment; not the planned tokenomics.
+// Final versions will be published before mainnet. Comment only; behaviour unchanged.
 pragma solidity ^0.8.26;
 
 import "forge-std/Test.sol";
