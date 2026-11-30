@@ -279,6 +279,23 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         return _status[tokenId];
     }
 
+    /// @notice Per-person identity key for NodeGrantPool (X8, INV-G5: a slash is recorded per
+    ///         identity): the token's nullifier N = Poseidon(scope, secret). Fixed at mint; a
+    ///         re-proof must carry the same nullifier (NonRevocationReproof.NullifierMismatch), and
+    ///         a renewal keeps the holder secret, so it never changes; distinct secrets give
+    ///         distinct values. 0 for an unminted token. Not personal data (INV-I1): it is the
+    ///         public nullifier the mint already emitted.
+    function identityOf(uint256 tokenId) external view returns (bytes32) {
+        return bytes32(_tokens[tokenId].nullifier);
+    }
+
+    /// @notice Grant eligibility for NodeGrantPool (X8): live (Active and attested now) AND the
+    ///         attestation is dated after the bound attestor's latest revocation (a fresh
+    ///         re-proof, NonRevocationReproof.isPayoutEligible).
+    function isEligible(uint256 tokenId) external view returns (bool) {
+        return isLive(tokenId) && isPayoutEligible(tokenId);
+    }
+
     /// @notice The attestor whose tree backed the mint; INV-I8 counts the token for it even if a
     ///         later re-proof uses another attestor (NonRevocationReproof.attestorOf).
     function mintAttestorOf(uint256 tokenId) external view returns (address) {

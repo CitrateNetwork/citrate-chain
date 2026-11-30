@@ -23,19 +23,22 @@ contract AttestorRegistryTest is Test {
     uint8 internal KYB;
     uint8 internal DEVICE;
 
-    uint64 internal constant EPOCH = 1 days;
+    // owner 2026-11-30 06:45Z (constructor inputs until TOK-ECON-B's generated constants land)
+    uint64 internal constant EPOCH = 3600;
+    uint32 internal constant MAX_MINT_CAP = 500;
+    uint16 internal constant MAX_GOV_CAP_BPS = 3300;
     uint256 internal constant FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, EPOCH);
+        reg = new AttestorRegistry(gov, EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
         KYC = reg.SCOPE_KYC_INDIVIDUAL();
         KYB = reg.SCOPE_KYB_ORG();
         DEVICE = reg.SCOPE_DEVICE();
         vm.startPrank(gov);
-        reg.addAttestor(kycA, KYC, 3, 5000);
-        reg.addAttestor(kybB, KYB, 3, 5000);
+        reg.addAttestor(kycA, KYC, 3, 3300);
+        reg.addAttestor(kybB, KYB, 3, 3300);
         reg.setMinter(KYC, minter);
         vm.stopPrank();
     }
@@ -112,6 +115,10 @@ contract AttestorRegistryTest is Test {
         reg.addAttestor(address(0xC3), KYC, 0, 100);
         vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
         reg.addAttestor(address(0xC3), KYC, 1, 10_001);
+        vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
+        reg.addAttestor(address(0xC3), KYC, 1, MAX_GOV_CAP_BPS + 1);
+        vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
+        reg.addAttestor(address(0xC3), KYC, MAX_MINT_CAP + 1, 100);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorActive.selector, kycA));
         reg.addAttestor(kycA, KYC, 1, 100);
         vm.stopPrank();
@@ -132,7 +139,7 @@ contract AttestorRegistryTest is Test {
         assertFalse(reg.hasScope(kycA, KYB));
         assertFalse(reg.hasScope(kycA, KYC | KYB));
         assertEq(reg.mintCap(kycA), 3);
-        assertEq(reg.govCapBps(kycA), 5000);
+        assertEq(reg.govCapBps(kycA), 3300);
         assertEq(reg.minterOf(KYC), minter);
     }
 
@@ -361,7 +368,7 @@ contract AttestorRegistryTest is Test {
         vm.startPrank(gov);
         reg.setMinter(KYC, minter2);
         reg.removeAttestor(kycA);
-        reg.addAttestor(kycA, KYC, 3, 5000);
+        reg.addAttestor(kycA, KYC, 3, 3300);
         reg.setScopes(kybB, KYB | KYC);
         vm.stopPrank();
         vm.warp(block.timestamp + 10 * EPOCH);
@@ -429,7 +436,48 @@ contract AttestorRegistryTest is Test {
 
     function test_constructor_validates() public {
         vm.expectRevert(AttestorRegistry.InvalidEpoch.selector);
-        new AttestorRegistry(gov, 0);
+        new AttestorRegistry(gov, 0, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
+        vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
+        new AttestorRegistry(gov, EPOCH, 0, MAX_GOV_CAP_BPS);
+        vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
+        new AttestorRegistry(gov, EPOCH, MAX_MINT_CAP, 10_001);
+    }
+
+    /// owner 2026-11-30 06:45Z: epoch 3,600 s, mint cap <= 500 per epoch, governance share cap
+    /// <= 3,300 bps; governance can set lower values but never exceed the bounds.
+    function test_ownerBounds_0645Z() public {
+        assertEq(reg.mintEpochSeconds(), 3600);
+        assertEq(reg.maxMintCap(), 500);
+        assertEq(reg.maxGovCapBps(), 3300);
+        vm.startPrank(gov);
+        reg.setMintCap(kycA, 500);
+        reg.setGovCapBps(kycA, 3300);
+        vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
+        reg.setMintCap(kycA, 501);
+        vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
+        reg.setGovCapBps(kycA, 3301);
+        reg.setMintCap(kycA, 10);
+        reg.setGovCapBps(kycA, 1000);
+        vm.stopPrank();
+        assertEq(reg.mintCap(kycA), 10);
+        assertEq(reg.govCapBps(kycA), 1000);
+    }
+
+    /// 500 mints fit in one 3,600 s epoch; the 501st waits for the next epoch.
+    function test_ownerCap_500PerHourEpoch() public {
+        vm.prank(gov);
+        reg.setMintCap(kycA, 500);
+        vm.warp((block.timestamp / EPOCH) * EPOCH); // start of an epoch
+        for (uint256 n = 1; n <= 500; ++n) {
+            vm.prank(minter);
+            reg.consumeMint(KYC, kycA, n);
+        }
+        vm.prank(minter);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA));
+        reg.consumeMint(KYC, kycA, 501);
+        vm.warp(block.timestamp + EPOCH);
+        vm.prank(minter);
+        reg.consumeMint(KYC, kycA, 501);
     }
 
     function test_implementsRootSource() public view {

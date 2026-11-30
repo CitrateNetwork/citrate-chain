@@ -41,14 +41,14 @@ contract MemberSBTv2Test is Test {
 
     function setUp() public {
         vm.warp(T0);
-        reg = new AttestorRegistry(gov, 1 days);
+        reg = new AttestorRegistry(gov, 3600, 500, 3300); // owner 2026-11-30 06:45Z
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, GRACE);
         sbt = new MemberSBTv2(reg, ver, gov, WINDOW, slasher);
         vm.startPrank(gov);
-        reg.addAttestor(kycA, 1, 100, 5000);
+        reg.addAttestor(kycA, 1, 100, 3300);
         reg.addAttestor(kycC, 1, 100, 2500);
-        reg.addAttestor(kybB, 2, 100, 5000);
+        reg.addAttestor(kybB, 2, 100, 3300);
         reg.setMinter(1, address(sbt));
         vm.stopPrank();
         _commit(kycA, 7, ROOT);
@@ -507,16 +507,89 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.liveCount(), 0);
     }
 
+    // ── X5 addendum for NodeGrantPool (TOK-ECON2, chain#528): identityOf, isEligible ──
+
+    /// identityOf = bytes32(nullifier): fixed at mint, unchanged by a re-proof, zero if unminted,
+    /// distinct for distinct holder secrets.
+    function test_identityOf_isTheNullifier_stableAcrossReproof() public {
+        assertEq(sbt.identityOf(1), bytes32(0));
+        _mintAlice();
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
+        assertEq(sbt.identityOf(2), bytes32(N_BOB));
+        assertTrue(sbt.identityOf(1) != sbt.identityOf(2));
+        vm.warp(T0 + 10 days);
+        _reproveNow(1, ROOT + 60, N_ALICE);
+        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
+        // a re-proof can never change it: another nullifier is refused for this token
+        _commit(kycA, 9061, ROOT + 61);
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT + 61, N_BOB, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
+        vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NullifierMismatch.selector, uint256(1)));
+        sbt.reprove(1, p);
+    }
+
+    /// isEligible = live (Active and attested) AND a re-proof dated after the bound attestor's
+    /// latest revocation (NonRevocationReproof.isPayoutEligible).
+    function test_isEligible_requiresLiveAndFreshProof() public {
+        assertFalse(sbt.isEligible(1)); // unminted
+        _mintAlice();
+        _mint(bob, kycA, ROOT, N_BOB);
+        vm.warp(T0 + 1 days);
+        assertTrue(sbt.isEligible(1));
+        // any revocation by the bound attestor makes earlier proofs stale for money paths
+        uint256[] memory a = new uint256[](1);
+        a[0] = 7;
+        vm.prank(kycA);
+        reg.revoke(1, a, 777);
+        assertTrue(sbt.isLive(1));
+        assertFalse(sbt.isEligible(1));
+        vm.warp(T0 + 1 days + 1);
+        _reproveNow(1, ROOT + 70, N_ALICE);
+        assertTrue(sbt.isEligible(1));
+        // suspended: not eligible
+        vm.prank(slasher);
+        sbt.suspend(1);
+        assertFalse(sbt.isEligible(1));
+        // lapsed: not eligible
+        uint64 late = T0 + WINDOW + 2 days;
+        vm.warp(late);
+        assertFalse(sbt.isEligible(2));
+        // lapsed, synced out, then re-proved but not yet synced back: still not eligible
+        sbt.syncAttestation(2);
+        vm.warp(late + 1);
+        _reproveNow(2, ROOT + 80, N_BOB);
+        assertTrue(sbt.isPayoutEligible(2));
+        assertFalse(sbt.isEligible(2));
+        sbt.syncAttestation(2);
+        assertTrue(sbt.isEligible(2));
+    }
+
+    /// X7 (TOK-CONS, chain#524): attestedUntil(uint256) returns (uint64) is a public view on
+    /// MemberSBTv2 itself, reachable by its plain selector.
+    function test_attestedUntil_publicViewForValidatorRegistry() public {
+        _mintAlice();
+        (bool ok, bytes memory r) =
+            address(sbt).staticcall(abi.encodeWithSignature("attestedUntil(uint256)", uint256(1)));
+        assertTrue(ok);
+        assertEq(abi.decode(r, (uint64)), T0 + WINDOW);
+        (ok, r) = address(sbt).staticcall(abi.encodeWithSignature("attestedUntil(uint256)", uint256(99)));
+        assertTrue(ok);
+        assertEq(abi.decode(r, (uint64)), 0);
+    }
+
     // ── INV-I8: attestor share for attestor-governance votes ───────────
 
     function test_countedForAttestorVote_capsShare() public {
-        _mintAlice(); // kycA, cap 50%
+        _mintAlice(); // kycA, cap 33% (owner 06:45Z bound 3,300 bps)
         _mint(bob, kycA, ROOT, N_BOB); // kycA
         _mint(address(0xD0), kycC, ROOT + 1, 6161); // kycC, cap 25%
         _mint(address(0xD1), kycC, ROOT + 1, 7171); // kycC
-        assertEq(sbt.liveCount(), 4);
-        assertEq(sbt.countedForAttestorVote(kycA), 2); // min(2, 50% of 4)
-        assertEq(sbt.countedForAttestorVote(kycC), 1); // min(2, 25% of 4)
+        _mint(address(0xD2), kycA, ROOT, 8181); // kycA
+        _mint(address(0xD3), kycA, ROOT, 9191); // kycA
+        assertEq(sbt.liveCount(), 6);
+        assertEq(sbt.countedForAttestorVote(kycA), 1); // min(4, floor(33% of 6) = 1)
+        assertEq(sbt.countedForAttestorVote(kycC), 1); // min(2, floor(25% of 6) = 1)
         assertEq(sbt.countedForAttestorVote(kybB), 0);
     }
 

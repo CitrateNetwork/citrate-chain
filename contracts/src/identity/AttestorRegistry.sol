@@ -77,8 +77,14 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         bool revoked;
     }
 
-    /// @notice Length of a mint-cap epoch in seconds (set at deploy by the genesis builder).
+    /// @notice Length of a mint-cap epoch in seconds. Owner 2026-11-30 06:45Z: 3,600 s.
     uint64 public immutable mintEpochSeconds;
+    /// @notice Upper bound on any attestor's mints per epoch. Owner 2026-11-30 06:45Z: 500.
+    uint32 public immutable maxMintCap;
+    /// @notice Upper bound on any attestor's governance share cap (INV-I8), basis points of the
+    ///         live electorate. Owner 2026-11-30 06:45Z: 3,300 (the attestor-class quorum sits
+    ///         below it).
+    uint16 public immutable maxGovCapBps;
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
@@ -134,11 +140,22 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
 
     // ── construction ───────────────────────────────────────────────────
 
+    /// Constructor inputs until TOK-ECON-B's generated constants land (salt-economics.toml keys
+    /// attestor_mint_epoch_seconds, attestor_mint_cap_per_epoch, attestor gov share cap); the
+    /// genesis builder passes the owner's 06:45Z values: 3600, 500, 3300.
     /// @param governance_       SbtGovernor's executor (timelocked, bounded)
     /// @param mintEpochSeconds_ epoch length for mint caps
-    constructor(address governance_, uint64 mintEpochSeconds_) Governable(governance_) {
+    /// @param maxMintCap_       bound on every attestor's mint cap per epoch
+    /// @param maxGovCapBps_     bound on every attestor's governance share cap
+    constructor(address governance_, uint64 mintEpochSeconds_, uint32 maxMintCap_, uint16 maxGovCapBps_)
+        Governable(governance_)
+    {
         if (mintEpochSeconds_ == 0) revert InvalidEpoch();
+        if (maxMintCap_ == 0) revert InvalidMintCap();
+        if (maxGovCapBps_ > BPS) revert InvalidGovCap();
         mintEpochSeconds = mintEpochSeconds_;
+        maxMintCap = maxMintCap_;
+        maxGovCapBps = maxGovCapBps_;
     }
 
     // ── governance ─────────────────────────────────────────────────────
@@ -147,8 +164,8 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     function addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) external onlyGovernance {
         if (attestor == address(0)) revert ZeroAddress();
         _requireScopes(scopes);
-        if (cap == 0) revert InvalidMintCap();
-        if (govCap > BPS) revert InvalidGovCap();
+        if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
+        if (govCap > maxGovCapBps) revert InvalidGovCap();
         Attestor storage a = _attestors[attestor];
         if (a.active) revert AttestorActive(attestor);
         a.active = true;
@@ -174,13 +191,13 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     }
 
     function setMintCap(address attestor, uint32 cap) external onlyGovernance {
-        if (cap == 0) revert InvalidMintCap();
+        if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
         _requireKnown(attestor).mintCap = cap;
         emit MintCapSet(attestor, cap);
     }
 
     function setGovCapBps(address attestor, uint16 govCap) external onlyGovernance {
-        if (govCap > BPS) revert InvalidGovCap();
+        if (govCap > maxGovCapBps) revert InvalidGovCap();
         _requireKnown(attestor).govCapBps = govCap;
         emit GovCapSet(attestor, govCap);
     }
