@@ -3,10 +3,13 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
+import {IMembershipRootSource} from "../../src/identity/zk/IMembershipRootSource.sol";
 import {Governable} from "../../src/lib/Governable.sol";
 
-/// @notice TOK1B ID-S2 I2-2, red first. Each test names the invariant of
-///         specs/tla/tok1b/AttestorRegistry.tla (T2-3) or the BDD scenario of planset 04 F2.
+/// @notice TOK1B ID-S2 I2-2. Each test names the invariant of specs/tla/tok1b/AttestorRegistry.tla
+///         (T2-3) or the BDD scenario of planset 04 F2. Revocation model: Semaphore v4 unchanged
+///         (TOK-ZK, chain#525): a revoked leaf is zeroed off chain and the new commitment root is
+///         posted; IMembershipRootSource is what the verifier reads.
 contract AttestorRegistryTest is Test {
     AttestorRegistry internal reg;
 
@@ -21,13 +24,12 @@ contract AttestorRegistryTest is Test {
     uint8 internal DEVICE;
 
     uint64 internal constant EPOCH = 1 days;
-    uint256 internal constant EMPTY_REV_ROOT = 0x1111;
     uint256 internal constant FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, EPOCH, EMPTY_REV_ROOT);
+        reg = new AttestorRegistry(gov, EPOCH);
         KYC = reg.SCOPE_KYC_INDIVIDUAL();
         KYB = reg.SCOPE_KYB_ORG();
         DEVICE = reg.SCOPE_DEVICE();
@@ -50,10 +52,13 @@ contract AttestorRegistryTest is Test {
         reg.commit(scope, _one(c), root);
     }
 
-    function _mint(uint256 root, uint256 nullifier) internal {
-        uint256 rev = reg.revocationRoot(kycA, KYC); // read before the prank
+    function _mint(uint256 nullifier) internal {
         vm.prank(minter);
-        reg.consumeMint(KYC, kycA, root, rev, nullifier);
+        reg.consumeMint(KYC, kycA, nullifier);
+    }
+
+    function _status(address att, uint8 scope, uint256 root) internal view returns (bool known, uint64 sup) {
+        return reg.rootStatus(att, scope, root);
     }
 
     // ── scope constants ────────────────────────────────────────────────
@@ -125,6 +130,7 @@ contract AttestorRegistryTest is Test {
         assertTrue(reg.isActive(kycA));
         assertTrue(reg.hasScope(kycA, KYC));
         assertFalse(reg.hasScope(kycA, KYB));
+        assertFalse(reg.hasScope(kycA, KYC | KYB));
         assertEq(reg.mintCap(kycA), 3);
         assertEq(reg.govCapBps(kycA), 5000);
         assertEq(reg.minterOf(KYC), minter);
@@ -159,6 +165,7 @@ contract AttestorRegistryTest is Test {
         vm.prank(gov);
         reg.removeAttestor(kycA);
         assertFalse(reg.isActive(kycA));
+        assertFalse(reg.hasScope(kycA, KYC));
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.commit(KYC, _one(7), 99);
@@ -173,16 +180,22 @@ contract AttestorRegistryTest is Test {
         reg.commit(KYC, _one(7), 99);
     }
 
-    function test_commit_duplicate_reverts_evenAcrossAttestors() public {
+    function test_commit_duplicateInOwnTree_reverts() public {
         _commit(kycA, KYC, 7, 99);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AlreadyCommitted.selector, 7));
         reg.commit(KYC, _one(7), 100);
+    }
+
+    /// TOK-REV-2 #521 P3: another attestor cannot grief a batch by front-running its values.
+    function test_commit_sameValueOtherAttestor_doesNotBlock() public {
         vm.prank(gov);
         reg.setScopes(kybB, KYB | KYC);
-        vm.prank(kybB);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AlreadyCommitted.selector, 7));
-        reg.commit(KYC, _one(7), 100);
+        _commit(kybB, KYC, 7, 500);
+        _commit(kycA, KYC, 7, 99);
+        (address att,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
+        assertEq(att, kycA);
+        assertFalse(revoked);
     }
 
     function test_commit_rejectsZeroAndOutOfFieldValues() public {
@@ -209,48 +222,85 @@ contract AttestorRegistryTest is Test {
         _commit(kycA, KYC, 9, 100);
 
         assertEq(reg.commitmentRoot(kycA, KYC), 100);
-        assertTrue(reg.isKnownRoot(kycA, KYC, 99));
-        assertTrue(reg.isKnownRoot(kycA, KYC, 100));
-        assertFalse(reg.isKnownRoot(kycA, KYC, 101));
-        assertFalse(reg.isKnownRoot(kybB, KYC, 100));
         assertEq(reg.commitmentCount(kycA, KYC), 3);
-
         bytes32 h = keccak256(abi.encode(bytes32(0), uint256(7)));
         h = keccak256(abi.encode(h, uint256(8)));
         h = keccak256(abi.encode(h, uint256(9)));
         assertEq(reg.commitmentLog(kycA, KYC), h);
-
-        (address att, uint8 scope, bool revoked) = reg.commitmentInfo(8);
-        assertEq(att, kycA);
-        assertEq(scope, KYC);
-        assertFalse(revoked);
     }
 
-    // ── revocation ─────────────────────────────────────────────────────
+    // ── IMembershipRootSource (what the verifier reads, chain#525) ─────
 
-    function test_revocationRoot_startsAtEmptyTreeRoot() public view {
-        assertEq(reg.revocationRoot(kycA, KYC), EMPTY_REV_ROOT);
-    }
-
-    function test_revoke_onlyByCommittingAttestor() public {
+    function test_rootStatus_currentThenSuperseded() public {
+        (bool known, uint64 sup) = _status(kycA, KYC, 99);
+        assertFalse(known);
+        assertEq(sup, 0);
         _commit(kycA, KYC, 7, 99);
-        vm.prank(gov);
-        reg.setScopes(kybB, KYB | KYC);
-        vm.prank(kybB);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotCommitter.selector, 7));
+        (known, sup) = _status(kycA, KYC, 99);
+        assertTrue(known);
+        assertEq(sup, 0);
+        vm.warp(block.timestamp + 50);
+        _commit(kycA, KYC, 8, 100);
+        (known, sup) = _status(kycA, KYC, 99);
+        assertTrue(known);
+        assertEq(sup, block.timestamp);
+        (known, sup) = _status(kycA, KYC, 100);
+        assertTrue(known);
+        assertEq(sup, 0);
+        // roots are per (attestor, scope)
+        (known,) = _status(kybB, KYC, 100);
+        assertFalse(known);
+        (known,) = _status(kycA, KYB, 100);
+        assertFalse(known);
+    }
+
+    /// TOK-REV-2 #521 P1: no rollback. A root, once posted, can never be posted again, so an
+    /// attestor cannot restore a pre-revocation root.
+    function test_rootPostedOnce_noRollback() public {
+        _commit(kycA, KYC, 7, 99);
+        vm.prank(kycA);
         reg.revoke(KYC, _one(7), 555);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(99)));
+        reg.commit(KYC, _one(8), 99);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(555)));
+        reg.commit(KYC, _one(8), 555);
+        _commit(kycA, KYC, 8, 556);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(99)));
+        reg.revoke(KYC, _one(8), 99);
+    }
+
+    // ── revocation (Semaphore model: zeroed leaf, new commitment root) ─
+
+    function test_revoke_supersedesRootAndStampsTime() public {
+        _commit(kycA, KYC, 7, 99);
+        assertEq(reg.lastRevocationAt(kycA, KYC), 0);
+        vm.warp(block.timestamp + 10);
+        vm.prank(kycA);
+        reg.revoke(KYC, _one(7), 555);
+        assertEq(reg.commitmentRoot(kycA, KYC), 555);
+        (bool known, uint64 sup) = _status(kycA, KYC, 99);
+        assertTrue(known);
+        assertEq(sup, block.timestamp);
+        assertEq(reg.lastRevocationAt(kycA, KYC), block.timestamp);
+        (,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
+        assertTrue(revoked);
+        assertEq(reg.revocationCount(kycA, KYC), 1);
+        assertEq(reg.revocationLog(kycA, KYC), keccak256(abi.encode(bytes32(0), uint256(7))));
     }
 
     function test_revoke_unknownOrDoubleOrWrongScope_reverts() public {
         vm.prank(kycA);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotCommitter.selector, 7));
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(KYC, _one(7), 555);
 
         _commit(kycA, KYC, 7, 99);
         vm.prank(gov);
         reg.setScopes(kycA, KYC | DEVICE);
         vm.prank(kycA);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.ScopeMismatch.selector, 7));
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(DEVICE, _one(7), 555);
 
         vm.prank(kycA);
@@ -260,58 +310,53 @@ contract AttestorRegistryTest is Test {
         reg.revoke(KYC, _one(7), 556);
     }
 
-    function test_revoke_updatesRootAndMarks() public {
+    /// Only the committing attestor can revoke its leaf: another attestor's tree is separate.
+    function test_revoke_otherAttestorsCommitment_reverts() public {
         _commit(kycA, KYC, 7, 99);
-        vm.prank(kycA);
+        vm.prank(gov);
+        reg.setScopes(kybB, KYB | KYC);
+        vm.prank(kybB);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(KYC, _one(7), 555);
-        assertEq(reg.revocationRoot(kycA, KYC), 555);
-        (,, bool revoked) = reg.commitmentInfo(7);
-        assertTrue(revoked);
-        assertEq(reg.revocationRootUpdatedAt(kycA, KYC), block.timestamp);
     }
 
-    /// Revocation only ever increases safety, so a removed attestor can still revoke.
-    function test_revoke_stillAllowedAfterRemoval() public {
+    /// TOK-REV-2 #521 P1 (a): a removed attestor is frozen; its roots cannot move.
+    function test_removedAttestor_isFrozen() public {
         _commit(kycA, KYC, 7, 99);
         vm.prank(gov);
         reg.removeAttestor(kycA);
         vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.revoke(KYC, _one(7), 555);
-        assertEq(reg.revocationRoot(kycA, KYC), 555);
+        assertEq(reg.commitmentRoot(kycA, KYC), 99);
     }
 
     // ── consumeMint: nullifier (INV-I2, INV-I3), scope (INV-I4), cap (INV-I5) ──
 
     function test_consumeMint_onlyMinter() public {
-        _commit(kycA, KYC, 7, 99);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotMinter.selector, stranger));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 42);
+        reg.consumeMint(KYC, kycA, 42);
     }
 
     function test_consumeMint_marksNullifierAndCounts() public {
-        _commit(kycA, KYC, 7, 99);
-        _mint(99, 42);
+        _mint(42);
         assertTrue(reg.isNullifierUsed(KYC, 42));
         assertEq(reg.mintsThisEpoch(kycA), 1);
     }
 
     /// BDD F2 "A second SBT for the same person is refused"; INV-I3.
     function test_consumeMint_nullifierReuse_reverts() public {
-        _commit(kycA, KYC, 7, 99);
-        _commit(kycA, KYC, 8, 100); // the same person's renewal, same secret, same nullifier
-        _mint(99, 42);
+        _mint(42);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, 42));
-        reg.consumeMint(KYC, kycA, 100, EMPTY_REV_ROOT, 42);
+        reg.consumeMint(KYC, kycA, 42);
     }
 
     /// INV-I3: a used nullifier stays used across a minter change, a removal and re-add,
     /// a new epoch and another attestor.
     function test_consumeMint_nullifierNeverReusable() public {
-        _commit(kycA, KYC, 7, 99);
-        _mint(99, 42);
-
+        _mint(42);
         address minter2 = address(0x5B8);
         vm.startPrank(gov);
         reg.setMinter(KYC, minter2);
@@ -320,112 +365,77 @@ contract AttestorRegistryTest is Test {
         reg.setScopes(kybB, KYB | KYC);
         vm.stopPrank();
         vm.warp(block.timestamp + 10 * EPOCH);
-        _commit(kybB, KYC, 8, 200);
 
         vm.startPrank(minter2);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, 42));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 42);
+        reg.consumeMint(KYC, kycA, 42);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, 42));
-        reg.consumeMint(KYC, kybB, 200, EMPTY_REV_ROOT, 42);
+        reg.consumeMint(KYC, kybB, 42);
         vm.stopPrank();
     }
 
     function test_consumeMint_rejectsZeroAndOutOfFieldNullifier() public {
-        _commit(kycA, KYC, 7, 99);
         vm.startPrank(minter);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 0);
+        reg.consumeMint(KYC, kycA, 0);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, FIELD);
+        reg.consumeMint(KYC, kycA, FIELD);
         vm.stopPrank();
-    }
-
-    function test_consumeMint_unknownRoot_reverts() public {
-        _commit(kycA, KYC, 7, 99);
-        vm.prank(minter);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownRoot.selector, uint256(98)));
-        reg.consumeMint(KYC, kycA, 98, EMPTY_REV_ROOT, 42);
-    }
-
-    /// A root posted by another attestor (or for another scope) does not count.
-    function test_consumeMint_rootOfOtherAttestor_reverts() public {
-        vm.prank(gov);
-        reg.setScopes(kybB, KYB | KYC);
-        _commit(kybB, KYC, 7, 99);
-        vm.prank(minter);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownRoot.selector, uint256(99)));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 42);
-    }
-
-    /// INV-I5 / H.4: the proof must be against the CURRENT revocation root, so a credential
-    /// revoked after the proof was built cannot mint.
-    function test_consumeMint_staleRevocationRoot_reverts() public {
-        _commit(kycA, KYC, 7, 99);
-        _commit(kycA, KYC, 8, 100);
-        vm.prank(kycA);
-        reg.revoke(KYC, _one(7), 555);
-        vm.prank(minter);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.StaleRevocationRoot.selector, EMPTY_REV_ROOT));
-        reg.consumeMint(KYC, kycA, 100, EMPTY_REV_ROOT, 42);
-        vm.prank(minter);
-        reg.consumeMint(KYC, kycA, 100, 555, 42);
     }
 
     /// INV-I4: a removed attestor's tree no longer admits mints.
     function test_consumeMint_removedAttestor_reverts() public {
-        _commit(kycA, KYC, 7, 99);
         vm.prank(gov);
         reg.removeAttestor(kycA);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 42);
+        reg.consumeMint(KYC, kycA, 42);
     }
 
-    /// INV-I4: out-of-scope attestation cannot mint, even through a known root.
-    function test_consumeMint_scopeWithdrawn_reverts() public {
-        _commit(kycA, KYC, 7, 99);
+    /// INV-I4: an out-of-scope attestation cannot mint.
+    function test_consumeMint_outOfScope_reverts() public {
         vm.prank(gov);
-        reg.setScopes(kycA, KYB);
+        reg.setMinter(KYB, minter);
         vm.prank(minter);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.OutOfScope.selector, kycA, KYC));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 42);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.OutOfScope.selector, kycA, KYB));
+        reg.consumeMint(KYB, kycA, 42);
     }
 
     /// INV-I5: mints per attestor per epoch <= cap; the counter resets at the next epoch.
     function test_consumeMint_capPerEpoch() public {
-        _commit(kycA, KYC, 7, 99);
-        _mint(99, 1);
-        _mint(99, 2);
-        _mint(99, 3);
+        _mint(1);
+        _mint(2);
+        _mint(3);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 4);
+        reg.consumeMint(KYC, kycA, 4);
         assertEq(reg.mintsThisEpoch(kycA), 3);
 
         vm.warp((block.timestamp / EPOCH + 1) * EPOCH);
         assertEq(reg.mintsThisEpoch(kycA), 0);
-        _mint(99, 4);
+        _mint(4);
         assertEq(reg.mintsThisEpoch(kycA), 1);
     }
 
     function test_consumeMint_capLoweredMidEpoch_applies() public {
-        _commit(kycA, KYC, 7, 99);
-        _mint(99, 1);
-        _mint(99, 2);
+        _mint(1);
+        _mint(2);
         vm.prank(gov);
         reg.setMintCap(kycA, 2);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, 3);
+        reg.consumeMint(KYC, kycA, 3);
     }
 
     function test_constructor_validates() public {
         vm.expectRevert(AttestorRegistry.InvalidEpoch.selector);
-        new AttestorRegistry(gov, 0, EMPTY_REV_ROOT);
-        vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        new AttestorRegistry(gov, EPOCH, 0);
-        vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        new AttestorRegistry(gov, EPOCH, FIELD);
+        new AttestorRegistry(gov, 0);
+    }
+
+    function test_implementsRootSource() public view {
+        IMembershipRootSource src = IMembershipRootSource(address(reg));
+        assertTrue(src.hasScope(kycA, KYC));
+        assertEq(src.lastRevocationAt(kycA, KYC), 0);
     }
 
     // ── fuzz ───────────────────────────────────────────────────────────
@@ -433,11 +443,10 @@ contract AttestorRegistryTest is Test {
     /// INV-I3 for any nullifier: the second consume always reverts.
     function testFuzz_nullifierSecondUseAlwaysReverts(uint256 n) public {
         n = bound(n, 1, FIELD - 1);
-        _commit(kycA, KYC, 7, 99);
-        _mint(99, n);
+        _mint(n);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n));
-        reg.consumeMint(KYC, kycA, 99, EMPTY_REV_ROOT, n);
+        reg.consumeMint(KYC, kycA, n);
     }
 
     /// INV-I4 for any scope value: a KYC-only attestor commits only in KYC.
@@ -446,5 +455,17 @@ contract AttestorRegistryTest is Test {
         vm.prank(kycA);
         vm.expectRevert();
         reg.commit(scope, _one(7), 99);
+    }
+
+    /// No rollback for any root sequence: every posted root is refused a second time.
+    function testFuzz_rootNeverReposted(uint256 r1, uint256 r2) public {
+        r1 = bound(r1, 1, FIELD - 1);
+        r2 = bound(r2, 1, FIELD - 1);
+        vm.assume(r1 != r2);
+        _commit(kycA, KYC, 7, r1);
+        _commit(kycA, KYC, 8, r2);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, r1));
+        reg.commit(KYC, _one(9), r1);
     }
 }
