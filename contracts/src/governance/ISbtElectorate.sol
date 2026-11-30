@@ -17,4 +17,10 @@ interface ISbtElectorate {
 
     /// @notice Number of live tokens now.
     function liveCount() external view returns (uint256);
+
+    /// @notice Whether `tokenId` was live once every status change with time <= `t` applied.
+    function liveAt(uint256 tokenId, uint64 t) external view returns (bool);
+
+    /// @notice Number of live tokens once every status change with time <= `t` applied.
+    function liveCountAt(uint64 t) external view returns (uint256);
 }
