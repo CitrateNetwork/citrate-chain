@@ -49,9 +49,12 @@ import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 ///         attestedUntil becomes Lapsed (checkpointed out of the electorate), and a Lapsed token
 ///         with a fresh re-proof becomes Active again. Nothing loops over all tokens; keepers and
 ///         proposers sync the tokens they see lapse (`syncAttestations` takes a batch).
-///         KNOWN PROPERTY (TOK-REV-6): `liveCount` and `liveCountAt(t)` include a lapsed token
-///         until someone syncs it, so they can overstate the electorate; they never understate
-///         it. SbtGovernor's quorum must use `liveCountAt(snapshot)` (which counts only synced
+///         KNOWN PROPERTY (TOK-REV-6; OWNER DECISION 2026-11-30, recorded in codex/LOG.md as a
+///         LEAD DECISION): `liveCount`, `liveCountAt(t)` and `liveByAttestorAt(a, t)` include a
+///         lapsed token until someone syncs it, so they can overstate the electorate; they never
+///         understate it. Accepted: quorum only gets stricter, and the delegation cap (INV-V4)
+///         and per-attestor cap (INV-I8) loosen by at most the unsynced-lapsed share. Mitigation:
+///         keepers and proposers sync lapsed tokens before a snapshot (anyone may). SbtGovernor's quorum must use `liveCountAt(snapshot)` (which counts only synced
 ///         lapses), and a voter must be `liveAt(voter, snapshot)` (exact, never counts a lapsed
 ///         token). Syncing before proposing keeps the denominator tight.
 ///
@@ -135,6 +138,10 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     event GovernanceBound(address indexed governance);
     event SbtSealed();
     event Rejoined(uint256 indexed tokenId);
+    /// Checkpoint writes, with both values Checkpoints.push returns (none is dropped; TOK-REV-9 P1).
+    event LiveCheckpointed(uint256 indexed tokenId, uint256 previousFlag, uint256 flag, uint256 previousCount, uint256 count);
+    event AttestorLiveCheckpointed(address indexed attestor, uint256 previousCount, uint256 count);
+    event AttestedUntilCheckpointed(uint256 indexed tokenId, uint256 previousUntil, uint256 until);
 
     // ── construction ───────────────────────────────────────────────────
 
@@ -209,7 +216,9 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     /// @dev Every accepted attestation (mint and re-proof): record attestedUntil from now on, and
     ///      bring a Lapsed token straight back (A2C-15). Never touches Suspended (A2C-02).
     function _onAttested(uint256 tokenId, uint64 asOf) internal override {
-        _untilHistory[tokenId].push(uint48(block.timestamp), uint208(asOf) + revocationLimit);
+        (uint208 prevUntil, uint208 until) =
+            _untilHistory[tokenId].push(uint48(block.timestamp), uint208(asOf) + revocationLimit);
+        emit AttestedUntilCheckpointed(tokenId, prevUntil, until);
         if (_status[tokenId] == STATUS_LAPSED && block.timestamp < uint256(asOf) + revocationLimit) {
             _status[tokenId] = STATUS_ACTIVE;
             _enterLive(tokenId, _tokens[tokenId].mintAttestor);
@@ -486,13 +495,17 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     }
 
     function _enterLive(uint256 tokenId, address attestor) internal {
-        _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(++_liveByAttestor[attestor]));
+        (uint208 prevA, uint208 curA) =
+            _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(++_liveByAttestor[attestor]));
+        emit AttestorLiveCheckpointed(attestor, prevA, curA);
         uint256 live = ++_live;
         _record(tokenId, 1, live);
     }
 
     function _leaveLive(uint256 tokenId, address attestor) internal {
-        _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(--_liveByAttestor[attestor]));
+        (uint208 prevA, uint208 curA) =
+            _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(--_liveByAttestor[attestor]));
+        emit AttestorLiveCheckpointed(attestor, prevA, curA);
         uint256 live = --_live;
         _record(tokenId, 0, live);
     }
@@ -500,9 +513,9 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     /// @dev A second change in the same block overwrites the first (Checkpoints same-key push).
     function _record(uint256 tokenId, uint208 liveFlag, uint256 live) internal {
         uint48 nowKey = uint48(block.timestamp);
-        // Checkpoints.push returns (previous, new); neither is needed (SLITHER_TRIAGE TOK1B-I3-3-UR).
-        _liveHistory[tokenId].push(nowKey, liveFlag);
-        _liveCountHistory.push(nowKey, uint208(live));
+        (uint208 prevFlag, uint208 flag) = _liveHistory[tokenId].push(nowKey, liveFlag);
+        (uint208 prevCount, uint208 count) = _liveCountHistory.push(nowKey, uint208(live));
+        emit LiveCheckpointed(tokenId, prevFlag, flag, prevCount, count);
     }
 
     function _key(uint64 t) internal pure returns (uint48) {
