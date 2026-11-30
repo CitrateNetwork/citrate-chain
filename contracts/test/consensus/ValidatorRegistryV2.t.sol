@@ -280,7 +280,7 @@ contract ValidatorRegistryV2Test is Test {
 
     // ───────────── caps and the reference computation (INV-W4) ─────────────
 
-    function test_computeWeightsCapsAndStaffShare() public {
+    function test_computeWeightsCapsWithoutRedistribution() public {
         // 20 individuals at weight 1: W_ind = 20 Q -> owner cap 1% = 0.2 Q, pool cap = 6.66 Q.
         for (uint256 i; i < 20; ++i) {
             address who = _addr(500 + i);
@@ -290,7 +290,7 @@ contract ValidatorRegistryV2Test is Test {
         _staffedFleet(INST_A, admin, 10, 5, 3_000);
         (
             uint256[] memory ids,
-            uint256[] memory cq,
+            uint256[] memory iq,
             bytes32[] memory owners,
             uint256[] memory ow,
             uint256 wInd,
@@ -302,16 +302,35 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(ow[0], (20 * Q * 100) / 10_000, "clamped to 1% of W_ind, nothing redistributed");
         assertEq(wInst, ow[0]);
         assertLe(wInst * 10_000, E.WEIGHT_INSTITUTION_POOL_CAP_BPS * (wInd + wInst), "pool <= 25%");
-        uint256 staffSeen;
         for (uint256 i; i < ids.length; ++i) {
-            if (reg.isCountedStaff(ids[i])) {
-                ++staffSeen;
-                assertEq(cq[i], ow[0] / 5, "staff key: own weight 0 + share of the owner's weight");
-            } else {
-                assertEq(cq[i], Q, "individual: weight 1");
+            assertEq(iq[i], reg.isCountedStaff(ids[i]) ? 0 : Q, "staff without own nodes: 0; individuals: 1");
+        }
+    }
+
+    /// TRIPWIRE (TOK-REV-1 PoC on #524 at a1dd2aa6; planset 02 s3.2, BDD 04 F3 "the company's
+    /// weight is not attributed to Alice as a person", INV-W5): Alice at stake factor 2 with an
+    /// own node, sole staff of her company with 10 nodes. Her token weighs exactly 2, never 2 + 2.
+    function test_INV_W5_institutionWeightNeverLandsOnAPerson() public {
+        for (uint256 i; i < 300; ++i) {
+            address who = _addr(10_000 + i);
+            _ownNode(_member(who, 100), who);
+        }
+        address alice = _addr(1);
+        uint256 k = _member(alice, 400);
+        _ownNode(k, alice);
+        _institution(INST_A, OWNER, admin);
+        _bindStaff(INST_A, admin, k, alice);
+        for (uint256 i; i < 10; ++i) _instNode(INST_A, admin, k);
+        (uint256[] memory ids, uint256[] memory iq,, uint256[] memory ow,,) = reg.computeWeights();
+        assertEq(ow[0], 2 * Q, "the company holds 2 x 1 as institution weight");
+        bool seen;
+        for (uint256 i; i < ids.length; ++i) {
+            if (ids[i] == k) {
+                seen = true;
+                assertEq(iq[i], 2 * Q, "Alice's token: her individual weight only");
             }
         }
-        assertEq(staffSeen, 5);
+        assertTrue(seen);
     }
 
     function test_snapshotsMatchReference() public {
