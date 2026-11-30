@@ -122,6 +122,7 @@ When this work begins:
 
 The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 punch list. Most are likely informational on inspection (e.g., `divide-before-multiply` is often algorithm-intentional, `unused-return` is often safe-by-design). Same triage pattern: catalogue + disposition + suppress-or-fix.
 
+<<<<<<< HEAD
 ## TOK1B I3-1 / I3-8: vendored Semaphore verifier and the membership modules (2026-11-30)
 
 **Run**: slither 0.11.3, `slither . --foundry-compile-all --filter-paths "lib/|test/" --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/identity/zk/**` (chain#525 + chain#529) with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Host 1. Result: 3 High, 0 Medium, 2 Low. No other snarkjs-generated verifier exists in this repo, so all five are new.
@@ -143,7 +144,16 @@ TOK1B class-C bar: no new High or Medium. TOK-A2C's Slither 0.11.3 run (solc 0.8
 | Id | Detector | Location | Disposition | Rationale |
 |---|---|---|---|---|
 | TOK1B-I3-3-EQ | incorrect-equality | `_record` (assert on push results) | FIXED | The assert was removed. |
-| TOK1B-I3-3-UR | unused-return (x3) | `_record` (2) and `_onAttested` (1): `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
+| TOK1B-I3-3-UR | unused-return (x5) | `_record` (2), `_onAttested` (1), `_enterLive` and `_leaveLive` (`_liveByAttestorHistory`, 1 each): `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
 | TOK1B-I3-3-RE | reentrancy-no-eth | `mint` (state written after `registry.consumeMint`) | FIXED | `registry.consumeMint` is now the last statement (checks, effects, interactions). `verify` is a view (staticcall). The callees are immutable: the verifier and the registry. |
 
 TOK-ID2 base-vs-head re-run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, closure of the changed contracts, base #521 @05a23904 vs head #530 @4e1a25a6. New High: 2 `incorrect-return` in the vendored `SemaphoreVerifier` (covered by T1-T3 above). New Medium: only `unused-return` on `Checkpoints.push` (TOK1B-I3-3-UR). No other new High or Medium.
+=======
+## TOK1B identity contracts (AttestorRegistry, chain#521): Medium triage (2026-11-30)
+
+TOK-ID2 base-vs-head run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, base origin/main vs the #521 head, closure of the changed contracts.
+
+| Id | Detector | Location | Disposition | Rationale |
+|---|---|---|---|---|
+| TOK1B-I2-2-UR | unused-return (x2) | `_addAttestor` and `setGovCapBps`: `_govCapHistory[attestor].push` (OZ `Checkpoints.Trace208.push`) | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the cap just written and the previous one is not needed; the write happens whatever the return value. OZ Votes ignores them the same way. |
+>>>>>>> feat/tok1b-i2-2-attestor-registry
