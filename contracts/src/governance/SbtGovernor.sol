@@ -102,6 +102,8 @@ contract SbtGovernor {
     mapping(uint256 => mapping(uint256 => uint8)) internal _ballot;
     /// @notice proposal => voter => sealed ballot (commit-reveal classes).
     mapping(uint256 => mapping(uint256 => bytes32)) public commitment;
+    /// @dev Class + 1 of the proposal being executed; 0 when none.
+    uint8 internal _executing;
 
     event Delegated(uint256 indexed from, uint256 indexed to, uint64 expiresAt);
     event Undelegated(uint256 indexed from);
@@ -340,9 +342,18 @@ contract SbtGovernor {
         if (state(id) != ProposalState.Queued || block.timestamp < p.eta) revert WrongState(id);
         p.executed = true;
         emit ProposalExecuted(id);
+        _executing = uint8(p.class_) + 1;
         bool ok;
         (ok, ret) = p.target.call{value: p.value}(p.data);
+        _executing = 0;
         if (!ok) revert CallFailed(ret);
+    }
+
+    /// @notice True only while this governor executes a passed proposal of class `c`. Targets
+    ///         that must be changed only by one class (GovernedParameters: Parameter, so only by
+    ///         a sealed ballot) check it, so a General proposal cannot reach them.
+    function isExecuting(ProposalClass c) external view returns (bool) {
+        return _executing == uint8(c) + 1;
     }
 
     // ---------------------------------------------------------------- views

@@ -43,3 +43,13 @@ status: active
 - Four mutants (no cap, no expiry, no age, open ballots on sealed classes) each fail a test.
 - `vm.prank` is consumed by the first external call, including one inside an argument
   expression (`commitVote(id, k, gov.ballotHash(...))`); compute the argument first.
+
+## G1-2 bounded parameters
+
+- A parameter write must come from a sealed ballot, but the governor can execute any call. The
+  governor now exposes `isExecuting(class)` during execution and `GovernedParameters.set` checks
+  it, so a General proposal (open ballot) cannot reach a parameter. Same pattern fits the
+  attestor registry (Attestor class).
+- Only the marketplace fee bound is fixed by the sources (start 10%, max 15%); the contract
+  enforces those two values from SaltEconomics and takes every other bound and step from the
+  genesis builder.

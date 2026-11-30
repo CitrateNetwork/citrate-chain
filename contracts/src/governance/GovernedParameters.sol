@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+
+/// @notice The SbtGovernor surface this contract reads.
+interface IClassGovernor {
+    /// @dev ProposalClass.Parameter = 1 in SbtGovernor.
+    function isExecuting(uint8 class_) external view returns (bool);
+}
+
+/// @title GovernedParameters: bounded, timelocked, step-limited protocol parameters
+/// @notice TOK1B GOV-S1 G1-2. White paper G.7; INV-P1 (every governable parameter stays within
+///         [min, max]), INV-P2 (changes take effect only after the timelock), INV-P3 (each change
+///         moves at most one step), INV-P4 (maximum supply, halving period and allocation table
+///         are not governable); TLA+ `SbtGovernance` T1-5 (`ParamWithinBounds`,
+///         `ChangeAfterTimelock`, `ChangeOneStep`, `SupplyImmutable`); BDD 04 F5.
+///
+///         The parameter set and every bound and step are fixed at construction by the genesis
+///         builder and can never change afterwards; only values move. A value moves only through
+///         `set`, callable only by the governor while it executes a passed Parameter-class
+///         proposal, which has gone through a sealed ballot and the governor's timelock (INV-P2).
+///         Bounds the sources fix are enforced here: the marketplace fee starts at
+///         SaltEconomics.FEES_MARKETPLACE_FEE_BPS and its bound is
+///         SaltEconomics.FEES_MARKETPLACE_FEE_MAX_BPS. Other bounds and steps are [open] in
+///         salt-economics.toml and are constructor arguments, never guessed here.
+///
+///         Not governable, ever (INV-P4): the ids below are refused at construction, and no
+///         function can add an id later. The guardian and emergency rollback are G1-3.
+contract GovernedParameters {
+    struct Param {
+        uint256 value;
+        uint256 min;
+        uint256 max;
+        uint256 maxStep;
+        bool exists;
+    }
+
+    struct Init {
+        bytes32 id;
+        uint256 value;
+        uint256 min;
+        uint256 max;
+        uint256 maxStep;
+    }
+
+    uint8 internal constant PARAMETER_CLASS = 1;
+
+    bytes32 public constant MARKETPLACE_FEE_BPS = keccak256("fees.marketplace_fee_bps");
+    bytes32 public constant MAX_SUPPLY = keccak256("supply.max_supply_salt");
+    bytes32 public constant HALVING_PERIOD = keccak256("emission.halving_period_months");
+    bytes32 public constant ALLOCATION = keccak256("allocation");
+
+    IClassGovernor public immutable governor;
+    mapping(bytes32 => Param) internal _params;
+    bytes32[] internal _ids;
+
+    event ParameterSet(bytes32 indexed id, uint256 from, uint256 to);
+
+    error ZeroGovernor();
+    error Immutable(bytes32 id);
+    error Duplicate(bytes32 id);
+    error BadBounds(bytes32 id);
+    error FixedValueMismatch(bytes32 id);
+    error MissingRequired(bytes32 id);
+    error UnknownParameter(bytes32 id);
+    error NotParameterProposal(address caller);
+    error OutOfBounds(bytes32 id, uint256 value, uint256 min, uint256 max);
+    error StepTooLarge(bytes32 id, uint256 from, uint256 to, uint256 maxStep);
+    error NoChange(bytes32 id);
+
+    constructor(IClassGovernor governor_, Init[] memory params) {
+        if (address(governor_) == address(0)) revert ZeroGovernor();
+        governor = governor_;
+        bool sawFee;
+        for (uint256 i; i < params.length; ++i) {
+            Init memory q = params[i];
+            if (q.id == MAX_SUPPLY || q.id == HALVING_PERIOD || q.id == ALLOCATION) revert Immutable(q.id);
+            if (_params[q.id].exists) revert Duplicate(q.id);
+            if (q.min > q.max || q.value < q.min || q.value > q.max || q.maxStep == 0) revert BadBounds(q.id);
+            if (q.id == MARKETPLACE_FEE_BPS) {
+                if (q.value != E.FEES_MARKETPLACE_FEE_BPS || q.max != E.FEES_MARKETPLACE_FEE_MAX_BPS) {
+                    revert FixedValueMismatch(q.id);
+                }
+                sawFee = true;
+            }
+            _params[q.id] = Param({value: q.value, min: q.min, max: q.max, maxStep: q.maxStep, exists: true});
+            _ids.push(q.id);
+        }
+        if (!sawFee) revert MissingRequired(MARKETPLACE_FEE_BPS);
+    }
+
+    /// @notice Move parameter `id` to `to`. Only the governor, only while it executes a passed
+    ///         Parameter-class proposal; within [min, max] and at most one step.
+    function set(bytes32 id, uint256 to) external {
+        if (msg.sender != address(governor) || !governor.isExecuting(PARAMETER_CLASS)) {
+            revert NotParameterProposal(msg.sender);
+        }
+        Param storage q = _params[id];
+        if (!q.exists) revert UnknownParameter(id);
+        if (to < q.min || to > q.max) revert OutOfBounds(id, to, q.min, q.max);
+        uint256 from = q.value;
+        if (to == from) revert NoChange(id);
+        uint256 delta = to > from ? to - from : from - to;
+        if (delta > q.maxStep) revert StepTooLarge(id, from, to, q.maxStep);
+        q.value = to;
+        emit ParameterSet(id, from, to);
+    }
+
+    function value(bytes32 id) external view returns (uint256) {
+        Param storage q = _params[id];
+        if (!q.exists) revert UnknownParameter(id);
+        return q.value;
+    }
+
+    function bounds(bytes32 id) external view returns (uint256 min, uint256 max, uint256 maxStep) {
+        Param storage q = _params[id];
+        if (!q.exists) revert UnknownParameter(id);
+        return (q.min, q.max, q.maxStep);
+    }
+
+    function ids() external view returns (bytes32[] memory) {
+        return _ids;
+    }
+}
