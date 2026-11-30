@@ -113,7 +113,9 @@ contract ValidatorRegistryV2Test is Test {
         stk = new FixtureStake();
         att = new FixtureAttestors();
         att.set(kyb, 2);
-        reg = new ValidatorRegistryV2(sbt, fresh, stk, att);
+        reg = new ValidatorRegistryV2(address(this), fresh, stk, att);
+        vm.roll(0);
+        reg.bindMemberSbt(address(sbt));
         _ed25519(true);
     }
 
@@ -470,7 +472,28 @@ contract ValidatorRegistryV2Test is Test {
 
     function test_constructorRefusesZeroSources() public {
         vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
-        new ValidatorRegistryV2(IMemberSBTv2View(address(0)), fresh, stk, att);
+        new ValidatorRegistryV2(address(0), fresh, stk, att);
+        vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
+        new ValidatorRegistryV2(address(this), IAttestationFreshness(address(0)), stk, att);
+    }
+
+    /// One-time bind (TOK1B lead, X7 addendum 6): once, by the ceremony deployer, in block 0.
+    function test_bindMemberSbtOnceByDeployerInBlockZero() public {
+        assertEq(address(reg.sbt()), address(sbt));
+        vm.expectRevert(ValidatorRegistryV2.SbtAlreadyBound.selector);
+        reg.bindMemberSbt(address(0xBEEF)); // second bind
+        ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), fresh, stk, att);
+        vm.expectRevert(ValidatorRegistryV2.SbtNotBound.selector);
+        r2.isAttested(1); // unbound: every SBT read refuses
+        vm.prank(address(0xBAD));
+        vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
+        r2.bindMemberSbt(address(sbt)); // non-deployer
+        vm.roll(1);
+        vm.expectRevert(ValidatorRegistryV2.NotBlockZero.selector);
+        r2.bindMemberSbt(address(sbt)); // after block 0
+        vm.roll(0);
+        vm.expectRevert(ValidatorRegistryV2.ZeroAddress.selector);
+        r2.bindMemberSbt(address(0));
     }
 
     function test_registerNodeDigestBindsEveryField() public view {
