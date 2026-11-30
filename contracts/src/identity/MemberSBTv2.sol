@@ -109,6 +109,8 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     Checkpoints.Trace208 private _liveCountHistory;
     /// attestedUntil in force over time, per token (A2C-15: liveAt reads the attestation AT t).
     mapping(uint256 => Checkpoints.Trace208) private _untilHistory;
+    /// live tokens per minting attestor over time (INV-I8 at a snapshot, #567).
+    mapping(address => Checkpoints.Trace208) private _liveByAttestorHistory;
 
     // ── errors and events ──────────────────────────────────────────────
 
@@ -384,6 +386,22 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         return mine < cap ? mine : cap;
     }
 
+    /// @notice Live tokens backed by `attestor` as of time `t` (synced lapses only, like
+    ///         liveCountAt).
+    function liveByAttestorAt(address attestor, uint64 t) public view returns (uint256) {
+        return _liveByAttestorHistory[attestor].upperLookup(_key(t));
+    }
+
+    /// @inheritdoc ISbtElectorate
+    /// @dev min(liveByAttestorAt(a, t), registry.govCapBpsAt(a, t) x liveCountAt(t) / 10000):
+    ///      every term as of t, so nothing done after a proposal's snapshot moves it.
+    function countedForAttestorVoteAt(address attestor, uint64 t) external view returns (uint256) {
+        uint48 k = _key(t);
+        uint256 mine = _liveByAttestorHistory[attestor].upperLookup(k);
+        uint256 cap = (uint256(registry.govCapBpsAt(attestor, t)) * _liveCountHistory.upperLookup(k)) / BPS;
+        return mine < cap ? mine : cap;
+    }
+
     function totalMinted() external view returns (uint256) {
         return _minted;
     }
@@ -468,13 +486,13 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     }
 
     function _enterLive(uint256 tokenId, address attestor) internal {
-        ++_liveByAttestor[attestor];
+        _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(++_liveByAttestor[attestor]));
         uint256 live = ++_live;
         _record(tokenId, 1, live);
     }
 
     function _leaveLive(uint256 tokenId, address attestor) internal {
-        --_liveByAttestor[attestor];
+        _liveByAttestorHistory[attestor].push(uint48(block.timestamp), uint208(--_liveByAttestor[attestor]));
         uint256 live = --_live;
         _record(tokenId, 0, live);
     }
