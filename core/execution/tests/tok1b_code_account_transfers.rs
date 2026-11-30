@@ -15,6 +15,15 @@
 //       output equal REVM's own top-level call with empty calldata, and on
 //       success the gas is the Citrate call base plus REVM's gas.
 //   (e) a plain account (no code) is still the 21,000-gas value transfer.
+//   (f) the receive() patterns of the contracts that take SALT at block 0 and on
+//       the 0.6.0 genesis: an empty receive() (stake holders, vesting, timelocks),
+//       a receive() that only emits a deposit event (treasury, vaults), and a
+//       receive() that admits one sender only (bonds).
+//
+// Result file: consensus/tok1b-code-account-transfers.result, checked by
+// `result_file_is_current` (rewrite with TOK1B_CAT_WRITE=1 after a green run).
+// The genesis builder refuses to wire a SALT-receiving block-0 contract without
+// it, as for consensus/bn254-differential.result.
 //
 // The rule is keyed to the TOK1B genesis (`citrate_execution::tok1b_exec`).
 // Without it (r1006, r1007 and every other genesis) the legacy rule is pinned
@@ -30,7 +39,7 @@ use citrate_execution::activation::set_pba_hardening_height;
 use citrate_execution::agent_fork::set_agent_precompiles_height;
 use citrate_execution::supply_hardening::set_supply_hardening_height;
 use citrate_execution::types::{Address, TransactionReceipt};
-use citrate_execution::{address_utils, revm_adapter, Executor, StateDB};
+use citrate_execution::{address_utils, revm_adapter, tok1b_exec, Executor, StateDB};
 use primitive_types::U256;
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
@@ -53,7 +62,7 @@ async fn gate(tok1b: bool) -> MutexGuard<'static, ()> {
     set_pba_hardening_height(Some(0));
     set_supply_hardening_height(Some(0));
     set_agent_precompiles_height(Some(0));
-    let _ = tok1b;
+    tok1b_exec::set_code_account_transfers(tok1b);
     g
 }
 
@@ -74,7 +83,18 @@ const NO_RECEIVE: [u8; 13] = [
     0x60, 0x04, 0x36, 0x10, 0x60, 0x08, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
 ];
 
+/// (f) empty `receive() external payable {}`: STOP.
+const RECEIVE_EMPTY: [u8; 1] = [0x00];
+/// (f) `receive()` that emits `Deposited(msg.value)` only:
+/// `CALLVALUE PUSH1 0 MSTORE PUSH1 0xD3 PUSH1 32 PUSH1 0 LOG1 STOP`
+const RECEIVE_EVENT: [u8; 12] = [
+    0x34, 0x60, 0x00, 0x52, 0x60, 0xD3, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x00,
+];
 const A: Address = Address([0xA1; 20]);
+const F_EMPTY: Address = Address([0xF1; 20]);
+const F_EVENT: Address = Address([0xF2; 20]);
+const F_GATED_OTHER: Address = Address([0xF3; 20]);
+const F_GATED_SELF: Address = Address([0xF4; 20]);
 const B: Address = Address([0xB1; 20]);
 const B2: Address = Address([0xB2; 20]);
 const C: Address = Address([0xC1; 20]);
@@ -151,7 +171,20 @@ fn chain() -> Executor {
     exec.set_code(&B, RECEIVE_RECORDS.to_vec());
     exec.set_code(&B2, FALLBACK_RECORDS.to_vec());
     exec.set_code(&C, NO_RECEIVE.to_vec());
+    exec.set_code(&F_EMPTY, RECEIVE_EMPTY.to_vec());
+    exec.set_code(&F_EVENT, RECEIVE_EVENT.to_vec());
+    exec.set_code(&F_GATED_OTHER, gated(Address([0x99; 20])));
+    exec.set_code(&F_GATED_SELF, gated(sender()));
     exec
+}
+
+/// (f) a `receive()` that admits only `who`:
+/// `CALLER PUSH20 who EQ PUSH1 30 JUMPI PUSH1 0 DUP1 REVERT JUMPDEST STOP`.
+fn gated(who: Address) -> Vec<u8> {
+    let mut c = vec![0x33, 0x73];
+    c.extend_from_slice(&who.0);
+    c.extend_from_slice(&[0x14, 0x60, 0x1e, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x00]);
+    c
 }
 
 fn wei(gas: u64) -> U256 {
@@ -363,6 +396,47 @@ async fn simulation_takes_the_same_path() {
     assert!(r.gas_used > TRANSFER_GAS, "the estimate covers receive()");
 }
 
+/// (f) an empty receive(): the value lands, gas is the call base plus REVM's.
+#[tokio::test]
+async fn empty_receive_takes_the_value() {
+    let _g = gate(true).await;
+    let exec = chain();
+    let r = send(&exec, F_EMPTY).await;
+    assert!(r.status, "{:?}", r.revert_reason);
+    assert_eq!(exec.get_balance(&F_EMPTY), U256::from(VALUE));
+    let (_, revm_gas) = revm_reference_with_code(F_EMPTY, &RECEIVE_EMPTY).expect("REVM succeeds");
+    assert_eq!(r.gas_used, CALL_BASE + revm_gas);
+}
+
+/// (f) a receive() that only emits a deposit event: the event is in the receipt.
+#[tokio::test]
+async fn event_only_receive_emits_the_deposit_event() {
+    let _g = gate(true).await;
+    let exec = chain();
+    let r = send(&exec, F_EVENT).await;
+    assert!(r.status, "{:?}", r.revert_reason);
+    assert_eq!(exec.get_balance(&F_EVENT), U256::from(VALUE));
+    assert_eq!(r.logs.len(), 1, "Deposited emitted");
+    assert_eq!(r.logs[0].address, F_EVENT);
+    let mut amount = [0u8; 32];
+    U256::from(VALUE).to_big_endian(&mut amount);
+    assert_eq!(r.logs[0].data, amount.to_vec());
+}
+
+/// (f) a receive() that admits one sender: anyone else is refused, the admitted
+/// sender is accepted.
+#[tokio::test]
+async fn sender_gated_receive_refuses_everyone_else() {
+    let _g = gate(true).await;
+    let exec = chain();
+    let r = send(&exec, F_GATED_OTHER).await;
+    assert!(!r.status, "an unsolicited transfer is refused");
+    assert_eq!(exec.get_balance(&F_GATED_OTHER), U256::zero());
+    let r = send(&exec, F_GATED_SELF).await;
+    assert!(r.status, "{:?}", r.revert_reason);
+    assert_eq!(exec.get_balance(&F_GATED_SELF), U256::from(VALUE));
+}
+
 // ─────────────── every other genesis (r1006, r1007): the legacy rule, pinned ───────────────
 
 /// Without the TOK1B rule, empty calldata to a contract or precompile is the plain
@@ -370,7 +444,18 @@ async fn simulation_takes_the_same_path() {
 #[tokio::test]
 async fn without_the_tok1b_rule_the_legacy_transfer_is_unchanged() {
     let _g = gate(false).await;
-    for to in [A, B, B2, C, short(0x04), short(0x08), short(0x09)] {
+    for to in [
+        A,
+        B,
+        B2,
+        C,
+        F_EMPTY,
+        F_EVENT,
+        F_GATED_OTHER,
+        short(0x04),
+        short(0x08),
+        short(0x09),
+    ] {
         let exec = chain();
         let r = send(&exec, to).await;
         assert!(r.status, "{to}");
@@ -401,4 +486,82 @@ fn revm_reference_with_code(to: Address, code: &[u8]) -> Option<(Vec<u8>, u64)> 
         1_700_000_000,
     )
     .ok()
+}
+
+// ───────────────────────────────── result file ─────────────────────────────────
+
+const RESULT: &str = "../../consensus/tok1b-code-account-transfers.result";
+/// The cases this suite asserts (keep in step with the tests above).
+const CASES: &[&str] = &[
+    "receive_reverts",
+    "receive_records",
+    "fallback_only",
+    "no_receive_or_fallback",
+    "precompiles_vs_revm",
+    "identity_bn254_by_name",
+    "plain_account",
+    "simulation",
+    "empty_receive",
+    "event_only_receive",
+    "sender_gated_receive",
+    "legacy_pinned",
+];
+
+/// sha256 over the rule module, this suite, and the executor's Transfer dispatch
+/// (from the TOK1B arm to the end of `transfer_target_runs_code`), so an unrelated
+/// executor edit does not invalidate the result.
+fn sources_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    let root = env!("CARGO_MANIFEST_DIR");
+    let read = |p: &str| {
+        std::fs::read_to_string(format!("{root}/{p}")).expect("source file readable")
+    };
+    let exec = read("src/executor.rs");
+    let arm_start = exec
+        .find("TransactionType::Transfer { to, value } => {")
+        .expect("Transfer arm");
+    let arm_end = arm_start
+        + exec[arm_start..]
+            .find("TransactionType::Deploy")
+            .expect("Deploy arm follows");
+    let f_start = exec
+        .find("fn transfer_target_runs_code")
+        .expect("routing predicate");
+    let f_end = f_start + exec[f_start..].find("\n    }\n").expect("predicate end");
+    let mut h = Sha256::new();
+    h.update(read("src/tok1b_exec.rs"));
+    h.update(read("tests/tok1b_code_account_transfers.rs"));
+    h.update(&exec[arm_start..arm_end]);
+    h.update(&exec[f_start..f_end]);
+    hex::encode(h.finalize())
+}
+
+fn render() -> String {
+    format!(
+        "# TOK1B code-account transfer result. Written by\n\
+         # core/execution/tests/tok1b_code_account_transfers.rs with TOK1B_CAT_WRITE=1 after\n\
+         # a green run; checked on every run by result_file_is_current. The genesis builder\n\
+         # requires result=PASS before wiring a block-0 contract that receives SALT.\n\
+         # Do not edit by hand.\n\
+         schema=1\n\
+         sources_sha256={}\n\
+         cases={}\n\
+         case_names={}\n\
+         result=PASS\n",
+        sources_sha256(),
+        CASES.len(),
+        CASES.join(",")
+    )
+}
+
+/// The committed result file matches these sources. Rewrite it with
+/// `TOK1B_CAT_WRITE=1` only after every test in this file passed.
+#[test]
+fn result_file_is_current() {
+    let path = format!("{}/{RESULT}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var("TOK1B_CAT_WRITE").as_deref() == Ok("1") {
+        std::fs::write(&path, render()).expect("result file written");
+    }
+    let got = std::fs::read_to_string(&path).expect("result file present");
+    assert_eq!(got, render(), "stale result file: rerun the suite with TOK1B_CAT_WRITE=1");
 }
