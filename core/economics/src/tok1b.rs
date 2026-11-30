@@ -307,6 +307,7 @@ pub fn build_genesis(
     _inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
     c2_7_result: Option<&str>,
+    transfers_result: Option<&str>,
 ) -> Result<GenesisConfig, GenesisError> {
     use crate::nonce_floor as nf;
     let status = serde_json::from_str::<serde_json::Value>(alloc_json)
@@ -327,6 +328,7 @@ pub fn build_genesis(
     }
     let mut cfg = config_from_alloc(alloc_json)?;
     check_zk_verifier_gate(&cfg, c2_7_result)?;
+    check_code_account_transfer_gate(&cfg, transfers_result)?;
     check_no_legacy_membership_stake(&cfg, prior)?;
     let floor_err = |e: nf::NonceFloorError| invalid(format!("nonce floor (N1-7): {e}"));
     let chain = nf::floored_chain_id().map_err(floor_err)?;
@@ -443,9 +445,17 @@ pub fn build_genesis_from_env(
     prior: &[crate::nonce_floor::PriorChainSnapshot],
     mode: BuildMode,
     c2_7_result: Option<&str>,
+    transfers_result: Option<&str>,
 ) -> Result<GenesisConfig, GenesisError> {
     let inputs = crate::tok1b_inputs::CeremonyInputs::read(&|k| std::env::var(k).ok())?;
-    build_genesis(alloc_json, prior, &inputs, mode, c2_7_result)
+    build_genesis(
+        alloc_json,
+        prior,
+        &inputs,
+        mode,
+        c2_7_result,
+        transfers_result,
+    )
 }
 
 /// keccak256 of the vendored SemaphoreVerifier's runtime code, compiled with the deploy
@@ -483,6 +493,62 @@ pub fn c2_7_is_green(text: &str) -> bool {
         && kv.get("result") == Some(&"PASS")
         && kv.get("disagreements") == Some(&"0")
         && kv.get("spec_violations") == Some(&"0")
+}
+
+/// The code-account value-transfer suite's result file (TOK-EXEC,
+/// core/execution/tests/tok1b_code_account_transfers.rs), at the citrate-chain root:
+/// `key=value` lines, `#` comments, the same convention as [`C2_7_RESULT_PATH`].
+pub const CODE_ACCOUNT_TRANSFERS_RESULT_PATH: &str =
+    "consensus/tok1b-code-account-transfers.result";
+
+/// Whether `text` is a PASS of the code-account value-transfer suite: `schema=1`,
+/// `result=PASS`, `failures=0`. Freshness (the suite's sources at the build commit) is the
+/// suite's own CI check, as for C2-7.
+pub fn code_account_transfers_pass(text: &str) -> bool {
+    let Some(kv) = key_values(text) else {
+        return false;
+    };
+    kv.get("schema") == Some(&"1")
+        && kv.get("result") == Some(&"PASS")
+        && kv.get("failures") == Some(&"0")
+}
+
+/// `key=value` lines (`#` comments, blank lines skipped); `None` on a malformed line or a
+/// repeated key.
+fn key_values(text: &str) -> Option<std::collections::BTreeMap<&str, &str>> {
+    let mut kv = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        if kv.insert(k.trim(), v.trim()).is_some() {
+            return None;
+        }
+    }
+    Some(kv)
+}
+
+/// Builder gate (TOK1B lead, 2026-11-30, same pattern as C2-7): a block 0 in which any code
+/// account holds SALT (the bucket holders: Treasury, NodeGrantPool and the others; any
+/// contract funded at genesis) is refused unless `transfers_result` (the contents of
+/// [`CODE_ACCOUNT_TRANSFERS_RESULT_PATH`]) is a PASS for the current sources.
+fn check_code_account_transfer_gate(
+    cfg: &GenesisConfig,
+    transfers_result: Option<&str>,
+) -> Result<(), GenesisError> {
+    let funded_code = cfg
+        .accounts
+        .iter()
+        .any(|a| a.code.as_ref().is_some_and(|c| !c.is_empty()) && !a.balance.is_zero());
+    if !funded_code || transfers_result.is_some_and(code_account_transfers_pass) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "block 0 funds a contract, but no PASS of the code-account value-transfer suite \
+         ({CODE_ACCOUNT_TRANSFERS_RESULT_PATH}: schema=1, result=PASS, failures=0) was given"
+    )))
 }
 
 /// Crosswalk merge order (TOK1B lead, 2026-11-30): the ZK verifiers join block 0 only after
@@ -575,6 +641,9 @@ pub fn calls_bn254_precompile(code: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PASS of the code-account value-transfer suite (test value; the real file is TOK-EXEC's).
+    const TRANSFERS_PASS: &str = "schema=1\ncases=12\nfailures=0\nresult=PASS\n";
     use serde_json::{json, Value};
 
     /// A well-formed allocation: one contract per account-held bucket at 0x..b0+i, the
@@ -823,6 +892,7 @@ mod tests {
             &inputs(),
             BuildMode::Rehearsal,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect("builds");
         let margin = crate::nonce_floor::default_margin().expect("margin");
@@ -855,6 +925,7 @@ mod tests {
             &inputs(),
             BuildMode::Rehearsal,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect_err("no snapshot")
         .to_string();
@@ -870,6 +941,7 @@ mod tests {
             &inputs(),
             BuildMode::Rehearsal,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect_err("emission account floored")
         .to_string();
@@ -881,6 +953,7 @@ mod tests {
             &inputs(),
             BuildMode::Rehearsal,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect_err("a block-0 contract floored")
         .to_string();
@@ -896,6 +969,7 @@ mod tests {
             &inputs(),
             BuildMode::Ceremony,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect_err("rehearsal inputs at the ceremony")
         .to_string();
@@ -908,11 +982,18 @@ mod tests {
             &inputs(),
             BuildMode::Ceremony,
             None,
+            Some(TRANSFERS_PASS),
         )
         .expect("final inputs build the ceremony genesis");
-        assert!(
-            build_genesis(&f.to_string(), &[p], &inputs(), BuildMode::Rehearsal, None).is_err()
-        );
+        assert!(build_genesis(
+            &f.to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+            Some(TRANSFERS_PASS)
+        )
+        .is_err());
     }
 
     #[test]
@@ -927,9 +1008,15 @@ mod tests {
             );
         }
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
-        let e = build_genesis_from_env(&fixture().to_string(), &[p], BuildMode::Rehearsal, None)
-            .expect_err("no ceremony inputs")
-            .to_string();
+        let e = build_genesis_from_env(
+            &fixture().to_string(),
+            &[p],
+            BuildMode::Rehearsal,
+            None,
+            Some(TRANSFERS_PASS),
+        )
+        .expect_err("no ceremony inputs")
+        .to_string();
         assert!(e.contains("REQUIRED CEREMONY INPUT"), "{e}");
     }
 
@@ -1066,7 +1153,8 @@ mod tests {
                         std::slice::from_ref(&p),
                         &inputs(),
                         BuildMode::Rehearsal,
-                        None
+                        None,
+                        Some(TRANSFERS_PASS)
                     )
                     .is_err(),
                     "{at} carried over"
@@ -1090,6 +1178,7 @@ mod tests {
                     &inputs(),
                     BuildMode::Rehearsal,
                     None,
+                    Some(TRANSFERS_PASS),
                 )
                 .expect_err("listed")
                 .to_string();
@@ -1101,6 +1190,7 @@ mod tests {
                     &inputs(),
                     BuildMode::Rehearsal,
                     None,
+                    Some(TRANSFERS_PASS),
                 )
                 .expect("builds once excluded");
                 assert!(cfg.accounts.iter().all(|a| a.address.0 != addr));
@@ -1108,5 +1198,49 @@ mod tests {
                 assert_eq!(total, U256::from(MAX_SUPPLY_GRAINS), "exactly 1e27 grains");
             }
         }
+    }
+
+    /// The code-account value-transfer gate (TOK1B lead): every TOK1B block 0 funds its bucket
+    /// holders, so it is refused without a PASS; a FAIL, another schema, failures, a repeated
+    /// key or a malformed file are refused too.
+    #[test]
+    fn a_funded_contract_needs_a_pass_of_the_code_account_transfer_suite() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        for bad in [
+            None,
+            Some("schema=1\nfailures=0\nresult=FAIL\n"),
+            Some("schema=2\nfailures=0\nresult=PASS\n"),
+            Some("schema=1\nfailures=3\nresult=PASS\n"),
+            Some("schema=1\nfailures=0\nresult=FAIL\nresult=PASS\n"),
+            Some("PASS"),
+        ] {
+            let e = build_genesis(
+                &fixture().to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Rehearsal,
+                None,
+                bad,
+            )
+            .expect_err("gated")
+            .to_string();
+            assert!(e.contains("code-account value-transfer"), "{bad:?}: {e}");
+        }
+        assert!(code_account_transfers_pass(TRANSFERS_PASS));
+        build_genesis(
+            &fixture().to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            None,
+            Some(TRANSFERS_PASS),
+        )
+        .expect("a PASS admits the funded bucket holders");
+        // A config with no funded contract needs no result.
+        let mut cfg = build(&fixture()).expect("tok1b builds");
+        for a in cfg.accounts.iter_mut().filter(|a| a.code.is_some()) {
+            a.balance = U256::zero();
+        }
+        check_code_account_transfer_gate(&cfg, None).expect("nothing funded, nothing gated");
     }
 }
