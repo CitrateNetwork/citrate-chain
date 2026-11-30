@@ -36,6 +36,12 @@ use primitive_types::U256;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// The test lock; a test that failed while holding it does not fail the others.
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const POOL: [u8; 20] = [0xE1; 20];
 const BETA_START: u64 = 1_700_000_000;
 
@@ -158,7 +164,7 @@ const EOA: [u8; 20] = [0xAB; 20];
 
 #[test]
 fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     for genesis in [Some(&R1006_GENESIS), Some(&R1007_GENESIS), None] {
         assert_eq!(init_for_genesis(40204, genesis), Ok(false));
@@ -176,7 +182,7 @@ fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
 
 #[test]
 fn emission_is_debited_from_the_pool_and_never_minted() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let rule = install();
     let e = pool_executor();
@@ -202,7 +208,7 @@ fn emission_is_debited_from_the_pool_and_never_minted() {
 
 #[test]
 fn the_participation_share_stays_in_the_pool() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
@@ -226,7 +232,7 @@ fn the_participation_share_stays_in_the_pool() {
 /// share of everything released, and the retained total is the rest, still in the pool.
 #[test]
 fn at_exhaustion_the_retained_share_is_never_released_again() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let _rule = install();
     let e = Executor::new(Arc::new(StateDB::new()));
@@ -255,7 +261,7 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
 
 #[test]
 fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
@@ -285,7 +291,7 @@ fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
 
 #[test]
 fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
@@ -312,7 +318,7 @@ fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
 
 #[test]
 fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let rule = install();
     // Tracked supply already above the cap: the block is rejected.
@@ -351,7 +357,7 @@ fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
 
 #[test]
 fn the_clock_never_goes_back() {
-    let _l = LOCK.lock().expect("lock");
+    let _l = lock();
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
