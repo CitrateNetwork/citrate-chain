@@ -17,6 +17,8 @@
 pub mod dynamic_pricing;
 pub mod enhanced_rewards;
 pub mod estimator;
+/// TOK1B constants generated from economics/salt-economics.toml (scripts/econ/econ_gen.py).
+pub mod generated;
 pub mod genesis;
 pub mod governance;
 pub mod institutional;
