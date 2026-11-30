@@ -348,8 +348,84 @@ def emit_json(cfg: dict, src: str) -> str:
     return json.dumps(doc, indent=2, sort_keys=False) + "\n"
 
 
-# Registered consumers. E0-2-sol adds ("contracts/src/lib/SaltEconomics.sol", emit_solidity).
+def emit_solidity(cfg: dict, src: str) -> str:
+    """contracts/src/lib/SaltEconomics.sol (TOK1B E0-2, Solidity half). Same names as the Rust
+    constants; tables become per-row constants plus a bounds-checked pure getter, since Solidity
+    has no constant arrays. Every integer is uint256; open items are never emitted."""
+    grain = 10 ** cfg["units"]["decimals"]
+    max_salt = cfg["supply"]["max_supply_salt"]
+    alloc = cfg["allocation"]
+    tiers = cfg["staking"]["tier"]
+    caps = cfg["weight"]["institution_cap"]
+    sched = emission_schedule(cfg)
+    ind = "    "
+    hdr = header(src, "//")
+    out = ["// SPDX-License-Identifier: Apache-2.0", hdr.rstrip("\n"), "pragma solidity ^0.8.26;", "",
+           "/// @title SaltEconomics: TOK1B economic constants for the 1B SALT genesis",
+           "/// @notice Generated from economics/salt-economics.toml; the parity tripwire",
+           "///         (scripts/ci/econ_parity_tripwire.sh) fails CI if this file differs from it.",
+           "///         Amounts in grains (10^-18 SALT) unless the name says SALT; shares in basis",
+           "///         points; durations in the unit the name says. Constants the sources do not",
+           "///         fix are absent, so a consumer that needs one cannot compile against a guess.",
+           "///         No contract reads this library yet; the genesis PR wires it in (owner merge).",
+           "library SaltEconomics {",
+           f"{ind}/// @notice A table getter was asked for a row it does not have.",
+           f"{ind}error IndexOutOfRange(uint256 index);", "",
+           f"{ind}uint256 internal constant SCHEMA_VERSION = {cfg['schema_version']};",
+           f"{ind}uint256 internal constant GRAINS_PER_SALT = {_rs_int(grain)};",
+           f"{ind}/// @notice INV-S1: {max_salt:,} SALT.",
+           f"{ind}uint256 internal constant MAX_SUPPLY_GRAINS = {_rs_int(max_salt * grain)};", ""]
+    for name, v in _flat(cfg):
+        if isinstance(v, bool):
+            out.append(f"{ind}bool internal constant {name} = {'true' if v else 'false'};")
+        else:
+            out.append(f"{ind}uint256 internal constant {name} = {_rs_int(v)};")
+    out += ["", f"{ind}// Genesis buckets (INV-S2): basis points of max supply and grains; they sum to",
+            f"{ind}// 10,000 bps and MAX_SUPPLY_GRAINS. Neutral identifiers, amounts only.",
+            f"{ind}uint256 internal constant ALLOCATION_COUNT = {len(alloc)};"]
+    for k, bps in alloc.items():
+        out.append(f"{ind}uint256 internal constant ALLOCATION_{k}_BPS = {_rs_int(bps)};")
+        out.append(f"{ind}uint256 internal constant ALLOCATION_{k}_GRAINS = {_rs_int(max_salt * bps // BPS * grain)};")
+    v = cfg["vesting"]["TEAM_VESTING"]
+    out += ["", f"{ind}// INV-V1.",
+            f"{ind}uint256 internal constant TEAM_VESTING_VEST_MONTHS = {v['vest_months']};",
+            f"{ind}uint256 internal constant TEAM_VESTING_CLIFF_MONTHS = {v['cliff_months']};", "",
+            f"{ind}// Staking tiers (INV-F5): lock months and multiplier bps, by index.",
+            f"{ind}uint256 internal constant STAKING_TIER_COUNT = {len(tiers)};", "",
+            f"{ind}// Per beneficial owner institution cap (INV-W4), by registered institution count.",
+            f"{ind}uint256 internal constant INSTITUTION_CAP_COUNT = {len(caps)};", "",
+            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).",
+            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};", ""]
+
+    def getter(sig: str, rets: str, rows: list[str]) -> list[str]:
+        body = [f"{ind}function {sig} internal pure returns ({rets}) {{"]
+        body += [f"{ind}{ind}{r}" for r in rows]
+        body += [f"{ind}{ind}revert IndexOutOfRange(i);", f"{ind}}}"]
+        return body
+
+    out += [f"{ind}/// @notice Bucket i in genesis order: (neutral identifier, bps, grains)."]
+    out += getter("allocation(uint256 i)", "bytes32 name, uint256 bps, uint256 grains",
+                  [f'if (i == {n}) return ("{k}", ALLOCATION_{k}_BPS, ALLOCATION_{k}_GRAINS);'
+                   for n, k in enumerate(alloc)])
+    out += ["", f"{ind}/// @notice Staking tier i: (lock months, multiplier bps)."]
+    out += getter("stakingTier(uint256 i)", "uint256 lockMonths, uint256 multiplierBps",
+                  [f"if (i == {n}) return ({t['lock_months']}, {_rs_int(t['multiplier_bps'])});"
+                   for n, t in enumerate(tiers)])
+    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT."]
+    out += getter("emissionScheduleSalt(uint256 i)", "uint256",
+                  [f"if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)])
+    out += ["", f"{ind}/// @notice INV-W4 cap in bps of total weight for a beneficial owner when",
+            f"{ind}///         nInstitutions institutions are registered.",
+            f"{ind}function institutionCapBps(uint256 nInstitutions) internal pure returns (uint256) {{"]
+    for c in reversed(caps[1:]):
+        out.append(f"{ind}{ind}if (nInstitutions >= {_rs_int(c['min_institutions'])}) return {c['cap_bps']};")
+    out += [f"{ind}{ind}return {caps[0]['cap_bps']};", f"{ind}}}", "}", ""]
+    return "\n".join(out)
+
+
+# Registered consumers.
 EMITTERS = [
+    ("contracts/src/lib/SaltEconomics.sol", emit_solidity),
     ("core/economics/src/generated.rs", emit_rust),
     ("specs/tla/tok1b/generated/EconConstants.tla", emit_tla),
     ("economics/generated/constants.md", emit_md),
