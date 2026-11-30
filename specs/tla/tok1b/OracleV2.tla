@@ -44,7 +44,7 @@ CONSTANTS
     InitPrice,        \* placeholder price before the first round (fixed-point integer, model units)
     Prices,           \* medians a round may observe
     StaleSecs,        \* oracle.staleness_seconds = 900 (owner 2026-11-30 06:45Z)
-    MaxReportLagSecs, \* [open] oracle_max_report_lag_seconds (< StaleSecs)
+    MaxReportLagSecs, \* oracle.max_report_lag_seconds = 300 (lead decision 09:59Z; < StaleSecs)
     MaxMoveBps,       \* oracle.max_move_bps_per_update = 500 (owner 06:45Z)
     MinIntervalSecs,  \* oracle.min_update_interval_seconds = 60 (lead decision Q24, 07:39Z)
     MinReporters,     \* oracle.min_venues (3 in salt-economics.toml)
