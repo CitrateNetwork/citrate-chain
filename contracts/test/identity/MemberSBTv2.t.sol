@@ -8,6 +8,8 @@ import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembership
 import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {PauseSwitch} from "../helpers/PauseSwitch.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S3 I3-3. BDD planset 04 F2; invariants INV-I1..I6, INV-I8; ISbtElectorate
@@ -63,6 +65,7 @@ contract MemberSBTv2Test is Test {
         reg.bindGovernor(address(regGov));
         reg.bindSunset(address(new SunsetHarness()));
         reg.bindMinter(address(sbt));
+        reg.bindPause(IPausable(address(new PauseSwitch())));
         reg.seal();
         sbt.bindGovernor(gov);
         sbt.seal();
@@ -602,6 +605,7 @@ contract MemberSBTv2Test is Test {
         r.bindGovernor(address(regGov));
         r.bindSunset(address(new SunsetHarness()));
         r.bindMinter(sbtAddr);
+        r.bindPause(IPausable(address(new PauseSwitch())));
         r.seal();
         m.bindGovernor(gov);
         m.seal();
@@ -632,6 +636,85 @@ contract MemberSBTv2Test is Test {
         (bool ok, bytes memory ret) = factory.call(abi.encodePacked(salt, initcode));
         assertTrue(ok);
         a = address(bytes20(ret));
+    }
+
+    // ── countedForAttestorVoteAt (A2C-05 at the snapshot, #567 / TOK-REV-9) ──
+
+    function _setGovCap(address a, uint16 bps) internal {
+        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setGovCapBps, (a, bps)));
+    }
+
+    /// Every term is taken at t: the attestor's live tokens, its cap and the live count.
+    function test_countedForAttestorVoteAt_everyTermAtT() public {
+        // kycA cap 3300 bps, kycC 2500 bps
+        _mintAlice(); // kycA
+        _mint(bob, kycA, ROOT, N_BOB); // kycA
+        _mint(address(0xD0), kycC, ROOT + 1, 6161); // kycC
+        uint64 snapshot = T0 + 10;
+        vm.warp(snapshot);
+        // at the snapshot: live 3, kycA live 2, cap floor(3300 x 3 / 10000) = 0 -> min = 0
+        assertEq(sbt.countedForAttestorVoteAt(kycA, snapshot), 0);
+        _mint(address(0xD1), kycC, ROOT + 1, 7171);
+        _mint(address(0xD2), kycC, ROOT + 1, 8181);
+        _mint(address(0xD3), kycC, ROOT + 1, 9191);
+        uint64 t2 = T0 + 20;
+        vm.warp(t2);
+        // at t2: live 6, kycA live 2, cap floor(3300 x 6 / 10000) = 1 -> 1
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t2), 1);
+        // kycC: live 4, cap floor(2500 x 6 / 10000) = 1 -> 1
+        assertEq(sbt.countedForAttestorVoteAt(kycC, t2), 1);
+        // changes AFTER t2 do not move the value at t2
+        vm.warp(t2 + 5);
+        _setGovCap(kycA, 0);
+        vm.prank(slasher);
+        sbt.suspend(1);
+        _mint(address(0xD4), kycA, ROOT, 9292);
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t2), 1);
+        assertEq(sbt.countedForAttestorVoteAt(kycC, t2), 1);
+        // and the current value follows them
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t2 + 5), 0);
+        assertEq(sbt.countedForAttestorVote(kycA), 0);
+    }
+
+    /// The attestor's own live count is the binding term: more mints after t do not move it.
+    function test_countedForAttestorVoteAt_ownCountBinding() public {
+        _mintAlice(); // kycA: 1
+        for (uint256 i; i < 9; ++i) {
+            _mint(address(uint160(0xF000 + i)), kycC, ROOT + 1, 40_000 + i); // kycC: 9
+        }
+        uint64 t = T0 + 10;
+        vm.warp(t);
+        // live 10; kycA cap floor(3300 x 10 / 10000) = 3; own 1 -> 1
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t), 1);
+        vm.warp(t + 5);
+        _mint(bob, kycA, ROOT, N_BOB);
+        _mint(address(0xD9), kycA, ROOT, 50_001);
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t), 1);
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t + 5), 3); // min(3, floor(3300 x 12 / 10000) = 3)
+    }
+
+    /// A lapse sync after the snapshot does not move it either; before t it is counted out.
+    function test_countedForAttestorVoteAt_lapseSyncHistory() public {
+        for (uint256 i; i < 10; ++i) {
+            _mint(address(uint160(0xE000 + i)), kycA, ROOT, 30_000 + i);
+        }
+        uint64 t = T0 + WINDOW + 1;
+        vm.warp(t);
+        // nobody synced yet: the live-count history still holds 10 (known property)
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t), 3); // min(10, floor(3300 x 10 / 10000))
+        sbt.syncAttestation(1);
+        sbt.syncAttestation(2);
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t), 2); // min(8, floor(3300 x 8 / 10000))
+        assertEq(sbt.countedForAttestorVoteAt(kycA, t - 1), 3); // unchanged before the syncs
+        assertEq(sbt.liveByAttestorAt(kycA, t - 1), 10);
+        assertEq(sbt.liveByAttestorAt(kycA, t), 8);
+    }
+
+    function test_countedForAttestorVoteAt_viaISbtElectorate() public {
+        _mintAlice();
+        ISbtElectorate e = ISbtElectorate(address(sbt));
+        assertEq(e.mintAttestorOf(1), kycA);
+        assertEq(e.countedForAttestorVoteAt(kycA, T0), sbt.countedForAttestorVoteAt(kycA, T0));
     }
 
     // ── internal audit A2C-02 / A2C-15 (TOK-A2C, chain#530) ───────────
