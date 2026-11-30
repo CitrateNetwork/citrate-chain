@@ -24,7 +24,8 @@ genesis code the node calls; it writes `<component>|<line>` lines to $CONSENSUS_
 Usage:
   consensus_fingerprint.py check [--run-cargo | --components FILE] [--rev REV] [--base REV]
   consensus_fingerprint.py write [--run-cargo | --components FILE] [--rev REV]
-  consensus_fingerprint.py --self-test
+  consensus_fingerprint.py --self-test                       synthetic repo, no build
+  consensus_fingerprint.py --live-self-test --components FILE seeded pair on a clone of --chain
 Exit: 0 declared, 1 undeclared change or not fingerprintable, 2 usage or dirty checkout.
 The node and app binaries are never built or run by this script.
 """
@@ -52,16 +53,441 @@ class Fail(Exception):
         self.code = code
 
 
+# --- the consensus source set ---------------------------------------------------------------------
+# Every path crate these crates link (from Cargo.lock) is in the set, all of its files except
+# tests/, benches/, examples/, *_tests.rs / *_test.rs and Markdown. The node's consensus files are
+# named one by one (the node crate also holds RPC, CLI and app wiring). citrate-core's LQ-WP06 class
+# A list (release/chain-touch.json) is the model; this set is the Rust consensus subset of it.
+ROOT_CRATES = ["citrate-consensus", "citrate-execution", "citrate-sequencer", "citrate-economics",
+               "citrate-storage", "citrate-network", "citrate-signing"]
+NODE_FILES = [
+    "node/src/genesis.rs", "node/src/consensus_manifest.rs", "node/src/mergeset.rs",
+    "node/src/canonical_apply.rs", "node/src/producer.rs", "node/src/persistent_dag.rs",
+    "node/src/admission.rs", "node/src/dead_branch.rs", "node/src/rollback.rs",
+    "node/src/cold_resync.rs", "node/src/registry_sync.rs", "node/Cargo.toml", "node/build.rs",
+]
+NODE_GLOB = re.compile(r"node/src/finality_[^/]*\.rs")
+FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST]
+OPTIONAL_FILES = ["rust-toolchain"]
+PREFIXES = ["scripts/genesis/"]
+CARGO_CONFIG = re.compile(r"(?:.*/)?\.cargo/config(?:\.toml)?")
+CRATE_SKIP = ("tests/", "benches/", "examples/")
+
+
+def git(chain, *args, check=True):
+    r = subprocess.run(["git", "-C", chain, *args], capture_output=True)
+    if check and r.returncode != 0:
+        raise Fail(f"git {' '.join(args)}: {r.stderr.decode(errors='replace').strip()}")
+    return r
+
+
+def resolve(chain, rev):
+    r = git(chain, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False)
+    if r.returncode != 0:
+        raise Fail(f"{chain} has no commit {rev}", 2)
+    return r.stdout.decode().strip()
+
+
+def tree(chain, rev):
+    """{path: (mode, oid)} for every blob and submodule at rev."""
+    out = {}
+    for rec in git(chain, "ls-tree", "-r", "-z", "--full-tree", rev).stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, path = rec.split(b"\t", 1)
+        mode, _kind, oid = meta.split(b" ")
+        if b"\n" in path:
+            raise Fail(f"a path with a newline is in the tree ({path!r}); refusing to fingerprint")
+        out[path.decode("utf-8", "surrogateescape")] = (mode.decode(), oid.decode())
+    return out
+
+
+def blobs(chain, oids):
+    """{oid: bytes} through one git cat-file --batch."""
+    oids = sorted(set(oids))
+    if not oids:
+        return {}
+    r = subprocess.run(["git", "-C", chain, "cat-file", "--batch"], input="".join(o + "\n" for o in oids).encode(),
+                       capture_output=True)
+    if r.returncode != 0:
+        raise Fail(f"git cat-file --batch: {r.stderr.decode(errors='replace').strip()}")
+    out, buf = {}, r.stdout
+    for oid in oids:
+        header, buf = buf.split(b"\n", 1)
+        parts = header.split(b" ")
+        if len(parts) != 3:
+            raise Fail(f"git cat-file: {header.decode(errors='replace')}")
+        size = int(parts[2])
+        out[oid], buf = buf[:size], buf[size + 1:]
+    return out
+
+
+def lock_closure(raw):
+    """(lock_fp, path package names) over the Cargo.lock packages reachable from ROOT_CRATES."""
+    if raw is None:
+        raise Fail("no Cargo.lock at this rev")
+    try:
+        pkgs = tomllib.loads(raw.decode("utf-8")).get("package", [])
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"Cargo.lock does not parse ({e})")
+    by_name = {}
+    for i, p in enumerate(pkgs):
+        by_name.setdefault(p["name"], []).append(i)
+
+    def dep(s):
+        m = re.fullmatch(r"(\S+)(?: (\S+))?(?: \((.+)\))?", s)
+        if not m:
+            raise Fail(f"Cargo.lock dependency '{s}' does not parse")
+        name, ver, src = m.groups()
+        cand = [i for i in by_name.get(name, []) if (ver is None or pkgs[i]["version"] == ver)
+                and (src is None or pkgs[i].get("source") == src)]
+        if len(cand) != 1:
+            raise Fail(f"Cargo.lock dependency '{s}' resolves to {len(cand)} packages")
+        return cand[0]
+
+    todo = []
+    for root in ROOT_CRATES:
+        ids = [i for i in by_name.get(root, []) if "source" not in pkgs[i]]
+        if len(ids) != 1:
+            raise Fail(f"Cargo.lock has {len(ids)} path packages named {root}, want 1")
+        todo += ids
+    seen = set()
+    while todo:
+        i = todo.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        todo.extend(dep(d) for d in pkgs[i].get("dependencies", []))
+    lines = sorted(f"{p['name']} {p['version']} {p.get('source', 'path')} {p.get('checksum', '-')} "
+                   f"deps={','.join(sorted(p.get('dependencies', [])))}\n" for p in (pkgs[i] for i in seen))
+    names = sorted({pkgs[i]["name"] for i in seen if "source" not in pkgs[i]})
+    return "0x" + hashlib.sha256("".join(lines).encode()).hexdigest(), names
+
+
+def package_dirs(chain, entries):
+    """{package name: [dir prefix, ...]} for every [package] Cargo.toml in the tree."""
+    tomls = {p: e[1] for p, e in entries.items() if p == "Cargo.toml" or p.endswith("/Cargo.toml")}
+    data = blobs(chain, tomls.values())
+    out = {}
+    for path, oid in sorted(tomls.items()):
+        try:
+            name = tomllib.loads(data[oid].decode("utf-8")).get("package", {}).get("name")
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            name = None
+        if isinstance(name, str):
+            out.setdefault(name, []).append(path[: -len("Cargo.toml")])
+    return out
+
+
+def membership(crate_dirs):
+    explicit = set(NODE_FILES + FIXED_FILES + OPTIONAL_FILES)
+
+    def in_set(p):
+        if p in explicit or CARGO_CONFIG.fullmatch(p):
+            return True
+        if p == "Cargo.lock":
+            return False  # represented by the lock closure digest
+        if NODE_GLOB.fullmatch(p):
+            return not p.endswith(("_tests.rs", "_test.rs"))
+        if any(p.startswith(x) for x in PREFIXES):
+            return True
+        for cd in crate_dirs:
+            if p.startswith(cd):
+                rel = p[len(cd):]
+                return not (rel.startswith(CRATE_SKIP) or p.endswith((".md", "_tests.rs", "_test.rs")))
+        return False
+
+    return in_set
+
+
+# --- compile-time includes ---------------------------------------------------------------------------
+INCLUDE_RE = re.compile(r"(?<![A-Za-z0-9_])(include_str|include_bytes|include)\s*!\s*\(")
+LIT_ARG = re.compile(r'\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
+MANIFEST_ARG = re.compile(r'\s*concat\s*!\s*\(\s*env\s*!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)\s*,?\s*\)')
+CFG_TEST_MOD = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def blank_comments(src):
+    """src with comments blanked (same length), string literals kept, so an include in a comment
+    is not read and an include argument still is."""
+    out, i, n = list(src), 0, len(src)
+    while i < n:
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            out[i:j] = " " * (j - i)
+            i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out[i:j] = [c if c == "\n" else " " for c in src[i:j]]
+            i = j
+        elif m := re.compile(r'b?r(#*)"').match(src, i) if (i == 0 or not re.match(r"\w", src[i - 1])) else None:
+            j = src.find('"' + m.group(1), m.end())
+            i = n if j < 0 else j + 1 + len(m.group(1))
+        elif src[i] == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            i = j + 1
+        elif m := re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'").match(src, i):
+            i = m.end()
+        else:
+            i += 1
+    return "".join(out)
+
+
+def test_mod_ranges(code):
+    out = []
+    for m in CFG_TEST_MOD.finditer(code):
+        depth, j = 1, m.end()
+        while j < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[j], 0)
+            j += 1
+        out.append((m.start(), j))
+    return out
+
+
+def lint_includes(path, src, crate_dir, entries, in_set):
+    """Problems with the files `path` reads at compile time outside #[cfg(test)] modules."""
+    code = blank_comments(src)
+    tests = test_mod_ranges(code)
+    problems = []
+    for m in INCLUDE_RE.finditer(code):
+        if any(a <= m.start() < b for a, b in tests):
+            continue
+        lit, man = LIT_ARG.match(code, m.end()), MANIFEST_ARG.match(code, m.end())
+        if lit:
+            target = os.path.normpath(os.path.join(os.path.dirname(path), lit.group(1)))
+        elif man and crate_dir is not None:
+            target = os.path.normpath(os.path.join(crate_dir, man.group(1).lstrip("/")))
+        else:
+            problems.append(f"{path}: {m.group(1)}! with an argument that is not a literal path (cannot be placed)")
+            continue
+        target = target.replace(os.sep, "/")
+        if target.startswith("../") or os.path.isabs(target):
+            problems.append(f"{path}: {m.group(1)}! reads {target}, outside the checkout")
+        elif target not in entries:
+            problems.append(f"{path}: {m.group(1)}! reads {target}, which is not in the tree")
+        elif not in_set(target):
+            problems.append(f"{path}: {m.group(1)}! reads {target}, which is outside the consensus source set "
+                            f"(add it to the set in {SELF})")
+    return problems
+
+
 def compute_source(chain, rev):
-    raise NotImplementedError("source fingerprint")
+    """(digest, summary lines, {path: (mode, oid)} of the set) for the consensus sources at rev."""
+    entries = tree(chain, rev)
+    for f in NODE_FILES + FIXED_FILES + ["Cargo.lock"]:
+        if f not in entries:
+            raise Fail(f"{f} is not in the tree at {rev}: a consensus file moved; update the set in {SELF}")
+    lock_raw = blobs(chain, [entries["Cargo.lock"][1]])[entries["Cargo.lock"][1]]
+    lock_fp, path_names = lock_closure(lock_raw)
+    pdirs = package_dirs(chain, entries)
+    crate_dirs = []
+    for name in path_names:
+        if name not in pdirs:
+            raise Fail(f"Cargo.lock path package {name} has no Cargo.toml in the tree")
+        crate_dirs += pdirs[name]
+    crate_dirs = sorted(set(crate_dirs), key=len, reverse=True)
+    in_set = membership(crate_dirs)
+    chosen = {p: e for p, e in entries.items() if in_set(p)}
+    tc_raw = blobs(chain, [entries["rust-toolchain.toml"][1]])[entries["rust-toolchain.toml"][1]]
+    try:
+        toolchain = str(tomllib.loads(tc_raw.decode("utf-8"))["toolchain"]["channel"])
+    except (KeyError, TypeError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"rust-toolchain.toml has no readable toolchain.channel ({e})")
+    rs = {p: e for p, e in chosen.items() if p.endswith(".rs") and e[0] != "160000"}
+    data = blobs(chain, [e[1] for e in rs.values()])
+    problems = []
+    for p, e in sorted(rs.items()):
+        cd = next((c for c in crate_dirs if p.startswith(c)), None)
+        problems += lint_includes(p, data[e[1]].decode("utf-8", "replace"), cd, entries, in_set)
+    if problems:
+        raise Fail("compile-time includes the source set cannot place:\n  " + "\n  ".join(problems))
+    pre = SOURCE_TAG + "\n" + "".join(f"{m} {o} {p}\n" for p, (m, o) in sorted(chosen.items(), key=lambda x: x[0].encode()))
+    pre += f"toolchain={toolchain}\nlock={lock_fp}\n"
+    digest = "0x" + hashlib.sha256(pre.encode("utf-8", "surrogateescape")).hexdigest()
+    lines = [f"crates={','.join(path_names)}", f"files={len(chosen)}", f"lock={lock_fp}", f"toolchain={toolchain}"]
+    return digest, lines, chosen, in_set
+
+
+# --- components and the declaration ------------------------------------------------------------------
+NAME_RE = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*")
+
+
+def read_components(path):
+    try:
+        raw = open(path, encoding="utf-8").read()
+    except OSError as e:
+        raise Fail(f"cannot read the components file {path}: {e}")
+    comps = {}
+    for n, line in enumerate(raw.split("\n"), 1):
+        if not line:
+            continue
+        name, sep, value = line.partition("|")
+        if not sep or not NAME_RE.fullmatch(name) or "\r" in line:
+            raise Fail(f"{path}:{n}: not a '<component>|<line>' line: {line!r}")
+        comps.setdefault(name, []).append(value)
+    if not comps:
+        raise Fail(f"{path}: no components (the component test wrote nothing)")
+    if "source" in comps:
+        raise Fail(f"{path}: the source component is computed by {SELF}, not rendered by the test")
+    missing = [c for c in ("params", "vote_layout") if c not in comps]
+    if not any(c.startswith("genesis.") for c in comps):
+        missing.append("genesis.<profile>")
+    if missing:
+        raise Fail(f"{path}: missing components: {', '.join(missing)}")
+    return comps
+
+
+def digest_of(name, lines):
+    return "0x" + hashlib.sha256(f"{COMPONENT_TAG}\n{name}\n{''.join(x + chr(10) for x in lines)}".encode()).hexdigest()
+
+
+def tkey(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else '"' + k + '"'
+
+
+def tstr(v):
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def render(components):
-    raise NotImplementedError("render")
+    """The canonical declaration text for {name: (digest, lines)}: sorted, LF, no rev, no time."""
+    out = [
+        "# consensus/FINGERPRINT.toml: the declared consensus fingerprint of citrate-chain (TOK1B-FP).",
+        f"# Generated by `python3 {SELF} write`; never edit it by hand. A PR that changes any",
+        "# digest regenerates this file in the same PR; CI refuses an undeclared change.",
+        "version = 1",
+        "",
+        "[digest]",
+    ]
+    names = sorted(components)
+    out += [f"{tkey(n)} = {tstr(components[n][0])}" for n in names]
+    out += ["", "[lines]"]
+    for n in names:
+        out.append(f"{tkey(n)} = [")
+        out += [f"  {tstr(x)}," for x in components[n][1]]
+        out.append("]")
+    return "\n".join(out) + "\n"
 
 
-def check(chain, rev, components, base=None, out=sys.stdout):
-    raise NotImplementedError("check")
+def parse_declaration(raw, where):
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"{where}: {DECLARATION} does not parse ({e})")
+    if doc.get("version") != 1 or not isinstance(doc.get("digest"), dict):
+        raise Fail(f"{where}: {DECLARATION} is not a version 1 declaration")
+    return doc["digest"], doc.get("lines", {})
+
+
+def dirty(chain, in_set, extra=()):
+    r = git(chain, "status", "--porcelain", "-z", "--untracked-files=all")
+    out = []
+    for rec in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if len(rec) > 3:
+            p = rec[3:]
+            if in_set(p) or p in extra:
+                out.append(p)
+    return out
+
+
+def gather(chain, rev, components_path, run_cargo, extra_clean=()):
+    full = resolve(chain, rev)
+    src_digest, src_lines, chosen, in_set = compute_source(chain, full)
+    if run_cargo or rev == "HEAD":
+        d = dirty(chain, in_set, extra_clean)
+        if d and (run_cargo or full == resolve(chain, "HEAD")):
+            raise Fail("uncommitted changes in the consensus set (the fingerprint reads the commit): "
+                       + ", ".join(sorted(d)[:10]) + ("" if len(d) <= 10 else ", ..."), 2)
+    if run_cargo:
+        if full != resolve(chain, "HEAD"):
+            raise Fail("--run-cargo builds the working tree: --rev must be HEAD", 2)
+        with tempfile.TemporaryDirectory(prefix="consensus-fp-") as td:
+            outp = os.path.join(td, "components")
+            cmd = ["cargo", "test", "--locked", "-p", "citrate-economics", "--test", "consensus_fingerprint",
+                   "--", "--test-threads=1"]
+            print("+ " + " ".join(cmd), file=sys.stderr)
+            r = subprocess.run(cmd, cwd=chain, env=dict(os.environ, CONSENSUS_FP_OUT=outp))
+            if r.returncode != 0:
+                raise Fail(f"the component test failed (exit {r.returncode})")
+            comps = read_components(outp)
+    elif components_path:
+        comps = read_components(components_path)
+    else:
+        raise Fail("give --run-cargo or --components FILE", 2)
+    result = {n: (digest_of(n, ls), ls) for n, ls in comps.items()}
+    result["source"] = (src_digest, src_lines)
+    return full, result, chosen
+
+
+def show(chain, rev, path):
+    r = git(chain, "show", f"{rev}:{path}", check=False)
+    return r.stdout if r.returncode == 0 else None
+
+
+def check(chain, rev, components, base=None, out=None):
+    out = out or sys.stdout
+    full, comps, chosen = components
+    raw = show(chain, full, DECLARATION)
+    if raw is None:
+        raise Fail(f"no declaration: {DECLARATION} is not in the commit {full[:12]}. Run "
+                   f"`python3 {SELF} write --run-cargo` and commit it")
+    declared, declared_lines = parse_declaration(raw, full[:12])
+    bad = []
+    print(f"consensus fingerprint at {full[:12]}:", file=out)
+    for n in sorted(set(declared) | set(comps)):
+        have = comps.get(n, (None, []))[0]
+        want = declared.get(n)
+        status = "ok" if have == want else "NEW" if want is None else "REMOVED" if have is None else "CHANGED"
+        print(f"  {status:<8} {n:<22} {have or want}", file=out)
+        if status != "ok":
+            bad.append(n)
+    for n in bad:
+        print(f"\nUNDECLARED change to {n}:", file=out)
+        diff = difflib.unified_diff(declared_lines.get(n, []), comps.get(n, (None, []))[1],
+                                    f"{DECLARATION} (declared)", "this commit", lineterm="", n=0)
+        for line in diff:
+            print(f"  {line}", file=out)
+        if n == "source" and base:
+            for p in changed_source_paths(chain, base, chosen):
+                print(f"  changed consensus source: {p}", file=out)
+    if bad:
+        print(f"\nRefused: {len(bad)} undeclared component change(s): {', '.join(bad)}.\n"
+              f"If the change is intended, declare it in this PR: `python3 {SELF} write --run-cargo` "
+              f"on a build host, commit {DECLARATION}, and say in the PR body why it changed.", file=out)
+        return 1
+    if raw.decode("utf-8", "replace") != render(comps):
+        print(f"\nRefused: {DECLARATION} has the right digests but is not in canonical form (X11 byte-stable). "
+              f"Regenerate it with `python3 {SELF} write` instead of editing it.", file=out)
+        return 1
+    if base:
+        braw = show(chain, base, DECLARATION)
+        if braw is None:
+            print(f"\nbase {base[:12]} has no declaration: this commit introduces it.", file=out)
+        else:
+            bdecl, _ = parse_declaration(braw, base[:12])
+            moved = sorted(n for n in set(bdecl) | set(declared) if bdecl.get(n) != declared.get(n))
+            print(f"\ndeclared in this PR: {', '.join(moved) if moved else 'nothing'}", file=out)
+    print("consensus fingerprint: every component is declared", file=out)
+    return 0
+
+
+def changed_source_paths(chain, base, chosen):
+    try:
+        bfull = resolve(chain, base)
+        _, _, bchosen, _ = compute_source(chain, bfull)
+    except Fail as e:
+        return [f"(cannot list against {base}: {e})"]
+    return sorted(p for p in set(chosen) | set(bchosen) if chosen.get(p) != bchosen.get(p))
 
 
 # --- self-test ------------------------------------------------------------------------------------
@@ -298,15 +724,52 @@ def self_test():
     return 0
 
 
-ROOT_CRATES = ["citrate-consensus", "citrate-execution", "citrate-sequencer", "citrate-economics",
-               "citrate-storage", "citrate-network", "citrate-signing"]
-NODE_FILES = ["node/src/genesis.rs", "node/src/consensus_manifest.rs", "node/Cargo.toml", "node/build.rs"]
+def live_self_test(chain, components):
+    """The seeded pair against THIS checkout (a scratch clone; the checkout is never written): its
+    own state passes, an undeclared one-line consensus source change fails and is named, and the
+    same change declared passes."""
+    failures = []
+
+    def expect(label, cond, detail=""):
+        print(f"{'ok  ' if cond else 'FAIL'} live: {label}")
+        if not cond:
+            failures.append(f"{label}\n{detail}")
+
+    full = resolve(chain, "HEAD")
+    with tempfile.TemporaryDirectory(prefix="consensus-fp-live-") as d:
+        clone = os.path.join(d, "chain")
+        r = subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", chain, clone], capture_output=True)
+        if r.returncode != 0:
+            raise Fail(f"git clone: {r.stderr.decode(errors='replace').strip()}")
+        _git(clone, "checkout", "-q", "--detach", full)
+        args = ["--chain", clone, "--components", components]
+        code, out = _run(["check", *args])
+        expect("this checkout is declared", code == 0, out)
+        seed = os.path.join(clone, "core/consensus/src/lib.rs")
+        with open(seed, "a", encoding="utf-8", newline="\n") as f:
+            f.write("\n// consensus-fingerprint live self-test: a seeded change\n")
+        _commit(clone, "seeded undeclared consensus change")
+        code, out = _run(["check", *args, "--base", full])
+        expect("seeded undeclared change FAILS", code == 1 and "UNDECLARED change to source" in out, out)
+        expect("  ...and names core/consensus/src/lib.rs", "changed consensus source: core/consensus/src/lib.rs" in out, out)
+        code, out = _run(["write", *args])
+        expect("declare it", code == 0, out)
+        _commit(clone, "declare the seeded change")
+        code, out = _run(["check", *args, "--base", full])
+        expect("declared change PASSES", code == 0 and "declared in this PR: source" in out, out)
+    if failures:
+        for f in failures:
+            print(f"--- {f}", file=sys.stderr)
+        return 1
+    print("consensus_fingerprint live self-test: all passed")
+    return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", nargs="?", choices=["check", "write"])
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--live-self-test", action="store_true", help="the seeded pair on a scratch clone of --chain (needs --components)")
     ap.add_argument("--chain", default=os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
     ap.add_argument("--rev", default="HEAD")
     ap.add_argument("--base")
@@ -315,8 +778,26 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.self_test:
         return self_test()
+    if a.live_self_test:
+        if not a.components:
+            ap.error("--live-self-test needs --components FILE")
+        try:
+            return live_self_test(a.chain, os.path.abspath(a.components))
+        except Fail as e:
+            print(f"consensus-fingerprint: {e}", file=sys.stderr)
+            return e.code
+    if not a.cmd:
+        ap.error("check, write or --self-test")
     try:
-        raise NotImplementedError(a.cmd)
+        if a.cmd == "write":
+            _full, comps, _ = gather(a.chain, a.rev, a.components, a.run_cargo)
+            os.makedirs(os.path.join(a.chain, os.path.dirname(DECLARATION)), exist_ok=True)
+            with open(os.path.join(a.chain, DECLARATION), "w", encoding="utf-8", newline="\n") as f:
+                f.write(render(comps))
+            print(f"wrote {DECLARATION} ({len(comps)} components)")
+            return 0
+        g = gather(a.chain, a.rev, a.components, a.run_cargo, extra_clean=(DECLARATION,))
+        return check(a.chain, a.rev, g, a.base)
     except Fail as e:
         print(f"consensus-fingerprint: {e}", file=sys.stderr)
         return e.code
