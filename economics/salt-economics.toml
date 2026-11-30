@@ -8,7 +8,7 @@
 # Every consumer is GENERATED from this file by scripts/econ/econ_gen.py:
 #   core/economics/src/generated.rs                 (Rust constants)
 #   contracts/src/lib/SaltEconomics.sol             (Solidity constants; emitter owned by E0-2-sol)
-#   specs/tla/tok1b/generated/constants.tla         (TLA+ constants module, model units)
+#   specs/tla/tok1b/generated/EconConstants.tla     (TLA+ constants module, model units)
 #   economics/generated/constants.md                (white-paper constant tables)
 #   economics/generated/canonical.json              (citrate-simulation salt_1b/canonical.json)
 # scripts/ci/econ_parity_tripwire.sh regenerates every consumer and fails on any diff.
@@ -78,8 +78,6 @@ fleet_sqrt_coefficient = 10        # INV-W3: else 100 + 10 x isqrt(N - 100)
 fleet_staff_multiplier = 2         # INV-W3: <= 2 x distinct verified staff operators
 fleet_q_frac_bits = 16             # INV-W3: Q16.16 fixed point
 institution_pool_cap_bps = 2_500   # INV-W4: all institutions <= 25% of total weight
-base_stake_max_move_bps_per_month = 2_500        # R4: base stake moves at most 25% a month
-base_tier_stake_cap_bps_of_circulating = 2_500   # R4
 
 # INV-W4: per beneficial owner cap, by number of registered institutions (H.3).
 [[weight.institution_cap]]
@@ -100,8 +98,8 @@ reproof_interval_days = 30         # H.4: non-revocation re-proof every 30 days
 epoch_seconds = 3_600              # H.3: one-hour epochs
 committee_size = 10_000            # INV-C1: C
 full_set_below_multiple = 10       # INV-C1: full-set voting while eligible weight < 10 x C
-quorum_num = 2                     # INV-C2: quorum > 2/3 of expected committee weight
-quorum_den = 3
+quorum_num = 2                     # INV-C2: quorum > 2/3 of expected committee weight. STRICT:
+quorum_den = 3                     #   consumers compare signed x den > expected x num, never >=.
 liveness_missed_steps = 24         # INV-C6
 
 [fees]
@@ -130,6 +128,7 @@ multiplier_bps = 15_000
 voter_min_sbt_age_days = 30        # INV-V4
 delegation_expiry_months = 12      # INV-V4
 delegation_cap_bps_of_live_sbts = 10   # INV-V4: 0.1%
+delegation_cap_floor = 5           # INV-V4: cap = max(floor, 0.1% of live SBTs) (owner 2026-11-30, paper G.7)
 delegation_max_hops = 1            # INV-V3 (02 s5: one hop)
 emergency_multisig_threshold = 3   # G.7: 3 of 5
 emergency_multisig_signers = 5
@@ -164,4 +163,6 @@ names = [
   "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
   "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
   "staking.loyalty_multiplier",
+  "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
+  "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
 ]

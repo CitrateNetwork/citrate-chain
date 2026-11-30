@@ -11,17 +11,48 @@
 #   2. a TOML change that was not regenerated;
 #   3. a missing generated file;
 #   4. a TOML whose buckets no longer sum to the maximum supply (INV-S2);
-# and it runs the generator's unit tests.
+# and it runs the generator's unit tests. The scan also runs the generator twice in separate
+# processes and requires byte-identical output (crosswalk X11, reproducible builds).
 #
 # Usage: econ_parity_tripwire.sh              # scan the tree
 #        econ_parity_tripwire.sh --self-test  # prove the scan detects drift
-# Needs python3 >= 3.11 (tomllib), no toolchain.
+# Needs Python 3.11+ (tomllib) or the tomli package, no toolchain.
 set -uo pipefail
 
 REPO_ROOT="${ECON_PARITY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 GEN="$REPO_ROOT/scripts/econ/econ_gen.py"
 
-scan() { python3 "$GEN" --root "$1" --check; }
+# First interpreter that can read TOML (3.11+ tomllib, or tomli); fail closed if none.
+PY=""
+for c in python3.13 python3.12 python3.11 python3; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli' 2>/dev/null; then PY="$c"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "econ parity tripwire: FAILED (needs Python 3.11+ or the tomli package; none found)"
+  exit 1
+fi
+
+# Byte stability (crosswalk X11, reproducible builds): two independent generator runs, in
+# separate processes with different hash seeds, must write identical bytes.
+stable() {
+  local t rc=0
+  t="$(mktemp -d)"
+  for i in 1 2; do
+    mkdir -p "$t/$i"
+    (cd "$1" && tar cf - economics scripts/econ) | (cd "$t/$i" && tar xf -)
+    PYTHONHASHSEED=$i "$PY" "$GEN" --root "$t/$i" >/dev/null || rc=1
+    rm -rf "${t:?}/$i/scripts" "${t:?}/$i/economics/salt-economics.toml"
+  done
+  diff -r "$t/1" "$t/2" >/dev/null || { echo "parity: two generator runs differ (output is not byte-stable)"; rc=1; }
+  rm -rf "${t:?}"
+  return $rc
+}
+
+scan() { stable "$1" && "$PY" "$GEN" --root "$1" --check; }
 
 self_test() {
   local d rc=0
@@ -57,7 +88,7 @@ self_test() {
   sed -i.bak 's/^RESERVE_C = 200 /RESERVE_C = 300 /' "$d/t/economics/salt-economics.toml"
   scan "$d/t" >/dev/null 2>&1 && { echo "self-test: accepted buckets that do not sum to max supply"; rc=1; }
 
-  python3 -m unittest -q "$REPO_ROOT/scripts/econ/test_econ_gen.py" 2>&1 | tail -3 \
+  "$PY" -m unittest -q "$REPO_ROOT/scripts/econ/test_econ_gen.py" 2>&1 | tail -3 \
     | grep -q '^OK' || { echo "self-test: econ_gen unit tests failed"; rc=1; }
 
   [ $rc -eq 0 ] && echo "econ parity tripwire self-test: ok"

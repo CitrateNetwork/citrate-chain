@@ -57,6 +57,7 @@ class EmitSolidity(unittest.TestCase):
         # exactly 1,000, and the smallest bucket does not round to zero.
         cfg = copy.deepcopy(self.cfg)
         cfg["supply"]["max_supply_salt"] *= 1_000
+        eg.validate(cfg)  # the scaled config is itself valid
         big = consts(SOL_CONST, eg.emit_solidity(cfg, self.src), 2, 3)
         small = consts(SOL_CONST, self.sol, 2, 3)
         for k in ["MAX_SUPPLY_GRAINS"] + [f"ALLOCATION_{b}_GRAINS" for b in self.cfg["allocation"]]:
@@ -76,7 +77,15 @@ class EmitSolidity(unittest.TestCase):
         self.assertIn(f"STAKING_TIER_COUNT = {len(tiers)};", self.sol)
         for n, t in enumerate(tiers):
             self.assertIn(f"if (i == {n}) return ({t['lock_months']}, {eg._rs_int(t['multiplier_bps'])});", self.sol)
-        self.assertEqual(self.sol.count("revert IndexOutOfRange(i);"), 3)
+        self.assertEqual(self.sol.count("revert IndexOutOfRange(i);"), 2)
+
+    def test_emission_continues_at_floor_past_the_table(self):
+        # INV-E3: past the listed epochs emission continues at the floor (TOK-REV-5 on #510).
+        e = self.cfg["emission"]
+        floor_epoch = e["floor_salt_per_year"] * (e["halving_period_months"] // 12)
+        self.assertIn(f"EMISSION_FLOOR_EPOCH_SALT = {eg._rs_int(floor_epoch)};", self.sol)
+        body = self.sol.split("function emissionScheduleSalt")[1].split("}")[0]
+        self.assertTrue(body.rstrip().endswith("return EMISSION_FLOOR_EPOCH_SALT;"))
 
     def test_institution_cap_lookup_order(self):
         body = self.sol.split("function institutionCapBps")[1]

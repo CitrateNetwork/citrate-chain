@@ -21,7 +21,13 @@ import difflib
 import hashlib
 import json
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (e.g. Ubuntu 22.04's 3.10): the API-compatible backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        sys.exit("econ_gen.py needs Python 3.11+ (tomllib) or the tomli package")
 from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
@@ -125,6 +131,8 @@ def validate(cfg: dict) -> None:
         raise EconError("committee: quorum must be at least 2/3 and below 1 (INV-C2)")
 
     g = cfg["governance"]
+    if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
+        raise EconError("governance.delegation_cap_floor: must be >= 1 (INV-V4)")
     if g["delegation_max_hops"] != 1:
         raise EconError("governance.delegation_max_hops: one hop only (INV-V3)")
     if not set(g["immutable"]) >= {"supply.max_supply_salt", "emission.halving_period_months", "allocation"}:
@@ -214,6 +222,8 @@ def emit_rust(cfg: dict, src: str) -> str:
              f"pub const GRAINS_PER_SALT: u128 = {_rs_int(grain)};",
              f"pub const MAX_SUPPLY_GRAINS: u128 = {_rs_int(max_salt * grain)};", ""]
     for name, v in _flat(cfg):
+        if name == "COMMITTEE_QUORUM_NUM":
+            lines.append("/// INV-C2 is STRICT: quorum when signed * QUORUM_DEN > expected * QUORUM_NUM, never >=.")
         if isinstance(v, bool):
             lines.append(f"pub const {name}: bool = {'true' if v else 'false'};")
         else:
@@ -287,9 +297,10 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("StakeFactorMax", w["stake_factor_max"], "INV-W2"),
         ("InstitutionPoolCapBps", w["institution_pool_cap_bps"], "INV-W4"),
         ("CommitteeSize", c["committee_size"], "INV-C1"),
-        ("QuorumNum", c["quorum_num"], "INV-C2"),
-        ("QuorumDen", c["quorum_den"], "INV-C2"),
+        ("QuorumNum", c["quorum_num"], "INV-C2: STRICT, signed * Den > expected * Num"),
+        ("QuorumDen", c["quorum_den"], "INV-C2: STRICT, never >="),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
+        ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),
         ("VoterMinSbtAgeDays", g["voter_min_sbt_age_days"], "INV-V4"),
         ("PrivilegedExpiryMonths", g["privileged_expiry_months_after_gm"], "INV-P5"),
@@ -344,7 +355,7 @@ def emit_md(cfg: dict, src: str) -> str:
                 f"{'flexible' if t['lock_months'] == 0 else str(t['lock_months']) + ' months'} {t['multiplier_bps'] / BPS:g}x"
                 for t in cfg["staking"]["tier"]) + " |",
             f"| Team vesting | {cfg['vesting']['TEAM_VESTING']['vest_months']} months, {cfg['vesting']['TEAM_VESTING']['cliff_months']}-month cliff |",
-            f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; cap {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs |",
+            f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; a delegate receives at most max({g['delegation_cap_floor']}, {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs) |",
             ""]
     return "\n".join(out)
 
@@ -362,7 +373,7 @@ def emit_json(cfg: dict, src: str) -> str:
             "emission_schedule": emission_schedule(cfg),
         },
     }
-    return json.dumps(doc, indent=2, sort_keys=False) + "\n"
+    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
 def emit_solidity(cfg: dict, src: str) -> str:
@@ -411,8 +422,11 @@ def emit_solidity(cfg: dict, src: str) -> str:
             f"{ind}uint256 internal constant STAKING_TIER_COUNT = {len(tiers)};", "",
             f"{ind}// Per beneficial owner institution cap (INV-W4), by registered institution count.",
             f"{ind}uint256 internal constant INSTITUTION_CAP_COUNT = {len(caps)};", "",
-            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).",
-            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};", ""]
+            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6): the listed",
+            f"{ind}// rows, then the floor epoch amount for every later epoch.",
+            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};",
+            f"{ind}uint256 internal constant EMISSION_FLOOR_EPOCH_SALT = "
+            f"{_rs_int(cfg['emission']['floor_salt_per_year'] * (cfg['emission']['halving_period_months'] // 12))};", ""]
 
     def getter(sig: str, rets: str, rows: list[str]) -> list[str]:
         body = [f"{ind}function {sig} internal pure returns ({rets}) {{"]
@@ -428,9 +442,12 @@ def emit_solidity(cfg: dict, src: str) -> str:
     out += getter("stakingTier(uint256 i)", "uint256 lockMonths, uint256 multiplierBps",
                   [f"if (i == {n}) return ({t['lock_months']}, {_rs_int(t['multiplier_bps'])});"
                    for n, t in enumerate(tiers)])
-    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT."]
-    out += getter("emissionScheduleSalt(uint256 i)", "uint256",
-                  [f"if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)])
+    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT (INV-E1, INV-E3). Past the rows",
+            f"{ind}///         listed, emission continues at the floor epoch amount; stopping at pool",
+            f"{ind}///         exhaustion (INV-E4) is the emission executor's job, not this table's.",
+            f"{ind}function emissionScheduleSalt(uint256 i) internal pure returns (uint256) {{"]
+    out += [f"{ind}{ind}if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)]
+    out += [f"{ind}{ind}return EMISSION_FLOOR_EPOCH_SALT;", f"{ind}}}"]
     out += ["", f"{ind}/// @notice INV-W4 cap in bps of total weight for a beneficial owner when",
             f"{ind}///         nInstitutions institutions are registered.",
             f"{ind}function institutionCapBps(uint256 nInstitutions) internal pure returns (uint256) {{"]
