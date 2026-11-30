@@ -41,6 +41,13 @@
 (* Fairness (for INV_C3): evidence submission is weakly fair; anyone may   *)
 (* submit, so an equivocation is eventually slashed.                       *)
 (*                                                                         *)
+(* Seats (lead decision from the C3-2 simulation, 2026-11-30): sortition   *)
+(* is per weight-unit SEAT. A selected member wins between 1 and its weight *)
+(* in seats, and its vote counts the seats it won, not its whole weight     *)
+(* (SeatCount = TRUE). In the full-set regime every member holds all its    *)
+(* seats. A-2 and the Q14 bound are on seats; SeatCount = FALSE counts the  *)
+(* full weight of every selected member (mutation).                         *)
+(*                                                                         *)
 (* Weight holders (TOK-CONS #548, owner 2026-11-30 07:05Z): a Member is one *)
 (* weight holder, either a token (individual weight, at most 2) or an      *)
 (* owner group (its institution weight), each with ONE key set (KeyOf). A  *)
@@ -86,11 +93,14 @@ CONSTANTS
     MaxVrfKeys,
     KeyOf,          \* [Members -> key]: the holder's consensus key set (keyHolderOf inverse)
     KeyHolderCheck, \* TRUE: a key backs at most one holder (registry refuses a second binding)
+    SeatCount,      \* TRUE: votes count seats won (design); FALSE: full member weight
     ExpectedW,      \* expected committee weight under self-selection (C weight units)
     StepSeconds,    \* checkpoint step length in seconds (owner Q6: 12); not used by the logic
     PerCandidate, FullSetRule, AssumeA2, A2Form, PoPCheck, KeyBindCheck, LivenessRule
 
 UnitWeight == [m \in Members |-> 1]
+\* Weights 1, 2 and 3 for the seat configs (Members are strings there).
+SeatWeight == [m \in Members |-> CASE m = "m2" -> 2 [] m = "m3" -> 3 [] m = "f1" -> 3 [] OTHER -> 1]
 \* One honest owner group holding institution weight 3; tokens weigh 1.
 GroupWeight == [m \in Members |-> IF m = CHOOSE h \in Members \ Faulty : TRUE THEN 3 ELSE 1]
 \* Key maps: one key per holder, or the faulty holders (a token and its owner group)
@@ -109,6 +119,11 @@ Honest == Members \ Faulty
 RECURSIVE SumW(_)
 SumW(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Weight[x] + SumW(S \ {x})
 
+\* Seat weight of X under seat assignment g.
+RECURSIVE SeatW(_, _)
+SeatW(g, X) == IF X = {} THEN 0 ELSE LET x == CHOOSE y \in X : TRUE IN g[x] + SeatW(g, X \ {x})
+MaxWeight == CHOOSE w \in {Weight[m] : m \in Members} : \A m \in Members : Weight[m] <= w
+
 \* More than two thirds of a weight w.
 \* QuorumBps of a weight w, rounded up (owner 06:45Z: quorum 0.673 n).
 QuorumOf(w) == (QuorumBps * w + 9999) \div 10000
@@ -122,10 +137,11 @@ VARIABLES
     vrfKeys,    \* [Members -> 0..MaxVrfKeys]
     missed,     \* [Members -> 0..MissLimit]: consecutive missed steps
     slashed,    \* [Members -> BOOLEAN]
+    seats,      \* [Steps -> [Members -> Nat]]: seats each member won at the step
     selOK,      \* ghost: every committee met the full-set rule when drawn
     quor        \* [Steps -> Nat]: the step's quorum, fixed when the step begins
 
-vars == <<cur, comm, votes, fin, blsKey, vrfKeys, missed, slashed, selOK, quor>>
+vars == <<cur, comm, votes, fin, blsKey, vrfKeys, missed, slashed, seats, selOK, quor>>
 
 TypeOK ==
     /\ cur \in 0..NSteps
@@ -136,12 +152,17 @@ TypeOK ==
     /\ vrfKeys \in [Members -> 0..MaxVrfKeys]
     /\ missed \in [Members -> 0..MissLimit]
     /\ slashed \in [Members -> BOOLEAN]
+    /\ seats \in [Steps -> [Members -> 0..MaxWeight]]
     /\ selOK \in BOOLEAN
     /\ quor \in [Steps -> Nat]
 
 Eligible ==
     {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1 /\ KeyFree(m)
                      /\ (LivenessRule => missed[m] < MissLimit)}
+
+\* Weight a set X of step-s committee members counts for: seats won (design) or the
+\* members' full weight (SeatCount = FALSE).
+Counted(s, X) == IF SeatCount THEN SeatW(seats[s], X) ELSE SumW(X)
 
 VotedAt(m, s) == \E h \in Hashes : <<m, s, h>> \in votes
 Equivocated(m) == \E s \in Steps, h1, h2 \in Hashes : h1 # h2 /\ <<m, s, h1>> \in votes /\ <<m, s, h2>> \in votes
@@ -155,6 +176,7 @@ Init ==
     /\ vrfKeys = [m \in Members |-> 1]
     /\ missed = [m \in Members |-> 0]
     /\ slashed = [m \in Members |-> FALSE]
+    /\ seats = [s \in Steps |-> [m \in Members |-> 0]]
     /\ selOK = TRUE
     /\ quor = [s \in Steps |-> 0]
 
@@ -163,14 +185,14 @@ RegisterBls(m, kind) ==
     /\ blsKey[m] = "none"
     /\ kind \in {"pop"} \cup (IF ~PoPCheck /\ m \in Faulty THEN {"rogue"} ELSE {})
     /\ blsKey' = [blsKey EXCEPT ![m] = kind]
-    /\ UNCHANGED <<cur, comm, votes, fin, vrfKeys, missed, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, votes, fin, vrfKeys, missed, slashed, seats, selOK, quor>>
 
 \* A token binds a further VRF key (grinding surface, CRY-M2) only without the check.
 AddVrfKey(m) ==
     /\ ~KeyBindCheck
     /\ vrfKeys[m] < MaxVrfKeys
     /\ vrfKeys' = [vrfKeys EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, missed, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, missed, slashed, seats, selOK, quor>>
 
 \* Step s begins: the previous committee's non-voters miss a step, voters reset;
 \* then the committee for s is drawn from the eligible set.
@@ -187,23 +209,32 @@ BeginStep ==
            full == Cardinality(el1) < CommitteeSize
            \* Quorum on expected weight: the eligible weight in the full-set regime.
            q == IF full THEN QuorumOf(SumW(el1)) ELSE QuorumOf(ExpectedW)
-           Draw(S) == /\ S \subseteq el1
-                      /\ Cardinality(S) >= MinCommittee
-                      /\ AssumeA2 => IF A2Form = "joint"
-                                    THEN SumW(S) + SumW(S \cap Faulty) < 2 * q
-                                    ELSE 3 * SumW(S \cap Faulty) < SumW(S)
-                      /\ (FullSetRule /\ full) => S = el1
+           \* Seat assignments: 1..Weight[m] seats for a selected member, 0 otherwise;
+           \* all seats in the full-set regime (the whole set votes with full weight).
+           Seats(S) == {g \in [Members -> 0..MaxWeight] :
+                          \A m \in Members : IF m \in S
+                                              THEN IF full THEN g[m] = Weight[m] ELSE 1 <= g[m] /\ g[m] <= Weight[m]
+                                              ELSE g[m] = 0}
+           Draw(S, g) == /\ S \subseteq el1
+                         /\ Cardinality(S) >= MinCommittee
+                         /\ AssumeA2 => IF A2Form = "joint"
+                                       THEN SeatW(g, S) + SeatW(g, S \cap Faulty) < 2 * q
+                                       ELSE 3 * SeatW(g, S \cap Faulty) < SeatW(g, S)
+                         /\ (FullSetRule /\ full) => S = el1
        IN /\ missed' = missed1
           /\ cur' = s
           /\ quor' = [quor EXCEPT ![s] = q]
           /\ IF PerCandidate
                THEN \E f \in [Hashes -> SUBSET el1] :
-                      /\ \A h \in Hashes : Draw(f[h])
+                      \* per-candidate mutation (unit weights): every member holds its seats
+                      /\ \A h \in Hashes : Draw(f[h], [m \in Members |-> IF m \in f[h] THEN Weight[m] ELSE 0])
                       /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN f[x[2]] ELSE comm[x]]
+                      /\ seats' = [seats EXCEPT ![s] = [m \in Members |-> Weight[m]]]
                       /\ selOK' = (selOK /\ \A h \in Hashes : (full => f[h] = el1))
-               ELSE \E S \in SUBSET el1 :
-                      /\ Draw(S)
+               ELSE \E S \in SUBSET el1 : \E g \in Seats(S) :
+                      /\ Draw(S, g)
                       /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN S ELSE comm[x]]
+                      /\ seats' = [seats EXCEPT ![s] = g]
                       /\ selOK' = (selOK /\ (full => S = el1))
     /\ UNCHANGED <<votes, fin, blsKey, vrfKeys, slashed>>
 
@@ -215,7 +246,7 @@ Vote(m, h) ==
     /\ m \in Honest => ~VotedAt(m, cur)
     \* The signature counts for every committee holder backed by the same key.
     /\ votes' = votes \cup {<<x, cur, h>> : x \in {y \in comm[<<cur, h>>] : KeyOf[y] = KeyOf[m]}}
-    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, seats, selOK, quor>>
 
 \* A faulty member with a rogue aggregation key forges an aggregate for h that
 \* verifies as if every committee member had signed it.
@@ -223,27 +254,27 @@ ForgeAggregate(f, h) ==
     /\ cur >= 1 /\ f \in Faulty /\ blsKey[f] = "rogue"
     /\ f \in comm[<<cur, h>>]
     /\ votes' = votes \cup {<<m, cur, h>> : m \in comm[<<cur, h>>]}
-    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, seats, selOK, quor>>
 
 \* A node finalizes h at the current step on a weight quorum of its committee.
 Finalize(h) ==
     /\ cur >= 1
     /\ LET S == comm[<<cur, h>>]
-       IN /\ SumW({m \in S : <<m, cur, h>> \in votes}) >= quor[cur]
+       IN /\ Counted(cur, {m \in S : <<m, cur, h>> \in votes}) >= quor[cur]
     /\ fin' = [fin EXCEPT ![cur] = @ \cup {h}]
-    /\ UNCHANGED <<cur, comm, votes, blsKey, vrfKeys, missed, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, votes, blsKey, vrfKeys, missed, slashed, seats, selOK, quor>>
 
 \* Anyone submits two conflicting signatures of m at one step: slash (100%).
 SubmitEvidence(m) ==
     /\ Equivocated(m) /\ ~slashed[m]
     /\ slashed' = [slashed EXCEPT ![m] = TRUE]
-    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, missed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, missed, seats, selOK, quor>>
 
 \* An inactive member votes again (a liveness vote) and rejoins the eligible set.
 Rejoin(m) ==
     /\ missed[m] = MissLimit /\ ~slashed[m]
     /\ missed' = [missed EXCEPT ![m] = 0]
-    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, slashed, selOK, quor>>
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, slashed, seats, selOK, quor>>
 
 Next ==
     \/ BeginStep
@@ -273,7 +304,7 @@ INV_C1_FullSet == selOK
 \* realized + faulty weight below twice the step's quorum (expected-weight quorum).
 INV_C2_CommitteeBound ==
     \A s \in 1..cur, h \in Hashes :
-        SumW(comm[<<s, h>>]) + SumW(comm[<<s, h>>] \cap Faulty) < 2 * quor[s]
+        Counted(s, comm[<<s, h>>]) + Counted(s, comm[<<s, h>>] \cap Faulty) < 2 * quor[s]
 
 \* INV-C2: no two conflicting checkpoints finalize at one step.
 INV_C2 == \A s \in Steps : Cardinality(fin[s]) <= 1
