@@ -51,6 +51,29 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
+/// Whether this build feeds the registry-bound VRF keys into block admission
+/// (`VrfProposerSelector::record_bound_vrf_keys`, from registry_sync's ValidatorRegistryV2
+/// view: `keySetOf(tokenId)` at block 0 and at every snapshot). On a TOK1B genesis a block
+/// whose proposer has no bound key is invalid, so without the feed every block would be
+/// refused. The change that wires the feed sets this to `true`.
+pub const BOUND_VRF_KEY_FEED_WIRED: bool = false;
+
+/// Start-up precondition: a node refuses to start on a TOK1B genesis (`active`) unless the
+/// bound VRF key feed is wired in this build. Named precondition of the GEN-S1 change that
+/// lists the TOK1B genesis.
+pub fn check_ready(active: bool, feed_wired: bool) -> Result<(), String> {
+    if active && !feed_wired {
+        return Err(
+            "TOK1B consensus hardening is active for this genesis, but this build \
+                    does not feed registry-bound VRF keys to block admission \
+                    (registry_sync ValidatorRegistryV2 keySetOf -> record_bound_vrf_keys); \
+                    refusing to start"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +92,15 @@ mod tests {
             Some(&crate::hardening::R1007_GENESIS)
         ));
         assert!(!is_tok1b_genesis(40204, None));
+    }
+
+    #[test]
+    fn start_up_refuses_a_tok1b_genesis_without_the_bound_key_feed() {
+        assert!(check_ready(true, false).is_err());
+        assert!(check_ready(true, true).is_ok());
+        assert!(check_ready(false, false).is_ok());
+        // Every genesis in this release: not active, so the precondition never blocks.
+        assert!(check_ready(active(), BOUND_VRF_KEY_FEED_WIRED).is_ok());
     }
 
     #[test]

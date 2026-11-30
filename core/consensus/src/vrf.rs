@@ -167,19 +167,50 @@ impl VrfProposerSelector {
         }
     }
 
-    /// TOK1B: the VRF key bound to `pubkey` for a block at `height`: from the snapshot
-    /// that governs the height when this node holds it, otherwise from the newest snapshot
-    /// it holds. `None` when no map holds the proposer: such a block has no valid VRF.
-    pub fn bound_vrf_key(&self, pubkey: &PublicKey, height: u64) -> Option<[u8; 33]> {
+    /// TOK1B: the snapshot whose bound VRF keys are in force for a block at `height`.
+    ///
+    /// One epoch of lag: a block governed by snapshot S(E) is judged under the keys of the
+    /// snapshot before it, S(E-1) (the snapshot governing block S(E)), and epochs 0 and 1
+    /// under the genesis keys (snapshot 0, recorded from block 0's registry state). A key
+    /// bound at or before S(E-1) is therefore in force only from S(E) + 1, at least one
+    /// epoch later, so a binding cannot be chosen after the alpha it will be used for is
+    /// known. Without a snapshot schedule, the genesis keys (snapshot 0) apply.
+    pub fn bound_key_snapshot(&self, height: u64) -> u64 {
+        self.governing_snapshot(height)
+            .and_then(|s| self.governing_snapshot(s))
+            .unwrap_or(0)
+    }
+
+    /// TOK1B: the VRF key bound to `pubkey` for a block at `height`, from exactly the
+    /// snapshot [`Self::bound_key_snapshot`] names (never another one, so every node judges
+    /// a block under the same keys).
+    ///
+    /// `Ok(None)`: that snapshot's keys are held and the proposer has none, or the snapshot
+    /// is older than the keys this node holds: the block has no valid VRF.
+    /// `Err(SnapshotNotMaterialized)`: the snapshot is newer than anything this node has
+    /// recorded (it is behind): not a verdict on the block.
+    pub fn bound_vrf_key(
+        &self,
+        pubkey: &PublicKey,
+        height: u64,
+    ) -> Result<Option<[u8; 33]>, VrfError> {
+        let snapshot = self.bound_key_snapshot(height);
         let maps = self
             .bound_vrf_keys
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let map = self
-            .governing_snapshot(height)
-            .and_then(|s| maps.get(&s))
-            .or_else(|| maps.last_key_value().map(|(_, m)| m))?;
-        map.get(pubkey).copied()
+        if let Some(map) = maps.get(&snapshot) {
+            return Ok(map.get(pubkey).copied());
+        }
+        let latest = maps.last_key_value().map(|(h, _)| *h);
+        if latest.is_none_or(|l| snapshot > l) {
+            return Err(VrfError::SnapshotNotMaterialized {
+                height,
+                snapshot_height: snapshot,
+                latest_materialised: latest.unwrap_or(0),
+            });
+        }
+        Ok(None)
     }
 
     /// PSET-EPOCH: attach the registry snapshot schedule (S(E) = E*`epoch` -
@@ -463,7 +494,7 @@ impl VrfProposerSelector {
         slot: u64,
     ) -> Result<bool, VrfError> {
         if self.tok1b_hardening {
-            return Ok(self.verify_tok1b_vrf(pubkey, proof, previous_vrf, height, slot));
+            return self.verify_tok1b_vrf(pubkey, proof, previous_vrf, height, slot);
         }
         if proof.proof.len() == 114 {
             // WP-S.2: ECVRF-P256-SHA256 proof (pk_p256=33 + Gamma=33 + c=16 + s=32)
@@ -628,17 +659,17 @@ impl VrfProposerSelector {
         previous_vrf: &Hash,
         height: u64,
         slot: u64,
-    ) -> bool {
+    ) -> Result<bool, VrfError> {
         if proof.proof.len() != crate::ecvrf::RFC9381_PROOF_LEN {
-            return false;
+            return Ok(false);
         }
-        let Some(vrf_key) = self.bound_vrf_key(pubkey, height) else {
+        let Some(vrf_key) = self.bound_vrf_key(pubkey, height)? else {
             tracing::warn!("TOK1B: no registry-bound VRF key for the proposer at height {height}");
-            return false;
+            return Ok(false);
         };
         let alpha = Self::build_alpha(pubkey, previous_vrf, slot);
-        crate::ecvrf::verify_rfc9381(&vrf_key, &alpha, &proof.proof)
-            .is_ok_and(|beta| proof.output == Hash::from_bytes(&beta))
+        Ok(crate::ecvrf::verify_rfc9381(&vrf_key, &alpha, &proof.proof)
+            .is_ok_and(|beta| proof.output == Hash::from_bytes(&beta)))
     }
 
     /// Legacy SHA3-based proof verification (backward compatibility).
@@ -1624,7 +1655,19 @@ mod tests {
         assert!(!tok1b_admit(&selector, &signing, &pubkey, &proof));
         // No map recorded at all: fail closed.
         let empty = VrfProposerSelector::production().with_tok1b_hardening(true);
-        assert!(!tok1b_admit(&empty, &signing, &pubkey, &proof));
+        let payload = b"block hash bytes";
+        assert!(!matches!(
+            empty.verify_vrf_with_block_signature_at(
+                &pubkey,
+                &proof,
+                &Hash::new([3; 32]),
+                10,
+                7,
+                payload,
+                &ed25519_sign_payload(&signing, payload),
+            ),
+            Ok(true)
+        ));
     }
 
     #[test]
@@ -1657,21 +1700,64 @@ mod tests {
         assert!(!tok1b_admit(&selector, &signing, &pubkey, &proof));
     }
 
-    /// With a snapshot schedule, the key of the snapshot governing the block's height
-    /// decides, so a rebinding in a later epoch does not change how earlier blocks judge.
+    /// The keys in force come from exactly one snapshot, one epoch behind the governing
+    /// one; a later binding never judges an earlier block, and no other snapshot stands in.
     #[test]
-    fn tok1b_bound_key_follows_the_governing_snapshot() {
-        let (_, _, pubkey, key_a) = tok1b_proposer(0x21);
-        let (_, _, _, key_b) = tok1b_proposer(0x31);
+    fn tok1b_bound_key_is_one_epoch_behind_and_never_falls_back() {
+        let (_, _, pubkey, key_g) = tok1b_proposer(0x21);
+        let (_, _, _, key_a) = tok1b_proposer(0x31);
+        let (_, _, _, key_b) = tok1b_proposer(0x41);
+        // S(E) = 100 E - 10: snapshots 90, 190, 290, ...
         let selector = VrfProposerSelector::production()
             .with_tok1b_hardening(true)
             .with_snapshot_schedule(100, 10);
+        selector.record_bound_vrf_keys(0, [(pubkey, key_g)].into_iter().collect());
         selector.record_bound_vrf_keys(90, [(pubkey, key_a)].into_iter().collect());
         selector.record_bound_vrf_keys(190, [(pubkey, key_b)].into_iter().collect());
-        assert_eq!(selector.bound_vrf_key(&pubkey, 150), Some(key_a));
-        assert_eq!(selector.bound_vrf_key(&pubkey, 250), Some(key_b));
-        // Governing snapshot not held yet: the newest one this node holds.
-        assert_eq!(selector.bound_vrf_key(&pubkey, 350), Some(key_b));
+        let key = |h| selector.bound_vrf_key(&pubkey, h).expect("held");
+        assert_eq!(key(50), Some(key_g), "epoch 0: genesis keys");
+        assert_eq!(key(150), Some(key_g), "governed by 90: keys of snapshot 0");
+        assert_eq!(
+            key(250),
+            Some(key_a),
+            "governed by 190: keys of snapshot 90"
+        );
+        assert_eq!(
+            key(350),
+            Some(key_b),
+            "governed by 290: keys of snapshot 190"
+        );
+        // A key bound at snapshot 190 never judges a block governed by 190 or earlier.
+        assert_ne!(key(250), Some(key_b));
+        // Governed by 390 -> keys of 290, newer than anything held: behind, not a verdict.
+        assert!(matches!(
+            selector.bound_vrf_key(&pubkey, 450),
+            Err(VrfError::SnapshotNotMaterialized {
+                snapshot_height: 290,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tok1b_bound_key_missing_snapshot_is_invalid_not_the_latest() {
+        let (_, _, pubkey, key_a) = tok1b_proposer(0x31);
+        let selector = VrfProposerSelector::production()
+            .with_tok1b_hardening(true)
+            .with_snapshot_schedule(100, 10);
+        // Only snapshot 190 held: a block whose keys come from snapshot 90 (older than
+        // anything held) has no valid VRF; the newer map is never used for it.
+        selector.record_bound_vrf_keys(190, [(pubkey, key_a)].into_iter().collect());
+        assert_eq!(
+            selector.bound_vrf_key(&pubkey, 250).expect("not behind"),
+            None
+        );
+        // Nothing recorded at all: behind.
+        let empty = VrfProposerSelector::production().with_tok1b_hardening(true);
+        assert!(matches!(
+            empty.bound_vrf_key(&pubkey, 5),
+            Err(VrfError::SnapshotNotMaterialized { .. })
+        ));
     }
 
     /// No TOK1B genesis published in this process: selectors keep the existing rules.
