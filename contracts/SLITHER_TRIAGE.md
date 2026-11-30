@@ -121,3 +121,11 @@ When this work begins:
 ## Medium findings (50) — followup
 
 The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 punch list. Most are likely informational on inspection (e.g., `divide-before-multiply` is often algorithm-intentional, `unused-return` is often safe-by-design). Same triage pattern: catalogue + disposition + suppress-or-fix.
+
+## TOK1B identity contracts (AttestorRegistry, chain#521): Medium triage (2026-11-30)
+
+TOK-ID2 base-vs-head run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, base origin/main vs the #521 head, closure of the changed contracts.
+
+| Id | Detector | Location | Disposition | Rationale |
+|---|---|---|---|---|
+| TOK1B-I2-2-UR | unused-return (x2) | `_addAttestor` and `setGovCapBps`: `_govCapHistory[attestor].push` (OZ `Checkpoints.Trace208.push`) | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the cap just written and the previous one is not needed; the write happens whatever the return value. OZ Votes ignores them the same way. |
