@@ -97,6 +97,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     uint256 internal tA;
     uint256 internal tB;
     uint256 internal tC;
+    uint256 internal reproofs;
 
     address internal deployer = address(0xCE2E);
     Tok1bCeremony.Run internal run;
@@ -206,6 +207,37 @@ contract Tok1bBlock0IntegrationTest is Test {
         tC = _mint(carol, 6161);
     }
 
+    /// Ages the three members past the governor's voter age (generated: 30 d) while keeping
+    /// them live: the attestation window d is also 30 d (generated), so each member re-proves
+    /// against a fresh root of its attestor before it may vote (as a real member must).
+    function _ageMembers() internal {
+        vm.warp(block.timestamp + gov.MIN_SBT_AGE() / 2);
+        _refreshMembers();
+        vm.warp(block.timestamp + gov.MIN_SBT_AGE() / 2 + 1);
+        assertTrue(sbt.isLive(tA) && sbt.isLive(tB) && sbt.isLive(tC), "re-proved members stay live past the voter age");
+    }
+
+    /// The attestor commits a fresh root; each member re-proves against it.
+    function _refreshMembers() internal {
+        uint256 root = ROOT + 1 + reproofs;
+        _commit(kycA, 8 + reproofs, root);
+        vm.warp(block.timestamp + GRACE + 1);
+        _reprove(tA, 4242, root);
+        _reprove(tB, 5151, root);
+        _reprove(tC, 6161, root);
+        ++reproofs;
+    }
+
+    function _reprove(uint256 id, uint256 nullifier, uint256 root) internal {
+        CitrateMembershipVerifier.MembershipProof memory p;
+        p.merkleTreeDepth = DEPTH;
+        p.merkleTreeRoot = root;
+        p.nullifier = nullifier;
+        p.scope = ver.sbtScope();
+        p.points[0] = sem.expected([root, nullifier, _h(ver.reproofMessage(address(sbt), id, reproofs)), _h(p.scope)], DEPTH);
+        sbt.reprove(id, p);
+    }
+
     function _bond(uint256 id, address holder) internal {
         vm.prank(orchestrator);
         pool.grant(id, holder);
@@ -245,6 +277,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         gov.castVote(id, tC, 1, none);
         vm.warp(block.timestamp + gov.votingPeriod() + 1);
         gov.queue(id);
+        _refreshMembers(); // voting + timelock is 21 d of the 30 d window: members re-prove meanwhile
         vm.warp(block.timestamp + gov.timelockDelay() + 1);
         return gov.execute(id);
     }
@@ -378,7 +411,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_04_vote() public {
         if (!_ready()) return;
         _members();
-        vm.warp(block.timestamp + gov.MIN_SBT_AGE() + 1);
+        _ageMembers();
         _pass(address(treasury), abi.encodeCall(Treasury.setCategory, (bytes32("grants"), address(0), bytes4(0), 100 ether, true)));
         assertEq(uint8(gov.state(0)), uint8(SbtGovernor.ProposalState.Executed), "one live SBT, one vote: passed and executed");
         (,, bool enabled,,) = treasury.categories(bytes32("grants"));
@@ -443,7 +476,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_07_treasurySpendThroughTheGovernor() public {
         if (!_ready()) return;
         _members();
-        vm.warp(block.timestamp + gov.MIN_SBT_AGE() + 1);
+        _ageMembers();
         assertEq(uint256(gov.timelockDelay()), E.GOVERNANCE_TIMELOCK_SECONDS, "the governor's timelock is the generated 14 d");
         address payee = address(0xFEE);
         _pass(address(treasury), abi.encodeCall(Treasury.setCategory, (bytes32("grants"), address(0), bytes4(0), 100 ether, true)));
