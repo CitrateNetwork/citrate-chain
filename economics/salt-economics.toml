@@ -130,6 +130,7 @@ multiplier_bps = 15_000
 voter_min_sbt_age_days = 30        # INV-V4
 delegation_expiry_months = 12      # INV-V4
 delegation_cap_bps_of_live_sbts = 10   # INV-V4: 0.1%
+delegation_cap_floor = 5           # INV-V4: cap = max(floor, 0.1% of live SBTs) (owner 2026-11-30, paper G.7)
 delegation_max_hops = 1            # INV-V3 (02 s5: one hop)
 emergency_multisig_threshold = 3   # G.7: 3 of 5
 emergency_multisig_signers = 5
