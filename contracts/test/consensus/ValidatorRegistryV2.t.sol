@@ -5,7 +5,6 @@ import {Test} from "forge-std/Test.sol";
 import {
     ValidatorRegistryV2,
     IMemberSBTv2,
-    INodeGrantPool,
     IAttestorScopes
 } from "../../src/consensus/ValidatorRegistryV2.sol";
 import {WeightMath as M} from "../../src/consensus/WeightMath.sol";
@@ -62,7 +61,8 @@ contract FixtureSBT is IMemberSBTv2 {
     }
 }
 
-contract FixturePool is INodeGrantPool {
+/// Not `is INodeGrantPool`: it returns the full bondOf tuple, as NodeGrantPool does.
+contract FixturePool {
     struct B {
         uint8 status;
         uint256 granted;

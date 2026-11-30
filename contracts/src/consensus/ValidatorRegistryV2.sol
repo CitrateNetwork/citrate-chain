@@ -31,11 +31,10 @@ interface IMemberSBTv2 is IMemberSBTv2View, IAttestationFreshness {
 /// @notice NodeGrantPool (TOK1B E2-1, chain#528, interface X8 amendment 8): the registry reads the
 ///         bond and, as the pool's `registry`, releases it at exit and slashes it on evidence.
 interface INodeGrantPool {
-    /// @dev status: 0 None, 1 Active, 2 Unbonding, 3 Exited, 4 Suspended (NodeGrantPool.Status).
-    function bondOf(uint256 tokenId)
-        external
-        view
-        returns (uint8 status, address owner, uint256 granted, uint256 selfStake, uint64 unbondAt);
+    /// @dev NodeGrantPool.bondOf(uint256) returns (Status, owner, granted, selfStake, unbondAt); the
+    ///      registry needs only the status, the first ABI word, so it declares that one return
+    ///      (same selector). status: 0 None, 1 Active, 2 Unbonding, 3 Exited, 4 Suspended.
+    function bondOf(uint256 tokenId) external view returns (uint8 status);
     /// @dev Granted + self stake of an ACTIVE bond, 0 otherwise (#528 X8).
     function stakeOf(uint256 tokenId) external view returns (uint256);
     /// @dev s_min, the grant size: stake s_min gives weight 1 (#528 X8).
@@ -108,7 +107,12 @@ contract ValidatorRegistryV2 {
 
     /// @notice Exit (#547 exitEff rule): the token keeps weight and signs until exitEffectiveAt, the
     ///         end of the last epoch whose snapshot holds it; finalizeExit then releases the bond.
-    mapping(uint256 => uint64) public exitEffectiveAt;
+    struct ExitRequest {
+        uint64 effectiveAt;
+        bool pending;
+    }
+
+    mapping(uint256 => ExitRequest) private _exits;
 
     /// @notice Declared hardware class of a node, for the yearly energy figure (paper Part J).
     ///         It never affects weight. Institution nodes are always InstitutionalFleet.
@@ -316,23 +320,22 @@ contract ValidatorRegistryV2 {
     ///         of the epoch after the current one), then anyone may finalize.
     function requestExit(uint256 tokenId) external {
         _onlyHolder(tokenId);
-        if (exitEffectiveAt[tokenId] != 0) revert ExitPending(tokenId);
+        if (_exits[tokenId].pending) revert ExitPending(tokenId);
         uint256 epoch = E.COMMITTEE_EPOCH_SECONDS;
         uint64 eff = uint64(((block.timestamp / epoch) + 2) * epoch);
-        exitEffectiveAt[tokenId] = eff;
+        _exits[tokenId] = ExitRequest(eff, true);
         emit ExitRequested(tokenId, eff);
     }
 
     /// @notice Permissionless once exitEffectiveAt has passed: releases the bond to the pool's
     ///         unbonding clock (NodeGrantPool.release, INV-G2) when it is still active.
     function finalizeExit(uint256 tokenId) external {
-        uint64 eff = exitEffectiveAt[tokenId];
-        if (eff == 0) revert NoExitPending(tokenId);
-        if (block.timestamp < eff) revert ExitNotEffective(tokenId, eff);
-        delete exitEffectiveAt[tokenId];
+        ExitRequest memory x = _exits[tokenId];
+        if (!x.pending) revert NoExitPending(tokenId);
+        if (block.timestamp < x.effectiveAt) revert ExitNotEffective(tokenId, x.effectiveAt);
+        delete _exits[tokenId];
         INodeGrantPool pool = _pool();
-        (uint8 status,,,,) = pool.bondOf(tokenId);
-        bool released = status == BOND_ACTIVE;
+        bool released = pool.bondOf(tokenId) == BOND_ACTIVE;
         if (released) pool.release(tokenId);
         emit ExitFinalized(tokenId, released);
     }
@@ -761,8 +764,8 @@ contract ValidatorRegistryV2 {
     ///         its effective time weighs 0.
     function individualWeight(uint256 tokenId) public view returns (uint256) {
         if (ownNodesOf[tokenId] == 0 || !isAttested(tokenId)) return 0;
-        uint64 eff = exitEffectiveAt[tokenId];
-        if (eff != 0 && block.timestamp >= eff) return 0;
+        ExitRequest memory x = _exits[tokenId];
+        if (x.pending && block.timestamp >= x.effectiveAt) return 0;
         INodeGrantPool pool = _pool();
         uint256 st = pool.stakeOf(tokenId);
         if (st == 0) return 0;
@@ -879,6 +882,11 @@ contract ValidatorRegistryV2 {
         }
         ownerWeightQ = M.capAndScale(wIndQ, nActiveInstitutions, raw);
         for (uint256 j; j < no; ++j) wInstQ += ownerWeightQ[j];
+    }
+
+    /// @notice When a pending exit takes effect (0 if none).
+    function exitEffectiveAt(uint256 tokenId) external view returns (uint64) {
+        return _exits[tokenId].effectiveAt;
     }
 
     // ─────────────────────────────── internals ───────────────────────────────
