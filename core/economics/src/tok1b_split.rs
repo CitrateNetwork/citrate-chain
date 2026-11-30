@@ -1,0 +1,179 @@
+// citrate/core/economics/src/tok1b_split.rs
+//
+// TOK1B ECON-S1 E1-4: the consensus/participation split of each period's emission and the
+// beta tier accounting, TOK1B genesis only.
+//
+//   * INV-E6: consensus = floor(total x CONSENSUS_SHARE_BPS / 10,000), participation = the
+//     rest, so the two sum to the emission exactly (Emission.tla SplitExact).
+//   * INV-E9: a beta release is allocated by work-contribution tier; no identity's cumulative
+//     beta exceeds BETA_PER_IDENTITY_CAP_BPS of the beta released so far
+//     (Emission.tla BetaPerIdentityCapped). An allocation clamped by the cap is not
+//     redistributed: the excess, and the rounding remainder, stay in the emission pool.
+//   * Tier multipliers are an input (paper E.9: Citrate Labs sets the tiers and may change
+//     them; they count verified work only). Data source for a node: the governed tier table
+//     posted with the beta (ECON-S1 wiring); nothing here fixes a multiplier.
+
+use crate::generated as g;
+
+/// Errors of the split and the beta allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitError {
+    /// An amount overflowed (not reachable with supply-bounded amounts).
+    Overflow,
+    /// The tier table is empty.
+    NoTiers,
+    /// A tier multiplier is zero (index).
+    ZeroMultiplier(usize),
+    /// A claim names a tier that is not in the table.
+    UnknownTier(u8),
+    /// The same identity appears twice in one allocation.
+    DuplicateIdentity(u64),
+    /// This release is larger than the beta released to date (which includes it).
+    ReleaseAboveReleased,
+}
+
+impl std::fmt::Display for SplitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overflow => write!(f, "split arithmetic overflow"),
+            Self::NoTiers => write!(f, "beta tier table is empty"),
+            Self::ZeroMultiplier(i) => write!(f, "beta tier {i} has a zero multiplier"),
+            Self::UnknownTier(t) => write!(f, "beta tier {t} is not in the table"),
+            Self::DuplicateIdentity(id) => write!(f, "identity {id} claims twice"),
+            Self::ReleaseAboveReleased => write!(f, "release above the beta released to date"),
+        }
+    }
+}
+
+impl std::error::Error for SplitError {}
+
+/// One period's emission split (INV-E6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    /// Block production and finality committees.
+    pub consensus: u128,
+    /// Verification and availability.
+    pub participation: u128,
+}
+
+/// Split `total` into the consensus and participation shares; they sum to `total` exactly.
+pub fn split(total: u128) -> Result<Split, SplitError> {
+    let consensus = total
+        .checked_mul(g::EMISSION_CONSENSUS_SHARE_BPS)
+        .and_then(|v| v.checked_div(10_000))
+        .ok_or(SplitError::Overflow)?;
+    let participation = total.checked_sub(consensus).ok_or(SplitError::Overflow)?;
+    Ok(Split {
+        consensus,
+        participation,
+    })
+}
+
+/// Beta tier multipliers in basis points, tier 0 first (an input, never a constant).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierTable {
+    mult_bps: Vec<u128>,
+}
+
+impl TierTable {
+    /// A table of non-zero multipliers.
+    pub fn new(mult_bps: Vec<u128>) -> Result<Self, SplitError> {
+        if mult_bps.is_empty() {
+            return Err(SplitError::NoTiers);
+        }
+        if let Some(i) = mult_bps.iter().position(|m| *m == 0) {
+            return Err(SplitError::ZeroMultiplier(i));
+        }
+        Ok(Self { mult_bps })
+    }
+
+    fn mult(&self, tier: u8) -> Result<u128, SplitError> {
+        self.mult_bps
+            .get(usize::from(tier))
+            .copied()
+            .ok_or(SplitError::UnknownTier(tier))
+    }
+
+    /// Number of tiers.
+    pub fn len(&self) -> usize {
+        self.mult_bps.len()
+    }
+
+    /// Always false: a table has at least one tier.
+    pub fn is_empty(&self) -> bool {
+        self.mult_bps.is_empty()
+    }
+}
+
+/// One identity's claim on a beta release: its tier for the period and what it has
+/// received in earlier releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BetaClaim {
+    /// The membership token id.
+    pub identity: u64,
+    pub tier: u8,
+    pub received: u128,
+}
+
+/// The outcome of one beta allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BetaAllocation {
+    /// Per claim, in claim order.
+    pub amounts: Vec<u128>,
+    /// Paid per tier, tier 0 first (the tier accounting carried to beta close).
+    pub per_tier: Vec<u128>,
+    /// Not allocated (cap clamps and rounding): stays in the emission pool.
+    pub returned_to_pool: u128,
+}
+
+/// The per-identity cap at `released_to_date` grains of beta released (INV-E9).
+pub fn identity_cap(released_to_date: u128) -> Result<u128, SplitError> {
+    released_to_date
+        .checked_mul(g::BETA_PER_IDENTITY_CAP_BPS)
+        .and_then(|v| v.checked_div(10_000))
+        .ok_or(SplitError::Overflow)
+}
+
+/// Allocate one beta `release` (part of `released_to_date`, which includes it) to `claims`
+/// pro rata to their tier multipliers, each clamped to the identity cap.
+pub fn allocate_beta(
+    release: u128,
+    released_to_date: u128,
+    claims: &[BetaClaim],
+    tiers: &TierTable,
+) -> Result<BetaAllocation, SplitError> {
+    if release > released_to_date {
+        return Err(SplitError::ReleaseAboveReleased);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut weight: u128 = 0;
+    for c in claims {
+        if !seen.insert(c.identity) {
+            return Err(SplitError::DuplicateIdentity(c.identity));
+        }
+        weight = weight
+            .checked_add(tiers.mult(c.tier)?)
+            .ok_or(SplitError::Overflow)?;
+    }
+    let cap = identity_cap(released_to_date)?;
+    let mut amounts = Vec::with_capacity(claims.len());
+    let mut per_tier = vec![0u128; tiers.len()];
+    let mut paid: u128 = 0;
+    for c in claims {
+        let raw = release
+            .checked_mul(tiers.mult(c.tier)?)
+            .and_then(|v| v.checked_div(weight))
+            .ok_or(SplitError::Overflow)?;
+        let amt = raw.min(cap.saturating_sub(c.received));
+        if let Some(t) = per_tier.get_mut(usize::from(c.tier)) {
+            *t = t.checked_add(amt).ok_or(SplitError::Overflow)?;
+        }
+        paid = paid.checked_add(amt).ok_or(SplitError::Overflow)?;
+        amounts.push(amt);
+    }
+    Ok(BetaAllocation {
+        amounts,
+        per_tier,
+        returned_to_pool: release.checked_sub(paid).ok_or(SplitError::Overflow)?,
+    })
+}

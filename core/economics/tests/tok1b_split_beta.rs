@@ -27,7 +27,17 @@ fn tiers() -> TierTable {
 /// INV-E6: the consensus and participation shares sum to the emission, exactly.
 #[test]
 fn split_is_exact_for_every_amount() {
-    for total in [0u128, 1, 2, 3, 7, 9_999, 10_001, month_release(), u128::MAX / 10_000] {
+    for total in [
+        0u128,
+        1,
+        2,
+        3,
+        7,
+        9_999,
+        10_001,
+        month_release(),
+        u128::MAX / 10_000,
+    ] {
         let s = split(total).expect("split");
         assert_eq!(s.consensus + s.participation, total, "{total}");
         assert_eq!(
@@ -48,18 +58,37 @@ fn beta_per_identity_cap_holds_and_excess_stays_in_the_pool() {
     assert_eq!(cap, released * g::BETA_PER_IDENTITY_CAP_BPS / 10_000);
     // Two identities: one at the top tier alone would take far more than the cap.
     let claims = vec![
-        BetaClaim { identity: 1, tier: 4, received: 0 },
-        BetaClaim { identity: 2, tier: 0, received: 0 },
+        BetaClaim {
+            identity: 1,
+            tier: 4,
+            received: 0,
+        },
+        BetaClaim {
+            identity: 2,
+            tier: 0,
+            received: 0,
+        },
     ];
     let a = allocate_beta(released, released, &claims, &tiers()).expect("allocate");
     for (c, amt) in claims.iter().zip(a.amounts.iter()) {
         assert!(c.received + amt <= cap, "identity {}", c.identity);
     }
     let paid: u128 = a.amounts.iter().sum();
-    assert_eq!(paid + a.returned_to_pool, released, "every grain accounted for");
-    assert!(a.returned_to_pool > 0, "the clamped excess stays in the pool");
+    assert_eq!(
+        paid + a.returned_to_pool,
+        released,
+        "every grain accounted for"
+    );
+    assert!(
+        a.returned_to_pool > 0,
+        "the clamped excess stays in the pool"
+    );
     // An identity already at its cap receives nothing more.
-    let full = vec![BetaClaim { identity: 1, tier: 4, received: cap }];
+    let full = vec![BetaClaim {
+        identity: 1,
+        tier: 4,
+        received: cap,
+    }];
     let a = allocate_beta(released, released, &full, &tiers()).expect("allocate");
     assert_eq!(a.amounts, vec![0]);
     assert_eq!(a.returned_to_pool, released);
@@ -94,15 +123,30 @@ fn tier_accounting_follows_the_multipliers() {
 #[test]
 fn bad_inputs_are_refused() {
     assert_eq!(TierTable::new(vec![]), Err(SplitError::NoTiers));
-    assert_eq!(TierTable::new(vec![10_000, 0]), Err(SplitError::ZeroMultiplier(1)));
-    let claims = vec![BetaClaim { identity: 1, tier: 9, received: 0 }];
+    assert_eq!(
+        TierTable::new(vec![10_000, 0]),
+        Err(SplitError::ZeroMultiplier(1))
+    );
+    let claims = vec![BetaClaim {
+        identity: 1,
+        tier: 9,
+        received: 0,
+    }];
     assert_eq!(
         allocate_beta(month_release(), month_release(), &claims, &tiers()),
         Err(SplitError::UnknownTier(9))
     );
     let dup = vec![
-        BetaClaim { identity: 1, tier: 0, received: 0 },
-        BetaClaim { identity: 1, tier: 1, received: 0 },
+        BetaClaim {
+            identity: 1,
+            tier: 0,
+            received: 0,
+        },
+        BetaClaim {
+            identity: 1,
+            tier: 1,
+            received: 0,
+        },
     ];
     assert_eq!(
         allocate_beta(month_release(), month_release(), &dup, &tiers()),
@@ -123,11 +167,14 @@ fn allocations_scale_with_the_supply_scale() {
     let claims: Vec<BetaClaim> = [0u8, 0, 1, 2, 3]
         .iter()
         .enumerate()
-        .map(|(i, t)| BetaClaim { identity: i as u64, tier: *t, received: 0 })
+        .map(|(i, t)| BetaClaim {
+            identity: i as u64,
+            tier: *t,
+            received: 0,
+        })
         .collect();
     let big = allocate_beta(release, release * 1_000, &claims, &tiers()).expect("big");
-    let small =
-        allocate_beta(release / 1_000, release, &claims, &tiers()).expect("small");
+    let small = allocate_beta(release / 1_000, release, &claims, &tiers()).expect("small");
     for (b, s) in big.amounts.iter().zip(small.amounts.iter()) {
         assert_eq!(*b, s * 1_000);
         assert!(*s > 0);
