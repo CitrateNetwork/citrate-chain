@@ -268,3 +268,183 @@ pub fn block_emission(
     let base = d_base.min(pool.saturating_sub(beta));
     Ok(BlockEmission { beta, base })
 }
+
+// ── E1-1 part 2: the rule the executor runs (TOK1B genesis only) ─────────────────────────
+//
+// The node builds a `Tok1bRule` from the genesis's compiled TOK1B emission profile
+// (`citrate_consensus::tok1b_profile::emission_profile_for_genesis`) and publishes it with
+// `citrate_execution::tok1b_settlement::set_tok1b_emission_rule`. A genesis without a profile
+// (r1005..r1007) installs nothing and keeps the legacy settlement.
+
+/// Why a TOK1B emission profile cannot be run. The node refuses to start on any of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleError {
+    /// The profile's own consistency check failed.
+    Profile(citrate_consensus::tok1b_profile::ProfileError),
+    /// The profile's clock window differs from `emission.clock_median_window` (owner
+    /// 2026-11-30 06:45Z: 11).
+    WindowNotGenerated { profile: u32, generated: u128 },
+    /// Mainnet T0 is earlier than the beta start plus `beta.duration_min_months` (paper
+    /// E.9; EmissionClock.tla `Activate`).
+    T0BeforeMinimumBeta { t0: u64, earliest: u64 },
+    /// A generated constant does not fit, or the parameters cannot be built.
+    Params(EmissionError),
+}
+
+impl std::fmt::Display for RuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Profile(e) => write!(f, "TOK1B emission profile: {e}"),
+            Self::WindowNotGenerated { profile, generated } => write!(
+                f,
+                "TOK1B emission clock window {profile} != generated \
+                 EMISSION_CLOCK_MEDIAN_WINDOW {generated}"
+            ),
+            Self::T0BeforeMinimumBeta { t0, earliest } => write!(
+                f,
+                "TOK1B mainnet T0 {t0} is before the minimum beta end {earliest}"
+            ),
+            Self::Params(e) => write!(f, "TOK1B emission parameters: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+/// The TOK1B emission rule of one genesis, as the executor's settlement runs it.
+#[derive(Debug, Clone)]
+pub struct Tok1bRule {
+    params: EmissionParams,
+    schedule: EmissionSchedule,
+    pool_holder: [u8; 20],
+    window: u32,
+    supply_cap: u128,
+    pool_allocation: u128,
+}
+
+impl Tok1bRule {
+    /// Build the rule from a compiled profile and the generated constants, or refuse.
+    pub fn from_profile(
+        profile: &citrate_consensus::tok1b_profile::Tok1bEmissionProfile,
+    ) -> Result<Self, RuleError> {
+        profile.validate().map_err(RuleError::Profile)?;
+        if u128::from(profile.clock_window) != g::EMISSION_CLOCK_MEDIAN_WINDOW {
+            return Err(RuleError::WindowNotGenerated {
+                profile: profile.clock_window,
+                generated: g::EMISSION_CLOCK_MEDIAN_WINDOW,
+            });
+        }
+        let params = EmissionParams::tok1b().map_err(RuleError::Params)?;
+        if let Some(t0) = profile.mainnet_t0_secs {
+            let min_months = u64::try_from(g::BETA_DURATION_MIN_MONTHS).map_err(|_| {
+                RuleError::Params(EmissionError::ConstantOutOfRange(
+                    "BETA_DURATION_MIN_MONTHS",
+                ))
+            })?;
+            let earliest = params
+                .seconds_per_month
+                .checked_mul(min_months)
+                .and_then(|d| profile.beta_start_secs.checked_add(d))
+                .ok_or(RuleError::Params(EmissionError::Overflow(
+                    "minimum beta end",
+                )))?;
+            if t0 < earliest {
+                return Err(RuleError::T0BeforeMinimumBeta { t0, earliest });
+            }
+        }
+        let pool_allocation = g::ALLOCATION
+            .iter()
+            .find(|(id, _, _)| *id == "EMISSION_POOL")
+            .map(|(_, _, grains)| *grains)
+            .ok_or(RuleError::Params(EmissionError::ConstantOutOfRange(
+                "ALLOCATION EMISSION_POOL",
+            )))?;
+        Ok(Self {
+            params,
+            schedule: EmissionSchedule {
+                beta_start: profile.beta_start_secs,
+                mainnet_t0: profile.mainnet_t0_secs,
+            },
+            pool_holder: profile.emission_pool_holder,
+            window: profile.clock_window,
+            supply_cap: g::MAX_SUPPLY_GRAINS,
+            pool_allocation,
+        })
+    }
+
+    /// One block's release (see [`citrate_execution::tok1b_settlement::Tok1bEmissionRule::step`]):
+    /// the clock advances over the window, the schedule delta is released (beta first, then
+    /// base, limited by `pool_available`), and the consensus share (INV-E6, `tok1b_split`)
+    /// is the part paid out.
+    pub fn release(
+        &self,
+        prev_clock: u64,
+        window: &[u64],
+        pool_available: u128,
+    ) -> Result<citrate_execution::tok1b_settlement::Tok1bRelease, String> {
+        let new_clock = advance_clock(prev_clock, window).map_err(|e| e.to_string())?;
+        let e = block_emission(
+            &self.params,
+            &self.schedule,
+            prev_clock,
+            new_clock,
+            pool_available,
+        )
+        .map_err(|e| e.to_string())?;
+        let released = e.total();
+        let split = crate::tok1b_split::split(released).map_err(|e| e.to_string())?;
+        Ok(citrate_execution::tok1b_settlement::Tok1bRelease {
+            new_clock,
+            released,
+            consensus: split.consensus,
+        })
+    }
+}
+
+impl citrate_execution::tok1b_settlement::Tok1bEmissionRule for Tok1bRule {
+    fn pool_holder(&self) -> citrate_execution::types::Address {
+        citrate_execution::types::Address(self.pool_holder)
+    }
+    fn beta_start(&self) -> u64 {
+        self.schedule.beta_start
+    }
+    fn window(&self) -> usize {
+        usize::try_from(self.window).unwrap_or(0)
+    }
+    fn supply_cap(&self) -> u128 {
+        self.supply_cap
+    }
+    fn pool_allocation(&self) -> u128 {
+        self.pool_allocation
+    }
+    fn step(
+        &self,
+        prev_clock: u64,
+        window: &[u64],
+        pool_available: u128,
+    ) -> Result<citrate_execution::tok1b_settlement::Tok1bRelease, String> {
+        self.release(prev_clock, window, pool_available)
+    }
+}
+
+/// Resolve and publish the TOK1B emission rule for the genesis this node loaded, before any
+/// execution component runs. Returns whether it is on. A genesis without a profile publishes
+/// nothing (the legacy settlement); a profile the rule refuses is an error (the node must
+/// not start).
+pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Result<bool, RuleError> {
+    let profile = genesis
+        .and_then(|g| citrate_consensus::tok1b_profile::emission_profile_for_genesis(chain_id, g));
+    match profile {
+        None => {
+            citrate_execution::tok1b_settlement::set_tok1b_emission_rule(None);
+            Ok(false)
+        }
+        Some(p) => {
+            let rule = Tok1bRule::from_profile(&p)?;
+            citrate_execution::tok1b_settlement::set_tok1b_emission_rule(Some(
+                std::sync::Arc::new(rule),
+            ));
+            Ok(true)
+        }
+    }
+}

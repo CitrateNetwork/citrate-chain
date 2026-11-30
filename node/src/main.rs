@@ -652,6 +652,8 @@ async fn node_main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+            citrate_economics::tok1b_emission::init_for_genesis(chain_id, g)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::storage_root_hardening::init_for_genesis(
                 chain_id,
                 g,
@@ -1915,6 +1917,18 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             "Supply hardening fork not scheduled (source: {}); legacy rules",
             supply_source
         ),
+    }
+    // TOK1B emission settlement (pool debit, payout rule, runtime supply cap), keyed to
+    // the loaded genesis through `tok1b_profile::TOK1B_EMISSION_PROFILES`; nothing is
+    // installed on r1005..r1007 or any genesis without a profile. A profile the rule
+    // refuses aborts start-up.
+    if citrate_economics::tok1b_emission::init_for_genesis(
+        config.chain.chain_id,
+        running_genesis.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))?
+    {
+        info!("TOK1B emission settlement ACTIVE: emission is debited from the emission pool");
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until

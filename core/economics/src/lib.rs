@@ -29,6 +29,8 @@ pub mod rewards;
 pub mod slashing;
 /// TOK1B ECON-S1 E1-1: the one time-based emission rule (TOK1B genesis only).
 pub mod tok1b_emission;
+/// TOK1B ECON-S1 E1-4: the 60/40 split and beta tier accounting (TOK1B genesis only).
+pub mod tok1b_split;
 pub mod token;
 pub mod unified_economics;
 

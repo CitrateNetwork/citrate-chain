@@ -22,6 +22,8 @@ pub mod exact_code;
 pub mod mpt_state_root;
 pub mod storage_root_hardening;
 pub mod supply_hardening;
+/// TOK1B ECON-S1 E1-1 part 2, E1-2: emission settlement on the TOK1B genesis only.
+pub mod tok1b_settlement;
 
 /// PBA-L1a-003: consensus-affecting cargo features of THIS build of the
 /// execution crate. Dependent binaries assert on these at compile time (a
