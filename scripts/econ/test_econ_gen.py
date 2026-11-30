@@ -93,11 +93,11 @@ class EconConfig(unittest.TestCase):
     def test_open_items_have_no_value_in_any_consumer(self):
         out = eg.render(ROOT)
         rs = out["core/economics/src/generated.rs"]
-        for name in ("TIMELOCK", "LOYALTY"):
-            self.assertNotIn(name, rs)
+        self.assertNotIn("LOYALTY", rs)
+        self.assertNotIn("GOVERNANCE_TIMELOCK", rs)
         # Named open keys reach Rust only as None, and no other consumer carries them.
         for line in rs.splitlines():
-            if ("STALENESS" in line or "PER_UPDATE" in line) and not line.startswith("///"):
+            if any(n in line for n in ("STALENESS", "PER_UPDATE", "TIMELOCK")) and not line.startswith("///"):
                 self.assertTrue(line.endswith(": Option<u128> = None;") or line.lstrip().startswith('("'),
                                 line)
         for rel in ("specs/tla/tok1b/generated/EconConstants.tla",):
