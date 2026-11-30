@@ -7,7 +7,7 @@ status: draft
 # EmissionClock TLC results (TOK1B ECON-S1 E1-1)
 
 TLC 1.7.1 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5, the pin in scripts/ci/tla_finality.sh), Java 21, 4 workers, build host 2, 2026-11-30.
-Module sha256 0c20cf098a9959b61acf0cd56e9f8c837f30209ebf056f2c9ac244e9ddb308f4; EconConstants.tla is the generated file of chain#509 (source toml sha256 959284f9...6936cf4).
+Module sha256 0c20cf098a9959b61acf0cd56e9f8c837f30209ebf056f2c9ac244e9ddb308f4; EconConstants.tla is the generated file of chain#509. The runs used toml sha256 959284f9...6936cf4. The later #509 head (toml sha256 7ac70fcf...30f7d7) changes no value of EconConstants, only comments, so the results stand.
 
 | Config | EXPECT | Result | Distinct states |
 |---|---|---|---|
