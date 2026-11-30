@@ -92,8 +92,13 @@
       "revocation_time_limit_days": 30
     },
     "oracle": {
+      "committee_min_members": 5,
+      "committee_min_quorum_count": 3,
+      "committee_quorum_bps": 6700,
       "max_move_bps_per_update": 500,
+      "min_update_interval_seconds": 60,
       "min_venues": 3,
+      "quote_twap_window_seconds": 1800,
       "staleness_seconds": 900
     },
     "schema_version": 1,
@@ -244,24 +249,6 @@
       "meaning": "seat lifetime before governance must renew it",
       "unit": "seconds"
     },
-    "oracle_committee_min_members": {
-      "consumers": "E2-4 oracle v2",
-      "invariants": "INV-O1",
-      "meaning": "fewest committee seats with which a round can finalise; must be >= 3; below it every feed goes stale",
-      "unit": "count"
-    },
-    "oracle_committee_min_quorum_count": {
-      "consumers": "E2-4 oracle v2",
-      "invariants": "INV-O1",
-      "meaning": "fewest submissions that finalise a round, whatever the fraction gives; must be >= 2 and more than half of oracle_committee_min_members",
-      "unit": "count"
-    },
-    "oracle_committee_quorum_bps": {
-      "consumers": "E2-4 oracle v2",
-      "invariants": "INV-O1",
-      "meaning": "share of current members (rounded up) whose submissions finalise a round at their median; must be > 5000",
-      "unit": "bps of current members"
-    },
     "oracle_max_report_lag_seconds": {
       "consumers": "E2-4 oracle v2",
       "invariants": "INV-O2",
@@ -273,19 +260,7 @@
       "invariants": "INV-O1",
       "meaning": "largest distance of any venue TWAP from the venue median; beyond it the committee does not post",
       "unit": "bps"
-    },
-    "oracle_min_update_interval_seconds": {
-      "consumers": "E2-4 oracle v2",
-      "invariants": "INV-O3",
-      "meaning": "least time between two finalised updates of one feed, so bounded moves cannot compound in one block",
-      "unit": "seconds"
-    },
-    "oracle_quote_twap_window_seconds": {
-      "consumers": "E2-4 oracle v2, E2-2 FeeRouter, ComputeMarketplace, BulkComputeGateway",
-      "invariants": "INV-O1, INV-F4",
-      "meaning": "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)",
-      "unit": "seconds"
     }
   },
-  "source_sha256": "7232c288276dc4dff86e598834128c0df7b39cee372fe52489e4bd8976b660d8"
+  "source_sha256": "7324b660861d8ee1610aa814eb14997de797a2ee8f987e7da4a882d47cd7c1cb"
 }
