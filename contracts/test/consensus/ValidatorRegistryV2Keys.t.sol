@@ -689,11 +689,12 @@ contract ValidatorRegistryV2KeysTest is Test {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         bytes memory va = _vote(5, "x");
         bytes memory vb = _vote(5, "y");
-        uint64 e = uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS);
+        // vm.getBlockTimestamp(): under via-IR a block.timestamp read may be re-evaluated after a later vm.warp.
+        uint64 e = uint64(vm.getBlockTimestamp() / E.COMMITTEE_EPOCH_SECONDS);
         vm.roll(300);
-        vm.warp(block.timestamp + 23 days);
+        vm.warp(vm.getBlockTimestamp() + 23 days);
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
-        uint256 until = block.timestamp + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        uint256 until = vm.getBlockTimestamp() + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
         vm.warp(until + 1);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, e, until));
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
