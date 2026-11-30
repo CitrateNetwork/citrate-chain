@@ -346,8 +346,18 @@ impl Default for GenesisConfig {
 }
 
 impl GenesisConfig {
-    /// Create mainnet genesis configuration
-    pub fn mainnet() -> Self {
+    /// The legacy `mainnet` profile: refused by a build with the TOK1B cap (crosswalk X19,
+    /// chain#541 review), like r1006 and r1007; the layout stays readable through
+    /// [`Self::mainnet_layout`] (the RELEASE_GENESIS reproduction test).
+    pub fn mainnet() -> Result<Self, GenesisError> {
+        if let Some(why) = retired_profile("mainnet") {
+            return Err(GenesisError::Retired(why));
+        }
+        Ok(Self::mainnet_layout())
+    }
+
+    /// The legacy mainnet layout (key-held treasury and ecosystem buckets), as a record.
+    pub fn mainnet_layout() -> Self {
         // 0x1111…1111 / 0x2222…2222 written as the byte arrays they parse to: no
         // runtime parse, so no panic path (PANIC-S1). Pinned by test_mainnet_config.
         let treasury = Address([0x11; 20]);
@@ -770,6 +780,18 @@ pub fn initialize_shared_genesis_state(
     config: &GenesisConfig,
 ) -> Result<[u8; 32], GenesisError> {
     config.validate()?;
+    // chain#541 review (TOK-REV-6): every caller of this one function (node, GUI, light
+    // node) is refused a block 0 on the TOK1B chain id that is not the generated TOK1B
+    // distribution (crosswalk X19); the node's profile switch refuses it earlier too.
+    if crate::TOTAL_SUPPLY != R1T_SUPPLY_SALT
+        && u128::from(config.chain_id) == crate::generated::GENESIS_CHAIN_ID
+        && !crate::tok1b::is_generated_distribution(config)
+    {
+        return Err(GenesisError::Retired(
+            "on the TOK1B chain id the shared genesis function builds only the generated TOK1B \
+             distribution (citrate_economics::tok1b::config_from_alloc)",
+        ));
+    }
     seed_genesis_state(executor, config)
 }
 
@@ -971,15 +993,58 @@ mod tests {
             "team_testnet"
         );
         assert_eq!(
-            shared(&GenesisConfig::mainnet()),
+            shared(&GenesisConfig::mainnet_layout()),
             RELEASE_GENESIS[4].1,
             "legacy mainnet"
         );
     }
 
+    /// chain#541 review (TOK-REV-6): the shared genesis function itself refuses a block 0 on
+    /// the TOK1B chain id that is not the generated TOK1B distribution, whatever the caller.
+    #[test]
+    fn the_shared_function_refuses_a_non_tok1b_block_0_on_the_tok1b_chain_id() {
+        use citrate_execution::state::state_db::StateDB;
+        let tok1b_chain = u64::try_from(crate::generated::GENESIS_CHAIN_ID).expect("fits");
+        for cfg in [
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::default()
+            },
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::team_testnet_genesis()
+            },
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::mainnet_layout()
+            },
+        ] {
+            let ex = Arc::new(Executor::with_chain_id(
+                Arc::new(StateDB::new()),
+                tok1b_chain,
+            ));
+            assert!(matches!(
+                initialize_shared_genesis_state(&ex, &cfg),
+                Err(GenesisError::Retired(_))
+            ));
+            let first = cfg.accounts.first().expect("an account");
+            assert!(ex.get_balance(&first.address).is_zero(), "nothing seeded");
+        }
+        // The same layouts on the devnet chain id still build.
+        let ex = Arc::new(Executor::with_chain_id(
+            Arc::new(StateDB::new()),
+            DEVNET_CHAIN_ID,
+        ));
+        initialize_shared_genesis_state(&ex, &GenesisConfig::default()).expect("devnet builds");
+    }
+
     #[test]
     fn test_mainnet_genesis_valid() {
-        let config = GenesisConfig::mainnet();
+        assert!(matches!(
+            GenesisConfig::mainnet(),
+            Err(GenesisError::Retired(_))
+        ));
+        let config = GenesisConfig::mainnet_layout();
         assert!(config.validate().is_ok());
         assert_eq!(config.chain_id, 1);
     }
@@ -993,7 +1058,7 @@ mod tests {
     fn test_arachnid_deployer_predeployed_in_every_preset() {
         for (label, config) in [
             ("default", GenesisConfig::default()),
-            ("mainnet", GenesisConfig::mainnet()),
+            ("mainnet", GenesisConfig::mainnet_layout()),
             ("testnet_beta", GenesisConfig::testnet_beta()),
             (
                 "team_testnet_genesis",
@@ -1317,7 +1382,7 @@ mod tests {
         value[0] = 0xAB;
         value[31] = 0x01;
         let with = |storage: Vec<([u8; 32], [u8; 32])>| GenesisConfig {
-            chain_id: 40204,
+            chain_id: DEVNET_CHAIN_ID,
             accounts: vec![GenesisAccount {
                 address: contract,
                 balance: U256::zero(),
@@ -1366,7 +1431,7 @@ mod tests {
 
         let only_declared = Address([0xAB; 20]);
         let config = GenesisConfig {
-            chain_id: 40204,
+            chain_id: DEVNET_CHAIN_ID,
             accounts: vec![account(only_declared, 123)],
             treasury_address: TESTNET_TREASURY_ADDRESS,
             team_allocations: HashMap::new(),
@@ -1444,7 +1509,7 @@ mod tests {
     fn panic_s1_mainnet_constant_addresses_equal_their_hex_literals() {
         // mainnet() used to parse these strings at runtime (with a panic path);
         // the byte arrays that replaced them must be identical.
-        let cfg = GenesisConfig::mainnet();
+        let cfg = GenesisConfig::mainnet_layout();
         assert_eq!(
             address_from_hex("0x2222222222222222222222222222222222222222").unwrap(),
             cfg.ecosystem_fund
@@ -1457,7 +1522,7 @@ mod tests {
 
     #[test]
     fn panic_s1_validate_rejects_overflowing_allocation_instead_of_panicking() {
-        let mut cfg = GenesisConfig::mainnet();
+        let mut cfg = GenesisConfig::mainnet_layout();
         cfg.accounts.push(GenesisAccount {
             address: Address([0xAB; 20]),
             balance: U256::MAX,
@@ -1540,6 +1605,7 @@ mod tests {
             );
         }
         let probe = GenesisConfig {
+            chain_id: DEVNET_CHAIN_ID,
             mining_pool_max: U256::zero(),
             accounts: config
                 .accounts
