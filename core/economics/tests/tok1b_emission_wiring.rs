@@ -106,22 +106,36 @@ fn pool_executor() -> Executor {
     e
 }
 
+/// Drive a future to completion on this thread (the settlement path awaits no I/O and no
+/// timer; this crate has no async runtime among its dependencies).
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
+}
+
 /// Settle one accepting block C at `height` with timestamp `ts_secs`, whose selected parent
 /// (the one blue recipient) has `coinbase`.
-async fn settle(
-    e: &Executor,
-    height: u64,
-    ts_secs: u64,
-    coinbase: [u8; 20],
-) -> Result<(), ExecutionError> {
+fn settle(e: &Executor, height: u64, ts_secs: u64, coinbase: [u8; 20]) -> Result<(), ExecutionError> {
     let sp = block(0x50, height.saturating_sub(1).max(1), ts_secs, coinbase);
     let c = block(0x60, height, ts_secs, [0x77; 20]);
     let members = [AcceptedBlock {
         block: &sp,
         color: InclusionColor::SelectedParent,
     }];
-    e.execute_mergeset(&c.header, &members, &legacy_emission, Default::default())
-        .await
+    block_on(e.execute_mergeset(&c.header, &members, &legacy_emission, Default::default()))
         .map(|_| ())
 }
 
@@ -137,8 +151,8 @@ fn balance(e: &Executor, a: [u8; 20]) -> u128 {
 
 const EOA: [u8; 20] = [0xAB; 20];
 
-#[tokio::test]
-async fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
+#[test]
+fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     for genesis in [Some(&R1006_GENESIS), Some(&R1007_GENESIS), None] {
@@ -149,7 +163,6 @@ async fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
     // function (a mint), and the pool account is untouched.
     let e = pool_executor();
     settle(&e, 5, BETA_START + month(), EOA)
-        .await
         .expect("legacy settlement");
     assert_eq!(balance(&e, EOA), 1_000);
     assert_eq!(balance(&e, [0x11; 20]), 250);
@@ -157,8 +170,8 @@ async fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
     assert_eq!(slot_value(&e, slot::CLOCK), None);
 }
 
-#[tokio::test]
-async fn emission_is_debited_from_the_pool_and_never_minted() {
+#[test]
+fn emission_is_debited_from_the_pool_and_never_minted() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let rule = install();
@@ -167,7 +180,6 @@ async fn emission_is_debited_from_the_pool_and_never_minted() {
     let mut total_out: u128 = 0;
     for i in 1..=11u64 {
         settle(&e, i, BETA_START + i * month(), EOA)
-            .await
             .expect("TOK1B settlement");
         let pool = balance(&e, POOL);
         let got = balance(&e, EOA);
@@ -182,8 +194,8 @@ async fn emission_is_debited_from_the_pool_and_never_minted() {
     assert_eq!(slot_value(&e, slot::TRACKED_SUPPLY), Some(rule.supply_cap()));
 }
 
-#[tokio::test]
-async fn the_participation_share_stays_in_the_pool() {
+#[test]
+fn the_participation_share_stays_in_the_pool() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let _rule = install();
@@ -191,7 +203,6 @@ async fn the_participation_share_stays_in_the_pool() {
     // Window 11 starts full of beta-start stamps: six blocks move the median.
     for i in 1..=6u64 {
         settle(&e, i, BETA_START + 2 * month(), EOA)
-            .await
             .expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
@@ -208,8 +219,8 @@ async fn the_participation_share_stays_in_the_pool() {
 /// TOK-REV-7 on chain#537: the retained participation share must not re-enter the balance
 /// the schedule is limited by. A small pool run to exhaustion pays consensus at most its
 /// share of everything released, and the retained total is the rest, still in the pool.
-#[tokio::test]
-async fn at_exhaustion_the_retained_share_is_never_released_again() {
+#[test]
+fn at_exhaustion_the_retained_share_is_never_released_again() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let _rule = install();
@@ -218,7 +229,6 @@ async fn at_exhaustion_the_retained_share_is_never_released_again() {
     e.set_balance(&Address(POOL), U256::from(small));
     for i in 1..=24u64 {
         settle(&e, i, BETA_START + i * month(), EOA)
-            .await
             .expect("TOK1B settlement");
     }
     let paid = balance(&e, EOA);
@@ -228,13 +238,12 @@ async fn at_exhaustion_the_retained_share_is_never_released_again() {
     assert_eq!(balance(&e, POOL), retained, "the retained share is still in the pool");
     // Further blocks release nothing more: the available balance is pool - retained = 0.
     settle(&e, 25, BETA_START + 30 * month(), EOA)
-        .await
         .expect("TOK1B settlement");
     assert_eq!(balance(&e, EOA), paid);
 }
 
-#[tokio::test]
-async fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
+#[test]
+fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let _rule = install();
@@ -247,7 +256,6 @@ async fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
     );
     for i in 1..=6u64 {
         settle(&e, i, BETA_START + 2 * month(), recorder)
-            .await
             .expect("TOK1B settlement");
     }
     let held = balance(&e, recorder);
@@ -265,8 +273,8 @@ async fn a_reward_to_a_code_account_runs_its_code_and_is_not_stranded() {
     assert_eq!(balance(&e, POOL) + held, allocation());
 }
 
-#[tokio::test]
-async fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
+#[test]
+fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let _rule = install();
@@ -276,7 +284,6 @@ async fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
     e.set_code(&Address(refuser), vec![0x60, 0x00, 0x60, 0x00, 0xfd]);
     for i in 1..=6u64 {
         settle(&e, i, BETA_START + 2 * month(), refuser)
-            .await
             .expect("TOK1B settlement");
     }
     assert_eq!(balance(&e, refuser), 0, "never credited past its code");
@@ -287,13 +294,12 @@ async fn a_code_account_that_refuses_leaves_the_reward_in_the_pool() {
     let mut pre = [0u8; 20];
     pre[19] = 0x01;
     settle(&e, 7, BETA_START + 3 * month(), pre)
-        .await
         .expect("TOK1B settlement");
     assert_eq!(balance(&e, pre), 0);
 }
 
-#[tokio::test]
-async fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
+#[test]
+fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let rule = install();
@@ -306,7 +312,6 @@ async fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     k[24..].copy_from_slice(&slot::TRACKED_SUPPLY.to_be_bytes());
     e.set_genesis_storage(&Address(POOL), k, w);
     let err = settle(&e, 1, BETA_START + month(), EOA)
-        .await
         .expect_err("supply above the cap");
     assert!(format!("{err:?}").contains("cap"), "{err:?}");
 
@@ -319,7 +324,7 @@ async fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     e.set_genesis_storage(&Address(POOL), k, w);
     let mut res = Ok(());
     for i in 1..=6u64 {
-        res = settle(&e, i, BETA_START + 2 * month(), EOA).await;
+        res = settle(&e, i, BETA_START + 2 * month(), EOA);
         if res.is_err() {
             break;
         }
@@ -331,19 +336,17 @@ async fn a_block_over_the_supply_cap_or_the_pool_allocation_is_rejected() {
     let e = pool_executor();
     e.set_code(&Address(POOL), vec![0x00]);
     settle(&e, 1, BETA_START + month(), EOA)
-        .await
         .expect_err("pool holder with code");
 }
 
-#[tokio::test]
-async fn the_clock_never_goes_back() {
+#[test]
+fn the_clock_never_goes_back() {
     let _l = LOCK.lock().expect("lock");
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
     for i in 1..=6u64 {
         settle(&e, i, BETA_START + 3 * month(), EOA)
-            .await
             .expect("settle");
     }
     let c1 = slot_value(&e, slot::CLOCK).expect("clock");
@@ -352,7 +355,6 @@ async fn the_clock_never_goes_back() {
     // Producers stamp earlier times: the median may fall, the clock does not, nothing pays.
     for i in 7..=12u64 {
         settle(&e, i, BETA_START + month(), EOA)
-            .await
             .expect("settle");
     }
     assert_eq!(slot_value(&e, slot::CLOCK), Some(c1));
