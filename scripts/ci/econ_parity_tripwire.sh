@@ -11,7 +11,8 @@
 #   2. a TOML change that was not regenerated;
 #   3. a missing generated file;
 #   4. a TOML whose buckets no longer sum to the maximum supply (INV-S2);
-# and it runs the generator's unit tests.
+# and it runs the generator's unit tests. The scan also runs the generator twice in separate
+# processes and requires byte-identical output (crosswalk X11, reproducible builds).
 #
 # Usage: econ_parity_tripwire.sh              # scan the tree
 #        econ_parity_tripwire.sh --self-test  # prove the scan detects drift
@@ -21,7 +22,23 @@ set -uo pipefail
 REPO_ROOT="${ECON_PARITY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 GEN="$REPO_ROOT/scripts/econ/econ_gen.py"
 
-scan() { python3 "$GEN" --root "$1" --check; }
+# Byte stability (crosswalk X11, reproducible builds): two independent generator runs, in
+# separate processes with different hash seeds, must write identical bytes.
+stable() {
+  local t rc=0
+  t="$(mktemp -d)"
+  for i in 1 2; do
+    mkdir -p "$t/$i"
+    (cd "$1" && tar cf - economics scripts/econ) | (cd "$t/$i" && tar xf -)
+    PYTHONHASHSEED=$i python3 "$GEN" --root "$t/$i" >/dev/null || rc=1
+    rm -rf "$t/$i/scripts" "$t/$i/economics/salt-economics.toml"
+  done
+  diff -r "$t/1" "$t/2" >/dev/null || { echo "parity: two generator runs differ (output is not byte-stable)"; rc=1; }
+  rm -rf "${t:?}"
+  return $rc
+}
+
+scan() { stable "$1" && python3 "$GEN" --root "$1" --check; }
 
 self_test() {
   local d rc=0

@@ -76,6 +76,11 @@ class EconConfig(unittest.TestCase):
     def test_quorum_at_least_two_thirds(self):
         self.bad(lambda c: c["committee"].update(quorum_num=1, quorum_den=2), "INV-C2")
 
+    def test_delegation_cap_is_max_of_floor_and_share(self):  # INV-V4 (owner 2026-11-30)
+        g = self.cfg["governance"]
+        cap = lambda live: max(g["delegation_cap_floor"], live * g["delegation_cap_bps_of_live_sbts"] // eg.BPS)
+        self.assertEqual([cap(n) for n in (0, 999, 1_000, 5_000, 10_000, 1_000_000)], [5, 5, 5, 5, 10, 1_000])
+
     def test_immutables_listed(self):
         self.bad(lambda c: c["governance"].update(immutable=["allocation"]), "INV-P4")
 
@@ -125,6 +130,7 @@ class EconConfig(unittest.TestCase):
             (lambda c: c["weight"].update(stake_factor_max=1), "INV-W2"),
             (caps_unsorted, "thresholds must start at 0"),
             (lambda c: c["governance"].update(delegation_max_hops=2), "INV-V3"),
+            (lambda c: c["governance"].update(delegation_cap_floor=0), "delegation_cap_floor"),
             (lambda c: (c["tla"].update(supply_unit_salt=1), c["supply"].update(max_supply_salt=3_000_000_000)), "32-bit"),
             (pool_overrun, "INV-E4"),
         ]
