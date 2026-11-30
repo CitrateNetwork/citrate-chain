@@ -3,6 +3,7 @@ pragma solidity ^0.8.26;
 
 import "forge-std/Script.sol";
 import "./lib/GenesisBook.sol";
+import "./lib/GenesisProfile.sol";
 import {Tok1bCeremony} from "./lib/Tok1bCeremony.sol";
 import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 import {AttestorRegistry} from "../src/identity/AttestorRegistry.sol";
@@ -22,7 +23,7 @@ import {AttestorRegistry} from "../src/identity/AttestorRegistry.sol";
 ///         hash-checked by the verifier step, only with C2-7 green), TOK1B_INITIAL_ATTESTOR,
 ///         TOK1B_INITIAL_ATTESTOR_CAP, TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS,
 ///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_STAKING_REWARD_PERIOD_SECONDS, TOK1B_BOOK_OUT.
-contract DeployTok1bGenesis is GenesisBook {
+contract DeployTok1bGenesis is GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
 
     string internal constant BACKSTOP_REQUIRED =
@@ -51,7 +52,10 @@ contract DeployTok1bGenesis is GenesisBook {
 
     function run() external {
         Tok1bCeremony.Params memory p = params();
-        require(block.chainid != 40204 || vm.envOr("TOK1B_CEREMONY_DEVNET", false), "not on a release chain");
+        // The chain id the NODE reports (GenesisProfile), never forge's simulated id alone: on
+        // the 40204 profile only the ceremony devnet may run this (never a release chain).
+        ChainProfile memory cp = _resolveChainProfile(false);
+        require(!cp.genesis || vm.envOr("TOK1B_CEREMONY_DEVNET", false), "not on a release chain");
         _startBroadcastAsDeployer(p.ceremonyDeployer);
         Tok1bCeremony.Run memory r = Tok1bCeremony.run(p);
         if (bytes(r.failure).length == 0) Tok1bCeremony.relinquish(p);
