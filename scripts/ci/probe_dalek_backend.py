@@ -174,8 +174,10 @@ def main() -> None:
     if findings:
         print(f"{ADVISORY} probe failed:", *findings, sep="\n  ")
         sys.exit(1)
+    tail = "the serial backend only (cfg(nightly) is expected on this nightly build)" if args.serial \
+        else "no AVX-512 IFMA backend and no nightly cfg"
     print(f"{ADVISORY} probe: curve25519-dalek {', '.join(versions)} built with this job's toolchain, config and "
-          f"environment{' for ' + args.target if args.target else ''} has no AVX-512 IFMA backend and no nightly cfg")
+          f"environment{' for ' + args.target if args.target else ''} has {tail}")
 
 
 if __name__ == "__main__":
