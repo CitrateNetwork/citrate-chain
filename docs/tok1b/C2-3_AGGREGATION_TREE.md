@@ -73,6 +73,15 @@ two thirds of the bits are set.
 
 - Rogue keys: only `PopVerifiedKey` reaches aggregation (INV-C4); a group bitfield never names a
   key that has not passed its proof of possession.
+- PoP reuse across tokens (review of #549, P2; depends on #548): a proof of possession proves
+  possession of a key, not that the key belongs to the token that binds it. If the registry stores
+  the (key, PoP) pair unbound, another token can copy a victim's pair. INV-C4 is closed only together
+  with the registry_sync rule: the FIRST binding of a BLS key wins (bound-ever map, INV-C5), and a
+  binding is valid only if the BLS key also signs the BindKeys digest (tokenId, nodeId, chain id,
+  registry, nonce). C2-3 node wiring waits for that rule in #548.
+- Quorum reference: `verify_certificate` takes the quorum from `committee_quorum`, 0.673 of the
+  EXPECTED committee weight (51,000), or of the eligible weight in the full-set regime, never 2/3 of
+  the realized committee (review of #549, P1).
 - Bad partials: an aggregator can publish a partial that does not verify. It costs the merge a
   bisect; peers that send failing partials are scored down. Publishing a wrong aggregate is not
   equivocation and is not slashable; only conflicting votes are (C2-4).

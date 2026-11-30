@@ -67,6 +67,8 @@ pub enum BlsError {
     DuplicateCommitteeKey,
     #[error("signed weight overflows")]
     WeightOverflow,
+    #[error("signed weight {signed} below the quorum {quorum}")]
+    BelowQuorum { signed: u128, quorum: u128 },
 }
 
 /// A consensus BLS secret key. blst zeroizes the scalar on drop; this wrapper
@@ -207,16 +209,50 @@ pub fn verify_aggregate(
     }
 }
 
+/// Quorum fraction numerator: 0.673 of the reference weight (owner 2026-11-30 06:45Z, Q6 = a).
+pub const QUORUM_NUM: u128 = 673;
+/// Quorum fraction denominator.
+pub const QUORUM_DEN: u128 = 1000;
+
+/// The least signed weight that finalizes a checkpoint: signed x QUORUM_DEN >
+/// reference x QUORUM_NUM (strict, as salt-economics `quorum_num / quorum_den`).
+///
+/// The reference is the EXPECTED committee weight under private VRF
+/// self-selection (`committee.committee_size`, 51,000), never the realized
+/// committee's weight; in the full-set regime (eligible weight below the
+/// committee size, every validator votes) it is the eligible weight. The Q14
+/// bound (realized + faulty < 2 x quorum, owner 2026-11-30 05:20Z) is only a
+/// safety bound with this reference: a quorum over the REALIZED weight lets a
+/// small draw finalize on proportionally few faulty signatures
+/// (specs/tla/tok1b/CommitteeSortition.tla, CommitteeFinality.tla).
+/// `None` on overflow.
+pub fn committee_quorum(
+    expected_weight: u128,
+    full_set: bool,
+    eligible_weight: u128,
+) -> Option<u128> {
+    let reference = if full_set {
+        eligible_weight
+    } else {
+        expected_weight
+    };
+    reference
+        .checked_mul(QUORUM_NUM)
+        .map(|x| x / QUORUM_DEN)
+        .and_then(|x| x.checked_add(1))
+}
+
 /// Bitmap bytes for a committee of `n` members (bit i of byte i/8 = member i).
 pub fn bitmap_len(n: usize) -> usize {
     n.div_ceil(8)
 }
 
 /// Verify an aggregate checkpoint certificate against a committee (in its
-/// selection order, with weights) and return the signed weight. The caller
-/// compares it with `checkpoint::quorum_stake` of the committee's total.
+/// selection order, with weights) and a quorum from [`committee_quorum`], and
+/// return the signed weight. Never pass a quorum computed from the realized
+/// committee weight (for example `checkpoint::quorum_stake` of its total).
 ///
-/// Rejects: a bitmap of the wrong length or with bits beyond the committee
+/// Rejects: signed weight below `quorum` (checked before the pairing), a bitmap of the wrong length or with bits beyond the committee
 /// (one certificate, one encoding), an empty signer set, a committee listing a
 /// key twice (its weight would count twice, INV-C5), and any signature that
 /// does not verify for exactly the marked members.
@@ -225,6 +261,7 @@ pub fn verify_certificate(
     committee: &[(PopVerifiedKey, u128)],
     bitmap: &[u8],
     signature: &[u8],
+    quorum: u128,
 ) -> Result<u128, BlsError> {
     let want = bitmap_len(committee.len());
     if bitmap.len() != want {
@@ -254,6 +291,12 @@ pub fn verify_certificate(
             weight = weight.checked_add(*w).ok_or(BlsError::WeightOverflow)?;
             signers.push(key);
         }
+    }
+    if weight < quorum {
+        return Err(BlsError::BelowQuorum {
+            signed: weight,
+            quorum,
+        });
     }
     verify_aggregate(msg, &signers, signature)?;
     Ok(weight)
@@ -378,18 +421,21 @@ mod tests {
             .collect();
         let agg = aggregate(&sigs).expect("aggregate");
         let bitmap = [0b0000_0101u8, 0b0000_0001];
-        assert_eq!(verify_certificate(MSG, &committee, &bitmap, &agg), Ok(13));
         assert_eq!(
-            verify_certificate(MSG, &committee, &bitmap[..1], &agg).err(),
+            verify_certificate(MSG, &committee, &bitmap, &agg, 13),
+            Ok(13)
+        );
+        assert_eq!(
+            verify_certificate(MSG, &committee, &bitmap[..1], &agg, 0).err(),
             Some(BlsError::BitmapLength { got: 1, want: 2 })
         );
         assert_eq!(
-            verify_certificate(MSG, &committee, &[0b0000_0101, 0b0000_0011], &agg).err(),
+            verify_certificate(MSG, &committee, &[0b0000_0101, 0b0000_0011], &agg, 0).err(),
             Some(BlsError::BitmapTrailingBits)
         );
         // A bitmap claiming a member who did not sign.
         assert_eq!(
-            verify_certificate(MSG, &committee, &[0b0000_0111, 0b0000_0001], &agg).err(),
+            verify_certificate(MSG, &committee, &[0b0000_0111, 0b0000_0001], &agg, 0).err(),
             Some(BlsError::AggregateMismatch)
         );
         let mut dup = committee.clone();
@@ -397,13 +443,243 @@ mod tests {
             dup.push(first.clone());
         }
         assert_eq!(
-            verify_certificate(MSG, &dup, &[0b0000_0101, 0b0000_0001], &agg).err(),
+            verify_certificate(MSG, &dup, &[0b0000_0101, 0b0000_0001], &agg, 0).err(),
             Some(BlsError::DuplicateCommitteeKey)
         );
         assert_eq!(
-            verify_certificate(MSG, &committee, &[0, 0], &agg).err(),
+            verify_certificate(MSG, &committee, &[0, 0], &agg, 0).err(),
             Some(BlsError::EmptyAggregate)
         );
+    }
+
+    #[test]
+    fn quorum_is_0673_of_expected_weight_strict() {
+        // 51,000 x 0.673 = 34,323 exactly; strict: 34,323 x 1000 is not > 34,323,000.
+        assert_eq!(committee_quorum(51_000, false, 999_999), Some(34_324));
+        assert_eq!(committee_quorum(1_000, false, 0), Some(674));
+        // Full-set regime: the eligible weight is the reference.
+        assert_eq!(committee_quorum(51_000, true, 9), Some(7));
+        // Strictly above two thirds for every reference.
+        for r in 1u128..=3_000 {
+            let q = committee_quorum(r, false, 0).expect("no overflow");
+            assert!(3 * q > 2 * r, "quorum {q} not above 2/3 of {r}");
+            assert!(q * QUORUM_DEN > r * QUORUM_NUM && (q - 1) * QUORUM_DEN <= r * QUORUM_NUM);
+        }
+        assert_eq!(committee_quorum(u128::MAX, false, 0), None);
+    }
+
+    /// Review of #549 (TOK-REV-7 P1): a certificate that has 2/3 of the REALIZED
+    /// committee but not 0.673 of the EXPECTED weight is refused.
+    #[test]
+    fn realized_two_thirds_below_expected_quorum_is_refused() {
+        let keys: Vec<BlsSecretKey> = (1..=9).map(sk).collect();
+        let committee: Vec<(PopVerifiedKey, u128)> =
+            keys.iter().map(|k| (verified(k), 1)).collect();
+        // 7 of a realized 9 (> 2/3 of 9) sign; the expected committee weight is 12.
+        let sigs: Vec<[u8; SIGNATURE_LEN]> = keys.iter().take(7).map(|k| k.sign(MSG)).collect();
+        let agg = aggregate(&sigs).expect("aggregate");
+        let bitmap = [0b0111_1111u8, 0];
+        let realized = crate::checkpoint::quorum_stake(9);
+        assert!(
+            7 >= realized,
+            "7 of 9 meets the realized-weight quorum ({realized})"
+        );
+        let q = committee_quorum(12, false, 9).expect("quorum");
+        assert_eq!(q, 9);
+        assert_eq!(
+            verify_certificate(MSG, &committee, &bitmap, &agg, q),
+            Err(BlsError::BelowQuorum {
+                signed: 7,
+                quorum: 9
+            })
+        );
+        // Full-set regime (9 eligible, below the committee size): quorum 7 and it passes.
+        let q_full = committee_quorum(12, true, 9).expect("quorum");
+        assert_eq!(
+            verify_certificate(MSG, &committee, &bitmap, &agg, q_full),
+            Ok(7)
+        );
+    }
+
+    /// Ethereum consensus BLS vectors v0.1.2 (same suite and DSTs), CC0, fixtures in
+    /// tests/fixtures/bls12381_eth_v0.1.2. Deliberate deviations: this module refuses
+    /// the identity (infinity) as a key and as an individual or aggregated signature,
+    /// where the deserialization and aggregate vectors accept it.
+    #[test]
+    fn eth_vectors() {
+        const V: &[(&str, &str, &str)] = &[
+        ("sign", "sign_case_11b8c7cad5238946.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_11b8c7cad5238946.json")),
+        ("sign", "sign_case_142f678a8d05fcd1.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_142f678a8d05fcd1.json")),
+        ("sign", "sign_case_37286e1a6d1f6eb3.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_37286e1a6d1f6eb3.json")),
+        ("sign", "sign_case_7055381f640f2c1d.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_7055381f640f2c1d.json")),
+        ("sign", "sign_case_84d45c9c7cca6b92.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_84d45c9c7cca6b92.json")),
+        ("sign", "sign_case_8cd3d4d0d9a5b265.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_8cd3d4d0d9a5b265.json")),
+        ("sign", "sign_case_c82df61aa3ee60fb.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_c82df61aa3ee60fb.json")),
+        ("sign", "sign_case_d0e28d7e76eb6e9c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_d0e28d7e76eb6e9c.json")),
+        ("sign", "sign_case_f2ae1097e7d0e18b.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_f2ae1097e7d0e18b.json")),
+        ("sign", "sign_case_zero_privkey.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/sign/sign_case_zero_privkey.json")),
+        ("verify", "verify_infinity_pubkey_and_infinity_signature.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_infinity_pubkey_and_infinity_signature.json")),
+        ("verify", "verify_tampered_signature_case_195246ee3bd3b6ec.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_195246ee3bd3b6ec.json")),
+        ("verify", "verify_tampered_signature_case_2ea479adf8c40300.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_2ea479adf8c40300.json")),
+        ("verify", "verify_tampered_signature_case_2f09d443ab8a3ac2.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_2f09d443ab8a3ac2.json")),
+        ("verify", "verify_tampered_signature_case_3208262581c8fc09.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_3208262581c8fc09.json")),
+        ("verify", "verify_tampered_signature_case_6b3b17f6962a490c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_6b3b17f6962a490c.json")),
+        ("verify", "verify_tampered_signature_case_6eeb7c52dfd9baf0.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_6eeb7c52dfd9baf0.json")),
+        ("verify", "verify_tampered_signature_case_8761a0b7e920c323.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_8761a0b7e920c323.json")),
+        ("verify", "verify_tampered_signature_case_d34885d766d5f705.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_d34885d766d5f705.json")),
+        ("verify", "verify_tampered_signature_case_e8a50c445c855360.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_tampered_signature_case_e8a50c445c855360.json")),
+        ("verify", "verify_valid_case_195246ee3bd3b6ec.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_195246ee3bd3b6ec.json")),
+        ("verify", "verify_valid_case_2ea479adf8c40300.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_2ea479adf8c40300.json")),
+        ("verify", "verify_valid_case_2f09d443ab8a3ac2.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_2f09d443ab8a3ac2.json")),
+        ("verify", "verify_valid_case_3208262581c8fc09.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_3208262581c8fc09.json")),
+        ("verify", "verify_valid_case_6b3b17f6962a490c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_6b3b17f6962a490c.json")),
+        ("verify", "verify_valid_case_6eeb7c52dfd9baf0.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_6eeb7c52dfd9baf0.json")),
+        ("verify", "verify_valid_case_8761a0b7e920c323.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_8761a0b7e920c323.json")),
+        ("verify", "verify_valid_case_d34885d766d5f705.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_d34885d766d5f705.json")),
+        ("verify", "verify_valid_case_e8a50c445c855360.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_valid_case_e8a50c445c855360.json")),
+        ("verify", "verify_wrong_pubkey_case_195246ee3bd3b6ec.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_195246ee3bd3b6ec.json")),
+        ("verify", "verify_wrong_pubkey_case_2ea479adf8c40300.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_2ea479adf8c40300.json")),
+        ("verify", "verify_wrong_pubkey_case_2f09d443ab8a3ac2.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_2f09d443ab8a3ac2.json")),
+        ("verify", "verify_wrong_pubkey_case_3208262581c8fc09.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_3208262581c8fc09.json")),
+        ("verify", "verify_wrong_pubkey_case_6b3b17f6962a490c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_6b3b17f6962a490c.json")),
+        ("verify", "verify_wrong_pubkey_case_6eeb7c52dfd9baf0.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_6eeb7c52dfd9baf0.json")),
+        ("verify", "verify_wrong_pubkey_case_8761a0b7e920c323.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_8761a0b7e920c323.json")),
+        ("verify", "verify_wrong_pubkey_case_d34885d766d5f705.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_d34885d766d5f705.json")),
+        ("verify", "verify_wrong_pubkey_case_e8a50c445c855360.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verify_wrong_pubkey_case_e8a50c445c855360.json")),
+        ("verify", "verifycase_one_privkey_47117849458281be.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/verify/verifycase_one_privkey_47117849458281be.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_extra_pubkey_4f079f946446fabf.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_extra_pubkey_4f079f946446fabf.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_extra_pubkey_5a38e6b4017fe4dd.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_extra_pubkey_5a38e6b4017fe4dd.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_extra_pubkey_a698ea45b109f303.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_extra_pubkey_a698ea45b109f303.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_infinity_pubkey.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_infinity_pubkey.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_na_pubkeys_and_infinity_signature.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_na_pubkeys_and_infinity_signature.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_na_pubkeys_and_na_signature.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_na_pubkeys_and_na_signature.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_tampered_signature_3d7576f3c0e3570a.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_tampered_signature_3d7576f3c0e3570a.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_tampered_signature_5e745ad0c6199a6c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_tampered_signature_5e745ad0c6199a6c.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_tampered_signature_652ce62f09290811.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_tampered_signature_652ce62f09290811.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_valid_3d7576f3c0e3570a.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_valid_3d7576f3c0e3570a.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_valid_5e745ad0c6199a6c.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_valid_5e745ad0c6199a6c.json")),
+        ("fast_aggregate_verify", "fast_aggregate_verify_valid_652ce62f09290811.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/fast_aggregate_verify/fast_aggregate_verify_valid_652ce62f09290811.json")),
+        ("aggregate", "aggregate_0x0000000000000000000000000000000000000000000000000000000000000000.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_0x0000000000000000000000000000000000000000000000000000000000000000.json")),
+        ("aggregate", "aggregate_0x5656565656565656565656565656565656565656565656565656565656565656.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_0x5656565656565656565656565656565656565656565656565656565656565656.json")),
+        ("aggregate", "aggregate_0xabababababababababababababababababababababababababababababababab.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_0xabababababababababababababababababababababababababababababababab.json")),
+        ("aggregate", "aggregate_infinity_signature.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_infinity_signature.json")),
+        ("aggregate", "aggregate_na_signatures.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_na_signatures.json")),
+        ("aggregate", "aggregate_single_signature.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/aggregate/aggregate_single_signature.json")),
+        ("deserialization_G1", "deserialization_fails_infinity_with_false_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_infinity_with_false_b_flag.json")),
+        ("deserialization_G1", "deserialization_fails_infinity_with_true_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_infinity_with_true_b_flag.json")),
+        ("deserialization_G1", "deserialization_fails_not_in_G1.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_not_in_G1.json")),
+        ("deserialization_G1", "deserialization_fails_not_in_curve.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_not_in_curve.json")),
+        ("deserialization_G1", "deserialization_fails_too_few_bytes.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_too_few_bytes.json")),
+        ("deserialization_G1", "deserialization_fails_too_many_bytes.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_too_many_bytes.json")),
+        ("deserialization_G1", "deserialization_fails_with_b_flag_and_a_flag_true.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_with_b_flag_and_a_flag_true.json")),
+        ("deserialization_G1", "deserialization_fails_with_b_flag_and_x_nonzero.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_with_b_flag_and_x_nonzero.json")),
+        ("deserialization_G1", "deserialization_fails_with_wrong_c_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_with_wrong_c_flag.json")),
+        ("deserialization_G1", "deserialization_fails_x_equal_to_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_x_equal_to_modulus.json")),
+        ("deserialization_G1", "deserialization_fails_x_greater_than_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_fails_x_greater_than_modulus.json")),
+        ("deserialization_G1", "deserialization_succeeds_correct_point.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_succeeds_correct_point.json")),
+        ("deserialization_G1", "deserialization_succeeds_infinity_with_true_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G1/deserialization_succeeds_infinity_with_true_b_flag.json")),
+        ("deserialization_G2", "deserialization_fails_infinity_with_false_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_infinity_with_false_b_flag.json")),
+        ("deserialization_G2", "deserialization_fails_infinity_with_true_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_infinity_with_true_b_flag.json")),
+        ("deserialization_G2", "deserialization_fails_not_in_G2.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_not_in_G2.json")),
+        ("deserialization_G2", "deserialization_fails_not_in_curve.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_not_in_curve.json")),
+        ("deserialization_G2", "deserialization_fails_too_few_bytes.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_too_few_bytes.json")),
+        ("deserialization_G2", "deserialization_fails_too_many_bytes.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_too_many_bytes.json")),
+        ("deserialization_G2", "deserialization_fails_with_b_flag_and_a_flag_true.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_with_b_flag_and_a_flag_true.json")),
+        ("deserialization_G2", "deserialization_fails_with_b_flag_and_x_nonzero.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_with_b_flag_and_x_nonzero.json")),
+        ("deserialization_G2", "deserialization_fails_with_wrong_c_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_with_wrong_c_flag.json")),
+        ("deserialization_G2", "deserialization_fails_xim_equal_to_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_xim_equal_to_modulus.json")),
+        ("deserialization_G2", "deserialization_fails_xim_greater_than_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_xim_greater_than_modulus.json")),
+        ("deserialization_G2", "deserialization_fails_xre_equal_to_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_xre_equal_to_modulus.json")),
+        ("deserialization_G2", "deserialization_fails_xre_greater_than_modulus.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_fails_xre_greater_than_modulus.json")),
+        ("deserialization_G2", "deserialization_succeeds_correct_point.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_succeeds_correct_point.json")),
+        ("deserialization_G2", "deserialization_succeeds_infinity_with_true_b_flag.json", include_str!("../tests/fixtures/bls12381_eth_v0.1.2/deserialization_G2/deserialization_succeeds_infinity_with_true_b_flag.json")),
+        ];
+        fn hx(v: &serde_json::Value) -> Vec<u8> {
+            let s = v.as_str().expect("hex string");
+            hex::decode(s.trim_start_matches("0x")).expect("hex")
+        }
+        fn key(bytes: &[u8]) -> Option<PopVerifiedKey> {
+            // Test-only: the vectors carry no PoP; parse exactly as verify_possession does.
+            let key = parse_public_key(bytes).ok()?;
+            let mut b = [0u8; PUBLIC_KEY_LEN];
+            b.copy_from_slice(bytes);
+            Some(PopVerifiedKey { bytes: b, key })
+        }
+        fn verifies(msg: &[u8], pks: &[serde_json::Value], sig: &[u8]) -> bool {
+            let keys: Option<Vec<PopVerifiedKey>> = pks.iter().map(|p| key(&hx(p))).collect();
+            let Some(keys) = keys else { return false };
+            let refs: Vec<&PopVerifiedKey> = keys.iter().collect();
+            verify_aggregate(msg, &refs, sig).is_ok()
+        }
+        let infinity = |name: &str| name.contains("infinity");
+        let mut n = 0usize;
+        for (dir, name, text) in V {
+            let j: serde_json::Value = serde_json::from_str(text).expect("vector json");
+            let (input, output) = (&j["input"], &j["output"]);
+            match *dir {
+                "sign" => {
+                    let got = BlstSecretKey::from_bytes(&hx(&input["privkey"]))
+                        .ok()
+                        .map(|k| {
+                            k.sign(&hx(&input["message"]), SIG_DST, &[])
+                                .compress()
+                                .to_vec()
+                        });
+                    let want = if output.is_null() {
+                        None
+                    } else {
+                        Some(hx(output))
+                    };
+                    assert_eq!(got, want, "{dir}/{name}");
+                }
+                "verify" => {
+                    let got = verifies(
+                        &hx(&input["message"]),
+                        &[input["pubkey"].clone()],
+                        &hx(&input["signature"]),
+                    );
+                    assert_eq!(got, output.as_bool().expect("bool"), "{dir}/{name}");
+                }
+                "fast_aggregate_verify" => {
+                    let pks = input["pubkeys"].as_array().expect("pubkeys");
+                    let got = verifies(&hx(&input["message"]), pks, &hx(&input["signature"]));
+                    assert_eq!(got, output.as_bool().expect("bool"), "{dir}/{name}");
+                }
+                "aggregate" => {
+                    let sigs: Vec<[u8; SIGNATURE_LEN]> = input
+                        .as_array()
+                        .expect("signatures")
+                        .iter()
+                        .map(|s| hx(s).try_into().expect("96 bytes"))
+                        .collect();
+                    let got = aggregate(&sigs).ok().map(|a| a.to_vec());
+                    if infinity(name) {
+                        assert_eq!(got, None, "{dir}/{name}: identity signatures are refused");
+                    } else {
+                        let want = if output.is_null() {
+                            None
+                        } else {
+                            Some(hx(output))
+                        };
+                        assert_eq!(got, want, "{dir}/{name}");
+                    }
+                }
+                "deserialization_G1" => {
+                    let ok = parse_public_key(&hx(&input["pubkey"])).is_ok();
+                    let want = output.as_bool().expect("bool") && !infinity(name);
+                    assert_eq!(ok, want, "{dir}/{name}");
+                }
+                "deserialization_G2" => {
+                    let ok = parse_signature(&hx(&input["signature"])).is_ok();
+                    let want = output.as_bool().expect("bool") && !infinity(name);
+                    assert_eq!(ok, want, "{dir}/{name}");
+                }
+                other => panic!("unexpected vector dir {other}"),
+            }
+            n += 1;
+        }
+        assert_eq!(n, V.len());
+        assert!(n >= 85, "all copied vectors ran ({n})");
     }
 
     /// TOK1B Q6 cost measurement (owner 2026-11-30 05:20Z: 12 s checkpoint steps).
@@ -471,7 +747,7 @@ mod tests {
                 }
             }
             let t = Instant::now();
-            let w = verify_certificate(MSG, &committee, &bm, &agg).expect("cert");
+            let w = verify_certificate(MSG, &committee, &bm, &agg, 0).expect("cert");
             let t_cert = t.elapsed();
             assert_eq!(w, n as u128);
             println!(
