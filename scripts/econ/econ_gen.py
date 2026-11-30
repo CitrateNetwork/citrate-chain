@@ -422,8 +422,11 @@ def emit_solidity(cfg: dict, src: str) -> str:
             f"{ind}uint256 internal constant STAKING_TIER_COUNT = {len(tiers)};", "",
             f"{ind}// Per beneficial owner institution cap (INV-W4), by registered institution count.",
             f"{ind}uint256 internal constant INSTITUTION_CAP_COUNT = {len(caps)};", "",
-            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6).",
-            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};", ""]
+            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6): the listed",
+            f"{ind}// rows, then the floor epoch amount for every later epoch.",
+            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};",
+            f"{ind}uint256 internal constant EMISSION_FLOOR_EPOCH_SALT = "
+            f"{_rs_int(cfg['emission']['floor_salt_per_year'] * (cfg['emission']['halving_period_months'] // 12))};", ""]
 
     def getter(sig: str, rets: str, rows: list[str]) -> list[str]:
         body = [f"{ind}function {sig} internal pure returns ({rets}) {{"]
@@ -439,9 +442,12 @@ def emit_solidity(cfg: dict, src: str) -> str:
     out += getter("stakingTier(uint256 i)", "uint256 lockMonths, uint256 multiplierBps",
                   [f"if (i == {n}) return ({t['lock_months']}, {_rs_int(t['multiplier_bps'])});"
                    for n, t in enumerate(tiers)])
-    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT."]
-    out += getter("emissionScheduleSalt(uint256 i)", "uint256",
-                  [f"if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)])
+    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT (INV-E1, INV-E3). Past the rows",
+            f"{ind}///         listed, emission continues at the floor epoch amount; stopping at pool",
+            f"{ind}///         exhaustion (INV-E4) is the emission executor's job, not this table's.",
+            f"{ind}function emissionScheduleSalt(uint256 i) internal pure returns (uint256) {{"]
+    out += [f"{ind}{ind}if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)]
+    out += [f"{ind}{ind}return EMISSION_FLOOR_EPOCH_SALT;", f"{ind}}}"]
     out += ["", f"{ind}/// @notice INV-W4 cap in bps of total weight for a beneficial owner when",
             f"{ind}///         nInstitutions institutions are registered.",
             f"{ind}function institutionCapBps(uint256 nInstitutions) internal pure returns (uint256) {{"]
