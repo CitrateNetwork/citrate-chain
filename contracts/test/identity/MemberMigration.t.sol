@@ -47,9 +47,8 @@ contract MemberMigrationTest is Test {
         reg = new AttestorRegistry(gov, 1 days);
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, 1 hours);
-        v2 = new MemberSBTv2(reg, ver, gov, 30 days);
+        v2 = new MemberSBTv2(reg, ver, gov, 30 days, slasher);
         vm.startPrank(gov);
-        v2.bindSlasher(slasher);
         reg.addAttestor(kycA, 1, 100, 5000);
         reg.addAttestor(kycC, 1, 100, 5000);
         reg.setMinter(1, address(v2));
