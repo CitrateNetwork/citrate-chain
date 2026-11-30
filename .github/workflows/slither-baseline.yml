@@ -75,7 +75,12 @@ jobs:
           python3 -I -c 'import json,os,sys; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); sys.stdout.write((e.get("pull_request") or {}).get("body") or "")' > "$RUNNER_TEMP/pr-body.md"
           git show "$BASE:security/slither-baseline.json" > "$RUNNER_TEMP/base-baseline.json" 2>/dev/null \
             || rm -f "$RUNNER_TEMP/base-baseline.json"
-          python3 -I scripts/ci/slither_baseline.py additions \
+          # The BASE revision's checker judges a PR when it exists, so a PR cannot weaken it.
+          checker=scripts/ci/slither_baseline.py
+          if git show "$BASE:$checker" > "$RUNNER_TEMP/base-slither_baseline.py" 2>/dev/null; then
+            checker="$RUNNER_TEMP/base-slither_baseline.py"
+          fi
+          python3 -I "$checker" additions \
             --base-baseline "$RUNNER_TEMP/base-baseline.json" --pr-body "$RUNNER_TEMP/pr-body.md"
 
   slither:
@@ -93,6 +98,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+          fetch-depth: 0
           persist-credentials: false
       - name: Add swap space
         run: |
@@ -121,9 +127,15 @@ jobs:
         working-directory: contracts
         env:
           REPORT: ${{ runner.temp }}/slither.json
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -uo pipefail
           rm -f "$REPORT"
+          # The BASE revision's checker judges a PR when it exists, so a PR cannot weaken it.
+          checker=../scripts/ci/slither_baseline.py
+          if [ -n "${BASE:-}" ] && git show "$BASE:scripts/ci/slither_baseline.py" > "$RUNNER_TEMP/base-slither_baseline.py" 2>/dev/null; then
+            checker="$RUNNER_TEMP/base-slither_baseline.py"
+          fi
           v="$(slither --version)"
           [ "$v" = "$SLITHER_VERSION" ] || { echo "::error::slither is $v, want $SLITHER_VERSION"; exit 1; }
           # Slither exits non-zero when it reports findings; the report's success flag is checked.
@@ -131,7 +143,7 @@ jobs:
             || echo "slither exited $? (findings are expected; the report decides)"
           tail -5 "$RUNNER_TEMP/slither.log"
           set -e
-          python3 -I ../scripts/ci/slither_baseline.py check --report "$REPORT" --root . \
+          python3 -I "$checker" check --report "$REPORT" --root . \
             --baseline ../security/slither-baseline.json --slither-version "$v"
-          python3 -I ../scripts/ci/slither_baseline.py --live-self-test --report "$REPORT" --root . \
+          python3 -I "$checker" --live-self-test --report "$REPORT" --root . \
             --baseline ../security/slither-baseline.json --slither-version "$v"
