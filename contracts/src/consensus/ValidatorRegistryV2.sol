@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {WeightMath as M} from "./WeightMath.sol";
+import {P256} from "../aa/lib/webauthn/P256.sol";
 
 /// @notice MemberSBT v2 (TOK1B I3-3, interface X5): the membership token K.
 interface IMemberSBTv2View {
@@ -58,6 +59,12 @@ contract ValidatorRegistryV2 {
             "RegisterNode(uint256 chainId,address registry,uint256 tokenId,bytes32 instId,bytes32 nodeKey,uint8 nodeClass)"
         );
 
+    bytes32 public constant BIND_KEYS_TYPEHASH = keccak256(
+        "BindKeys(uint256 chainId,address registry,uint256 tokenId,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 blsKeyHash,uint256 nonce)"
+    );
+    uint256 public constant BLS_PUBKEY_LEN = 48; // BLS12-381 min-pk, G1 compressed
+    uint256 public constant BLS_POP_LEN = 96; // G2 compressed, IETF BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+
     /// @notice The 0x0120 ed25519-verify precompile: input pubkey(32) || sig(64) || message, output 1 if valid.
     address public constant ED25519_VERIFY = address(0x0120);
 
@@ -90,6 +97,22 @@ contract ValidatorRegistryV2 {
         bool live;
     }
 
+    /// @notice A token's consensus key set (C1-3). It lives on exactly one of the token's own
+    ///         nodes (X7 amendment 1); the other nodes do not sign.
+    struct KeySet {
+        bytes32 nodeId;
+        bytes32 edKey;   // validator ed25519 key
+        uint256 vrfX;    // ECVRF-P256 key, uncompressed affine coordinates
+        uint256 vrfY;
+        bytes blsKey;    // BLS12-381 aggregation key, 48 bytes
+        bytes blsPop;    // its proof of possession, 96 bytes; verified by every node (INV-C4)
+        bool live;
+    }
+
+    mapping(uint256 => KeySet) private _keys;
+    mapping(bytes32 => bool) public consensusKeyUsed; // keccak256(kind, key): a key binds once, ever (INV-C5)
+    mapping(uint256 => uint256) public bindNonce;
+
     mapping(bytes32 => Institution) public institutions;
     mapping(bytes32 => mapping(uint256 => bool)) public staffOffered;
     mapping(uint256 => bytes32) public staffOf;          // INV-W6: at most one institution per token
@@ -115,6 +138,10 @@ contract ValidatorRegistryV2 {
     event StaffBound(bytes32 indexed instId, uint256 indexed tokenId);
     event StaffReleased(bytes32 indexed instId, uint256 indexed tokenId);
     event NodeRegistered(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId, NodeClass nodeClass);
+    event KeysBound(
+        uint256 indexed tokenId, bytes32 indexed nodeId, bytes32 edKey, bytes32 vrfKeyHash, bytes32 blsKeyHash
+    );
+    event KeysUnbound(uint256 indexed tokenId, bytes32 indexed nodeId);
     event NodeRemoved(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId);
 
     error ZeroAddress();
@@ -135,6 +162,12 @@ contract ValidatorRegistryV2 {
     error BadNodeSignature();
     error NotNodeController(bytes32 nodeId);
     error BadNodeClass(uint8 nodeClass);
+    error NotSigningNode(bytes32 nodeId);
+    error KeysAlreadyBound(uint256 tokenId);
+    error KeysNotBound(uint256 tokenId);
+    error KeyUsed(bytes32 keyHash);
+    error BadKeyLength();
+    error BadKeySignature();
 
     constructor(IMemberSBTv2View sbt_, IAttestationFreshness freshness_, IValidatorStake stake_, IAttestorScopes attestors_) {
         if (
@@ -309,6 +342,11 @@ contract ValidatorRegistryV2 {
         if (instId == bytes32(0)) {
             if (!_isHolder(tokenId)) revert NotNodeController(nodeId);
             ownNodesOf[tokenId] -= 1;
+            KeySet storage ks = _keys[tokenId];
+            if (ks.live && ks.nodeId == nodeId) {
+                ks.live = false;
+                emit KeysUnbound(tokenId, nodeId);
+            }
         } else {
             Institution storage inst = institutions[instId];
             if (msg.sender != inst.admin && !_isHolder(tokenId)) revert NotNodeController(nodeId);
@@ -322,6 +360,79 @@ contract ValidatorRegistryV2 {
         n.live = false;
         _liveNodesByClass[uint8(n.nodeClass)] -= 1;
         emit NodeRemoved(nodeId, tokenId, instId);
+    }
+
+    // ──────────────────────────── consensus keys (C1-3) ────────────────────────────
+
+    /// @notice The holder binds the token's one live key set to one of its own live nodes. The
+    ///         ed25519 key and the VRF key each sign the BindKeys digest (checked here, through
+    ///         0x0120 and the P-256 verifier); the BLS proof of possession is stored and checked
+    ///         by every node in registry_sync, because the Citrate EVM has no BLS12-381
+    ///         precompile (a key set whose PoP fails carries no consensus weight, INV-C4).
+    ///         Every key binds once, ever, to one token (INV-C5). Institution key sets wait on
+    ///         the C1-3 decision on who casts institution weight.
+    function bindKeys(
+        uint256 tokenId,
+        bytes32 nodeId,
+        bytes32 edKey,
+        bytes calldata edSig,
+        uint256[4] calldata vrf, // x, y, r, s
+        bytes calldata blsKey,
+        bytes calldata blsPop
+    ) external {
+        _onlyHolder(tokenId);
+        if (!sbt.isLive(tokenId)) revert TokenNotLive(tokenId);
+        Node storage n = nodes[nodeId];
+        if (!n.live || n.tokenId != tokenId || n.instId != bytes32(0)) revert NotSigningNode(nodeId);
+        KeySet storage ks = _keys[tokenId];
+        if (ks.live) revert KeysAlreadyBound(tokenId);
+        if (blsKey.length != BLS_PUBKEY_LEN || blsPop.length != BLS_POP_LEN) revert BadKeyLength();
+        bytes32 vrfHash = keccak256(abi.encode(vrf[0], vrf[1]));
+        bytes32 blsHash = keccak256(blsKey);
+        _useKey(keccak256(abi.encode("ed25519", edKey)));
+        _useKey(keccak256(abi.encode("vrf-p256", vrfHash)));
+        _useKey(keccak256(abi.encode("bls12-381", blsHash)));
+        bytes32 digest = bindKeysDigest(tokenId, nodeId, edKey, vrfHash, blsHash, bindNonce[tokenId]);
+        if (!_ed25519Verify(edKey, edSig, abi.encodePacked(digest))) revert BadKeySignature();
+        if (!P256.verifySignature(digest, vrf[2], vrf[3], vrf[0], vrf[1])) revert BadKeySignature();
+        bindNonce[tokenId] += 1;
+        ks.nodeId = nodeId;
+        ks.edKey = edKey;
+        ks.vrfX = vrf[0];
+        ks.vrfY = vrf[1];
+        ks.blsKey = blsKey;
+        ks.blsPop = blsPop;
+        ks.live = true;
+        emit KeysBound(tokenId, nodeId, edKey, vrfHash, blsHash);
+    }
+
+    /// @notice The holder retires the live key set (rotation: bind a fresh set afterwards; the old
+    ///         keys stay burned). Removing the signing node also retires it.
+    function unbindKeys(uint256 tokenId) external {
+        _onlyHolder(tokenId);
+        KeySet storage ks = _keys[tokenId];
+        if (!ks.live) revert KeysNotBound(tokenId);
+        ks.live = false;
+        emit KeysUnbound(tokenId, ks.nodeId);
+    }
+
+    function bindKeysDigest(
+        uint256 tokenId,
+        bytes32 nodeId,
+        bytes32 edKey,
+        bytes32 vrfKeyHash,
+        bytes32 blsKeyHash,
+        uint256 nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                BIND_KEYS_TYPEHASH, block.chainid, address(this), tokenId, nodeId, edKey, vrfKeyHash, blsKeyHash, nonce
+            )
+        );
+    }
+
+    function keySetOf(uint256 tokenId) external view returns (KeySet memory) {
+        return _keys[tokenId];
     }
 
     // ───────────────────────────────── views ─────────────────────────────────
@@ -473,6 +584,11 @@ contract ValidatorRegistryV2 {
 
     function _onlyHolder(uint256 tokenId) private view {
         if (!_isHolder(tokenId)) revert NotTokenHolder(tokenId);
+    }
+
+    function _useKey(bytes32 h) private {
+        if (consensusKeyUsed[h]) revert KeyUsed(h);
+        consensusKeyUsed[h] = true;
     }
 
     function _pageEnd(uint256 cursor, uint256 limit, uint256 total) private pure returns (uint256) {
