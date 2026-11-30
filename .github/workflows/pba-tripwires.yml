@@ -39,6 +39,10 @@ jobs:
         run: scripts/ci/salt_supply_tripwire.sh --self-test
       - name: SALT supply basis (contracts constant = core/economics; no literal governor supply)
         run: scripts/ci/salt_supply_tripwire.sh
+      - name: Econ parity tripwire self-test (TOK1B E0-4: seeded divergences must fail)
+        run: scripts/ci/econ_parity_tripwire.sh --self-test
+      - name: Econ parity (every consumer equals economics/salt-economics.toml)
+        run: scripts/ci/econ_parity_tripwire.sh
       - name: Privileged-slot tripwire self-test
         run: scripts/ci/privileged_slots_tripwire.sh --self-test
       - name: Privileged slots of DeployAll contracts are swept or exempt with a reason

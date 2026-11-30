@@ -173,6 +173,7 @@ consensus_tripwires() {
     "scripts/ci/wallet_gate_signing_tripwire.sh" \
     "scripts/ci/excluded_workspace_ci_tripwire.sh" \
     "scripts/ci/salt_supply_tripwire.sh" \
+    "scripts/ci/econ_parity_tripwire.sh" \
     "scripts/ci/genesis_keyed_pins_tripwire.sh" \
     "scripts/ci/finality_range_height_index_tripwire.sh" \
     "scripts/ci/finality_certificate_durable_write_tripwire.sh" \
