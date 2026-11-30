@@ -28,7 +28,10 @@ fn genesis_buckets_sum_to_max_supply() {
 #[test]
 fn shares_sum_exactly() {
     // INV-E6, INV-F1.
-    assert_eq!(g::EMISSION_CONSENSUS_SHARE_BPS + g::EMISSION_PARTICIPATION_SHARE_BPS, 10_000);
+    assert_eq!(
+        g::EMISSION_CONSENSUS_SHARE_BPS + g::EMISSION_PARTICIPATION_SHARE_BPS,
+        10_000
+    );
     assert_eq!(
         g::FEES_BURN_SHARE_BPS + g::FEES_STAKERS_SHARE_BPS + g::FEES_TREASURY_SHARE_BPS,
         10_000
@@ -50,5 +53,8 @@ fn emission_schedule_halves_to_the_floor_and_fits_the_pool() {
         .map(|(_, _, w)| *w / g::GRAINS_PER_SALT)
         .expect("EMISSION_POOL bucket present");
     let total: u128 = g::EMISSION_SCHEDULE_SALT.iter().sum();
-    assert!(total * 2 <= pool, "schedule with maximum top-up exceeds the pool");
+    assert!(
+        total * 2 <= pool,
+        "schedule with maximum top-up exceeds the pool"
+    );
 }
