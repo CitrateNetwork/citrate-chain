@@ -13,8 +13,11 @@
 (* evidence. A valid piece of evidence slashes the token's self-stake      *)
 (* (100%, part of it optionally to the reporter), returns its granted      *)
 (* stake to the node grant pool, suspends the token from validation and    *)
-(* bans the identity from new grants. A token may ask to exit; its stake  *)
-(* is released only after UnbondDelay steps.                               *)
+(* bans the identity from new grants. A token may ask to exit. It keeps    *)
+(* signing until its last committee ends (ExitLag steps after the request: *)
+(* the end of the last epoch whose snapshot contains it, checkpoint.rs      *)
+(* epoch snapshots), so the unbonding clock starts there, at exitEff, and  *)
+(* the stake is released UnbondDelay steps later (TOK-REV-7 P1 on #547).    *)
 (*                                                                         *)
 (* Assumption (timely evidence, synchrony): an equivocation at step s is   *)
 (* submitted no later than step s + EvidenceWindow; BeginStep cannot pass  *)
@@ -26,6 +29,8 @@
 (*   SameStepCheck  TRUE: both signatures name the same step               *)
 (*   GrantToPool    TRUE: slashed granted stake returns to the pool        *)
 (*   RegrantCheck   TRUE: a slashed identity can never get a new grant     *)
+(*   UnbondFromRequest FALSE: the clock starts at exitEff (design); TRUE:  *)
+(*                 at the exit request, while the token still signs        *)
 (* UnbondDelay > EvidenceWindow is the design rule; the _unbond negative   *)
 (* sets them equal.                                                        *)
 (***************************************************************************)
@@ -41,8 +46,9 @@ CONSTANTS
     PoolInit,       \* grant pool balance after the initial grants
     BountyPct,      \* reporter share of slashed SELF-stake, percent (0 = none)
     EvidenceWindow, \* steps within which evidence must land
-    UnbondDelay,    \* steps between an exit request and the stake release
-    SigCheck, SameStepCheck, GrantToPool, RegrantCheck
+    UnbondDelay,    \* steps between exitEff and the stake release
+    ExitLag,        \* steps a token keeps signing after its exit request (last committee)
+    SigCheck, SameStepCheck, GrantToPool, RegrantCheck, UnbondFromRequest
 
 Steps == 1..NSteps
 Honest == Members \ Faulty
@@ -59,7 +65,7 @@ VARIABLES
     cur,          \* current step (0 before the first)
     signed,       \* SUBSET (Members \X Steps \X Hashes): signatures in existence
     status,       \* [Members -> {"active", "exiting", "exited", "slashed"}]
-    exitAt,       \* [Members -> 0..NSteps]: step of the exit request
+    exitEff,      \* [Members -> Nat]: exit request step + ExitLag (end of its last committee)
     self,         \* [Members -> Nat]: slashable self-stake
     granted,      \* [Members -> Nat]: granted stake held for the token
     pool,         \* node grant pool balance
@@ -70,7 +76,7 @@ VARIABLES
     grantPaidOut, \* ghost: granted stake that went anywhere but the pool
     escaped       \* ghost: [Members -> Nat], self-stake withdrawn AFTER the token equivocated
 
-vars == <<cur, signed, status, exitAt, self, granted, pool, burned, bounty,
+vars == <<cur, signed, status, exitEff, self, granted, pool, burned, bounty,
           withdrawn, banned, grantPaidOut, escaped>>
 
 EquivAt(m, s) == \E h1, h2 \in Hashes : h1 # h2 /\ <<m, s, h1>> \in signed /\ <<m, s, h2>> \in signed
@@ -80,7 +86,7 @@ TypeOK ==
     /\ cur \in 0..NSteps
     /\ signed \subseteq Members \X Steps \X Hashes
     /\ status \in [Members -> {"active", "exiting", "exited", "slashed"}]
-    /\ exitAt \in [Members -> 0..NSteps]
+    /\ exitEff \in [Members -> 0..(NSteps + ExitLag)]
     /\ self \in [Members -> Nat] /\ granted \in [Members -> Nat]
     /\ withdrawn \in [Members -> Nat] /\ banned \in [Members -> BOOLEAN]
     /\ pool \in Nat /\ burned \in Nat /\ bounty \in Nat /\ grantPaidOut \in Nat
@@ -90,7 +96,7 @@ Init ==
     /\ cur = 0
     /\ signed = {}
     /\ status = [m \in Members |-> "active"]
-    /\ exitAt = [m \in Members |-> 0]
+    /\ exitEff = [m \in Members |-> 0]
     /\ self = SelfStake
     /\ granted = [m \in Members |-> GrantAmt]
     /\ pool = PoolInit
@@ -105,34 +111,36 @@ BeginStep ==
     /\ \A m \in Members, s \in Steps :
           (EquivAt(m, s) /\ status[m] # "slashed") => cur + 1 <= s + EvidenceWindow
     /\ cur' = cur + 1
-    /\ UNCHANGED <<signed, status, exitAt, self, granted, pool, burned, bounty,
+    /\ UNCHANGED <<signed, status, exitEff, self, granted, pool, burned, bounty,
                    withdrawn, banned, grantPaidOut, escaped>>
 
 \* Only an active token signs; an honest one signs at most one block per step.
 Sign(m, h) ==
-    /\ cur >= 1 /\ status[m] = "active"
+    /\ cur >= 1
+    /\ status[m] = "active" \/ (status[m] = "exiting" /\ cur <= exitEff[m])
     /\ m \in Honest => ~(\E h2 \in Hashes : <<m, cur, h2>> \in signed)
     /\ signed' = signed \cup {<<m, cur, h>>}
-    /\ UNCHANGED <<cur, status, exitAt, self, granted, pool, burned, bounty,
+    /\ UNCHANGED <<cur, status, exitEff, self, granted, pool, burned, bounty,
                    withdrawn, banned, grantPaidOut, escaped>>
 
 RequestExit(m) ==
     /\ status[m] = "active"
     /\ status' = [status EXCEPT ![m] = "exiting"]
-    /\ exitAt' = [exitAt EXCEPT ![m] = cur]
+    /\ exitEff' = [exitEff EXCEPT ![m] = cur + ExitLag]
     /\ UNCHANGED <<cur, signed, self, granted, pool, burned, bounty, withdrawn,
                    banned, grantPaidOut, escaped>>
 
 \* Release after the unbond delay: self-stake to the operator, grant to the pool (INV-G2).
 Withdraw(m) ==
-    /\ status[m] = "exiting" /\ cur >= exitAt[m] + UnbondDelay
+    /\ status[m] = "exiting"
+    /\ cur >= (IF UnbondFromRequest THEN exitEff[m] - ExitLag ELSE exitEff[m]) + UnbondDelay
     /\ withdrawn' = [withdrawn EXCEPT ![m] = @ + self[m]]
     /\ pool' = pool + granted[m]
     /\ self' = [self EXCEPT ![m] = 0]
     /\ granted' = [granted EXCEPT ![m] = 0]
     /\ status' = [status EXCEPT ![m] = "exited"]
     /\ escaped' = [escaped EXCEPT ![m] = @ + (IF Equivocated(m) THEN self[m] ELSE 0)]
-    /\ UNCHANGED <<cur, signed, exitAt, burned, bounty, banned, grantPaidOut>>
+    /\ UNCHANGED <<cur, signed, exitEff, burned, bounty, banned, grantPaidOut>>
 
 \* The evidence transaction: two signatures (m, s1, h1), (m, s2, h2) of token m.
 Valid(m, s1, h1, s2, h2) ==
@@ -155,7 +163,7 @@ SubmitEvidence(m, s1, h1, s2, h2) ==
     /\ granted' = [granted EXCEPT ![m] = 0]
     /\ status' = [status EXCEPT ![m] = "slashed"]
     /\ banned' = [banned EXCEPT ![m] = TRUE]
-    /\ UNCHANGED <<cur, signed, exitAt, withdrawn, escaped>>
+    /\ UNCHANGED <<cur, signed, exitEff, withdrawn, escaped>>
 
 \* A new grant to a token that left (or, without the check, one that was slashed).
 Regrant(m) ==
@@ -164,7 +172,7 @@ Regrant(m) ==
     /\ granted' = [granted EXCEPT ![m] = @ + GrantAmt]
     /\ pool' = pool - GrantAmt
     /\ status' = [status EXCEPT ![m] = "active"]
-    /\ UNCHANGED <<cur, signed, exitAt, self, burned, bounty, withdrawn, banned, grantPaidOut, escaped>>
+    /\ UNCHANGED <<cur, signed, exitEff, self, burned, bounty, withdrawn, banned, grantPaidOut, escaped>>
 
 Next ==
     \/ BeginStep
