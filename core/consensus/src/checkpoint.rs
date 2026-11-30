@@ -846,7 +846,17 @@ pub fn verify_vote_message_signature(
     message: &[u8],
     strict: bool,
 ) -> Result<(), CheckpointError> {
-    let _ = strict;
+    if strict {
+        return if crate::crypto::verify_ed25519_strict(
+            vote.voter.as_bytes(),
+            message,
+            vote.signature.as_bytes(),
+        ) {
+            Ok(())
+        } else {
+            Err(CheckpointError::InvalidSignature(vote.voter))
+        };
+    }
     let pubkey = VerifyingKey::from_bytes(vote.voter.as_bytes())
         .map_err(|_| CheckpointError::InvalidSignature(vote.voter))?;
     let sig = DalekSignature::from_bytes(vote.signature.as_bytes());

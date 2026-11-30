@@ -511,6 +511,14 @@ impl VrfProposerSelector {
         // Without this check the math attests only that *some* P-256
         // key signed alpha; with this check it attests that the
         // ed25519 proposer identity claimed the proof.
+        // TOK1B genesis: the strict rule, the same predicate as `verify_block_signature`.
+        if self.tok1b_hardening {
+            return Ok(crate::crypto::verify_ed25519_strict(
+                pubkey.as_bytes(),
+                signed_payload,
+                block_signature.as_bytes(),
+            ));
+        }
         use ed25519_dalek::Verifier;
         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(pubkey.as_bytes())
             .map_err(|_| VrfError::CryptoError("REM-N-01: invalid ed25519 pubkey".to_string()))?;
