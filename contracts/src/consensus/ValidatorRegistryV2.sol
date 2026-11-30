@@ -665,8 +665,8 @@ contract ValidatorRegistryV2 {
             EquivocationEvidence.verify(edKey, voteA, sigA, voteB, sigB, block.chainid, gh);
         if (usedEvidence[evidenceId]) revert EvidenceUsed(evidenceId);
         usedEvidence[evidenceId] = true;
-        bool bondSlashed;
-        bool suspended;
+        bool bondSlashed = false;
+        bool suspended = false;
         if (h.kind == KEY_TOKEN) {
             uint256 t = h.tokenId;
             if (tokenSlashed[t]) revert TokenSlashed(t);
@@ -677,7 +677,7 @@ contract ValidatorRegistryV2 {
                 emit KeysUnbound(t, ks.nodeId);
             }
             INodeGrantPool pool = _pool();
-            (uint8 status,,,,) = pool.bondOf(t);
+            uint8 status = pool.bondOf(t);
             if (status == BOND_ACTIVE || status == BOND_UNBONDING || status == BOND_EXITED) {
                 pool.slash(t, evidenceId);
                 bondSlashed = true;
