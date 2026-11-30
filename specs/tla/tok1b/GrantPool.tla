@@ -7,18 +7,35 @@
 \* pool is capped per year.
 \* Invariants (planset 03): INV-G1, INV-G2, INV-G3, INV-G4, INV-G5.
 \* Amounts are model units of SupplyUnitSalt SALT (EconConstants, generated). GrantSize is the
-\* per-node grant in model units (its SALT value follows the node cost index, R4, and is set in
-\* ECON-S2; here a small-model constant). Time is in years.
+\* per-node grant in model units (grant_pool_grant_salt is [open]; here a small-model constant).
+\* Exit and slashing follow NodeGrantPool (chain#528 @4fed3f76): an exit returns the grant to the
+\* pool at once and starts unbonding; the self-stake stays slashable until UnbondDays later, when
+\* the owner may withdraw it; evidence of an offence is accepted for EvidenceDays after it, while
+\* the bond is active, unbonding or exited; a token is granted again only once it has exited
+\* (unbonding over); a slash marks the IDENTITY (IdentityOf), so no token of that identity is
+\* granted again (INV-G5). UnbondDays and EvidenceDays stand in for the [open] keys
+\* grant_pool_unbonding_seconds and committee_evidence_window_seconds; the design needs
+\* UnbondDays > EvidenceDays (the _unbond negative shows why). Time: `now` in days for bonds,
+\* `year` for the replenishment cap.
 \* Mutation selects a seeded bug for the negative configs; "none" is the design.
 EXTENDS Naturals, FiniteSets, EconConstants
 
-CONSTANTS Members, GrantSize, SelfStakeSet, TopupSet, TreasuryStart, MaxYears, MaxSteps, Mutation
-ASSUME Mutation \in {"none", "exit_to_wallet", "slash_pays_out", "regrant", "topup_uncapped", "exit_burns"}
+CONSTANTS Members, SameIdentity, GrantSize, SelfStakeSet, TopupSet, TreasuryStart, MaxYears,
+          UnbondDays, EvidenceDays, TickSet, MaxSteps, Mutation
+ASSUME Mutation \in {"none", "exit_to_wallet", "slash_pays_out", "regrant", "topup_uncapped",
+                     "exit_burns", "slash_active_only", "regrant_unbonding", "per_token_mark"}
 
-VARIABLES pool, granted, selfStake, status, everSlashed, wallet, burned, treasury,
-          yearTopups, year, steps
-vars == <<pool, granted, selfStake, status, everSlashed, wallet, burned, treasury,
-          yearTopups, year, steps>>
+None == 1000000   \* no offence recorded (a day number no model reaches)
+
+VARIABLES pool, granted, selfStake, status, unbondAt, offendedAt, slashedTokens, slashedIds,
+          wallet, burned, treasury, yearTopups, year, now, escaped, earlyRegrant,
+          grantedSlashedId, steps
+vars == <<pool, granted, selfStake, status, unbondAt, offendedAt, slashedTokens, slashedIds,
+          wallet, burned, treasury, yearTopups, year, now, escaped, earlyRegrant,
+          grantedSlashedId, steps>>
+
+\* Two token ids of one identity model a re-mint after the first token was revoked.
+IdentityOf(m) == IF SameIdentity THEN "id" ELSE m
 
 RECURSIVE SumOver(_, _)
 SumOver(f, S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + SumOver(f, S \ {x})
@@ -28,56 +45,105 @@ Total == pool + SumOver(granted, Members) + SumOver(selfStake, Members) + SumOve
          + burned + treasury
 StartTotal == Alloc_NODE_GRANT_POOL + Cardinality(Members) * WalletStart + TreasuryStart
 
+InWindow(m) == offendedAt[m] /= None /\ now <= offendedAt[m] + EvidenceDays
+
 Init ==
     /\ pool = Alloc_NODE_GRANT_POOL
     /\ granted = [m \in Members |-> 0]
     /\ selfStake = [m \in Members |-> 0]
-    /\ status = [m \in Members |-> "none"]       \* none | active | exited | suspended
-    /\ everSlashed = {}
+    /\ status = [m \in Members |-> "none"]       \* none | active | unbonding | exited | suspended
+    /\ unbondAt = [m \in Members |-> 0]
+    /\ offendedAt = [m \in Members |-> None]
+    /\ slashedTokens = {}
+    /\ slashedIds = {}
     /\ wallet = [m \in Members |-> WalletStart]  \* circulating SALT the member holds
     /\ burned = 0
     /\ treasury = TreasuryStart
     /\ yearTopups = 0
     /\ year = 0
+    /\ now = 0
+    /\ escaped = FALSE
+    /\ earlyRegrant = FALSE
+    /\ grantedSlashedId = FALSE
     /\ steps = 0
 
 Step == steps' = steps + 1
 
+\* The INV-G5 mark Grant checks: per identity in the design; the seeded per_token_mark bug checks
+\* the token id only, and the regrant bug checks nothing.
+Marked(m) ==
+    CASE Mutation = "regrant" -> FALSE
+      [] Mutation = "per_token_mark" -> m \in slashedTokens
+      [] OTHER -> IdentityOf(m) \in slashedIds
+
 Grant(m) ==
+    /\ (status[m] \in {"none", "exited"} \/ (Mutation = "regrant_unbonding" /\ status[m] = "unbonding"))
     /\ status[m] /= "active"
-    /\ (m \notin everSlashed \/ Mutation = "regrant")
+    /\ ~Marked(m)
     /\ pool >= GrantSize
     /\ pool' = pool - GrantSize
     /\ granted' = [granted EXCEPT ![m] = GrantSize]
     /\ status' = [status EXCEPT ![m] = "active"]
+    /\ offendedAt' = [offendedAt EXCEPT ![m] = None]
+    /\ earlyRegrant' = (earlyRegrant \/ now < unbondAt[m])
+    /\ grantedSlashedId' = (grantedSlashedId \/ IdentityOf(m) \in slashedIds)
     /\ Step
-    /\ UNCHANGED <<selfStake, everSlashed, wallet, burned, treasury, yearTopups, year>>
+    /\ UNCHANGED <<selfStake, unbondAt, slashedTokens, slashedIds, wallet, burned, treasury,
+                   yearTopups, year, now, escaped>>
 
 AddSelfStake(m, a) ==
     /\ status[m] = "active" /\ wallet[m] >= a
     /\ wallet' = [wallet EXCEPT ![m] = @ - a]
     /\ selfStake' = [selfStake EXCEPT ![m] = @ + a]
     /\ Step
-    /\ UNCHANGED <<pool, granted, status, everSlashed, burned, treasury, yearTopups, year>>
+    /\ UNCHANGED <<pool, granted, status, unbondAt, offendedAt, slashedTokens, slashedIds, burned,
+                   treasury, yearTopups, year, now, escaped, earlyRegrant, grantedSlashedId>>
 
-\* Exit: self-stake returns to the member, granted stake to the pool (INV-G2).
+\* A slashable offence (equivocation) by an active node; its evidence may arrive later.
+Offend(m) ==
+    /\ status[m] = "active" /\ offendedAt[m] = None
+    /\ offendedAt' = [offendedAt EXCEPT ![m] = now]
+    /\ Step
+    /\ UNCHANGED <<pool, granted, selfStake, status, unbondAt, slashedTokens, slashedIds, wallet,
+                   burned, treasury, yearTopups, year, now, escaped, earlyRegrant, grantedSlashedId>>
+
+\* Exit: granted stake returns to the pool at once (INV-G2); self-stake unbonds and stays slashable.
+\* The seeded bugs send the grant to the wallet, or drop it.
 Exit(m) ==
     /\ status[m] = "active"
     /\ IF Mutation = "exit_to_wallet"
-         THEN /\ wallet' = [wallet EXCEPT ![m] = @ + selfStake[m] + granted[m]]
+         THEN /\ wallet' = [wallet EXCEPT ![m] = @ + granted[m]]
               /\ pool' = pool
-         ELSE /\ wallet' = [wallet EXCEPT ![m] = @ + selfStake[m]]
+         ELSE /\ wallet' = wallet
               /\ pool' = IF Mutation = "exit_burns" THEN pool ELSE pool + granted[m]
     /\ granted' = [granted EXCEPT ![m] = 0]
+    /\ status' = [status EXCEPT ![m] = "unbonding"]
+    /\ unbondAt' = [unbondAt EXCEPT ![m] = now + UnbondDays]
+    /\ Step
+    /\ UNCHANGED <<selfStake, offendedAt, slashedTokens, slashedIds, burned, treasury, yearTopups,
+                   year, now, escaped, earlyRegrant, grantedSlashedId>>
+
+\* After the unbonding time the owner takes back exactly the self-stake. `escaped` records a
+\* withdrawal while evidence of the token's offence could still have been submitted.
+Withdraw(m) ==
+    /\ status[m] = "unbonding" /\ now >= unbondAt[m]
+    /\ wallet' = [wallet EXCEPT ![m] = @ + selfStake[m]]
     /\ selfStake' = [selfStake EXCEPT ![m] = 0]
     /\ status' = [status EXCEPT ![m] = "exited"]
+    /\ escaped' = (escaped \/ InWindow(m))
     /\ Step
-    /\ UNCHANGED <<everSlashed, burned, treasury, yearTopups, year>>
+    /\ UNCHANGED <<pool, granted, unbondAt, offendedAt, slashedTokens, slashedIds, burned,
+                   treasury, yearTopups, year, now, earlyRegrant, grantedSlashedId>>
 
-\* Slash: self-stake is burned first; granted stake returns to the pool (INV-G3); the SBT is
-\* suspended from validation and the identity is marked (INV-G5).
+\* Slash on evidence within the window, while active, unbonding or exited (late evidence).
+\* Self-stake is burned first; granted stake returns to the pool (INV-G3); the token is suspended
+\* and its identity marked (INV-G5). The seeded slash_active_only bug refuses late evidence.
+SlashableStatus(m) ==
+    IF Mutation = "slash_active_only" THEN status[m] = "active"
+    ELSE status[m] \in {"active", "unbonding", "exited"}
+
 Slash(m) ==
-    /\ status[m] = "active"
+    /\ InWindow(m) /\ SlashableStatus(m)
     /\ burned' = burned + selfStake[m]
     /\ IF Mutation = "slash_pays_out"
          THEN /\ wallet' = [wallet EXCEPT ![m] = @ + granted[m]]
@@ -87,9 +153,12 @@ Slash(m) ==
     /\ granted' = [granted EXCEPT ![m] = 0]
     /\ selfStake' = [selfStake EXCEPT ![m] = 0]
     /\ status' = [status EXCEPT ![m] = "suspended"]
-    /\ everSlashed' = everSlashed \cup {m}
+    /\ unbondAt' = [unbondAt EXCEPT ![m] = 0]
+    /\ slashedTokens' = slashedTokens \cup {m}
+    /\ slashedIds' = slashedIds \cup {IdentityOf(m)}
     /\ Step
-    /\ UNCHANGED <<treasury, yearTopups, year>>
+    /\ UNCHANGED <<offendedAt, treasury, yearTopups, year, now, escaped, earlyRegrant,
+                   grantedSlashedId>>
 
 \* Treasury replenishment through the timelock, capped per year (INV-G4).
 Topup(a) ==
@@ -99,19 +168,30 @@ Topup(a) ==
     /\ pool' = pool + a
     /\ yearTopups' = yearTopups + a
     /\ Step
-    /\ UNCHANGED <<granted, selfStake, status, everSlashed, wallet, burned, year>>
+    /\ UNCHANGED <<granted, selfStake, status, unbondAt, offendedAt, slashedTokens, slashedIds,
+                   wallet, burned, year, now, escaped, earlyRegrant, grantedSlashedId>>
 
 NewYear ==
     /\ year < MaxYears
     /\ year' = year + 1 /\ yearTopups' = 0
     /\ Step
-    /\ UNCHANGED <<pool, granted, selfStake, status, everSlashed, wallet, burned, treasury>>
+    /\ UNCHANGED <<pool, granted, selfStake, status, unbondAt, offendedAt, slashedTokens,
+                   slashedIds, wallet, burned, treasury, now, escaped, earlyRegrant,
+                   grantedSlashedId>>
+
+Tick(d) ==
+    /\ now' = now + d
+    /\ Step
+    /\ UNCHANGED <<pool, granted, selfStake, status, unbondAt, offendedAt, slashedTokens,
+                   slashedIds, wallet, burned, treasury, yearTopups, year, escaped, earlyRegrant,
+                   grantedSlashedId>>
 
 Next ==
-    \/ \E m \in Members : Grant(m) \/ Exit(m) \/ Slash(m)
+    \/ \E m \in Members : Grant(m) \/ Offend(m) \/ Exit(m) \/ Withdraw(m) \/ Slash(m)
     \/ \E m \in Members, a \in SelfStakeSet : AddSelfStake(m, a)
     \/ \E a \in TopupSet : Topup(a)
     \/ NewYear
+    \/ \E d \in TickSet : Tick(d)
 
 Spec == Init /\ [][Next]_vars
 
@@ -133,7 +213,17 @@ GrantedOnlyWhileActive == \A m \in Members : granted[m] > 0 => status[m] = "acti
 \* INV-G4: replenishment per year <= 1% of supply.
 TopupWithinCap == yearTopups <= GrantTopupCapPerYear
 
-\* INV-G5: a slashed identity never holds a new grant.
-NoRegrantAfterSlash == \A m \in everSlashed : granted[m] = 0
+\* INV-G5: no grant is ever made to a token of an identity that was slashed.
+NoRegrantAfterSlash == ~grantedSlashedId
+
+\* INV-G3 with late evidence: while evidence of an offence is admissible and the token is not
+\* yet suspended, the slash can be applied, whatever the bond status (active, unbonding, exited).
+LateEvidenceSlashable == \A m \in Members :
+    (InWindow(m) /\ status[m] \in {"active", "unbonding", "exited"}) => ENABLED Slash(m)
+\* No self-stake leaves while evidence of its token's offence is still admissible (needs
+\* UnbondDays > EvidenceDays).
+NoWithdrawInsideWindow == ~escaped
+\* A token is granted again only after its unbonding time has passed.
+NoRegrantBeforeUnbond == ~earlyRegrant
 
 ====

@@ -24,10 +24,14 @@ JDK 21.0.13, 3 workers. Rerun after review TOK-REV-2 (exact tally, behavioural c
 | | Emission_stale.negative.cfg | violated NoTopupWhenStale | caught | |
 | | Emission_betacap.negative.cfg | violated BetaPerIdentityCapped | caught | |
 | | Emission_split.negative.cfg (both shares floored; pool of 233 units) | violated SplitExact | caught | |
-| GrantPool (T1-3) | GrantPool.cfg | pass | pass | 2,002 |
+| GrantPool (T1-3) | GrantPool.cfg (NodeGrantPool chain#528 @4fed3f76: unbonding, late evidence, identity mark) | pass | pass | 17,536 |
 | | GrantPool_exit.negative.cfg (granted stake to the wallet) | violated GrantedNeverCirculates | caught | |
 | | GrantPool_slash.negative.cfg (slash pays out) | violated GrantedNeverCirculates | caught | |
-| | GrantPool_regrant.negative.cfg | violated NoRegrantAfterSlash | caught | |
+| | GrantPool_regrant.negative.cfg (no INV-G5 mark checked) | violated NoRegrantAfterSlash | caught | |
+| | GrantPool_idmark.negative.cfg (mark per token: a re-minted token of the slashed identity is granted) | violated NoRegrantAfterSlash | caught | |
+| | GrantPool_lateslash.negative.cfg (slash only while active: Grant, Offend, Exit) | violated LateEvidenceSlashable | caught | |
+| | GrantPool_unbond.negative.cfg (unbonding = evidence window: Grant, Offend, Exit, Tick, Withdraw) | violated NoWithdrawInsideWindow | caught | |
+| | GrantPool_earlyregrant.negative.cfg (re-grant while unbonding: Grant, Exit, Grant) | violated NoRegrantBeforeUnbond | caught | |
 | | GrantPool_topup.negative.cfg | violated TopupWithinCap | caught | |
 | | GrantPool_conservation.negative.cfg (exit drops the grant) | violated Conservation | caught | |
 | FeeRouter (T1-4) | FeeRouter.cfg | pass | pass | 11,558 |
