@@ -50,7 +50,7 @@ contract PrivilegedSunset {
     error PastBackstop(uint64 latestGm);
     error NotCeremonyDeployer(address caller);
     error AlreadyBound();
-    error NotBound();
+    error BindMissing();
     error Sealed();
     error NotSealed();
     error GovernorMismatch();
@@ -82,7 +82,7 @@ contract PrivilegedSunset {
     function seal() external {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
         if (isSealed) revert Sealed();
-        if (activator == address(0)) revert NotBound();
+        if (activator == address(0)) revert BindMissing();
         isSealed = true;
         emit CeremonySealed();
     }

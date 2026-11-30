@@ -150,7 +150,7 @@ contract CeremonyBindTest is GovernanceCeremony {
         vm.prank(address(gov));
         vm.expectRevert(PrivilegedSunset.NotSealed.selector);
         sunset.recordMainnet();
-        vm.expectRevert(PrivilegedSunset.NotBound.selector);
+        vm.expectRevert(PrivilegedSunset.BindMissing.selector);
         sunset.seal();
         vm.expectRevert(EmergencyPause.SunsetNotSealed.selector);
         this.deployPause(emergency, new address[](0));
