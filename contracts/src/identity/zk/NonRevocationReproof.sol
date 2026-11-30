@@ -23,6 +23,11 @@ import {IMembershipRootSource} from "./IMembershipRootSource.sol";
 ///           posted after the latest revocation, without linking the token to a person.
 ///         - The re-proof must carry the SAME nullifier (same holder secret) and a message bound
 ///           to (this contract, chain, tokenId, nonce); anyone may relay it (node duty, I3-9).
+///         - The nullifier does not depend on the attestor, so a re-proof is PINNED to the bound
+///           attestor; otherwise a revoked member could escape to an attestor that never revokes
+///           (review of chain#529). Moving to another attestor is `migrateAttestor`, allowed only
+///           while the token's latest attestation is dated strictly after the bound attestor's
+///           latest revocation, so a member revoked by its bound attestor can never move.
 abstract contract NonRevocationReproof {
     enum AttestationStatus {
         None, // no attestation bound (not minted, or not live)
@@ -52,6 +57,7 @@ abstract contract NonRevocationReproof {
     mapping(uint256 tokenId => Attestation) private _attestations;
 
     event Attested(uint256 indexed tokenId, address indexed attestor, uint64 asOf, uint64 attestedUntil, uint64 nonce);
+    event AttestorMigrated(uint256 indexed tokenId, address indexed from, address indexed to);
 
     error RevocationLimitOutOfBounds(uint64 limit);
     error AlreadyBound(uint256 tokenId);
@@ -60,6 +66,8 @@ abstract contract NonRevocationReproof {
     error StaleReproof(uint256 tokenId, uint64 asOf, uint64 current);
     error Quarantined(uint256 tokenId);
     error ReproofRequired(uint256 tokenId);
+    error SameAttestor(uint256 tokenId);
+    error RevokedSinceAttestation(uint256 tokenId, address attestor);
 
     constructor(CitrateMembershipVerifier verifier_, uint8 credScope_, uint64 revocationLimit_) {
         if (revocationLimit_ < MIN_REVOCATION_LIMIT || revocationLimit_ > MAX_REVOCATION_LIMIT) {
@@ -89,14 +97,46 @@ abstract contract NonRevocationReproof {
 
     // ── re-proof ───────────────────────────────────────────────────────
 
-    /// @notice Refreshes `tokenId`'s attestation with a membership proof against `attestor`'s
-    ///         tree. Permissionless: the proof's message binds the token and its nonce.
-    function reprove(uint256 tokenId, address attestor, CitrateMembershipVerifier.MembershipProof calldata p)
-        external
+    /// @notice Refreshes `tokenId`'s attestation with a membership proof against its BOUND
+    ///         attestor's tree. Permissionless: the proof's message binds the token and its nonce.
+    function reprove(uint256 tokenId, CitrateMembershipVerifier.MembershipProof calldata p) external {
+        Attestation storage a = _requireLive(tokenId, p);
+        _refresh(tokenId, a, a.attestor, p);
+    }
+
+    /// @notice Moves `tokenId` to `newAttestor` with a membership proof against its tree (e.g. the
+    ///         bound attestor is being removed, or the member changed provider). Refused unless
+    ///         the token's latest attestation is dated strictly after the bound attestor's latest
+    ///         revocation (re-prove with the bound attestor first if it revoked anyone since).
+    function migrateAttestor(
+        uint256 tokenId,
+        address newAttestor,
+        CitrateMembershipVerifier.MembershipProof calldata p
+    ) external {
+        Attestation storage a = _requireLive(tokenId, p);
+        address old = a.attestor;
+        if (newAttestor == old) revert SameAttestor(tokenId);
+        if (a.asOf <= attestationRoots.lastRevocationAt(old, credScope)) revert RevokedSinceAttestation(tokenId, old);
+        _refresh(tokenId, a, newAttestor, p);
+        emit AttestorMigrated(tokenId, old, newAttestor);
+    }
+
+    function _requireLive(uint256 tokenId, CitrateMembershipVerifier.MembershipProof calldata p)
+        private
+        view
+        returns (Attestation storage a)
     {
-        Attestation storage a = _attestations[tokenId];
+        a = _attestations[tokenId];
         if (a.nullifier == 0 || !_isTokenLive(tokenId)) revert NotLive(tokenId);
         if (p.nullifier != a.nullifier) revert NullifierMismatch(tokenId);
+    }
+
+    function _refresh(
+        uint256 tokenId,
+        Attestation storage a,
+        address attestor,
+        CitrateMembershipVerifier.MembershipProof calldata p
+    ) private {
         uint64 nonce = a.nonce;
         uint64 asOf = membershipVerifier.verify(
             attestor, credScope, p, membershipVerifier.reproofMessage(address(this), tokenId, nonce)
