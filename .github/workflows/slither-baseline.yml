@@ -1,0 +1,158 @@
+name: slither-baseline
+
+# TOK1B-SLB: the Slither gate fails ONLY on High/Medium findings that are not in the committed
+# baseline security/slither-baseline.json, and prints only those. Rules (also in the file's notes):
+#   - removing an entry once its finding is fixed is allowed;
+#   - ADDING an entry needs a reviewer note in the PR body under `## Slither baseline additions`
+#     that links the reviewer's comment, in a baseline-only PR (no contracts/src, contracts/lib,
+#     remappings, foundry.toml or .gitmodules change) (job `additions`; it re-runs when the PR
+#     body is edited);
+#   - on a PR the BASE revision's slither_baseline.py judges it when the base has one;
+#   - entries under lib/ (vendored code) match only byte-identical audited code
+#     (contracts/SLITHER_TRIAGE.md);
+#   - a Slither upgrade regenerates the baseline in its own PR (the pinned version is recorded).
+# Same Slither invocation as the earlier dispatch-only job in solidity-ci.yml, with pinned versions.
+# Required-check status is the owner's decision.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/**'
+      - 'foundry.toml'
+      - 'remappings.txt'
+      - '.gitmodules'
+      - 'security/slither-baseline.json'
+      - 'scripts/ci/slither_baseline.py'
+      - '.github/workflows/slither-baseline.yml'
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - 'contracts/**'
+      - 'foundry.toml'
+      - 'remappings.txt'
+      - '.gitmodules'
+      - 'security/slither-baseline.json'
+      - 'scripts/ci/slither_baseline.py'
+      - '.github/workflows/slither-baseline.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slither-baseline-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ github.event.action == 'edited' && 'body' || 'code' }}
+  cancel-in-progress: true
+
+env:
+  SLITHER_VERSION: 0.11.6
+  CRYTIC_COMPILE_VERSION: 0.4.2
+
+jobs:
+  self-test:
+    name: slither-baseline / self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Self-test (seeded new High fails, unchanged tree passes, additions need a note)
+        run: python3 -I scripts/ci/slither_baseline.py --self-test
+
+  additions:
+    name: slither-baseline / additions
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Baseline additions carry a reviewer note in the PR body
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python3 -I -c 'import json,os,sys; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); sys.stdout.write((e.get("pull_request") or {}).get("body") or "")' > "$RUNNER_TEMP/pr-body.md"
+          git diff --name-only "$BASE" HEAD > "$RUNNER_TEMP/changed-files.txt"
+          git show "$BASE:security/slither-baseline.json" > "$RUNNER_TEMP/base-baseline.json" 2>/dev/null \
+            || rm -f "$RUNNER_TEMP/base-baseline.json"
+          # The BASE revision's checker judges a PR when it exists, so a PR cannot weaken it.
+          checker=scripts/ci/slither_baseline.py
+          if git show "$BASE:$checker" > "$RUNNER_TEMP/base-slither_baseline.py" 2>/dev/null; then
+            checker="$RUNNER_TEMP/base-slither_baseline.py"
+          fi
+          python3 -I "$checker" additions \
+            --base-baseline "$RUNNER_TEMP/base-baseline.json" --pr-body "$RUNNER_TEMP/pr-body.md" \
+            --changed-files "$RUNNER_TEMP/changed-files.txt"
+
+  slither:
+    name: slither-baseline / check
+    if: github.event.action != 'edited'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The via-IR compile is memory-heavy (see forge-tests in solidity-ci.yml): one solc job
+      # at a time plus swap.
+      FOUNDRY_THREADS: 1
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add swap space
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/ci-swapfile
+          sudo fallocate -l 12G /mnt/ci-swapfile || \
+            sudo dd if=/dev/zero of=/mnt/ci-swapfile bs=1M count=12288
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -h
+      - name: Install Foundry (Slither compiles through forge)
+        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1
+        with:
+          version: v1.8.3
+      - name: Install Slither (pinned)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/slither-venv"
+          "$RUNNER_TEMP/slither-venv/bin/pip" install -q \
+            "slither-analyzer==${SLITHER_VERSION}" "crytic-compile==${CRYTIC_COMPILE_VERSION}"
+          echo "$RUNNER_TEMP/slither-venv/bin" >> "$GITHUB_PATH"
+      # One step: the check and the seeded self-test read the report this run writes, so they
+      # never run where Slither did not.
+      - name: Run Slither, refuse new High/Medium, seeded High must fail
+        working-directory: contracts
+        env:
+          REPORT: ${{ runner.temp }}/slither.json
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -uo pipefail
+          rm -f "$REPORT"
+          # The BASE revision's checker judges a PR when it exists, so a PR cannot weaken it.
+          checker=../scripts/ci/slither_baseline.py
+          if [ -n "${BASE:-}" ] && git show "$BASE:scripts/ci/slither_baseline.py" > "$RUNNER_TEMP/base-slither_baseline.py" 2>/dev/null; then
+            checker="$RUNNER_TEMP/base-slither_baseline.py"
+          fi
+          v="$(slither --version)"
+          [ "$v" = "$SLITHER_VERSION" ] || { echo "::error::slither is $v, want $SLITHER_VERSION"; exit 1; }
+          # Slither exits non-zero when it reports findings; the report's success flag is checked.
+          slither . --solc-remaps @openzeppelin/=lib/openzeppelin-contracts/ --json "$REPORT" > "$RUNNER_TEMP/slither.log" 2>&1 \
+            || echo "slither exited $? (findings are expected; the report decides)"
+          tail -5 "$RUNNER_TEMP/slither.log"
+          set -e
+          python3 -I "$checker" check --report "$REPORT" --root . \
+            --baseline ../security/slither-baseline.json --slither-version "$v"
+          python3 -I "$checker" --live-self-test --report "$REPORT" --root . \
+            --baseline ../security/slither-baseline.json --slither-version "$v"
