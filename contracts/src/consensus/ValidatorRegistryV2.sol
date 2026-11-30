@@ -3,6 +3,7 @@ pragma solidity ^0.8.26;
 
 import {WeightMath as M} from "./WeightMath.sol";
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @notice MemberSBT v2 (TOK1B I3-3, chain#530, interface X5): the membership token K.
 interface IMemberSBTv2View {
@@ -33,8 +34,10 @@ interface INodeGrantPool {
         external
         view
         returns (uint8 status, address owner, uint256 granted, uint256 selfStake, uint64 unbondAt);
-    /// @dev s_min: the granted bond per node; stake s_min gives weight 1.
-    function bondRequirement() external view returns (uint256);
+    /// @dev Granted + self stake of an ACTIVE bond, 0 otherwise (#528 X8).
+    function stakeOf(uint256 tokenId) external view returns (uint256);
+    /// @dev s_min, the grant size: stake s_min gives weight 1 (#528 X8).
+    function minStake() external view returns (uint256);
     function registry() external view returns (address);
     function release(uint256 tokenId) external;
     function slash(uint256 tokenId, bytes32 evidence) external;
@@ -81,14 +84,16 @@ contract ValidatorRegistryV2 {
     uint8 internal constant BOND_UNBONDING = 2;
     uint8 internal constant BOND_EXITED = 3;
 
-    /// @notice MemberSBT v2 (also the freshness source) and NodeGrantPool are bound once each in
-    ///         block 0 by the ceremony deployer: both take this registry's address at construction
-    ///         (slasher, registry), so this registry cannot take theirs (A2C-12).
+    /// @notice MemberSBT v2 (also the freshness source) and NodeGrantPool are bound once each by the
+    ///         ceremony deployer, then the registry is sealed (BLOCK-0 DEPLOY METHOD): both peers name
+    ///         this registry (slasher, registry), so no constructor here takes theirs (A2C-12).
     IMemberSBTv2 public sbt;
     IAttestationFreshness public freshness;
     INodeGrantPool public grantPool;
     address public immutable ceremonyDeployer;
     IAttestorScopes public immutable attestors;
+    /// @notice Set by seal() once every bind is done; the deployer has no power afterwards.
+    bool public sealed;
 
     /// @notice Exit (#547 exitEff rule): the token keeps weight and signs until exitEffectiveAt, the
     ///         end of the last epoch whose snapshot holds it; finalizeExit then releases the bond.
@@ -141,6 +146,7 @@ contract ValidatorRegistryV2 {
 
     event MemberSbtBound(address indexed sbt);
     event GrantPoolBound(address indexed pool);
+    event Sealed();
     event ExitRequested(uint256 indexed tokenId, uint64 effectiveAt);
     event ExitFinalized(uint256 indexed tokenId, bool released);
     event InstitutionRegistered(bytes32 indexed instId, bytes32 indexed beneficialOwner, address admin, address attestor);
@@ -153,16 +159,15 @@ contract ValidatorRegistryV2 {
     event NodeRemoved(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId);
 
     error ZeroAddress();
-    error SbtAlreadyBound();
-    error GrantPoolAlreadyBound();
-    error GrantPoolNotBound();
+    error AlreadyBound();
+    error NotBound();
+    error AlreadySealed();
+    error NotSealable();
     error NotPaired(address target);
     error ExitPending(uint256 tokenId);
     error NoExitPending(uint256 tokenId);
     error ExitNotEffective(uint256 tokenId, uint64 effectiveAt);
-    error SbtNotBound();
     error NotCeremonyDeployer();
-    error NotBlockZero();
     error ZeroId();
     error NotKybAttestor();
     error InstitutionExists(bytes32 instId);
@@ -183,15 +188,17 @@ contract ValidatorRegistryV2 {
 
     constructor(address ceremonyDeployer_, IAttestorScopes attestors_) {
         if (ceremonyDeployer_ == address(0) || address(attestors_) == address(0)) revert ZeroAddress();
-        ceremonyDeployer = ceremonyDeployer_;
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_); // never the CREATE2 factory
         attestors = attestors_;
     }
 
-    /// @notice One-time bind of MemberSBT v2, which is also the freshness source: exactly once, by
-    ///         the ceremony deployer, in block 0, and only to an SBT whose slasher is this registry.
+    /// @notice One-time bind of MemberSBT v2, which is also the freshness source: once, by the
+    ///         ceremony deployer, before seal(), and only to an SBT whose slasher is this registry
+    ///         (the ceremony binds the SBT side first). No block-number gate: the ceremony state is
+    ///         dumped from a devnet that has already mined blocks.
     function bindMemberSbt(address sbt_) external {
-        _onlyBlockZeroDeployer();
-        if (address(sbt) != address(0)) revert SbtAlreadyBound();
+        _onlyUnsealedDeployer();
+        if (address(sbt) != address(0)) revert AlreadyBound();
         if (sbt_ == address(0)) revert ZeroAddress();
         if (IMemberSBTv2(sbt_).slasher() != address(this)) revert NotPaired(sbt_);
         sbt = IMemberSBTv2(sbt_);
@@ -199,15 +206,25 @@ contract ValidatorRegistryV2 {
         emit MemberSbtBound(sbt_);
     }
 
-    /// @notice One-time bind of NodeGrantPool: exactly once, by the ceremony deployer, in block 0,
-    ///         and only to a pool whose registry is this registry.
+    /// @notice One-time bind of NodeGrantPool: once, by the ceremony deployer, before seal(), and
+    ///         only to a pool whose registry is this registry.
     function bindGrantPool(address pool_) external {
-        _onlyBlockZeroDeployer();
-        if (address(grantPool) != address(0)) revert GrantPoolAlreadyBound();
+        _onlyUnsealedDeployer();
+        if (address(grantPool) != address(0)) revert AlreadyBound();
         if (pool_ == address(0)) revert ZeroAddress();
         if (INodeGrantPool(pool_).registry() != address(this)) revert NotPaired(pool_);
         grantPool = INodeGrantPool(pool_);
         emit GrantPoolBound(pool_);
+    }
+
+    /// @notice Ends the ceremony for this contract: only the deployer, only once both peers are
+    ///         bound. Afterwards no bind can run and the deployer is never consulted again.
+    function seal() external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
+        if (sealed) revert AlreadySealed();
+        if (address(sbt) == address(0) || address(grantPool) == address(0)) revert NotSealable();
+        sealed = true;
+        emit Sealed();
     }
 
     // ──────────────────────────────── exit (#547) ────────────────────────────────
@@ -442,17 +459,18 @@ contract ValidatorRegistryV2 {
         return _sbt().isLive(tokenId) && block.timestamp < freshness.attestedUntil(tokenId);
     }
 
-    /// @notice Individual weight in Q16.16 (spec SpecInd). Stake is the token's NodeGrantPool bond
-    ///         (granted + self stake) while the bond is Active; s_min is the pool's bondRequirement.
-    ///         Holder-tier stake plays no part (INV-F2). An exit past its effective time weighs 0.
+    /// @notice Individual weight in Q16.16 (spec SpecInd). Stake is NodeGrantPool.stakeOf (granted +
+    ///         self stake of an ACTIVE bond, 0 otherwise) and s_min is NodeGrantPool.minStake. A token
+    ///         without an Active bond weighs 0. Holder-tier stake plays no part (INV-F2). An exit past
+    ///         its effective time weighs 0.
     function individualWeight(uint256 tokenId) public view returns (uint256) {
         if (ownNodesOf[tokenId] == 0 || !isAttested(tokenId)) return 0;
         uint64 eff = exitEffectiveAt[tokenId];
         if (eff != 0 && block.timestamp >= eff) return 0;
         INodeGrantPool pool = _pool();
-        (uint8 status,, uint256 granted, uint256 selfStake,) = pool.bondOf(tokenId);
-        if (status != BOND_ACTIVE) return 0;
-        return M.stakeFactorQ(granted + selfStake, pool.bondRequirement());
+        uint256 st = pool.stakeOf(tokenId);
+        if (st == 0) return 0;
+        return M.stakeFactorQ(st, pool.minStake());
     }
 
     /// @notice Spec Staff(i) membership: attested and operating a live node on an active institution.
@@ -558,17 +576,17 @@ contract ValidatorRegistryV2 {
 
     function _sbt() internal view returns (IMemberSBTv2 s) {
         s = sbt;
-        if (address(s) == address(0)) revert SbtNotBound();
+        if (address(s) == address(0)) revert NotBound();
     }
 
     function _pool() internal view returns (INodeGrantPool p) {
         p = grantPool;
-        if (address(p) == address(0)) revert GrantPoolNotBound();
+        if (address(p) == address(0)) revert NotBound();
     }
 
-    function _onlyBlockZeroDeployer() private view {
+    function _onlyUnsealedDeployer() private view {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (block.number != 0) revert NotBlockZero();
+        if (sealed) revert AlreadySealed();
     }
 
     function _activeInst(bytes32 instId) private view returns (Institution storage inst) {
