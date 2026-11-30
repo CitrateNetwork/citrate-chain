@@ -6,9 +6,11 @@
 //   * INV-E6: consensus = floor(total x CONSENSUS_SHARE_BPS / 10,000), participation = the
 //     rest, so the two sum to the emission exactly (Emission.tla SplitExact).
 //   * INV-E9: a beta release is allocated by work-contribution tier; no identity's cumulative
-//     beta exceeds BETA_PER_IDENTITY_CAP_BPS of the beta released so far
-//     (Emission.tla BetaPerIdentityCapped). An allocation clamped by the cap is not
-//     redistributed: the excess, and the rounding remainder, stay in the emission pool.
+//     beta exceeds BETA_PER_IDENTITY_CAP_BPS of the beta pool, the fixed maximum beta release
+//     BETA_RELEASE_PER_MONTH x BETA_DURATION_MAX_MONTHS (planset 03 INV-E9 and the toml:
+//     "0.5% of the beta pool"; Emission.tla BetaPerIdentityCapped counts claims in basis
+//     points of that same pool). An allocation clamped by the cap is not redistributed: the
+//     excess, and the rounding remainder, stay in the emission pool.
 //   * Tier multipliers are an input (paper E.9: Citrate Labs sets the tiers and may change
 //     them; they count verified work only). Data source for a node: the governed tier table
 //     posted with the beta (ECON-S1 wiring); nothing here fixes a multiplier.
@@ -28,8 +30,8 @@ pub enum SplitError {
     UnknownTier(u8),
     /// The same identity appears twice in one allocation.
     DuplicateIdentity(u64),
-    /// This release is larger than the beta released to date (which includes it).
-    ReleaseAboveReleased,
+    /// This release is larger than the whole beta pool.
+    ReleaseAboveBetaPool,
 }
 
 impl std::fmt::Display for SplitError {
@@ -40,7 +42,7 @@ impl std::fmt::Display for SplitError {
             Self::ZeroMultiplier(i) => write!(f, "beta tier {i} has a zero multiplier"),
             Self::UnknownTier(t) => write!(f, "beta tier {t} is not in the table"),
             Self::DuplicateIdentity(id) => write!(f, "identity {id} claims twice"),
-            Self::ReleaseAboveReleased => write!(f, "release above the beta released to date"),
+            Self::ReleaseAboveBetaPool => write!(f, "release above the beta pool"),
         }
     }
 }
@@ -107,6 +109,11 @@ impl TierTable {
 
 /// One identity's claim on a beta release: its tier for the period and what it has
 /// received in earlier releases.
+///
+/// `received` MUST be the identity's cumulative beta read from the ledger state (the
+/// per-identity beta total the settlement writes), never a value from the request: the cap
+/// is applied to it, so a stale or zero `received` would let an identity pass the cap across
+/// releases. The duplicate check below only covers one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BetaClaim {
     /// The membership token id.
@@ -126,24 +133,34 @@ pub struct BetaAllocation {
     pub returned_to_pool: u128,
 }
 
-/// The per-identity cap at `released_to_date` grains of beta released (INV-E9).
-pub fn identity_cap(released_to_date: u128) -> Result<u128, SplitError> {
-    released_to_date
+/// The beta pool: the maximum beta release, BETA_RELEASE_PER_MONTH x BETA_DURATION_MAX_MONTHS,
+/// in grains (from the generated constants).
+pub fn beta_pool() -> Result<u128, SplitError> {
+    g::BETA_RELEASE_SALT_PER_MONTH
+        .checked_mul(g::GRAINS_PER_SALT)
+        .and_then(|v| v.checked_mul(g::BETA_DURATION_MAX_MONTHS))
+        .ok_or(SplitError::Overflow)
+}
+
+/// The per-identity cap for a beta pool of `beta_pool` grains (INV-E9).
+pub fn identity_cap(beta_pool: u128) -> Result<u128, SplitError> {
+    beta_pool
         .checked_mul(g::BETA_PER_IDENTITY_CAP_BPS)
         .and_then(|v| v.checked_div(10_000))
         .ok_or(SplitError::Overflow)
 }
 
-/// Allocate one beta `release` (part of `released_to_date`, which includes it) to `claims`
-/// pro rata to their tier multipliers, each clamped to the identity cap.
+/// Allocate one beta `release` to `claims` pro rata to their tier multipliers, each clamped
+/// so its cumulative beta stays within the identity cap of `beta_pool` (the node passes
+/// [`beta_pool`]; a test may pass a scaled pool).
 pub fn allocate_beta(
     release: u128,
-    released_to_date: u128,
+    beta_pool: u128,
     claims: &[BetaClaim],
     tiers: &TierTable,
 ) -> Result<BetaAllocation, SplitError> {
-    if release > released_to_date {
-        return Err(SplitError::ReleaseAboveReleased);
+    if release > beta_pool {
+        return Err(SplitError::ReleaseAboveBetaPool);
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut weight: u128 = 0;
@@ -155,7 +172,7 @@ pub fn allocate_beta(
             .checked_add(tiers.mult(c.tier)?)
             .ok_or(SplitError::Overflow)?;
     }
-    let cap = identity_cap(released_to_date)?;
+    let cap = identity_cap(beta_pool)?;
     let mut amounts = Vec::with_capacity(claims.len());
     let mut per_tier = vec![0u128; tiers.len()];
     let mut paid: u128 = 0;

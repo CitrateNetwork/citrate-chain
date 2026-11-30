@@ -8,7 +8,7 @@
 
 use citrate_economics::generated as g;
 use citrate_economics::tok1b_split::{
-    allocate_beta, identity_cap, split, BetaClaim, SplitError, TierTable,
+    allocate_beta, beta_pool, identity_cap, split, BetaClaim, SplitError, TierTable,
 };
 
 fn grains(salt: u128) -> u128 {
@@ -49,13 +49,16 @@ fn split_is_exact_for_every_amount() {
 }
 
 /// INV-E9; Emission_betacap.negative.cfg: no identity's cumulative beta exceeds
-/// BETA_PER_IDENTITY_CAP_BPS of the beta released so far. The clamped excess is not
-/// redistributed; it stays in the emission pool.
+/// BETA_PER_IDENTITY_CAP_BPS of the beta pool (the maximum beta release, the same quantity
+/// Emission.tla counts claims against). The clamped excess is not redistributed; it stays in
+/// the emission pool.
 #[test]
 fn beta_per_identity_cap_holds_and_excess_stays_in_the_pool() {
+    let pool = beta_pool().expect("beta pool");
+    assert_eq!(pool, month_release() * g::BETA_DURATION_MAX_MONTHS);
+    let cap = identity_cap(pool).expect("cap");
+    assert_eq!(cap, pool * g::BETA_PER_IDENTITY_CAP_BPS / 10_000);
     let released = month_release();
-    let cap = identity_cap(released).expect("cap");
-    assert_eq!(cap, released * g::BETA_PER_IDENTITY_CAP_BPS / 10_000);
     // Two identities: one at the top tier alone would take far more than the cap.
     let claims = vec![
         BetaClaim {
@@ -69,7 +72,7 @@ fn beta_per_identity_cap_holds_and_excess_stays_in_the_pool() {
             received: 0,
         },
     ];
-    let a = allocate_beta(released, released, &claims, &tiers()).expect("allocate");
+    let a = allocate_beta(released, pool, &claims, &tiers()).expect("allocate");
     for (c, amt) in claims.iter().zip(a.amounts.iter()) {
         assert!(c.received + amt <= cap, "identity {}", c.identity);
     }
@@ -89,16 +92,51 @@ fn beta_per_identity_cap_holds_and_excess_stays_in_the_pool() {
         tier: 4,
         received: cap,
     }];
-    let a = allocate_beta(released, released, &full, &tiers()).expect("allocate");
+    let a = allocate_beta(released, pool, &full, &tiers()).expect("allocate");
     assert_eq!(a.amounts, vec![0]);
     assert_eq!(a.returned_to_pool, released);
+}
+
+/// INV-E9 across releases: with `received` read back from the ledger after every release
+/// (as the wiring must), no identity's cumulative beta ever exceeds the cap, and the beta
+/// paid never exceeds the beta pool.
+#[test]
+fn cumulative_beta_stays_within_the_cap_across_releases() {
+    let pool = beta_pool().expect("beta pool");
+    let cap = identity_cap(pool).expect("cap");
+    let months = usize::try_from(g::BETA_DURATION_MAX_MONTHS).expect("months");
+    // Few identities, so the cap binds after the first release.
+    let mut ledger: Vec<u128> = vec![0; 7];
+    let mut paid_total = 0u128;
+    for _ in 0..months {
+        let claims: Vec<BetaClaim> = ledger
+            .iter()
+            .enumerate()
+            .map(|(i, r)| BetaClaim {
+                identity: i as u64,
+                tier: (i % 5) as u8,
+                received: *r,
+            })
+            .collect();
+        let a = allocate_beta(month_release(), pool, &claims, &tiers()).expect("allocate");
+        for (r, amt) in ledger.iter_mut().zip(a.amounts.iter()) {
+            *r += amt;
+            assert!(*r <= cap, "cumulative {r} above cap {cap}");
+        }
+        paid_total += a.amounts.iter().sum::<u128>();
+    }
+    assert!(
+        ledger.iter().all(|r| *r == cap),
+        "every identity reaches the cap"
+    );
+    assert!(paid_total <= pool);
 }
 
 /// Tiers count verified work only: the share follows the tier multiplier, a higher tier never
 /// receives less than a lower one, and per-tier totals sum to what was paid.
 #[test]
 fn tier_accounting_follows_the_multipliers() {
-    let released = month_release() * 1_000;
+    let pool = beta_pool().expect("beta pool");
     let release = month_release();
     let claims: Vec<BetaClaim> = (0..400u64)
         .map(|i| BetaClaim {
@@ -107,7 +145,7 @@ fn tier_accounting_follows_the_multipliers() {
             received: 0,
         })
         .collect();
-    let a = allocate_beta(release, released, &claims, &tiers()).expect("allocate");
+    let a = allocate_beta(release, pool, &claims, &tiers()).expect("allocate");
     for w in claims.windows(2).zip(a.amounts.windows(2)) {
         let (c, amt) = w;
         if c[1].tier > c[0].tier {
@@ -133,7 +171,12 @@ fn bad_inputs_are_refused() {
         received: 0,
     }];
     assert_eq!(
-        allocate_beta(month_release(), month_release(), &claims, &tiers()),
+        allocate_beta(
+            month_release(),
+            beta_pool().expect("pool"),
+            &claims,
+            &tiers()
+        ),
         Err(SplitError::UnknownTier(9))
     );
     let dup = vec![
@@ -149,12 +192,17 @@ fn bad_inputs_are_refused() {
         },
     ];
     assert_eq!(
-        allocate_beta(month_release(), month_release(), &dup, &tiers()),
+        allocate_beta(month_release(), beta_pool().expect("pool"), &dup, &tiers()),
         Err(SplitError::DuplicateIdentity(1))
     );
     assert_eq!(
-        allocate_beta(month_release(), month_release() - 1, &[], &tiers()),
-        Err(SplitError::ReleaseAboveReleased)
+        allocate_beta(
+            beta_pool().expect("pool") + 1,
+            beta_pool().expect("pool"),
+            &[],
+            &tiers()
+        ),
+        Err(SplitError::ReleaseAboveBetaPool)
     );
 }
 
@@ -173,8 +221,10 @@ fn allocations_scale_with_the_supply_scale() {
             received: 0,
         })
         .collect();
-    let big = allocate_beta(release, release * 1_000, &claims, &tiers()).expect("big");
-    let small = allocate_beta(release / 1_000, release, &claims, &tiers()).expect("small");
+    // A pool large enough that the cap does not bind, so the pro-rata split is what scales.
+    let pool = beta_pool().expect("beta pool") * 100;
+    let big = allocate_beta(release, pool, &claims, &tiers()).expect("big");
+    let small = allocate_beta(release / 1_000, pool / 1_000, &claims, &tiers()).expect("small");
     for (b, s) in big.amounts.iter().zip(small.amounts.iter()) {
         assert_eq!(*b, s * 1_000);
         assert!(*s > 0);
