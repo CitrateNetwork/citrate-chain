@@ -9,23 +9,22 @@ import {Governable} from "../lib/Governable.sol";
 import {ISbtElectorate} from "../governance/ISbtElectorate.sol";
 import {MemberEmblem} from "../core_membership/MemberEmblem.sol";
 import {IAttestorRegistry} from "./IAttestorRegistry.sol";
-import {IMembershipVerifier} from "./IMembershipVerifier.sol";
+import {ICitrateMembershipVerifier} from "./ICitrateMembershipVerifier.sol";
 
 /// @title MemberSBT v2: one soulbound membership token per nullifier, minted by a ZK proof
 /// @notice TOK1B ID-S3 I3-3. Spec: specs/tla/tok1b/AttestorRegistry.tla (T2-3, the Mint, Payout
 ///         and Transfer actions); planset 02 section 2.2; BDD 04 F2. ABI: X5 chain side, posted in
 ///         codex/LOG.md before this code. Implements ISbtElectorate (TOK-GOV) exactly.
 ///
-///         Mint. Anyone may submit a membership proof (a relayer included): the proof shows that
-///         the holder knows the secret behind a commitment in `attestor`'s KYC-individual tree
-///         with root `commitmentRoot`, that the commitment is not in the attestor's CURRENT
-///         revocation tree, that the credential has not expired at `validAt`, that the public
-///         nullifier is N = Poseidon(NULLIFIER_DOMAIN, secret), and it binds the recipient wallet.
-///         The registry then burns N forever and counts the mint against the attestor's cap.
-///         Proof soundness is the audited circuit's (I3-1); this contract checks every public
-///         signal it passes and never accepts a proof whose signals it did not compute.
+///         Mint. Anyone may submit a Semaphore v4 membership proof (a relayer included). The
+///         verifier (CitrateMembershipVerifier, I3-1, chain#525; the audited circuit reused
+///         unchanged) checks the per-chain scope, the attestor's KYC-individual scope, the root's
+///         status in AttestorRegistry and the message, which this contract builds from its own
+///         address and the recipient, so a proof cannot be redirected. It returns `asOf`, the time
+///         membership (hence non-revocation) is proven. The registry then burns the nullifier
+///         forever and counts the mint against the attestor's cap.
 ///
-///         INV-I1: a token stores its owner, mint time, attestation expiry, status, minting
+///         INV-I1: a token stores its owner, mint time, attestation time, status, minting
 ///         attestor and nullifier. No subHash, no KYC flag, no name, birth date, document,
 ///         nationality or any hash of one (tripwire I3-7). Metadata shows token id and status only.
 ///         INV-I2/I3: one token per nullifier, held in AttestorRegistry; a revoked token's
@@ -36,8 +35,9 @@ import {IMembershipVerifier} from "./IMembershipVerifier.sol";
 ///         Status. Active -> Quarantined by governance or the slasher (consensus misconduct);
 ///         Quarantined -> Active by governance only; Active or Quarantined -> Revoked by governance
 ///         only (burns the token). A chain-side link from a revoked credential to a token does not
-///         exist by design: credential revocation reaches the token through the re-proof
-///         (`reprove`, `attestedUntil`), never through an on-chain identifier (INV-I7 with I3-8).
+///         exist by design: credential revocation reaches the token through the 30-day re-proof
+///         (`attestedUntil`; I3-8, TOK-ZK, adds `reprove` through `_bindAttestation`), never
+///         through an on-chain identifier (INV-I7).
 contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     using Strings for uint256;
     using Checkpoints for Checkpoints.Trace208;
@@ -46,13 +46,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     /// @notice AttestorRegistry.SCOPE_KYC_INDIVIDUAL.
     uint8 public constant SCOPE = 1;
-    /// @notice The nullifier domain ("scope" signal of the Semaphore-style circuit).
-    uint256 public constant NULLIFIER_DOMAIN = uint256(keccak256("citrate-sbt")) >> 8;
-    /// @notice A proof's `validAt` must be within this age of the block time.
-    uint64 public constant MAX_PROOF_AGE = 1 hours;
-
-    uint256 internal constant SNARK_SCALAR_FIELD =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
     uint256 internal constant BPS = 10_000;
 
     uint8 public constant STATUS_NONE = 0;
@@ -64,7 +57,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     struct Token {
         uint64 mintedAt;
-        uint64 attestedUntil;
+        uint64 attestedAsOf; // time the last accepted membership proof holds for
         uint8 status;
         address attestor; // the attestor whose tree backed the mint (INV-I8)
         uint256 nullifier;
@@ -73,7 +66,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     IAttestorRegistry public immutable registry;
     /// @notice Validity of one membership proof (genesis: IDENTITY_REVOCATION_TIME_LIMIT_DAYS).
     uint64 public immutable attestationWindow;
-    IMembershipVerifier public verifier;
+    ICitrateMembershipVerifier public verifier;
     /// @notice May quarantine (the validator registry's slashing path); zero = none.
     address public slasher;
 
@@ -91,21 +84,14 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     error ZeroAddress();
     error InvalidWindow();
-    error InvalidProof();
-    error InvalidFieldElement();
-    error ProofTimeOutOfRange(uint64 validAt);
     error WalletHasToken(address wallet);
     error Soulbound();
     error NotStatusAuthority(address caller);
     error BadStatus(uint256 tokenId, uint8 status);
-    error UnknownRoot(uint256 root);
-    error StaleRevocationRoot(uint256 root);
-    error OutOfScope(address attestor);
 
     /// @notice ERC-5192: the token is locked (soulbound) from mint.
     event Locked(uint256 tokenId);
     event Minted(uint256 indexed tokenId, address indexed to, address indexed attestor, uint256 nullifier);
-    event Reproved(uint256 indexed tokenId, address indexed attestor, uint64 attestedUntil);
     event Quarantined(uint256 indexed tokenId);
     event Unquarantined(uint256 indexed tokenId);
     event Revoked(uint256 indexed tokenId);
@@ -116,12 +102,12 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     /// @param registry_          AttestorRegistry; governance must name this contract as the
     ///                           SCOPE minter (`setMinter(1, this)`) before the first mint
-    /// @param verifier_          the audited Groth16 membership verifier (I3-1)
+    /// @param verifier_          CitrateMembershipVerifier (I3-1), reading `registry_` as root source
     /// @param governance_        SbtGovernor's executor (two-step transfer via Governable)
     /// @param attestationWindow_ seconds one proof keeps a token attested
     constructor(
         IAttestorRegistry registry_,
-        IMembershipVerifier verifier_,
+        ICitrateMembershipVerifier verifier_,
         address governance_,
         uint64 attestationWindow_
     ) ERC721("Citrate Member", "CIT-MEMBER") Governable(governance_) {
@@ -134,65 +120,41 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     // ── mint and re-proof ──────────────────────────────────────────────
 
-    /// @notice Mints the next token to `to` from a membership proof. Permissionless: the proof
-    ///         binds `to`, so a relayer cannot redirect it.
-    function mint(
-        address to,
-        address attestor,
-        uint256 commitmentRoot,
-        uint256 revocationRoot,
-        uint256 nullifier,
-        uint64 validAt,
-        uint256[8] calldata proof
-    ) external returns (uint256 tokenId) {
+    /// @notice Mints the next token to `to` from a Semaphore v4 membership proof against
+    ///         `attestor`'s KYC-individual tree. Permissionless: the proof's message binds `to`.
+    function mint(address attestor, ICitrateMembershipVerifier.MembershipProof calldata p, address to)
+        external
+        returns (uint256 tokenId)
+    {
         if (to == address(0)) revert ZeroAddress();
         if (_tokenOfWallet[to] != 0) revert WalletHasToken(to);
-        _checkValidAt(validAt);
-        _verify(commitmentRoot, revocationRoot, nullifier, to, validAt, proof);
-
-        // Root known, revocation root current, attestor active and scoped, nullifier fresh,
-        // under the attestor's cap; burns the nullifier.
-        registry.consumeMint(SCOPE, attestor, commitmentRoot, revocationRoot, nullifier);
+        uint256 message = verifier.mintMessage(address(this), to);
+        // scope, attestor scope, root status, Groth16 proof; reverts on any failure
+        uint64 asOf = verifier.verify(attestor, SCOPE, p, message);
+        // attestor active and scoped, nullifier fresh (then burned), under the cap
+        registry.consumeMint(SCOPE, attestor, p.nullifier);
 
         tokenId = ++_minted;
-        uint64 nowTs = uint64(block.timestamp);
         _tokens[tokenId] = Token({
-            mintedAt: nowTs,
-            attestedUntil: nowTs + attestationWindow,
+            mintedAt: uint64(block.timestamp),
+            attestedAsOf: 0,
             status: STATUS_ACTIVE,
             attestor: attestor,
-            nullifier: nullifier
+            nullifier: p.nullifier
         });
-        _tokenOfNullifier[nullifier] = tokenId;
+        _tokenOfNullifier[p.nullifier] = tokenId;
         _tokenOfWallet[to] = tokenId;
         _enterLive(tokenId, attestor);
+        _bindAttestation(tokenId, p.nullifier, attestor, asOf);
         _mint(to, tokenId); // no receiver callback: no re-entry before state is final
         emit Locked(tokenId);
-        emit Minted(tokenId, to, attestor, nullifier);
+        emit Minted(tokenId, to, attestor, p.nullifier);
     }
 
-    /// @notice Refreshes `attestedUntil` with a fresh membership proof for the token's own
-    ///         nullifier and holder, against any active KYC-individual attestor's tree (a renewal
-    ///         credential shares the holder secret, so it proves the same nullifier). Chain half of
-    ///         the I3-8 non-revocation re-proof. Permissionless, like mint.
-    function reprove(
-        uint256 tokenId,
-        address attestor,
-        uint256 commitmentRoot,
-        uint256 revocationRoot,
-        uint64 validAt,
-        uint256[8] calldata proof
-    ) external {
-        Token storage t = _tokens[tokenId];
-        if (t.status != STATUS_ACTIVE && t.status != STATUS_QUARANTINED) revert BadStatus(tokenId, t.status);
-        if (!registry.hasScope(attestor, SCOPE)) revert OutOfScope(attestor);
-        if (!registry.isKnownRoot(attestor, SCOPE, commitmentRoot)) revert UnknownRoot(commitmentRoot);
-        if (revocationRoot != registry.revocationRoot(attestor, SCOPE)) revert StaleRevocationRoot(revocationRoot);
-        _checkValidAt(validAt);
-        _verify(commitmentRoot, revocationRoot, t.nullifier, _ownerOf(tokenId), validAt, proof);
-        uint64 until = uint64(block.timestamp) + attestationWindow;
-        t.attestedUntil = until;
-        emit Reproved(tokenId, attestor, until);
+    /// @dev Records the attestation a proof established. I3-8 (TOK-ZK) overrides it to add the
+    ///      re-proof schedule and payout eligibility; it must keep this write.
+    function _bindAttestation(uint256 tokenId, uint256, address, uint64 asOf) internal virtual {
+        _tokens[tokenId].attestedAsOf = asOf;
     }
 
     // ── status ─────────────────────────────────────────────────────────
@@ -230,7 +192,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
 
     function setVerifier(address verifier_) external onlyGovernance {
         if (verifier_ == address(0)) revert ZeroAddress();
-        verifier = IMembershipVerifier(verifier_);
+        verifier = ICitrateMembershipVerifier(verifier_);
         emit VerifierSet(verifier_);
     }
 
@@ -283,9 +245,15 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
         return _tokens[tokenId].status;
     }
 
-    /// @notice Time the last accepted membership proof stops counting (mint or reprove + window).
-    function attestedUntil(uint256 tokenId) external view returns (uint64) {
-        return _tokens[tokenId].attestedUntil;
+    /// @notice Time the last accepted membership proof holds for (0 if none).
+    function attestedAsOf(uint256 tokenId) external view returns (uint64) {
+        return _tokens[tokenId].attestedAsOf;
+    }
+
+    /// @notice When the token's attestation lapses: attestedAsOf + attestationWindow (0 if none).
+    function attestedUntil(uint256 tokenId) public view returns (uint64) {
+        uint64 asOf = _tokens[tokenId].attestedAsOf;
+        return asOf == 0 ? 0 : asOf + attestationWindow;
     }
 
     function attestorOf(uint256 tokenId) external view returns (address) {
@@ -315,8 +283,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     /// @notice The wallet's token (0 = none), its status and attestation expiry (L3-WP06 cards).
     function memberOf(address wallet) external view returns (uint256 tokenId, uint8 status, uint64 until) {
         tokenId = _tokenOfWallet[wallet];
-        Token storage t = _tokens[tokenId];
-        return (tokenId, t.status, t.attestedUntil);
+        return (tokenId, _tokens[tokenId].status, attestedUntil(tokenId));
     }
 
     /// @notice ERC-5192.
@@ -375,38 +342,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate {
     }
 
     // ── internals ──────────────────────────────────────────────────────
-
-    function _verify(
-        uint256 commitmentRoot,
-        uint256 revocationRoot,
-        uint256 nullifier,
-        address holder,
-        uint64 validAt,
-        uint256[8] calldata proof
-    ) internal view {
-        if (
-            commitmentRoot >= SNARK_SCALAR_FIELD || revocationRoot >= SNARK_SCALAR_FIELD
-                || nullifier >= SNARK_SCALAR_FIELD
-        ) revert InvalidFieldElement();
-        uint256[6] memory pub = [
-            commitmentRoot,
-            revocationRoot,
-            nullifier,
-            uint256(keccak256(abi.encodePacked(holder))) >> 8,
-            NULLIFIER_DOMAIN,
-            uint256(validAt)
-        ];
-        bool ok = verifier.verifyProof(
-            [proof[0], proof[1]], [[proof[2], proof[3]], [proof[4], proof[5]]], [proof[6], proof[7]], pub
-        );
-        if (!ok) revert InvalidProof();
-    }
-
-    function _checkValidAt(uint64 validAt) internal view {
-        if (validAt > block.timestamp || block.timestamp - validAt > MAX_PROOF_AGE) {
-            revert ProofTimeOutOfRange(validAt);
-        }
-    }
 
     function _requireStatus(uint256 tokenId, uint8 want) internal view returns (Token storage t) {
         t = _tokens[tokenId];
