@@ -20,6 +20,8 @@ pub mod estimator;
 /// TOK1B constants generated from economics/salt-economics.toml (scripts/econ/econ_gen.py).
 pub mod generated;
 pub mod genesis;
+/// TOK1B C1-2: identity-weighted consensus weight, the Rust port of WeightMath.sol.
+pub mod identity_weight;
 pub mod governance;
 pub mod institutional;
 pub mod r1006;
