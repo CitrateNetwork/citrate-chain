@@ -91,6 +91,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// History for snapshots (ISbtElectorate liveAt / liveCountAt): 1 = live, 0 = not.
     mapping(uint256 => Checkpoints.Trace208) private _liveHistory;
     Checkpoints.Trace208 private _liveCountHistory;
+    /// attestedUntil in force over time, per token (A2C-15: liveAt reads the attestation AT t).
+    mapping(uint256 => Checkpoints.Trace208) private _untilHistory;
 
     // ── errors and events ──────────────────────────────────────────────
 
@@ -150,8 +152,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         uint256 message = membershipVerifier.mintMessage(address(this), to);
         // scope, attestor scope, root status, Groth16 proof; reverts on any failure
         uint64 asOf = membershipVerifier.verify(attestor, SCOPE, p, message);
-        // attestor active and scoped, nullifier fresh (then burned), under the cap
-        registry.consumeMint(SCOPE, attestor, p.nullifier);
 
         tokenId = ++_minted;
         _tokens[tokenId] = Token({
@@ -164,9 +164,12 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         _tokenOfWallet[to] = tokenId;
         _enterLive(tokenId, attestor);
         _bindAttestation(tokenId, p.nullifier, attestor, asOf);
-        _mint(to, tokenId); // no receiver callback: no re-entry before state is final
+        _mint(to, tokenId); // no receiver callback
         emit Locked(tokenId);
         emit Minted(tokenId, to, attestor, p.nullifier);
+        // Interaction last (checks-effects-interactions): attestor active and scoped, nullifier
+        // fresh (then burned), under the cap. A revert here undoes the whole mint.
+        registry.consumeMint(SCOPE, attestor, p.nullifier);
     }
 
     /// @dev NonRevocationReproof hook: a re-proof is accepted for an Active or a Lapsed token
@@ -174,6 +177,17 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     function _isTokenLive(uint256 tokenId) internal view override returns (bool) {
         uint8 st = _status[tokenId];
         return st == STATUS_ACTIVE || st == STATUS_LAPSED;
+    }
+
+    /// @dev Every accepted attestation (mint and re-proof): record attestedUntil from now on, and
+    ///      bring a Lapsed token straight back (A2C-15). Never touches Suspended (A2C-02).
+    function _onAttested(uint256 tokenId, uint64 asOf) internal override {
+        _untilHistory[tokenId].push(uint48(block.timestamp), uint208(asOf) + revocationLimit);
+        if (_status[tokenId] == STATUS_LAPSED && block.timestamp < uint256(asOf) + revocationLimit) {
+            _status[tokenId] = STATUS_ACTIVE;
+            _enterLive(tokenId, _tokens[tokenId].mintAttestor);
+            emit Rejoined(tokenId);
+        }
     }
 
     // ── lapse sync (owner 2026-11-30 05:20Z) ──────────────────────────
@@ -206,12 +220,15 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     // ── suspension ─────────────────────────────────────────────────────
 
-    /// @notice Consensus misconduct (the slasher only): out of the electorate and validation.
+    /// @notice Consensus misconduct (the slasher only): out of the electorate and validation, from
+    ///         Active or Lapsed. Only `unsuspend` (slasher or governance) ever leaves Suspended.
     function suspend(uint256 tokenId) external {
         if (msg.sender != slasher) revert NotSlasher(msg.sender);
-        _requireStatus(tokenId, STATUS_ACTIVE);
-        _status[tokenId] = STATUS_SUSPENDED;
-        _leaveLive(tokenId, _tokens[tokenId].mintAttestor);
+        uint8 st = _status[tokenId];
+        // A2C-02: also from Lapsed, so a lapse (which the holder can trigger) never evades it.
+        if (st != STATUS_ACTIVE && st != STATUS_LAPSED) revert BadStatus(tokenId, st);
+        _status[tokenId] = STATUS_SUSPENDED; // sticky: no re-proof and no sync leaves it
+        if (st == STATUS_ACTIVE) _leaveLive(tokenId, _tokens[tokenId].mintAttestor);
         emit Suspended(tokenId);
     }
 
@@ -256,10 +273,12 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     }
 
     /// @inheritdoc ISbtElectorate
-    /// @dev Live in the status history at t AND covered at t by the token's current
-    ///      attestation, so a lapsed token that nobody has synced yet cannot vote.
+    /// @dev Live in the status history at t AND covered at t by the attestation in force at t
+    ///      (A2C-15), so a lapsed token that nobody has synced cannot vote, even after a later
+    ///      re-proof.
     function liveAt(uint256 tokenId, uint64 t) external view returns (bool) {
-        return _liveHistory[tokenId].upperLookup(_key(t)) == 1 && t < attestedUntil(tokenId);
+        uint48 k = _key(t);
+        return _liveHistory[tokenId].upperLookup(k) == 1 && uint256(t) < _untilHistory[tokenId].upperLookup(k);
     }
 
     /// @inheritdoc ISbtElectorate
@@ -328,6 +347,15 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         return (tokenId, _status[tokenId], attestedUntil(tokenId));
     }
 
+    /// @notice Human-readable status for metadata and cards (A2C-15).
+    function statusName(uint256 tokenId) public view returns (string memory) {
+        uint8 st = _status[tokenId];
+        if (st == STATUS_ACTIVE) return "active";
+        if (st == STATUS_SUSPENDED) return "suspended";
+        if (st == STATUS_LAPSED) return "lapsed";
+        return "none";
+    }
+
     /// @notice ERC-5192.
     function locked(uint256 tokenId) external view returns (bool) {
         _requireOwned(tokenId);
@@ -344,7 +372,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     function tokenURI(uint256 tokenId) public view override returns (string memory) {
         address holder = _requireOwned(tokenId);
         (string memory svg, uint256 palette) = MemberEmblem.render(holder);
-        string memory status = _status[tokenId] == STATUS_ACTIVE ? "active" : "suspended";
+        string memory status = statusName(tokenId);
         bytes memory json = abi.encodePacked(
             '{"name":"Citrate Member #',
             tokenId.toString(),
@@ -407,9 +435,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @dev A second change in the same block overwrites the first (Checkpoints same-key push).
     function _record(uint256 tokenId, uint208 liveFlag, uint256 live) internal {
         uint48 nowKey = uint48(block.timestamp);
-        (, uint208 flagNow) = _liveHistory[tokenId].push(nowKey, liveFlag);
-        (, uint208 countNow) = _liveCountHistory.push(nowKey, uint208(live));
-        assert(flagNow == liveFlag && countNow == live);
+        // Checkpoints.push returns (previous, new); neither is needed (SLITHER_TRIAGE TOK1B-I3-3-UR).
+        _liveHistory[tokenId].push(nowKey, liveFlag);
+        _liveCountHistory.push(nowKey, uint208(live));
     }
 
     function _key(uint64 t) internal pure returns (uint48) {
