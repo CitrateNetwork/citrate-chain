@@ -405,6 +405,32 @@ contract SbtGovernorTest is Test {
         gov.delegate(200, K1);
     }
 
+    // Review #516 finding 2: the cap also binds per proposal, at that proposal's electorate.
+    function test_capEnforcedPerProposalAfterElectorateShrinks() public {
+        sbt.setExtraLive(10_000); // cap 10 while delegating
+        for (uint256 i = 100; i < 110; ++i) sbt.mint(i, address(uint160(i)));
+        _skip(AGE);
+        for (uint256 i = 100; i < 110; ++i) {
+            vm.prank(address(uint160(i)));
+            gov.delegate(i, K1);
+        }
+        sbt.setExtraLive(6_000 - 13); // 6,000 live: cap max(5, 6) = 6
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        uint256[] memory seven = new uint256[](7);
+        for (uint256 i; i < 7; ++i) seven[i] = 100 + i;
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 6));
+        gov.castVote(id, K1, FOR, seven);
+        uint256[] memory six = new uint256[](6);
+        for (uint256 i; i < 6; ++i) six[i] = 100 + i;
+        _vote(id, K1, bob, FOR, six);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 6));
+        gov.countDelegated(id, K1, _one(106));
+        (uint256 forVotes,,) = gov.tally(id);
+        assertEq(forVotes, 7);
+    }
+
     // (c) the floor comes from SaltEconomics.sol (salt-economics.toml), not a literal.
     function test_capFloorFromSaltEconomics() public view {
         assertEq(gov.DELEGATION_CAP_FLOOR(), E.GOVERNANCE_DELEGATION_CAP_FLOOR);
