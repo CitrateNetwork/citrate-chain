@@ -48,7 +48,8 @@ interface IAttestorScopes {
 ///      applies WeightMath.capAndScale exactly as computeWeights does here; computeWeights is the
 ///      reference for the conformance test (gate g4-registry). Its gas grows with the number of
 ///      tokens, staff and owners, so a large network reads it page by page instead.
-///      Consensus keys (validator, VRF, BLS with proof of possession) bind in C1-3.
+///      Consensus keys (validator, VRF, BLS with proof of possession) bind in C1-3, which also
+///      decides the key that casts an owner's institution weight (never a staff member's key).
 contract ValidatorRegistryV2 {
     uint8 public constant SCOPE_KYB_ORG = 2; // AttestorRegistry scope bit for institutions
 
@@ -421,16 +422,16 @@ contract ValidatorRegistryV2 {
         next = end;
     }
 
-    /// @notice Reference computation of every weight (gate g4-registry). Consensus weight of a
-    ///         token = its individual weight + an even floor share of its owner's institution
-    ///         weight when it is counted staff. Institution weight is never added to the
-    ///         person's individual weight (INV-W5).
+    /// @notice Reference computation of every weight (gate g4-registry). A token's weight is its
+    ///         individual weight only. Institution weight is reported per beneficial owner and is
+    ///         never added to a person's token (planset 02 s3.2, BDD 04 F3, INV-W5); which key casts
+    ///         it is decided with the key binding (C1-3).
     function computeWeights()
         external
         view
         returns (
             uint256[] memory tokenIds,
-            uint256[] memory consensusQ,
+            uint256[] memory individualQ,
             bytes32[] memory owners,
             uint256[] memory ownerWeightQ,
             uint256 wIndQ,
@@ -439,28 +440,20 @@ contract ValidatorRegistryV2 {
     {
         uint256 nt = _tokens.length;
         tokenIds = new uint256[](nt);
-        consensusQ = new uint256[](nt);
+        individualQ = new uint256[](nt);
         for (uint256 i; i < nt; ++i) {
             tokenIds[i] = _tokens[i];
-            consensusQ[i] = individualWeight(_tokens[i]);
-            wIndQ += consensusQ[i];
+            individualQ[i] = individualWeight(_tokens[i]);
+            wIndQ += individualQ[i];
         }
         uint256 no = _owners.length;
         owners = _owners;
         uint256[] memory raw = new uint256[](no);
-        uint256[] memory staff = new uint256[](no);
         for (uint256 j; j < no; ++j) {
-            staff[j] = ownerStaffCount(_owners[j]);
-            raw[j] = M.ownerRawQ(ownerNodes[_owners[j]], staff[j]);
+            raw[j] = ownerRaw(_owners[j]);
         }
         ownerWeightQ = M.capAndScale(wIndQ, nActiveInstitutions, raw);
         for (uint256 j; j < no; ++j) wInstQ += ownerWeightQ[j];
-        for (uint256 i; i < nt; ++i) {
-            uint256 t = tokenIds[i];
-            if (!isCountedStaff(t)) continue;
-            uint256 j = _ownerIndexPlusOne[institutions[staffOf[t]].beneficialOwner] - 1;
-            consensusQ[i] += M.staffShareQ(ownerWeightQ[j], staff[j]);
-        }
     }
 
     // ─────────────────────────────── internals ───────────────────────────────
