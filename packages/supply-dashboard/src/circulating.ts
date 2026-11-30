@@ -57,7 +57,7 @@ export function circulatingSupply(s: SupplySnapshot, e: Economics): CirculatingR
   const nonCirculating: Figure[] = BUCKET_IDS.map((id: BucketId) =>
     id === "NODE_GRANT_POOL"
       ? derived(id, ngp.grains - totalSelfStake.grains, "NodeGrantPool balance minus totalSelfStake() (available + granted)", [
-          `${ngp.source.ref} @ ${ngp.source.kind === "eth_getBalance" ? ngp.source.address : "?"}`,
+          `${ngp.source.ref} @ ${ngp.source.kind === "balance" ? ngp.source.address : "?"}`,
           totalSelfStake.source.ref,
         ])
       : fig(id, s.holders[id]),

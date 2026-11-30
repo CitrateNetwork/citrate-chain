@@ -32,9 +32,12 @@ export const UNIT_SCALE: SupplyScale = { num: 1n, den: 1n };
 /** Where a figure comes from. */
 export type Source =
   | { kind: "constant"; ref: string }
-  | { kind: "eth_getBalance"; ref: string; address: string; block: string }
-  | { kind: "eth_call"; ref: string; address: string; method: string; block: string }
-  | { kind: "eth_getBlockByNumber"; ref: string; block: string }
+  /** An account balance read at the node's executed head (`head` = that block, 0x number). */
+  | { kind: "balance"; ref: string; address: string; head: string }
+  /** A contract view call at the node's executed head. */
+  | { kind: "call"; ref: string; address: string; method: string; head: string }
+  /** A field of one block (by number). */
+  | { kind: "block"; ref: string; block: string }
   | { kind: "indexer"; ref: string; throughBlock: string }
   | { kind: "derived"; ref: string; from: string[] };
 

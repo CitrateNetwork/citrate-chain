@@ -62,8 +62,8 @@ test("every bucket outside the pool is its holder balance, named by address and 
       assert.equal(f.source.kind, "derived");
       continue;
     }
-    assert.equal(f.source.kind, "eth_getBalance", f.id);
-    if (f.source.kind === "eth_getBalance") assert.equal(f.source.address, book.holders[f.id as (typeof BUCKET_IDS)[number]]);
+    assert.equal(f.source.kind, "balance", f.id);
+    if (f.source.kind === "balance") assert.equal(f.source.address, book.holders[f.id as (typeof BUCKET_IDS)[number]]);
   }
   assert.equal(r.memo.find((f) => f.id === "maxSupply")?.source.kind, "constant");
 });
