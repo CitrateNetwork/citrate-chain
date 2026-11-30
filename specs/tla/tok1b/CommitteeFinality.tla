@@ -41,6 +41,15 @@
 (* Fairness (for INV_C3): evidence submission is weakly fair; anyone may   *)
 (* submit, so an equivocation is eventually slashed.                       *)
 (*                                                                         *)
+(* Weight holders (TOK-CONS #548, owner 2026-11-30 07:05Z): a Member is one *)
+(* weight holder, either a token (individual weight, at most 2) or an      *)
+(* owner group (its institution weight), each with ONE key set (KeyOf). A  *)
+(* key casts the weight of exactly one holder (keyHolderOf): the registry  *)
+(* refuses a key already bound to another holder (KeyHolderCheck), and the *)
+(* full-set count, the quorum and the Q14 bound count each holder once     *)
+(* with its own weight. A signature counts for every holder its key backs, *)
+(* so a shared key would be counted twice; INV_C5_KeyOnce rules that out.   *)
+(*                                                                         *)
 (* Not covered here (honest bounds): conflicts across steps on different    *)
 (* forks (candidates carry no ancestry; cross-step safety is S1 of          *)
 (* consensus/CheckpointFinalitySafety.tla, which this module refines per    *)
@@ -75,11 +84,20 @@ CONSTANTS
     MinCommittee,   \* smallest committee that may finalize
     MissLimit,      \* consecutive missed steps before leaving the eligible set (24)
     MaxVrfKeys,
+    KeyOf,          \* [Members -> key]: the holder's consensus key set (keyHolderOf inverse)
+    KeyHolderCheck, \* TRUE: a key backs at most one holder (registry refuses a second binding)
     ExpectedW,      \* expected committee weight under self-selection (C weight units)
     StepSeconds,    \* checkpoint step length in seconds (owner Q6: 12); not used by the logic
     PerCandidate, FullSetRule, AssumeA2, A2Form, PoPCheck, KeyBindCheck, LivenessRule
 
 UnitWeight == [m \in Members |-> 1]
+\* One honest owner group holding institution weight 3; tokens weigh 1.
+GroupWeight == [m \in Members |-> IF m = CHOOSE h \in Members \ Faulty : TRUE THEN 3 ELSE 1]
+\* Key maps: one key per holder, or the faulty holders (a token and its owner group)
+\* sharing one key (mutation).
+DistinctKeys == [m \in Members |-> m]
+SharedFaultyKey == [m \in Members |-> IF m \in Faulty THEN "kf" ELSE m]
+KeyFree(m) == KeyHolderCheck => \A x \in Members \ {m} : KeyOf[x] # KeyOf[m]
 \* Mixed weights 1 and 2 (INV-W2 range): the faulty members and one honest weigh 2.
 MixedWeight == [m \in Members |-> IF m \in Faulty \/ m = CHOOSE h \in Members \ Faulty : TRUE THEN 2 ELSE 1]
 
@@ -122,7 +140,7 @@ TypeOK ==
     /\ quor \in [Steps -> Nat]
 
 Eligible ==
-    {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1
+    {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1 /\ KeyFree(m)
                      /\ (LivenessRule => missed[m] < MissLimit)}
 
 VotedAt(m, s) == \E h \in Hashes : <<m, s, h>> \in votes
@@ -164,7 +182,7 @@ BeginStep ==
                          IF cur = 0 \/ m \notin prev THEN missed[m]
                          ELSE IF VotedAt(m, cur) THEN 0
                          ELSE IF missed[m] < MissLimit THEN missed[m] + 1 ELSE MissLimit]
-           el1 == {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1
+           el1 == {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1 /\ KeyFree(m)
                                    /\ (LivenessRule => missed1[m] < MissLimit)}
            full == Cardinality(el1) < CommitteeSize
            \* Quorum on expected weight: the eligible weight in the full-set regime.
@@ -195,7 +213,8 @@ Vote(m, h) ==
     /\ cur >= 1
     /\ m \in comm[<<cur, h>>]
     /\ m \in Honest => ~VotedAt(m, cur)
-    /\ votes' = votes \cup {<<m, cur, h>>}
+    \* The signature counts for every committee holder backed by the same key.
+    /\ votes' = votes \cup {<<x, cur, h>> : x \in {y \in comm[<<cur, h>>] : KeyOf[y] = KeyOf[m]}}
     /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, selOK, quor>>
 
 \* A faulty member with a rogue aggregation key forges an aggregate for h that
@@ -267,6 +286,10 @@ INV_C4 == \A m \in Eligible : blsKey[m] = "pop"
 
 \* INV-C5: each token has exactly one bound VRF key.
 INV_C5 == \A m \in Members : vrfKeys[m] = 1
+
+\* INV-C5 (keyHolderOf, #548): no key backs two eligible weight holders, so no key's
+\* weight is counted twice in a committee, the full-set count or the Q14 bound.
+INV_C5_KeyOnce == \A m1, m2 \in Eligible : m1 # m2 => KeyOf[m1] # KeyOf[m2]
 
 \* INV-C6: a member that missed MissLimit consecutive steps is not eligible.
 INV_C6 == \A m \in Members : missed[m] >= MissLimit => m \notin Eligible
