@@ -8,7 +8,12 @@ license = "Apache-2.0"
 [dependencies]
 # Key management (WASM-compatible — pure Rust)
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-k256 = { version = "0.13", features = ["ecdsa", "ecdsa-core"] }
+# secp256k1 secret-key operations (derivation, signing, ECDH) run on
+# libsecp256k1 through the `secp256k1` bindings; see src/secp.rs. 0.27 is
+# the line bip32 0.5.3's `secp256k1-ffi` backend uses, so the BIP32 ladder
+# and our signer share one `SecretKey` type. k256 is a dev-dependency only
+# (the differential tests compare against it).
+secp256k1 = { version = "0.27", default-features = false, features = ["std", "recovery"] }
 sha2 = "0.10"
 sha3 = "0.10"
 hmac = "0.12"
@@ -19,14 +24,12 @@ rlp = "0.5"
 # word buffer is zeroized on drop. Small, always-on hardening — applies
 # to both the lean `crypto` build and the full `native` build.
 bip39 = { version = "1.2", features = ["rand", "std", "zeroize"] }
-# BIP32 → BIP44 HD derivation (WAL / feat/wal-bip44-secp256k1-hd).
-# `secp256k1` here is bip32's PURE-RUST k256-backed curve feature
-# (`secp256k1 = ["k256"]`), NOT the C-FFI backend — that is the separate
-# `secp256k1-ffi` feature, which we do NOT enable. Verified via
-# `cargo tree`: no `secp256k1-sys`/native crate enters the build graph,
-# so HD derivation stays WASM-compatible (pure Rust, matching the crate's
-# WASM posture). Pulls k256 0.13.4, matching our `k256 = "0.13"`.
-bip32 = { version = "0.5", default-features = false, features = ["secp256k1", "alloc"] }
+# BIP32 → BIP44 HD derivation on bip32's libsecp256k1 backend
+# (`secp256k1-ffi`): the child-key tweak and public-key derivation run in
+# libsecp256k1, not in k256. secp256k1-sys builds the libsecp256k1 C
+# sources with `cc`, so this crate is no longer pure Rust; the WASM bundle
+# (wallet-sdk `wasm`) does not include it.
+bip32 = { version = "0.5", default-features = false, features = ["secp256k1-ffi", "alloc"] }
 
 # Encryption — only used by the keystore encrypt/decrypt path
 # (`KeyManager`, `encrypt_key_raw`, `decrypt_key`). The lean crypto-only
@@ -121,6 +124,9 @@ native = [
 ]
 
 [dev-dependencies]
+# Differential oracle only: the secp tests check libsecp256k1 output
+# against k256 byte for byte. Never used outside tests.
+k256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 tokio = { version = "1", features = ["full"] }
 tokio-test = "0.4"
 proptest = "1"
