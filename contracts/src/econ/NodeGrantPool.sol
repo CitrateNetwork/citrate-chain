@@ -5,6 +5,7 @@ import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 import {Burner} from "../lib/Burner.sol";
 import {ReentrancyGuard} from "../lib/ReentrancyGuard.sol";
 import {InitialAdmin} from "../lib/InitialAdmin.sol";
+import {IPausable} from "../governance/IPausable.sol";
 
 /// @notice Whether a membership token may receive a grant now. Data source: the membership
 ///         SBT v2 status (crosswalk X5, ID-S3): live, not quarantined, not revoked, with a
@@ -49,6 +50,15 @@ interface IGrantEligibility {
 ///         up; `governance` (the SbtGovernor executor) may rotate the orchestrator. The weight
 ///         function f(self_stake) stays in the registry; it reads `bondOf`.
 ///
+///         Ceremony (canonical TOK1B BIND/SEAL INTERFACE, codex LOG 08:41Z): EmergencyPause is
+///         deployed after this contract, so the immutable `ceremonyDeployer` binds it once with
+///         `bindPause` and then calls `seal()`, which reverts BindMissing without it. Nothing
+///         that changes state works before seal (NotSealed); afterwards the deployer has no
+///         power. `grant` is the named pause function: it reverts ContractPaused(this) while
+///         EmergencyPause pauses this contract (owner Q9: at most 72 h, named contracts only).
+///         Release, slash, withdrawals and top-ups are never paused, so a pause cannot hold
+///         members' self-stake or block slashing.
+///
 ///         Accounting: `available()` is the balance minus every bonded grain, so value forced
 ///         into the contract (a self-destruct send) only adds to the pool; it is not a top-up
 ///         and does not count toward INV-G4, which governs the treasury path.
@@ -91,6 +101,11 @@ contract NodeGrantPool is ReentrancyGuard {
     uint64 public immutable evidenceWindowSeconds;
     /// @notice Origin of the INV-G4 year windows.
     uint64 public immutable deployedAt;
+    /// @notice The ceremony account that binds the pause and seals; powerless once sealed.
+    address public immutable ceremonyDeployer;
+    /// @notice EmergencyPause (IPausable), bound once by the ceremony.
+    IPausable public pause;
+    bool public isSealed;
 
     address public orchestrator;
     uint256 public totalGranted;
@@ -113,6 +128,8 @@ contract NodeGrantPool is ReentrancyGuard {
     event SelfStakeWithdrawn(uint256 indexed tokenId, address indexed owner, uint256 amount);
     event ToppedUp(uint256 indexed year, uint256 amount, uint256 yearTotal);
     event OrchestratorSet(address indexed previous, address indexed next);
+    event PauseBound(address indexed pause);
+    event CeremonySealed();
 
     error ZeroAddress();
     error ZeroAmount();
@@ -127,9 +144,20 @@ contract NodeGrantPool is ReentrancyGuard {
     error TopUpCapExceeded(uint256 year, uint256 yearTotal, uint256 amount);
     error PaymentFailed();
     error PlainTransfer();
+    error NotCeremonyDeployer(address caller);
+    error AlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
+    error RoleOverlap(address account);
 
     modifier only(address who) {
         if (msg.sender != who) revert Unauthorized(msg.sender);
+        _;
+    }
+
+    modifier whenSealed() {
+        if (!isSealed) revert NotSealed();
         _;
     }
 
@@ -142,7 +170,8 @@ contract NodeGrantPool is ReentrancyGuard {
         Burner burner_,
         uint256 grantGrains_,
         uint64 unbondingSeconds_,
-        uint64 evidenceWindowSeconds_
+        uint64 evidenceWindowSeconds_,
+        address ceremonyDeployer_
     ) {
         if (
             governance_ == address(0) || orchestrator_ == address(0) || registry_ == address(0)
@@ -160,6 +189,12 @@ contract NodeGrantPool is ReentrancyGuard {
         orchestrator = InitialAdmin.check(orchestrator_);
         registry = InitialAdmin.check(registry_);
         treasury = InitialAdmin.check(treasury_);
+        // An explicit argument: under the CREATE2 factory msg.sender is the factory.
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
+        if (
+            ceremonyDeployer_ == governance_ || ceremonyDeployer_ == orchestrator_ || ceremonyDeployer_ == registry_
+                || ceremonyDeployer_ == treasury_
+        ) revert RoleOverlap(ceremonyDeployer_);
         eligibility = eligibility_;
         burner = burner_;
         grantGrains = grantGrains_;
@@ -169,12 +204,33 @@ contract NodeGrantPool is ReentrancyGuard {
         emit OrchestratorSet(address(0), orchestrator_);
     }
 
+    // ------------------------------------------------------------------ ceremony
+
+    /// @notice Bind EmergencyPause. Ceremony only, once, before seal.
+    function bindPause(IPausable pause_) external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) != address(0)) revert AlreadyBound();
+        pause = IPausable(InitialAdmin.check(address(pause_)));
+        emit PauseBound(address(pause_));
+    }
+
+    /// @notice End the ceremony; the deployer has no power afterwards.
+    function seal() external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) == address(0)) revert BindMissing();
+        isSealed = true;
+        emit CeremonySealed();
+    }
+
     // ------------------------------------------------------------------ grant lifecycle
 
     /// @notice Bond `grantGrains` of the pool to `tokenId`'s node (BDD F4 "Grant on onboarding").
     ///         The bond owner is the member wallet that may add and later withdraw self-stake;
     ///         it never receives granted SALT.
-    function grant(uint256 tokenId, address owner) external only(orchestrator) {
+    function grant(uint256 tokenId, address owner) external whenSealed only(orchestrator) {
+        if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
         if (owner == address(0)) revert ZeroAddress();
         if (slashed[tokenId]) revert SlashedIdentity(tokenId);
         Bond storage b = _bonds[tokenId];
@@ -200,7 +256,7 @@ contract NodeGrantPool is ReentrancyGuard {
     }
 
     /// @notice The bond owner adds self-stake to an active bond.
-    function addSelfStake(uint256 tokenId) external payable {
+    function addSelfStake(uint256 tokenId) external whenSealed payable {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Active) revert BadStatus(tokenId, b.status);
         if (msg.sender != b.owner) revert Unauthorized(msg.sender);
@@ -211,7 +267,7 @@ contract NodeGrantPool is ReentrancyGuard {
     }
 
     /// @notice The node left the validator set (BDD F4 "Grant returns on exit", INV-G2).
-    function release(uint256 tokenId) external only(registry) {
+    function release(uint256 tokenId) external whenSealed only(registry) {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Active) revert BadStatus(tokenId, b.status);
         // The grant stays bonded (slashable) through the evidence window; self-stake unbonds
@@ -224,7 +280,7 @@ contract NodeGrantPool is ReentrancyGuard {
 
     /// @notice After the evidence window the granted stake returns to the pool (INV-G2), never
     ///         to a wallet. Anyone may call it.
-    function returnGrant(uint256 tokenId) external {
+    function returnGrant(uint256 tokenId) external whenSealed {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Unbonding || b.granted == 0) revert BadStatus(tokenId, b.status);
         if (block.timestamp < b.grantReturnAt) revert StillLocked(b.grantReturnAt);
@@ -247,7 +303,7 @@ contract NodeGrantPool is ReentrancyGuard {
     ///         Self-stake is burned first; the granted stake returns to the pool; the token id
     ///         is suspended from validation and never granted again. Evidence for an Exited
     ///         bond still records the slash (nothing is left to burn or return).
-    function slash(uint256 tokenId, bytes32 evidence) external only(registry) nonReentrant {
+    function slash(uint256 tokenId, bytes32 evidence) external whenSealed only(registry) nonReentrant {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Active && b.status != Status.Unbonding && b.status != Status.Exited) {
             revert BadStatus(tokenId, b.status);
@@ -268,7 +324,7 @@ contract NodeGrantPool is ReentrancyGuard {
     }
 
     /// @notice After the unbonding time the bond owner takes back exactly the self-stake.
-    function withdrawSelfStake(uint256 tokenId) external nonReentrant {
+    function withdrawSelfStake(uint256 tokenId) external whenSealed nonReentrant {
         Bond storage b = _bonds[tokenId];
         if (b.status != Status.Unbonding) revert BadStatus(tokenId, b.status);
         if (msg.sender != b.owner) revert Unauthorized(msg.sender);
@@ -289,7 +345,7 @@ contract NodeGrantPool is ReentrancyGuard {
     // ------------------------------------------------------------------ replenishment (INV-G4)
 
     /// @notice Treasury replenishment, at most 1% of maximum supply per year from deployment.
-    function topUp() external payable only(treasury) {
+    function topUp() external whenSealed payable only(treasury) {
         if (msg.value == 0) revert ZeroAmount();
         uint256 year = currentYear();
         uint256 total = toppedUpIn[year] + msg.value;
@@ -313,7 +369,7 @@ contract NodeGrantPool is ReentrancyGuard {
 
     // ------------------------------------------------------------------ admin
 
-    function setOrchestrator(address next) external only(governance) {
+    function setOrchestrator(address next) external whenSealed only(governance) {
         if (next == address(0)) revert ZeroAddress();
         emit OrchestratorSet(orchestrator, next);
         orchestrator = InitialAdmin.check(next);
