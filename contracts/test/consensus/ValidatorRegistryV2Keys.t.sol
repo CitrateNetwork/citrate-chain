@@ -667,4 +667,44 @@ contract ValidatorRegistryV2KeysTest is Test {
         reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
         assertTrue(reg.tokenSlashed(ka), "slashing works after the recovery");
     }
+
+    /// RED TEST (TOK-REV-10 P2 on #548; TOK1B lead decision, owner-confirmed 2026-11-30): the 14-day
+    /// evidence window starts at the LATER of the end of the votes' epoch and the time the genesis
+    /// hash was set, so an equivocation from the first days stays slashable after a governance
+    /// recovery that takes longer than the window (7 d vote + 2 d reveal + 14 d timelock).
+    function test_earlyEquivocationSlashableAfterLateGenesisRecovery() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        bytes memory va = _vote(5, "x"); // signed in the first hour after genesis
+        bytes memory vb = _vote(5, "y");
+        vm.roll(300); // the 256-block window was missed
+        vm.warp(block.timestamp + 23 days); // governance recovery lands after the 14-day window
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
+        assertEq(reg.genesisHashSetAt(), block.timestamp);
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertTrue(reg.tokenSlashed(ka), "early evidence still lands after a late recovery");
+    }
+
+    /// The window still closes: 14 days after the hash was set, evidence from before is refused.
+    function test_evidenceWindowClosesFourteenDaysAfterLateRecovery() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        bytes memory va = _vote(5, "x");
+        bytes memory vb = _vote(5, "y");
+        uint64 e = uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS);
+        vm.roll(300);
+        vm.warp(block.timestamp + 23 days);
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
+        uint256 until = block.timestamp + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        vm.warp(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, e, until));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        vm.warp(until); // the last accepted second
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// recordGenesisHash also stamps the time, so the normal path is unchanged (window from epoch end).
+    function test_recordGenesisHashStampsTime() public {
+        _recordGenesis();
+        assertEq(reg.genesisHashSetAt(), block.timestamp);
+    }
 }
