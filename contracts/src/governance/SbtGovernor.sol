@@ -105,6 +105,8 @@ contract SbtGovernor {
     mapping(uint256 => mapping(uint256 => bool)) public counted;
     /// @notice proposal => voter => support + 1 (0 = has not voted or not yet revealed).
     mapping(uint256 => mapping(uint256 => uint8)) internal _ballot;
+    /// @notice proposal => voter => delegators counted with it (capped per proposal, INV-V4).
+    mapping(uint256 => mapping(uint256 => uint256)) public delegatedCounted;
     /// @notice proposal => voter => sealed ballot (commit-reveal classes).
     mapping(uint256 => mapping(uint256 => bytes32)) public commitment;
     /// @dev Class + 1 of the proposal being executed; 0 when none.
@@ -194,7 +196,11 @@ contract SbtGovernor {
     /// @notice Most delegations any one token may receive now (INV-V4, owner decision
     ///         2026-11-30, paper G.7 in citrate-compliance#13): max(floor, 0.1% of live tokens).
     function delegationCap() public view returns (uint256) {
-        uint256 share = electorate.liveCount() * DELEGATION_CAP_BPS / BPS;
+        return _capFor(electorate.liveCount());
+    }
+
+    function _capFor(uint256 live) internal pure returns (uint256) {
+        uint256 share = live * DELEGATION_CAP_BPS / BPS;
         return share > DELEGATION_CAP_FLOOR ? share : DELEGATION_CAP_FLOOR;
     }
 
@@ -442,6 +448,12 @@ contract SbtGovernor {
             _requireEligible(id, p, d);
             counted[id][d] = true;
         }
+        // INV-V4 per proposal: even if the electorate shrank after the delegations were made,
+        // no voter carries more delegators than the cap at this proposal's electorate.
+        uint256 total = delegatedCounted[id][voter] + delegators.length;
+        uint256 cap = _capFor(p.electorate);
+        if (total > cap) revert DelegationCapReached(voter, cap);
+        delegatedCounted[id][voter] = total;
         return delegators.length;
     }
 
