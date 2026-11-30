@@ -43,14 +43,14 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     InitPrice,        \* placeholder price before the first round (fixed-point integer, model units)
     Prices,           \* medians a round may observe
-    StaleSecs,        \* [open] oracle_staleness_seconds (small-model value)
+    StaleSecs,        \* oracle.staleness_seconds = 900 (owner 2026-11-30 06:45Z)
     MaxReportLagSecs, \* [open] oracle_max_report_lag_seconds (< StaleSecs)
-    MaxMoveBps,       \* [open] oracle_max_move_bps_per_update (small-model value)
-    MinIntervalSecs,  \* [open] oracle_min_update_interval_seconds (small-model value)
+    MaxMoveBps,       \* oracle.max_move_bps_per_update = 500 (owner 06:45Z)
+    MinIntervalSecs,  \* oracle.min_update_interval_seconds = 60 (lead decision Q24, 07:39Z)
     MinReporters,     \* oracle.min_venues (3 in salt-economics.toml)
-    CommitteeSize,    \* [open] oracle_committee_min_members (>= 3)
-    QuorumBps,        \* [open] oracle_committee_quorum_bps (> 5000: a strict majority)
-    MinQuorumCount,   \* [open] oracle_committee_min_quorum_count (>= 2, a strict majority of CommitteeSize)
+    CommitteeSize,    \* oracle.committee_min_members = 5 seats (Q24; >= 3)
+    QuorumBps,        \* oracle.committee_quorum_bps = 6700 (Q24; > 5000: a strict majority)
+    MinQuorumCount,   \* oracle.committee_min_quorum_count = 3 (Q24; >= 2, a strict majority of CommitteeSize)
     BlockSecs,        \* possible block intervals in seconds
     NominalBlockSecs, \* the block time a block-counted bound assumes ("blocks" mutation)
     MaxTime,          \* model bound on the clock
@@ -64,7 +64,7 @@ ASSUME InitPrice \in Prices /\ \A p \in Prices : p > 0
 \* ADR section 5: the report lag is strictly below the staleness bound.
 ASSUME MaxReportLagSecs < StaleSecs /\ NominalBlockSecs > 0 /\ MinReporters > 0
 ASSUME MinIntervalSecs > 0
-\* ADR section 4 constraints on the [open] committee keys (enforced by toml validation too).
+\* ADR section 4 constraints on the committee keys (enforced by the toml generator too).
 ASSUME CommitteeSize >= 3 /\ QuorumBps > 5000 /\ QuorumBps <= 10000
 ASSUME MinQuorumCount >= 2 /\ MinQuorumCount * 2 > CommitteeSize /\ MinQuorumCount <= CommitteeSize
 
