@@ -21,7 +21,13 @@ import difflib
 import hashlib
 import json
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (e.g. Ubuntu 22.04's 3.10): the API-compatible backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        sys.exit("econ_gen.py needs Python 3.11+ (tomllib) or the tomli package")
 from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
