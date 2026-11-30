@@ -41,6 +41,14 @@ import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 ///         The slasher (fixed at construction: the validator registry's consensus-misconduct
 ///         path, whose CREATE2 address the genesis builder computes first) may SUSPEND a token;
 ///         the slasher or governance may lift a suspension. Nothing burns a token.
+///
+///         Lapse (owner 2026-11-30 05:20Z). A token whose attestation lapsed (attestedUntil passed)
+///         does not vote until it re-proves. `isLive` is exact at any time. `liveAt(t)` also
+///         requires the token's current attestation to cover t. The live COUNT moves on
+///         `syncAttestation(tokenId)`, permissionless and idempotent: an Active token past its
+///         attestedUntil becomes Lapsed (checkpointed out of the electorate), and a Lapsed token
+///         with a fresh re-proof becomes Active again. Nothing loops over all tokens; keepers and
+///         proposers sync the tokens they see lapse (`syncAttestations` takes a batch).
 contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof {
     using Strings for uint256;
     using Checkpoints for Checkpoints.Trace208;
@@ -56,6 +64,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @notice Removed from the electorate and from validation by the slasher (not a lapse:
     ///         a lapse is NonRevocationReproof.attestationStatus).
     uint8 public constant STATUS_SUSPENDED = 2;
+    /// @notice Out of the electorate because its attestation lapsed (owner 2026-11-30 05:20Z: a
+    ///         lapsed token does not vote until it re-proves). Set and cleared by syncAttestation.
+    uint8 public constant STATUS_LAPSED = 3;
 
     // ── storage (INV-I1: no identity data) ─────────────────────────────
 
@@ -95,6 +106,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     event Minted(uint256 indexed tokenId, address indexed to, address indexed attestor, uint256 nullifier);
     event Suspended(uint256 indexed tokenId);
     event Unsuspended(uint256 indexed tokenId);
+    event Lapsed(uint256 indexed tokenId);
+    event Rejoined(uint256 indexed tokenId);
 
     // ── construction ───────────────────────────────────────────────────
 
@@ -156,9 +169,39 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         emit Minted(tokenId, to, attestor, p.nullifier);
     }
 
-    /// @dev NonRevocationReproof hook: a re-proof is accepted only for a live token.
+    /// @dev NonRevocationReproof hook: a re-proof is accepted for an Active or a Lapsed token
+    ///      (re-proving is how a lapsed token comes back), never for a suspended one.
     function _isTokenLive(uint256 tokenId) internal view override returns (bool) {
-        return _status[tokenId] == STATUS_ACTIVE;
+        uint8 st = _status[tokenId];
+        return st == STATUS_ACTIVE || st == STATUS_LAPSED;
+    }
+
+    // ── lapse sync (owner 2026-11-30 05:20Z) ──────────────────────────
+
+    /// @notice Moves `tokenId` out of the electorate if its attestation lapsed, or back in if it
+    ///         re-proved. Permissionless and idempotent. Returns true iff the status changed.
+    function syncAttestation(uint256 tokenId) public returns (bool changed) {
+        uint8 st = _status[tokenId];
+        if (st == STATUS_ACTIVE && !isAttested(tokenId)) {
+            _status[tokenId] = STATUS_LAPSED;
+            _leaveLive(tokenId, _tokens[tokenId].mintAttestor);
+            emit Lapsed(tokenId);
+            return true;
+        }
+        if (st == STATUS_LAPSED && block.timestamp < attestedUntil(tokenId)) {
+            _status[tokenId] = STATUS_ACTIVE;
+            _enterLive(tokenId, _tokens[tokenId].mintAttestor);
+            emit Rejoined(tokenId);
+            return true;
+        }
+        return false;
+    }
+
+    /// @notice Batch form of syncAttestation; returns how many statuses changed.
+    function syncAttestations(uint256[] calldata tokenIds) external returns (uint256 changed) {
+        for (uint256 i; i < tokenIds.length; ++i) {
+            if (syncAttestation(tokenIds[i])) ++changed;
+        }
     }
 
     // ── suspension ─────────────────────────────────────────────────────
@@ -178,9 +221,14 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
             revert NotStatusAuthority(msg.sender);
         }
         _requireStatus(tokenId, STATUS_SUSPENDED);
-        _status[tokenId] = STATUS_ACTIVE;
-        _enterLive(tokenId, _tokens[tokenId].mintAttestor);
         emit Unsuspended(tokenId);
+        if (block.timestamp < attestedUntil(tokenId)) {
+            _status[tokenId] = STATUS_ACTIVE;
+            _enterLive(tokenId, _tokens[tokenId].mintAttestor);
+        } else {
+            _status[tokenId] = STATUS_LAPSED; // still out of the electorate until it re-proves
+            emit Lapsed(tokenId);
+        }
     }
 
     // ── ISbtElectorate ─────────────────────────────────────────────────
@@ -192,8 +240,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     }
 
     /// @inheritdoc ISbtElectorate
+    /// @dev Exact without a sync: Active and attested now.
     function isLive(uint256 tokenId) public view returns (bool) {
-        return _status[tokenId] == STATUS_ACTIVE;
+        return _status[tokenId] == STATUS_ACTIVE && block.timestamp < attestedUntil(tokenId);
     }
 
     /// @inheritdoc ISbtElectorate
@@ -207,8 +256,10 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     }
 
     /// @inheritdoc ISbtElectorate
+    /// @dev Live in the status history at t AND covered at t by the token's current
+    ///      attestation, so a lapsed token that nobody has synced yet cannot vote.
     function liveAt(uint256 tokenId, uint64 t) external view returns (bool) {
-        return _liveHistory[tokenId].upperLookup(_key(t)) == 1;
+        return _liveHistory[tokenId].upperLookup(_key(t)) == 1 && t < attestedUntil(tokenId);
     }
 
     /// @inheritdoc ISbtElectorate
