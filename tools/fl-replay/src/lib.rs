@@ -177,13 +177,21 @@ fn rule_code(s: &str) -> anyhow::Result<u8> {
     }
 }
 
+/// FL_ROUND_V1 §2, or FL_ROUND_V2 when the config has a clip bound: the same packing under the
+/// `/2` domain with `be64(clip_l2)` appended (SEC6-01).
 pub fn config_hash(c: &Config) -> anyhow::Result<B32> {
     let mut roster = Vec::new();
     for a in &c.roster {
         roster.extend_from_slice(&unhex::<20>(a)?);
     }
+    let clip = c.clip_l2.map(u64::to_be_bytes);
+    let domain: &[u8] = if clip.is_some() {
+        b"citrate-fl-round-config/2"
+    } else {
+        b"citrate-fl-round-config/1"
+    };
     Ok(keccak(&[
-        b"citrate-fl-round-config/1",
+        domain,
         &c.chain_id.to_be_bytes(),
         &unhex::<20>(&c.ledger)?,
         &unhex::<32>(&c.cluster_id)?,
@@ -198,7 +206,19 @@ pub fn config_hash(c: &Config) -> anyhow::Result<B32> {
         &c.max_values.to_be_bytes(),
         &(c.roster.len() as u32).to_be_bytes(),
         &roster,
+        clip.as_ref().map_or(&[][..], |b| &b[..]),
     ]))
+}
+
+/// Is the delta's L2 norm at most `bound`? Exact: `Σ v²` (saturating in u128) against `bound²`,
+/// the same comparison the coordinator makes (FL_ROUND_V2, SEC6-01).
+pub fn within_l2(values: &[i64], bound: u64) -> bool {
+    let sum = values.iter().fold(0u128, |acc, v| {
+        let a = u128::from(v.unsigned_abs());
+        acc.saturating_add(a.saturating_mul(a))
+    });
+    let b = u128::from(bound);
+    sum <= b.saturating_mul(b)
 }
 
 pub fn round_id(c: &Config, ordinal: u64) -> anyhow::Result<B32> {
@@ -628,6 +648,13 @@ pub fn replay(inp: &Inputs<'_>) -> anyhow::Result<Report> {
             mis.push(format!(
                 "participant {i}: artifact does not re-derive its delta root"
             ));
+        }
+        if let Some(bound) = c.clip_l2 {
+            if !within_l2(&d.values, bound) {
+                mis.push(format!(
+                    "participant {i}: delta above the round's clip bound"
+                ));
+            }
         }
         part_payloads.push(keccak(&[&w, &dr]));
         deltas.push(d);
