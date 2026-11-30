@@ -109,6 +109,7 @@ contract ValidatorRegistryV2 {
 
     event InstitutionRegistered(bytes32 indexed instId, bytes32 indexed beneficialOwner, address admin, address attestor);
     event InstitutionRetired(bytes32 indexed instId);
+    event InstitutionOwnerChanged(bytes32 indexed instId, bytes32 indexed fromOwner, bytes32 indexed toOwner);
     event StaffOffered(bytes32 indexed instId, uint256 indexed tokenId);
     event StaffBound(bytes32 indexed instId, uint256 indexed tokenId);
     event StaffReleased(bytes32 indexed instId, uint256 indexed tokenId);
@@ -159,6 +160,47 @@ contract ValidatorRegistryV2 {
             _ownerIndexPlusOne[beneficialOwner] = _owners.length;
         }
         emit InstitutionRegistered(instId, beneficialOwner, admin, msg.sender);
+    }
+
+    /// @notice Owner-group merge from the KYB attestor (identity service P1-4 rule): when two
+    ///         registrations turn out to share a beneficial owner, the registrar attestor moves
+    ///         this institution to that owner group, so its nodes and staff count toward the
+    ///         group's aggregate fleet, staff bound and cap. Only the attestor that registered the
+    ///         institution, while it still holds KYB scope; another attestor cannot reassign it.
+    function setInstitutionOwner(bytes32 instId, bytes32 ownerGroup) external {
+        Institution storage inst = institutions[instId];
+        if (inst.admin == address(0)) revert InstitutionNotActive(instId);
+        if (msg.sender != inst.attestor || !attestors.hasScope(msg.sender, SCOPE_KYB_ORG)) revert NotKybAttestor();
+        if (ownerGroup == bytes32(0)) revert ZeroId();
+        bytes32 from = inst.beneficialOwner;
+        if (from == ownerGroup) return;
+        if (_ownerIndexPlusOne[ownerGroup] == 0) {
+            _owners.push(ownerGroup);
+            _ownerIndexPlusOne[ownerGroup] = _owners.length;
+        }
+        if (inst.active && inst.nodes > 0) {
+            ownerNodes[from] -= inst.nodes;
+            ownerNodes[ownerGroup] += inst.nodes;
+        }
+        // Move this institution's staff entries to the new group (bounded by the old group's staff).
+        uint256[] storage src = _ownerStaff[from];
+        uint256[] storage dst = _ownerStaff[ownerGroup];
+        uint256 i;
+        while (i < src.length) {
+            uint256 t = src[i];
+            if (staffOf[t] != instId) {
+                ++i;
+                continue;
+            }
+            uint256 last = src[src.length - 1];
+            src[i] = last;
+            _staffIndexPlusOne[last] = i + 1;
+            src.pop();
+            dst.push(t);
+            _staffIndexPlusOne[t] = dst.length;
+        }
+        inst.beneficialOwner = ownerGroup;
+        emit InstitutionOwnerChanged(instId, from, ownerGroup);
     }
 
     /// @notice Permanent: its nodes and staff stop counting at once. By its registrar or its admin.

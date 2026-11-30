@@ -461,4 +461,47 @@ contract ValidatorRegistryV2Test is Test {
         assertTrue(d != reg.registerNodeDigest(1, INST_A, bytes32(uint256(8)), FLEET), "nodeKey");
         assertTrue(d != reg.registerNodeDigest(1, INST_A, bytes32(uint256(7)), SERVER), "nodeClass");
     }
+    // ───────────── owner-group merge (identity#71 P1-4 rule, X7 addendum 3) ─────────────
+
+    function test_ownerMergeRefusedForNonRegistrar() public {
+        _institution(INST_A, OWNER, admin);
+        vm.expectRevert(ValidatorRegistryV2.NotKybAttestor.selector);
+        reg.setInstitutionOwner(INST_A, OWNER2);
+        address otherKyb = address(0xB0B);
+        att.set(otherKyb, 2);
+        vm.prank(otherKyb);
+        vm.expectRevert(ValidatorRegistryV2.NotKybAttestor.selector);
+        reg.setInstitutionOwner(INST_A, OWNER2);
+        att.set(kyb, 0);
+        vm.prank(kyb);
+        vm.expectRevert(ValidatorRegistryV2.NotKybAttestor.selector);
+        reg.setInstitutionOwner(INST_A, OWNER2); // registrar that lost KYB scope
+    }
+
+    /// TRIPWIRE: two companies first registered as separate owners are merged into one owner
+    /// group; from then on the aggregate fleet, staff bound and cap apply (200, not 130 + 130).
+    function test_ownerMergeAppliesAggregateBoundAndCap() public {
+        _institution(INST_A, OWNER, admin);
+        _institution(INST_B, OWNER2, admin2);
+        _staffedFleet(INST_A, admin, 110, 65, 1_000);
+        _staffedFleet(INST_B, admin2, 110, 65, 2_000);
+        assertEq(reg.ownerRaw(OWNER) + reg.ownerRaw(OWNER2), 260 * Q, "split: 130 + 130");
+        vm.prank(kyb);
+        reg.setInstitutionOwner(INST_B, OWNER);
+        assertEq(reg.ownerNodes(OWNER), 220);
+        assertEq(reg.ownerNodes(OWNER2), 0);
+        assertEq(reg.ownerStaffCount(OWNER), 130, "B's staff moved to the group");
+        assertEq(reg.ownerStaffCount(OWNER2), 0);
+        assertEq(reg.ownerRaw(OWNER), 200 * Q, "aggregate: min(fleet(220), 2 x 130)");
+        assertEq(reg.ownerRaw(OWNER2), 0);
+        // Cap: 100 individuals at weight 1 -> W_ind = 100 Q, owner cap 1% = Q for the group.
+        for (uint256 i; i < 100; ++i) {
+            address who = _addr(8_000 + i);
+            _ownNode(_member(who, 100), who);
+        }
+        (,, bytes32[] memory owners, uint256[] memory ow,,) = reg.computeWeights();
+        assertEq(owners[0], OWNER);
+        assertEq(ow[0], Q, "merged group capped at 1% of W_ind");
+        assertEq(ow[1], 0, "the emptied owner id holds nothing");
+    }
 }
