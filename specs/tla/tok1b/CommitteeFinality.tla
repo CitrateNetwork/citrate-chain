@@ -9,9 +9,11 @@
 (* docs/tok1b/T2-1_AUDIT_CONTEXT.md sections 5 and 7.                      *)
 (*                                                                         *)
 (* Each checkpoint step has ONE committee, fixed when the step begins, for  *)
-(* every candidate block. While eligible weight is below FullSetBelow      *)
-(* (10 x C in the protocol) the committee is the whole eligible set; above  *)
-(* it members self-select by private VRF from the beacon. The VRF draw is   *)
+(* every candidate block. While the eligible validator set is smaller than  *)
+(* the committee size C (51,000 in the protocol) all validators vote; from  *)
+(* C on, members self-select by private VRF from the beacon with expected   *)
+(* size C (owner 2026-11-30 06:45Z, Q6 = (a)). The quorum is 0.673 of the  *)
+(* expected committee weight (QuorumBps = 6730, rounded up). The VRF draw is *)
 (* abstracted as any committee that satisfies assumption A-2; the sampling  *)
 (* probability is the separate analytic result (gate g4-sampling). A        *)
 (* checkpoint finalizes with more than two thirds of the committee's        *)
@@ -50,6 +52,8 @@
 (* Modes (mutation switches for the negative configs):                     *)
 (*   PerCandidate  FALSE: one committee per step (design); TRUE: each       *)
 (*                 candidate block draws its own (the r1007 _committees model) *)
+(*   FullSetRule   TRUE: all eligible validators vote while fewer than C     *)
+(*                 (design); FALSE: a sampled committee even then          *)
 (*   AssumeA2      TRUE: every committee meets A-2                          *)
 (*   A2Form        "joint": A-2 as above (design); "share": only the faulty *)
 (*                 share < 1/3 of realized weight, which does not give      *)
@@ -66,13 +70,14 @@ CONSTANTS
     Weight,         \* [Members -> Nat \ {0}], capped weight
     Hashes,         \* candidate checkpoint blocks per step (siblings)
     NSteps,         \* number of checkpoint steps modelled
-    FullSetBelow,   \* eligible weight below which the full set votes (10 x C)
+    CommitteeSize,  \* C: below this many eligible validators all vote (protocol 51,000)
+    QuorumBps,      \* quorum share of expected committee weight in bps (protocol 6730)
     MinCommittee,   \* smallest committee that may finalize
     MissLimit,      \* consecutive missed steps before leaving the eligible set (24)
     MaxVrfKeys,
     ExpectedW,      \* expected committee weight under self-selection (C weight units)
     StepSeconds,    \* checkpoint step length in seconds (owner Q6: 12); not used by the logic
-    PerCandidate, AssumeA2, A2Form, PoPCheck, KeyBindCheck, LivenessRule
+    PerCandidate, FullSetRule, AssumeA2, A2Form, PoPCheck, KeyBindCheck, LivenessRule
 
 UnitWeight == [m \in Members |-> 1]
 \* Mixed weights 1 and 2 (INV-W2 range): the faulty members and one honest weigh 2.
@@ -87,7 +92,8 @@ RECURSIVE SumW(_)
 SumW(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Weight[x] + SumW(S \ {x})
 
 \* More than two thirds of a weight w.
-QuorumOf(w) == (2 * w) \div 3 + 1
+\* QuorumBps of a weight w, rounded up (owner 06:45Z: quorum 0.673 n).
+QuorumOf(w) == (QuorumBps * w + 9999) \div 10000
 
 VARIABLES
     cur,        \* current checkpoint step (0 before the first)
@@ -160,7 +166,7 @@ BeginStep ==
                          ELSE IF missed[m] < MissLimit THEN missed[m] + 1 ELSE MissLimit]
            el1 == {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1
                                    /\ (LivenessRule => missed1[m] < MissLimit)}
-           full == SumW(el1) < FullSetBelow
+           full == Cardinality(el1) < CommitteeSize
            \* Quorum on expected weight: the eligible weight in the full-set regime.
            q == IF full THEN QuorumOf(SumW(el1)) ELSE QuorumOf(ExpectedW)
            Draw(S) == /\ S \subseteq el1
@@ -168,7 +174,7 @@ BeginStep ==
                       /\ AssumeA2 => IF A2Form = "joint"
                                     THEN SumW(S) + SumW(S \cap Faulty) < 2 * q
                                     ELSE 3 * SumW(S \cap Faulty) < SumW(S)
-                      /\ full => S = el1
+                      /\ (FullSetRule /\ full) => S = el1
        IN /\ missed' = missed1
           /\ cur' = s
           /\ quor' = [quor EXCEPT ![s] = q]
@@ -176,11 +182,11 @@ BeginStep ==
                THEN \E f \in [Hashes -> SUBSET el1] :
                       /\ \A h \in Hashes : Draw(f[h])
                       /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN f[x[2]] ELSE comm[x]]
-                      /\ selOK' = (selOK /\ \A h \in Hashes : (SumW(el1) < FullSetBelow => f[h] = el1))
+                      /\ selOK' = (selOK /\ \A h \in Hashes : (full => f[h] = el1))
                ELSE \E S \in SUBSET el1 :
                       /\ Draw(S)
                       /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN S ELSE comm[x]]
-                      /\ selOK' = (selOK /\ (SumW(el1) < FullSetBelow => S = el1))
+                      /\ selOK' = (selOK /\ (full => S = el1))
     /\ UNCHANGED <<votes, fin, blsKey, vrfKeys, slashed>>
 
 \* A committee member votes for a candidate of the current step. Honest members
@@ -235,10 +241,14 @@ LiveSpec == Spec /\ \A m \in Members : WF_vars(SubmitEvidence(m))
 (* Invariants, named after the white paper tags *)
 
 \* INV-C1: one committee per checkpoint step for every candidate, drawn from the
-\* eligible set; the full eligible set while its weight is below FullSetBelow.
+\* eligible set.
 INV_C1 ==
     /\ \A s \in Steps, h1, h2 \in Hashes : comm[<<s, h1>>] = comm[<<s, h2>>]
     /\ selOK
+
+\* INV-C1 full-set switch (owner 2026-11-30 06:45Z): while fewer than C validators
+\* are eligible, every step's committee is the whole eligible set.
+INV_C1_FullSet == selOK
 
 \* INV-C2 hypothesis (owner Q14, 2026-11-30 05:20Z): every step's committee has
 \* realized + faulty weight below twice the step's quorum (expected-weight quorum).
