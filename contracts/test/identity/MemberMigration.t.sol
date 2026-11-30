@@ -9,6 +9,8 @@ import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
 import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
+import {IPausable} from "../../src/governance/IPausable.sol";
+import {PauseSwitch} from "../helpers/PauseSwitch.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S3 I3-5 migration test: holders of CitrateMemberSBT (v1, r1007) and coop
@@ -65,6 +67,7 @@ contract MemberMigrationTest is Test {
         reg.bindGovernor(address(regGov));
         reg.bindSunset(address(new SunsetHarness()));
         reg.bindMinter(address(v2));
+        reg.bindPause(IPausable(address(new PauseSwitch())));
         reg.seal();
         v2.bindGovernor(gov);
         v2.seal();
