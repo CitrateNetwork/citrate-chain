@@ -510,7 +510,9 @@ fn zk_verifier_gate(
         .filter(|a| {
             a.code.as_ref().is_some_and(|c| {
                 let h: [u8; 32] = Keccak256::digest(c).into();
-                h == *verifier_runtime_keccak
+                // The recorded hash, or (fail closed on a recompile, TOK-REV-9 P2) any code
+                // that STATICCALLs the BN254 precompiles.
+                h == *verifier_runtime_keccak || calls_bn254_precompile(c)
             })
         })
         .map(|a| a.address.0)
@@ -535,6 +537,39 @@ fn zk_verifier_gate(
              after the REVM BN254 differential test"
         )))
     }
+}
+
+/// Whether `code` pushes a BN254 precompile address (0x06 add, 0x07 mul, 0x08 pairing) as a
+/// one-byte immediate and executes STATICCALL within the next 16 opcodes: the shape of
+/// `staticcall(gas(), 0x08, ...)` under the legacy and via-IR pipelines. Coarse on purpose:
+/// a false positive only means the builder asks for the C2-7 result.
+pub fn calls_bn254_precompile(code: &[u8]) -> bool {
+    const STATICCALL: u8 = 0xfa;
+    const PUSH1: u8 = 0x60;
+    const PUSH32: u8 = 0x7f;
+    // Opcodes in order, each with its one-byte immediate when it is PUSH1.
+    let mut ops: Vec<(u8, Option<u8>)> = Vec::new();
+    let mut rest = code;
+    while let Some((&op, tail)) = rest.split_first() {
+        if (PUSH1..=PUSH32).contains(&op) {
+            let n = usize::from(op.saturating_sub(PUSH1)).saturating_add(1);
+            let imm = if n == 1 { tail.first().copied() } else { None };
+            ops.push((op, imm));
+            rest = tail.get(n..).unwrap_or(&[]);
+        } else {
+            ops.push((op, None));
+            rest = tail;
+        }
+    }
+    ops.iter().enumerate().any(|(k, (op, imm))| {
+        *op == PUSH1
+            && matches!(imm, Some(0x06..=0x08))
+            && ops
+                .iter()
+                .skip(k.saturating_add(1))
+                .take(16)
+                .any(|(o, _)| *o == STATICCALL)
+    })
 }
 
 #[cfg(test)]
@@ -961,12 +996,32 @@ mod tests {
             }
             zk_verifier_gate(&cfg, Some(pass), &h).expect("a green C2-7 result admits it");
         }
-        // The gate keys on the recorded runtime hash: under another hash nothing is the
-        // verifier, so nothing is gated.
-        let (cfg, _) = with_verifier(true);
+        // TOK-REV-9 P2: a verifier recompiled under another profile (another hash) that calls
+        // the pairing precompile is still gated, and so is its dependant.
+        let (mut cfg, _) = with_verifier(true);
+        for a in cfg
+            .accounts
+            .iter_mut()
+            .filter(|a| a.address.0 == VERIFIER_AT)
+        {
+            a.code = Some(vec![0x60, 0x00, 0x60, 0x08, 0x5a, 0xfa, 0x00]); // PUSH1 0, PUSH1 8, GAS, STATICCALL
+        }
+        let e = zk_verifier_gate(&cfg, None, &[0u8; 32])
+            .expect_err("a recompiled verifier is gated")
+            .to_string();
+        assert!(e.contains("C2-7"), "{e}");
+        assert!(calls_bn254_precompile(&[0x60, 0x06, 0x80, 0x5a, 0xfa]));
         assert!(
-            zk_verifier_gate(&cfg, None, &[0u8; 32]).is_ok(),
-            "no verifier found"
+            !calls_bn254_precompile(&[0x60, 0x09, 0x5a, 0xfa]),
+            "another precompile"
+        );
+        assert!(
+            !calls_bn254_precompile(&[0x61, 0x08, 0x00, 0x5a, 0xfa]),
+            "0x08 as push data of PUSH2"
+        );
+        assert!(
+            !calls_bn254_precompile(&[0x60, 0x08, 0x5a, 0xf1]),
+            "CALL, not STATICCALL"
         );
         // No verifier in block 0: no result needed (the real hash on the plain fixture).
         let plain = build(&fixture()).expect("tok1b builds");

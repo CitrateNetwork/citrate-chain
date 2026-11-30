@@ -167,6 +167,41 @@ impl CeremonyInputs {
     }
 }
 
+/// The spellings of the secret-valued ceremony inputs: the env name contains the generated
+/// SCREAMING_CASE constant, which is the toml/json snake_case key in upper case.
+const SECRET_SPELLINGS: [&str; 2] = [
+    "emission_topup_trigger_floor_min",
+    "emission_topup_trigger_floor_max",
+];
+
+/// Whether `line` gives a value to a security-floor bound: any of its spellings (any case)
+/// followed on the same line by a number literal that is not part of an identifier (`u128`,
+/// `INV-P1`) or a decision reference (`D-4`). Used by the repository tripwire (owner 06:45Z).
+pub fn line_assigns_a_floor_value(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    SECRET_SPELLINGS.iter().any(|name| {
+        low.match_indices(name).any(|(i, _)| {
+            let rest = bytes.get(i.saturating_add(name.len())..).unwrap_or(&[]);
+            let mut prev2: Option<u8> = None;
+            let mut prev: Option<u8> = None;
+            for &c in rest {
+                if c.is_ascii_digit() {
+                    let in_ident = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_');
+                    let decision_ref =
+                        prev == Some(b'-') && prev2.is_some_and(|p| p.is_ascii_alphabetic());
+                    if !in_ident && !decision_ref {
+                        return true;
+                    }
+                }
+                prev2 = prev;
+                prev = Some(c);
+            }
+            false
+        })
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -272,43 +307,48 @@ pub(crate) mod tests {
         );
     }
 
-    /// Tripwire (owner 06:45Z): no file of the repository's genesis inputs, fixtures or
-    /// tests assigns a value to a secret-valued ceremony input. Allowed: the bare name, an
-    /// empty assignment (`NAME=`), and the test sentinel in this file.
+    /// Tripwire (owner 06:45Z; chain#561 review TOK-REV-9 P1): no repository file assigns a
+    /// value to a secret-valued ceremony input, under any of its spellings (the env name, the
+    /// generated SCREAMING_CASE constant, the toml/json snake_case key). Scans every file under
+    /// the repository root except build outputs, vendored libraries and scratch PR bodies.
     #[test]
     fn no_repository_file_carries_a_floor_value() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let dirs = [
-            "scripts/genesis",
-            "core/economics/src",
-            "core/economics/tests",
-            "contracts/test/genesis",
-            "contracts/script",
-            "contracts/addresses",
-            "economics",
-        ];
         let this_file = std::path::Path::new(file!())
             .file_name()
             .expect("name")
             .to_owned();
-        let secret: Vec<&str> = REQUIRED
-            .iter()
-            .filter(|i| !i.value_public)
-            .map(|i| i.env)
-            .collect();
         let mut scanned = 0usize;
-        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| root.join(d)).collect();
+        let mut stack = vec![root.clone()];
         while let Some(p) = stack.pop() {
-            let Ok(meta) = std::fs::metadata(&p) else {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             if meta.is_dir() {
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if [".git", "target", "node_modules"].contains(&name.as_str())
+                    || ["contracts/lib", "contracts/out", "contracts/cache"].contains(&rel.as_str())
+                {
+                    continue;
+                }
                 for e in std::fs::read_dir(&p).expect("read_dir").flatten() {
                     stack.push(e.path());
                 }
                 continue;
             }
-            if p.file_name() == Some(this_file.as_os_str()) {
+            if !meta.is_file()
+                || p.file_name() == Some(this_file.as_os_str())
+                || name.starts_with(".pr-body")
+                || name.starts_with(".body-")
+            {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&p) else {
@@ -316,28 +356,46 @@ pub(crate) mod tests {
             };
             scanned += 1;
             for line in text.lines() {
-                for name in &secret {
-                    if let Some(at) = line.find(name) {
-                        let rest = line[at + name.len()..].trim_start();
-                        let value = rest
-                            .strip_prefix('=')
-                            .or_else(|| rest.strip_prefix(':'))
-                            .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\''))
-                            .unwrap_or("");
-                        assert!(
-                            value.is_empty()
-                                || !value.chars().next().is_some_and(|c| c.is_ascii_digit()),
-                            "{}: assigns a value to {name}",
-                            p.display()
-                        );
-                    }
-                }
+                assert!(
+                    !line_assigns_a_floor_value(line),
+                    "{}: assigns a value to a security-floor bound: {}",
+                    p.display(),
+                    line.trim()
+                );
             }
         }
         assert!(
-            scanned > 50,
+            scanned > 500,
             "the scan found the repository ({scanned} files)"
         );
+    }
+
+    #[test]
+    fn the_floor_tripwire_catches_every_spelling() {
+        // RED probes (TOK-REV-9 P1 a, b, c, and the control).
+        for line in [
+            "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN=777",
+            r#"  "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN": "777","#,
+            r#"std::env::set_var("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX", "777");"#,
+            "pub const EMISSION_TOPUP_TRIGGER_FLOOR_MIN: u128 = 777;",
+            "emission_topup_trigger_floor_max = 777",
+            r#""emission_topup_trigger_floor_min": 777,"#,
+            "CONSTANT TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN = 777",
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MIN == 1_000",
+        ] {
+            assert!(line_assigns_a_floor_value(line), "missed: {line}");
+        }
+        // Allowed: the bare name, an empty or [open] value, type names, decision refs.
+        for line in [
+            "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN=",
+            "pub const EMISSION_TOPUP_TRIGGER_FLOOR_MIN: Option<u128> = None;",
+            "[open.key.emission_topup_trigger_floor_min]",
+            r#""emission_topup_trigger_floor_max": null,"#,
+            "| `emission_topup_trigger_floor_min` | fixed by the owner | INV-E5, INV-E8, INV-P1 (D-4) |",
+            r#"    env: "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX","#,
+        ] {
+            assert!(!line_assigns_a_floor_value(line), "false positive: {line}");
+        }
     }
 
     /// chain#561 review (TOK-REV-6): a zero floor minimum is refused, and the backstop must be
