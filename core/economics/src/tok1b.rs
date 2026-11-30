@@ -293,13 +293,12 @@ mod tests {
     fn fixture() -> Value {
         let mut buckets = serde_json::Map::new();
         let mut accounts = Vec::new();
-        let mut i = 0u8;
-        for (id, _, grains) in ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET) {
+        let held = ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET);
+        for (i, (id, _, grains)) in (0u8..).zip(held) {
             let a = format!("0x{}{:02x}", "00".repeat(19), 0xb0 + i);
             buckets.insert((*id).to_string(), json!(a));
             accounts.push(json!({"address": a, "balance": format!("0x{grains:x}"),
                 "nonce": 1, "code": "0x6080"}));
-            i += 1;
         }
         let e = bucket_grains(EMISSION_BUCKET).expect("emission");
         accounts.push(
