@@ -175,6 +175,7 @@ contract StakingTiersTest is Test {
         a2 = bound(a2, 1, 1000 * unit);
         r1 = bound(r1, 1, 1000 * unit);
         r2 = bound(r2, 1, 1000 * unit);
+        vm.deal(router, r1 + r2);
         vm.prank(alice);
         uint256 x = s.stake{value: a1}(1);
         _notify(r1);
@@ -202,6 +203,7 @@ contract StakingTiersTest is Test {
     // SALT SUPPLY SCALE: shares are proportional, so a 1/1000 scale divides each by 1,000.
     function test_shareScalesWithSupply() public {
         StakingTiers small = new StakingTiers();
+        vm.deal(alice, 1001 * unit);
         vm.prank(alice);
         uint256 a = s.stake{value: 1000 * unit}(3);
         vm.prank(alice);
