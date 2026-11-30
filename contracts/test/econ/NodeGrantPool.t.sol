@@ -6,17 +6,29 @@ import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {NodeGrantPool, IGrantEligibility} from "../../src/econ/NodeGrantPool.sol";
+import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 
 /// @dev Test fixture: the X5 SBT v2 status the pool asks before a grant.
 contract EligibilityFixture is IGrantEligibility {
     mapping(uint256 => bool) public live;
+    mapping(uint256 => bytes32) internal _identity;
 
     function set(uint256 tokenId, bool ok) external {
         live[tokenId] = ok;
     }
 
+    /// A token re-issued to the same person carries the same identity key.
+    function setIdentity(uint256 tokenId, bytes32 id) external {
+        _identity[tokenId] = id;
+    }
+
     function isEligible(uint256 tokenId) external view returns (bool) {
         return live[tokenId];
+    }
+
+    function identityOf(uint256 tokenId) external view returns (bytes32) {
+        bytes32 id = _identity[tokenId];
+        return id == bytes32(0) ? keccak256(abi.encode("identity", tokenId)) : id;
     }
 }
 
@@ -106,6 +118,22 @@ contract NodeGrantPoolTest is PoolFixture {
         );
     }
 
+    /// PBA-L2-002: block 0 deploys through the CREATE2 factory; no role may be the factory.
+    function test_constructorRefusesFactoryForEveryRole() public {
+        address f = InitialAdmin.CREATE2_FACTORY;
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new NodeGrantPool(f, orchestrator, registry, treasury, elig, burner, GRANT, UNBONDING);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new NodeGrantPool(governance, f, registry, treasury, elig, burner, GRANT, UNBONDING);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new NodeGrantPool(governance, orchestrator, f, treasury, elig, burner, GRANT, UNBONDING);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new NodeGrantPool(governance, orchestrator, registry, f, elig, burner, GRANT, UNBONDING);
+        vm.prank(governance);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        pool.setOrchestrator(f);
+    }
+
     function test_poolStartsWithTheBucket() public view {
         assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "whole bucket available");
         assertEq(pool.totalGranted(), 0);
@@ -190,7 +218,7 @@ contract NodeGrantPoolTest is PoolFixture {
         vm.prank(registry);
         pool.release(1);
         (NodeGrantPool.Status s,, uint256 granted,,) = pool.bondOf(1);
-        assertEq(uint8(s), uint8(NodeGrantPool.Status.Exited), "no self-stake: straight to Exited");
+        assertEq(uint8(s), uint8(NodeGrantPool.Status.Unbonding), "every exit unbonds");
         assertEq(granted, 0);
         assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "grant back in the pool");
         assertEq(alice.balance, aliceBefore, "grant never reaches the member");
@@ -207,6 +235,13 @@ contract NodeGrantPoolTest is PoolFixture {
         _grant(1, alice);
         vm.prank(registry);
         pool.release(1);
+        // Not before the unbonding window: late evidence must still find the bond.
+        vm.prank(orchestrator);
+        vm.expectRevert(
+            abi.encodeWithSelector(NodeGrantPool.BadStatus.selector, uint256(1), NodeGrantPool.Status.Unbonding)
+        );
+        pool.grant(1, alice);
+        vm.warp(block.timestamp + UNBONDING);
         _grant(1, alice);
         (NodeGrantPool.Status s,,,,) = pool.bondOf(1);
         assertEq(uint8(s), uint8(NodeGrantPool.Status.Active));
@@ -328,6 +363,60 @@ contract NodeGrantPoolTest is PoolFixture {
             abi.encodeWithSelector(NodeGrantPool.BadStatus.selector, uint256(1), NodeGrantPool.Status.Suspended)
         );
         pool.withdrawSelfStake(1);
+    }
+
+    /// Review TOK-REV-5 finding 1: evidence after a grant-only exit still blocks a re-grant.
+    function test_lateEvidenceAfterGrantOnlyExit() public {
+        _grant(1, alice);
+        vm.prank(registry);
+        pool.release(1);
+        vm.warp(block.timestamp + UNBONDING + 1);
+        vm.prank(registry);
+        pool.slash(1, keccak256("late"));
+        (NodeGrantPool.Status s,,,,) = pool.bondOf(1);
+        assertEq(uint8(s), uint8(NodeGrantPool.Status.Suspended));
+        assertEq(address(burner).balance, 0, "nothing to burn");
+        assertEq(pool.available(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
+        vm.prank(orchestrator);
+        vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.SlashedIdentity.selector, uint256(1)));
+        pool.grant(1, alice);
+    }
+
+    function test_lateEvidenceAfterWithdraw() public {
+        _grant(1, alice);
+        vm.prank(alice);
+        pool.addSelfStake{value: GRANT}(1);
+        vm.prank(registry);
+        pool.release(1);
+        vm.warp(block.timestamp + UNBONDING);
+        vm.prank(alice);
+        pool.withdrawSelfStake(1);
+        vm.prank(registry);
+        pool.slash(1, keccak256("late"));
+        assertTrue(pool.slashed(1));
+        vm.prank(orchestrator);
+        vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.SlashedIdentity.selector, uint256(1)));
+        pool.grant(1, alice);
+    }
+
+    /// Review finding 3: INV-G5 is per identity. A token re-issued to a slashed person (same
+    /// identity key) is refused, and so is a token with no identity key.
+    function test_reissuedTokenOfSlashedIdentityRefused() public {
+        bytes32 person = keccak256("person-x");
+        elig.setIdentity(1, person);
+        _grant(1, alice);
+        vm.prank(registry);
+        pool.slash(1, bytes32("eq"));
+        assertTrue(pool.slashedIdentity(person));
+        assertEq(pool.identityOfBond(1), person);
+        elig.set(5, true);
+        elig.setIdentity(5, person);
+        vm.prank(orchestrator);
+        vm.expectRevert(abi.encodeWithSelector(NodeGrantPool.SlashedIdentity.selector, uint256(5)));
+        pool.grant(5, alice);
+        // A different person is unaffected.
+        elig.set(6, true);
+        _grant(6, bob);
     }
 
     function test_slashOnlyRegistryAndOnlyBonded() public {
@@ -464,7 +553,11 @@ contract GrantPoolHandler is Test {
     function doGrant(uint256 seed) external {
         uint256 id = _id(seed);
         (NodeGrantPool.Status s,,,,) = pool.bondOf(id);
-        if ((s != NodeGrantPool.Status.None && s != NodeGrantPool.Status.Exited) || pool.slashed(id)) return;
+        (,,, uint256 self_, uint64 unbondAt) = pool.bondOf(id);
+        bool exitDone = s == NodeGrantPool.Status.Unbonding && self_ == 0 && block.timestamp >= unbondAt;
+        if ((s != NodeGrantPool.Status.None && s != NodeGrantPool.Status.Exited && !exitDone) || pool.slashed(id)) {
+            return;
+        }
         if (pool.available() < grant) return;
         vm.prank(orchestrator);
         pool.grant(id, owners[id - 1]);
@@ -493,7 +586,7 @@ contract GrantPoolHandler is Test {
     function doSlash(uint256 seed) external {
         uint256 id = _id(seed);
         (NodeGrantPool.Status s,,,,) = pool.bondOf(id);
-        if (s != NodeGrantPool.Status.Active && s != NodeGrantPool.Status.Unbonding) return;
+        if (s == NodeGrantPool.Status.None || s == NodeGrantPool.Status.Suspended) return;
         vm.prank(registry);
         pool.slash(id, bytes32(seed));
     }
