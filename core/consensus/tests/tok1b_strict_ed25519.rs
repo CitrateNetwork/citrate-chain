@@ -176,3 +176,49 @@ fn block_signature_rule_switches_only_with_the_tok1b_flag() {
         );
     }
 }
+
+fn vote_with(voter: [u8; 32], signature: [u8; 64]) -> citrate_consensus::CheckpointVote {
+    citrate_consensus::CheckpointVote {
+        height: 12,
+        block_hash: Hash::new([0x12; 32]),
+        binding: citrate_consensus::checkpoint::VoteBinding {
+            epoch: 1,
+            state_root: Hash::new([0x34; 32]),
+            accepted_root: Hash::new([0x56; 32]),
+        },
+        voter: PublicKey::new(voter),
+        signature: Signature::new(signature),
+    }
+}
+
+#[test]
+fn checkpoint_vote_signature_rule_switches_only_with_the_tok1b_flag() {
+    use citrate_consensus::checkpoint::verify_vote_message_signature;
+    use ed25519_dalek::Signer;
+    let message = b"canonical vote message bytes";
+
+    // Identity key, R = identity, s = 0: refused by the TOK1B rule for any message.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut sig = [0u8; 64];
+    sig[0] = 1;
+    assert!(verify_vote_message_signature(&vote_with(identity, sig), message, true).is_err());
+
+    // An honest vote passes both rules.
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]);
+    let honest = vote_with(key.verifying_key().to_bytes(), key.sign(message).to_bytes());
+    assert!(verify_vote_message_signature(&honest, message, true).is_ok());
+    assert!(verify_vote_message_signature(&honest, message, false).is_ok());
+
+    // Every speccheck case is refused by the TOK1B vote rule.
+    for (i, (pk, msg, sig)) in speccheck().iter().enumerate() {
+        let vote = vote_with(
+            pk.as_slice().try_into().expect("32"),
+            sig.as_slice().try_into().expect("64"),
+        );
+        assert!(
+            verify_vote_message_signature(&vote, msg, true).is_err(),
+            "case {i}"
+        );
+    }
+}
