@@ -112,7 +112,11 @@ pub struct OpenConstant(pub &'static str);
 
 impl core::fmt::Display for OpenConstant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "economics constant {} is [open]: no owner value yet", self.0)
+        write!(
+            f,
+            "economics constant {} is [open]: no owner value yet",
+            self.0
+        )
     }
 }
 
