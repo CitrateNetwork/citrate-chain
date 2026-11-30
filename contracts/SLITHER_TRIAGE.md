@@ -121,3 +121,16 @@ When this work begins:
 ## Medium findings (50) — followup
 
 The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 punch list. Most are likely informational on inspection (e.g., `divide-before-multiply` is often algorithm-intentional, `unused-return` is often safe-by-design). Same triage pattern: catalogue + disposition + suppress-or-fix.
+
+## TOK1B ECON-S2 E2-1/E2-2/E2-3/E2-5: grant pool, fee router, staking, treasury (2026-11-30)
+
+**Run**: slither 0.11.3, `slither . --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/econ/**` and the four `src/lib` files they import, with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Build host 2. (`slither .` on the whole repo stops with an SSA AssertionError elsewhere.) Result: 0 High, 3 Medium, Low `timestamp` only. The four `unused-return` Mediums the internal audit saw (`InitialAdmin.check`) are fixed by assigning the result; three `incorrect-equality` Mediums on zero checks were rewritten as `> 0`.
+
+### E1-E3. `divide-before-multiply` (Medium, 3) in `StakingTiers.notifyReward` and `StakingTiers._update`
+
+- **What Slither sees**: `rateScaled = total / rewardPeriodSeconds` then `rateScaled * rewardPeriodSeconds`; `inc = streamed / totalWeight` then `inc * totalWeight`.
+- **Disposition**: 🟢 **FALSE-POSITIVE / design**. Each multiply recomputes what the floored division actually distributes, so the remainder (`total - rateScaled * period`, `streamed - inc * totalWeight`) is carried into the next stream instead of being lost or overpaid. Evidence: `testFuzz_neverPaysMoreThanReceived` and `testFuzz_principalNeverReduced` (5,000 runs) and the solvency asserts in `test/econ/StakingTiers.t.sol`.
+
+### Low `timestamp`
+
+- NodeGrantPool (evidence window, unbonding), Treasury (delay, yearly caps), StakingTiers (locks, streaming): 🟢 **design**. The locks are timestamp-only by owner decision (2026-11-30 06:45Z; BlockDAG heights are not a clock); producer skew of seconds is negligible against windows of a day or more.
