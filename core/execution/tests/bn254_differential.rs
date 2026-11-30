@@ -442,7 +442,11 @@ fn g1_variants() -> Vec<(String, Vec<u8>, bool)> {
         ("g1.infinity".into(), vec![0u8; 64], true),
         ("g1.generator".into(), g.clone(), true),
         ("g1.3G".into(), g1_bytes(&g1_mul(3)).to_vec(), true),
-        ("g1.neg_generator".into(), g1_bytes(&(-g1_gen())).to_vec(), true),
+        (
+            "g1.neg_generator".into(),
+            g1_bytes(&(-g1_gen())).to_vec(),
+            true,
+        ),
     ];
     let mut off = g.clone();
     off[63] = 3; // (1, 3): y^2 != x^3 + 3
@@ -462,8 +466,16 @@ fn g1_variants() -> Vec<(String, Vec<u8>, bool)> {
     assert!(plus_p(&mut b, 1));
     v.push(("g1.3G_y_plus_p".into(), b, false));
     let pw = word(&p).expect("p fits");
-    v.push(("g1.(p,0)_noncanonical_infinity".into(), cat(&[&pw, &[0u8; 32]]), false));
-    v.push(("g1.(0,p)_noncanonical_infinity".into(), cat(&[&[0u8; 32], &pw]), false));
+    v.push((
+        "g1.(p,0)_noncanonical_infinity".into(),
+        cat(&[&pw, &[0u8; 32]]),
+        false,
+    ));
+    v.push((
+        "g1.(0,p)_noncanonical_infinity".into(),
+        cat(&[&[0u8; 32], &pw]),
+        false,
+    ));
     v.push(("g1.(p,p)".into(), cat(&[&pw, &pw]), false));
     v.push(("g1.all_ff".into(), vec![0xffu8; 64], false));
     let pm1 = word(&(p.clone() - 1u32)).expect("fits");
@@ -484,7 +496,11 @@ fn g2_variants() -> Vec<(String, Vec<u8>, bool)> {
     v.push(("g2.not_on_curve".into(), off, false));
     for seed in [1u64, 1_000, 77_777] {
         let ns = g2_not_in_subgroup(seed);
-        v.push((format!("g2.not_in_subgroup.{seed}"), g2_bytes(&ns).to_vec(), false));
+        v.push((
+            format!("g2.not_in_subgroup.{seed}"),
+            g2_bytes(&ns).to_vec(),
+            false,
+        ));
     }
     for (i, name) in [(0usize, "x_im"), (1, "x_re"), (2, "y_im"), (3, "y_re")] {
         let mut b = q.clone();
@@ -513,11 +529,41 @@ fn corpus() -> Vec<Case> {
     // G1 encodings in every slot that takes a G1 point.
     for (label, b, valid) in g1_variants() {
         let s = |valid: bool| if valid { Spec::OkAny } else { Spec::Halt };
-        out.push(case(format!("add[{label},G]"), Op::Add, cat(&[&b, &g]), BIG_GAS, s(valid)));
-        out.push(case(format!("add[G,{label}]"), Op::Add, cat(&[&g, &b]), BIG_GAS, s(valid)));
-        out.push(case(format!("add[{label},{label}]"), Op::Add, cat(&[&b, &b]), BIG_GAS, s(valid)));
-        out.push(case(format!("mul[{label},2]"), Op::Mul, cat(&[&b, &two]), BIG_GAS, s(valid)));
-        out.push(case(format!("pair[{label},Q]"), Op::Pair, cat(&[&b, &q]), BIG_GAS, s(valid)));
+        out.push(case(
+            format!("add[{label},G]"),
+            Op::Add,
+            cat(&[&b, &g]),
+            BIG_GAS,
+            s(valid),
+        ));
+        out.push(case(
+            format!("add[G,{label}]"),
+            Op::Add,
+            cat(&[&g, &b]),
+            BIG_GAS,
+            s(valid),
+        ));
+        out.push(case(
+            format!("add[{label},{label}]"),
+            Op::Add,
+            cat(&[&b, &b]),
+            BIG_GAS,
+            s(valid),
+        ));
+        out.push(case(
+            format!("mul[{label},2]"),
+            Op::Mul,
+            cat(&[&b, &two]),
+            BIG_GAS,
+            s(valid),
+        ));
+        out.push(case(
+            format!("pair[{label},Q]"),
+            Op::Pair,
+            cat(&[&b, &q]),
+            BIG_GAS,
+            s(valid),
+        ));
         out.push(case(
             format!("pair[{label},inf]"),
             Op::Pair,
@@ -529,7 +575,13 @@ fn corpus() -> Vec<Case> {
     // G2 encodings in the pairing slot, after a valid and an infinity G1.
     for (label, b, valid) in g2_variants() {
         let s = |valid: bool| if valid { Spec::OkAny } else { Spec::Halt };
-        out.push(case(format!("pair[G,{label}]"), Op::Pair, cat(&[&g, &b]), BIG_GAS, s(valid)));
+        out.push(case(
+            format!("pair[G,{label}]"),
+            Op::Pair,
+            cat(&[&g, &b]),
+            BIG_GAS,
+            s(valid),
+        ));
         out.push(case(
             format!("pair[inf,{label}]"),
             Op::Pair,
@@ -549,8 +601,20 @@ fn corpus() -> Vec<Case> {
 
     // Pairing semantics.
     let neg_g = g1_bytes(&(-g1_gen())).to_vec();
-    out.push(case("pair.empty", Op::Pair, vec![], BIG_GAS, Spec::Ok(bool_word(true))));
-    out.push(case("pair.e(G,Q)", Op::Pair, cat(&[&g, &q]), BIG_GAS, Spec::Ok(bool_word(false))));
+    out.push(case(
+        "pair.empty",
+        Op::Pair,
+        vec![],
+        BIG_GAS,
+        Spec::Ok(bool_word(true)),
+    ));
+    out.push(case(
+        "pair.e(G,Q)",
+        Op::Pair,
+        cat(&[&g, &q]),
+        BIG_GAS,
+        Spec::Ok(bool_word(false)),
+    ));
     out.push(case(
         "pair.e(G,Q)e(-G,Q)",
         Op::Pair,
@@ -593,17 +657,41 @@ fn corpus() -> Vec<Case> {
     // Input lengths. ecAdd/ecMul right-pad short input with zeros and ignore
     // extra bytes; ecPairing requires a multiple of 192.
     let add_src = cat(&[&g, &g1_bytes(&g1_mul(2)), &[0xAB; 64]]);
-    for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 160, 192] {
-        out.push(case(format!("add.len{len}"), Op::Add, add_src[..len].to_vec(), BIG_GAS, Spec::Any));
+    for len in [
+        0usize, 1, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 160, 192,
+    ] {
+        out.push(case(
+            format!("add.len{len}"),
+            Op::Add,
+            add_src[..len].to_vec(),
+            BIG_GAS,
+            Spec::Any,
+        ));
     }
     let mul_src = cat(&[&g, &two, &[0xCD; 64]]);
     for len in [0usize, 1, 32, 63, 64, 65, 95, 96, 97, 128, 160] {
-        out.push(case(format!("mul.len{len}"), Op::Mul, mul_src[..len].to_vec(), BIG_GAS, Spec::Any));
+        out.push(case(
+            format!("mul.len{len}"),
+            Op::Mul,
+            mul_src[..len].to_vec(),
+            BIG_GAS,
+            Spec::Any,
+        ));
     }
     let pair_src = cat(&[&g, &q, &neg_g, &q, &g, &q]);
     for len in [0usize, 1, 64, 128, 191, 192, 193, 255, 383, 384, 385, 576] {
-        let spec = if len % 192 == 0 { Spec::OkAny } else { Spec::Halt };
-        out.push(case(format!("pair.len{len}"), Op::Pair, pair_src[..len].to_vec(), BIG_GAS, spec));
+        let spec = if len % 192 == 0 {
+            Spec::OkAny
+        } else {
+            Spec::Halt
+        };
+        out.push(case(
+            format!("pair.len{len}"),
+            Op::Pair,
+            pair_src[..len].to_vec(),
+            BIG_GAS,
+            spec,
+        ));
     }
     // Zero-padding produces the G1 infinity when only zeros are missing.
     out.push(case(
@@ -613,7 +701,13 @@ fn corpus() -> Vec<Case> {
         BIG_GAS,
         Spec::Ok(g.clone()),
     ));
-    out.push(case("mul.len64_scalar0", Op::Mul, g.clone(), BIG_GAS, Spec::Ok(vec![0u8; 64])));
+    out.push(case(
+        "mul.len64_scalar0",
+        Op::Mul,
+        g.clone(),
+        BIG_GAS,
+        Spec::Ok(vec![0u8; 64]),
+    ));
 
     // Scalars, including >= r (reduced mod r by both EIPs' reference code).
     let r = big(R_HEX);
@@ -621,7 +715,11 @@ fn corpus() -> Vec<Case> {
     let scalars: Vec<(&str, BigUint, Spec)> = vec![
         ("0", BigUint::from(0u32), Spec::Ok(vec![0u8; 64])),
         ("1", BigUint::from(1u32), Spec::Ok(g.clone())),
-        ("2", BigUint::from(2u32), Spec::Ok(g1_bytes(&g1_mul(2)).to_vec())),
+        (
+            "2",
+            BigUint::from(2u32),
+            Spec::Ok(g1_bytes(&g1_mul(2)).to_vec()),
+        ),
         ("r-1", r.clone() - 1u32, Spec::Ok(neg_g.clone())),
         ("r", r.clone(), Spec::Ok(vec![0u8; 64])),
         ("r+1", r.clone() + 1u32, Spec::Ok(g.clone())),
@@ -631,7 +729,13 @@ fn corpus() -> Vec<Case> {
     ];
     for (name, s, spec) in scalars {
         let w = word(&s).expect("scalar fits");
-        out.push(case(format!("mul[G,{name}]"), Op::Mul, cat(&[&g, &w]), BIG_GAS, spec));
+        out.push(case(
+            format!("mul[G,{name}]"),
+            Op::Mul,
+            cat(&[&g, &w]),
+            BIG_GAS,
+            spec,
+        ));
         let w = word(&s).expect("scalar fits");
         out.push(case(
             format!("mul[inf,{name}]"),
@@ -668,8 +772,20 @@ fn corpus() -> Vec<Case> {
         }
     }
     // Wrong pairing length with too little and with enough gas: both halt.
-    out.push(case("gas.pair.len191.0", Op::Pair, pair_src[..191].to_vec(), 0, Spec::Halt));
-    out.push(case("gas.pair.len193.79000", Op::Pair, pair_src[..193].to_vec(), 79_000, Spec::Halt));
+    out.push(case(
+        "gas.pair.len191.0",
+        Op::Pair,
+        pair_src[..191].to_vec(),
+        0,
+        Spec::Halt,
+    ));
+    out.push(case(
+        "gas.pair.len193.79000",
+        Op::Pair,
+        pair_src[..193].to_vec(),
+        79_000,
+        Spec::Halt,
+    ));
     out
 }
 
@@ -690,11 +806,19 @@ fn g1_strategy() -> impl Strategy<Value = Vec<u8>> {
             2 => vec![0u8; 64],
             3 => {
                 let mut b = base.clone();
-                if plus_p(&mut b, 0) { b } else { base }
+                if plus_p(&mut b, 0) {
+                    b
+                } else {
+                    base
+                }
             }
             4 => {
                 let mut b = base.clone();
-                if plus_p(&mut b, 1) { b } else { base }
+                if plus_p(&mut b, 1) {
+                    b
+                } else {
+                    base
+                }
             }
             5 => {
                 let mut b = base;
@@ -719,7 +843,11 @@ fn g2_strategy() -> impl Strategy<Value = Vec<u8>> {
                 3 => g2_bytes(&g2_not_in_subgroup(k % 100_000)).to_vec(),
                 4 => {
                     let mut b = base.clone();
-                    if plus_p(&mut b, limb) { b } else { base }
+                    if plus_p(&mut b, limb) {
+                        b
+                    } else {
+                        base
+                    }
                 }
                 5 => {
                     let mut b = base;
@@ -735,7 +863,11 @@ fn g2_strategy() -> impl Strategy<Value = Vec<u8>> {
                 8 => cat(&[&noise, &noise, &noise, &noise]),
                 _ => {
                     let mut b = g2_bytes(&g2_not_in_subgroup(k % 100_000)).to_vec();
-                    if plus_p(&mut b, limb) { b } else { base }
+                    if plus_p(&mut b, limb) {
+                        b
+                    } else {
+                        base
+                    }
                 }
             }
         },
@@ -933,7 +1065,10 @@ fn env_cases() -> u32 {
 fn env_seed() -> (String, [u8; 32]) {
     let s = std::env::var("BN254_DIFF_SEED").unwrap_or_else(|_| DEFAULT_SEED.to_string());
     let b = hex::decode(&s).expect("BN254_DIFF_SEED is hex");
-    let seed: [u8; 32] = b.as_slice().try_into().expect("BN254_DIFF_SEED is 32 bytes");
+    let seed: [u8; 32] = b
+        .as_slice()
+        .try_into()
+        .expect("BN254_DIFF_SEED is 32 bytes");
     (s, seed)
 }
 
@@ -957,19 +1092,41 @@ async fn bn254_live_and_node_paths_agree() {
     for v in &vectors {
         assert_eq!(v.gas, v.op.gas(v.input.len()), "{}: Istanbul gas", v.name);
         let got = t.compare(&live, &v.name, v.op, &v.input, v.gas);
-        t.spec(&v.name, v.op, v.input.len(), &got, &Spec::Ok(v.expected.clone()));
-        let below = t.compare(&live, &format!("{}@gas-1", v.name), v.op, &v.input, v.gas - 1);
+        t.spec(
+            &v.name,
+            v.op,
+            v.input.len(),
+            &got,
+            &Spec::Ok(v.expected.clone()),
+        );
+        let below = t.compare(
+            &live,
+            &format!("{}@gas-1", v.name),
+            v.op,
+            &v.input,
+            v.gas - 1,
+        );
         t.spec(&v.name, v.op, v.input.len(), &below, &Spec::Halt);
         if pre.run(v.op, &v.input, v.gas) != got {
             t.spec_violations += 1;
-            t.note(format!("ACTIVATION {}: pre-hardening registration differs", v.name));
+            t.note(format!(
+                "ACTIVATION {}: pre-hardening registration differs",
+                v.name
+            ));
         }
     }
 
     // Anchors: our encoders match the EIP byte layout.
-    assert_eq!(hex::encode(g2_bytes(&g2_gen())), G2_GEN_HEX, "G2 generator encoding");
+    assert_eq!(
+        hex::encode(g2_bytes(&g2_gen())),
+        G2_GEN_HEX,
+        "G2 generator encoding"
+    );
     assert_eq!(g1_bytes(&g1_gen())[63], 2, "G1 generator is (1, 2)");
-    assert_eq!(fq_word(&(Fq::ZERO - Fq::ONE)), word(&(big(P_HEX) - 1u32)).expect("fits"));
+    assert_eq!(
+        fq_word(&(Fq::ZERO - Fq::ONE)),
+        word(&(big(P_HEX) - 1u32)).expect("fits")
+    );
 
     // (b) invalid-input corpus.
     let cases = corpus();
@@ -991,15 +1148,27 @@ async fn bn254_live_and_node_paths_agree() {
         ..Config::default()
     };
     {
-        let mut runner =
-            TestRunner::new_with_rng(config.clone(), TestRng::from_seed(RngAlgorithm::ChaCha, &seed));
+        let mut runner = TestRunner::new_with_rng(
+            config.clone(),
+            TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
+        );
         runner
             .run(
-                &(g1_strategy(), g1_strategy(), 0u8..3, any::<usize>(), any_word(), 0u8..4, any::<u64>()),
+                &(
+                    g1_strategy(),
+                    g1_strategy(),
+                    0u8..3,
+                    any::<usize>(),
+                    any_word(),
+                    0u8..4,
+                    any::<u64>(),
+                ),
                 |(a, b, tm, tn, extra, gm, graw)| {
                     let input = tweak(cat(&[&a, &b]), tm, tn, &extra);
                     let gas = gas_for(Op::Add, input.len(), gm, graw);
-                    tally.borrow_mut().compare(&live, "fuzz.add", Op::Add, &input, gas);
+                    tally
+                        .borrow_mut()
+                        .compare(&live, "fuzz.add", Op::Add, &input, gas);
                     iterations.set(iterations.get() + 1);
                     Ok(())
                 },
@@ -1008,15 +1177,27 @@ async fn bn254_live_and_node_paths_agree() {
     }
     {
         let seed1: [u8; 32] = Sha256::digest(seed).into();
-        let mut runner =
-            TestRunner::new_with_rng(config.clone(), TestRng::from_seed(RngAlgorithm::ChaCha, &seed1));
+        let mut runner = TestRunner::new_with_rng(
+            config.clone(),
+            TestRng::from_seed(RngAlgorithm::ChaCha, &seed1),
+        );
         runner
             .run(
-                &(g1_strategy(), scalar_strategy(), 0u8..3, any::<usize>(), any_word(), 0u8..4, any::<u64>()),
+                &(
+                    g1_strategy(),
+                    scalar_strategy(),
+                    0u8..3,
+                    any::<usize>(),
+                    any_word(),
+                    0u8..4,
+                    any::<u64>(),
+                ),
                 |(a, s, tm, tn, extra, gm, graw)| {
                     let input = tweak(cat(&[&a, &s]), tm, tn, &extra);
                     let gas = gas_for(Op::Mul, input.len(), gm, graw);
-                    tally.borrow_mut().compare(&live, "fuzz.mul", Op::Mul, &input, gas);
+                    tally
+                        .borrow_mut()
+                        .compare(&live, "fuzz.mul", Op::Mul, &input, gas);
                     iterations.set(iterations.get() + 1);
                     Ok(())
                 },
@@ -1025,8 +1206,10 @@ async fn bn254_live_and_node_paths_agree() {
     }
     {
         let seed2: [u8; 32] = Sha256::digest(Sha256::digest(seed)).into();
-        let mut runner =
-            TestRunner::new_with_rng(config.clone(), TestRng::from_seed(RngAlgorithm::ChaCha, &seed2));
+        let mut runner = TestRunner::new_with_rng(
+            config.clone(),
+            TestRng::from_seed(RngAlgorithm::ChaCha, &seed2),
+        );
         let pair = (g1_strategy(), g2_strategy());
         runner
             .run(
@@ -1065,9 +1248,15 @@ async fn bn254_live_and_node_paths_agree() {
                             }
                         }
                     }
-                    let input = if form == 7 { tweak(input, (tn % 2) as u8, tn, &extra) } else { input };
+                    let input = if form == 7 {
+                        tweak(input, (tn % 2) as u8, tn, &extra)
+                    } else {
+                        input
+                    };
                     let gas = gas_for(Op::Pair, input.len(), gm, graw);
-                    tally.borrow_mut().compare(&live, "fuzz.pair", Op::Pair, &input, gas);
+                    tally
+                        .borrow_mut()
+                        .compare(&live, "fuzz.pair", Op::Pair, &input, gas);
                     iterations.set(iterations.get() + 1);
                     Ok(())
                 },
@@ -1080,7 +1269,12 @@ async fn bn254_live_and_node_paths_agree() {
             TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &seed3));
         runner
             .run(
-                &(0u8..3, proptest::collection::vec(any::<u8>(), 0..400), 0u8..4, any::<u64>()),
+                &(
+                    0u8..3,
+                    proptest::collection::vec(any::<u8>(), 0..400),
+                    0u8..4,
+                    any::<u64>(),
+                ),
                 |(which, raw, gm, graw)| {
                     let op = [Op::Add, Op::Mul, Op::Pair][which as usize];
                     let gas = gas_for(op, raw.len(), gm, graw);
@@ -1116,13 +1310,15 @@ async fn bn254_live_and_node_paths_agree() {
         let want = live.run(op, &input, TX_GAS_LIMIT);
         let (status, output, gas_used) = eth_call(op.address(), input.clone()).await;
         let (base_status, base_out, base_gas) = eth_call(identity, input.clone()).await;
-        assert!(base_status && base_out == input, "identity baseline call succeeds");
+        assert!(
+            base_status && base_out == input,
+            "identity baseline call succeeds"
+        );
         let identity_cost = 15 + 3 * (input.len() as u64).div_ceil(32);
         tx_cases += 1;
         match want {
             Outcome::Ok { output: w, gas } => {
-                let delta = i128::from(gas_used) - i128::from(base_gas)
-                    + i128::from(identity_cost)
+                let delta = i128::from(gas_used) - i128::from(base_gas) + i128::from(identity_cost)
                     - i128::from(gas);
                 if !status || output != w || delta != 0 {
                     t.spec_violations += 1;
@@ -1135,7 +1331,9 @@ async fn bn254_live_and_node_paths_agree() {
             _ => {
                 if status {
                     t.spec_violations += 1;
-                    t.note(format!("TX {label}: succeeded where the live precompile halts"));
+                    t.note(format!(
+                        "TX {label}: succeeded where the live precompile halts"
+                    ));
                 }
             }
         }
@@ -1202,8 +1400,14 @@ async fn bn254_live_and_node_paths_agree() {
         std::fs::write(&path, body).expect("write result file");
     }
 
-    assert_eq!(t.disagreements, 0, "BN254 live and node paths disagree:\n{report}");
-    assert_eq!(t.spec_violations, 0, "BN254 live path violates EIP-196/197:\n{report}");
+    assert_eq!(
+        t.disagreements, 0,
+        "BN254 live and node paths disagree:\n{report}"
+    );
+    assert_eq!(
+        t.spec_violations, 0,
+        "BN254 live path violates EIP-196/197:\n{report}"
+    );
 }
 
 /// The committed result speaks for the current sources: same arkworks
@@ -1230,12 +1434,18 @@ fn result_file_is_current() {
     );
     assert_eq!(get("eip_vectors"), load_vectors().len().to_string());
     assert_eq!(get("corpus_cases"), corpus().len().to_string());
-    let fuzz: u64 = get("fuzz_iterations").parse().expect("fuzz_iterations is a number");
+    let fuzz: u64 = get("fuzz_iterations")
+        .parse()
+        .expect("fuzz_iterations is a number");
     assert!(
         fuzz >= MIN_RECORDED_FUZZ_ITERATIONS,
         "recorded fuzz run too small: {fuzz} < {MIN_RECORDED_FUZZ_ITERATIONS}"
     );
-    assert_eq!(get("tested_commit").len(), 40, "tested_commit is a full sha");
+    assert_eq!(
+        get("tested_commit").len(),
+        40,
+        "tested_commit is a full sha"
+    );
 }
 
 /// Reachability record for C2-7: in node code, the arkworks BN254 path is
@@ -1249,23 +1459,43 @@ fn arkworks_bn254_path_is_not_called_from_node_code() {
     let root = workspace_root();
     let mut violations = Vec::new();
     let mut stack: Vec<PathBuf> = [
-        "core", "node", "node-app", "crates", "cli", "tools", "wallet", "wallet-core", "wallet-aa",
-        "wallet-sdk", "faucet",
+        "core",
+        "node",
+        "node-app",
+        "crates",
+        "cli",
+        "tools",
+        "wallet",
+        "wallet-core",
+        "wallet-aa",
+        "wallet-sdk",
+        "faucet",
     ]
-        .iter()
-        .map(|d| root.join(d))
-        .filter(|p| p.is_dir())
-        .collect();
+    .iter()
+    .map(|d| root.join(d))
+    .filter(|p| p.is_dir())
+    .collect();
     let allowed_mod = root.join("core/execution/src/precompiles/mod.rs");
     let executor_rs = root.join("core/execution/src/executor.rs");
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir).expect("readable dir");
         for e in entries {
             let p = e.expect("dir entry").path();
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
             if p.is_dir() {
-                if !["tests", "benches", "target", "fuzz", "examples", "node_modules"]
-                    .contains(&name.as_str())
+                if ![
+                    "tests",
+                    "benches",
+                    "target",
+                    "fuzz",
+                    "examples",
+                    "node_modules",
+                ]
+                .contains(&name.as_str())
                     && !name.starts_with('.')
                 {
                     stack.push(p);
@@ -1290,18 +1520,30 @@ fn arkworks_bn254_path_is_not_called_from_node_code() {
                         || code.starts_with("PrecompileExecutor,")
                         || code.starts_with("precompile_executor: Option<Arc<tokio::sync::RwLock<PrecompileExecutor>>>"));
                 let ok_reexport = p == root.join("core/execution/src/lib.rs")
-                    && code.starts_with("pub use precompiles::{PrecompileExecutor, PrecompileResult};");
+                    && code.starts_with(
+                        "pub use precompiles::{PrecompileExecutor, PrecompileResult};",
+                    );
                 if hit_exec && !ok_exec && !ok_reexport {
                     violations.push(format!("{}:{}: {}", p.display(), i + 1, code));
                 }
                 if code.contains("precompile_executor")
-                    && ["read(", "write(", "blocking_read", "blocking_write", "try_read", "try_write"]
-                        .iter()
-                        .any(|m| code.contains(m))
+                    && [
+                        "read(",
+                        "write(",
+                        "blocking_read",
+                        "blocking_write",
+                        "try_read",
+                        "try_write",
+                    ]
+                    .iter()
+                    .any(|m| code.contains(m))
                 {
                     violations.push(format!("{}:{}: {}", p.display(), i + 1, code));
                 }
-                if [".ecadd(", ".ecmul(", ".ecpairing("].iter().any(|m| code.contains(m)) {
+                if [".ecadd(", ".ecmul(", ".ecpairing("]
+                    .iter()
+                    .any(|m| code.contains(m))
+                {
                     violations.push(format!("{}:{}: {}", p.display(), i + 1, code));
                 }
             }
