@@ -10,6 +10,12 @@ interface IFeeShareSink {
     function notifyReward() external payable;
 }
 
+/// @notice GovernedParameters (TOK1B GOV-S1 G1-2, chain#517): the governed marketplace fee.
+interface IGovernedFee {
+    function MARKETPLACE_FEE_BPS() external view returns (bytes32);
+    function value(bytes32 id) external view returns (uint256);
+}
+
 /// @notice The treasury contract's intake (E2-5 Treasury).
 interface ITreasuryDeposit {
     function deposit() external payable;
@@ -30,9 +36,15 @@ interface ITreasuryDeposit {
 ///         market buy-and-burn path for fees paid in other assets (an on-chain wSALT/USDC pool
 ///         within an oracle band, INV-F4) is not here: its delay and band are [open] in
 ///         salt-economics.toml and wait for the E2-6 oracle ADR. This router accepts SALT only.
+///         The owner set that path's bounds on 2026-11-30 06:45Z (delay 86,400 s, band 200 bps);
+///         they apply when the market path lands, not here.
+///
+///         Fee rate: read on every split from GovernedParameters (G1-2), where governance moves
+///         it within [0, 1500] bps by at most 100 a change (INV-P1, INV-P3; owner 06:45Z). The
+///         router fails closed: a value above FEES_MARKETPLACE_FEE_MAX_BPS reverts (A2C-09).
 ///
 ///         Shares are fractions of v from the generated SaltEconomics constants, so they scale
-///         with the supply (SALT SUPPLY SCALE). Not upgradeable; no owner.
+///         with the supply (SALT SUPPLY SCALE). Not upgradeable.
 contract FeeRouter is ReentrancyGuard {
     struct Split {
         uint256 fee;
@@ -47,6 +59,8 @@ contract FeeRouter is ReentrancyGuard {
     Burner public immutable burner;
     IFeeShareSink public immutable stakers;
     ITreasuryDeposit public immutable treasury;
+    IGovernedFee public immutable params;
+    bytes32 public immutable feeParamId;
 
     mapping(address => uint256) public owed;
     uint256 public totalOwed;
@@ -63,24 +77,47 @@ contract FeeRouter is ReentrancyGuard {
     );
     event Withdrawn(address indexed payee, uint256 amount);
 
+
     error ZeroAddress();
     error ZeroAmount();
     error NothingOwed();
     error PaymentFailed();
     error PlainTransfer();
+    error FeeOutOfBounds(uint256 bps);
 
-    constructor(Burner burner_, IFeeShareSink stakers_, ITreasuryDeposit treasury_) {
-        if (address(burner_) == address(0) || address(stakers_) == address(0) || address(treasury_) == address(0)) {
+    constructor(
+        Burner burner_,
+        IFeeShareSink stakers_,
+        ITreasuryDeposit treasury_,
+        IGovernedFee params_
+    ) {
+        if (
+            address(burner_) == address(0) || address(stakers_) == address(0) || address(treasury_) == address(0)
+                || address(params_) == address(0)
+        ) {
             revert ZeroAddress();
         }
         burner = burner_;
         stakers = stakers_;
         treasury = treasury_;
+        params = params_;
+        feeParamId = params_.MARKETPLACE_FEE_BPS();
+    }
+
+    /// @notice The governed fee in bps, bounded (fail closed).
+    function feeBps() public view returns (uint256 bps) {
+        bps = params.value(feeParamId);
+        if (bps > E.FEES_MARKETPLACE_FEE_MAX_BPS) revert FeeOutOfBounds(bps);
     }
 
     /// @notice The INV-F1 split of a job value v. Treasury takes the remainder of the fee.
-    function split(uint256 v) public pure returns (Split memory s) {
-        s.fee = v * E.FEES_MARKETPLACE_FEE_BPS / BPS;
+    function split(uint256 v) public view returns (Split memory s) {
+        s = splitAt(v, feeBps());
+    }
+
+    /// @notice The split of v at a given fee rate.
+    function splitAt(uint256 v, uint256 feeBps_) public pure returns (Split memory s) {
+        s.fee = v * feeBps_ / BPS;
         s.burn = s.fee * E.FEES_BURN_SHARE_BPS / BPS;
         s.stakers = s.fee * E.FEES_STAKERS_SHARE_BPS / BPS;
         s.treasury = s.fee - s.burn - s.stakers;
