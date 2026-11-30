@@ -541,12 +541,14 @@ fn render() -> String {
         "# TOK1B code-account transfer result. Written by\n\
          # core/execution/tests/tok1b_code_account_transfers.rs with TOK1B_CAT_WRITE=1 after\n\
          # a green run; checked on every run by result_file_is_current. The genesis builder\n\
-         # requires result=PASS before wiring a block-0 contract that receives SALT.\n\
+         # requires schema=1, failures=0 and result=PASS before wiring a block-0 contract\n\
+         # that receives SALT (it is written only after a green run, so failures is 0).\n\
          # Do not edit by hand.\n\
          schema=1\n\
          sources_sha256={}\n\
          cases={}\n\
          case_names={}\n\
+         failures=0\n\
          result=PASS\n",
         sources_sha256(),
         CASES.len(),
