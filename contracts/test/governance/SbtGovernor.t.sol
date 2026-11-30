@@ -63,7 +63,13 @@ contract FixtureElectorate is ISbtElectorate {
     function mintedAt(uint256 id) external view returns (uint64) { return _minted[id]; }
     function liveCount() external view returns (uint256) { return _last(_count) + _extraLive; }
     function liveAt(uint256 id, uint64 t) external view returns (bool) { return _at(_status[id], t) == 1; }
-    function liveCountAt(uint64 t) external view returns (uint256) { return _at(_count, t) + _extraLive; }
+    uint256 internal _underReport; // test knob: report fewer live tokens at a past time
+
+    function setUnderReport(uint256 n) external {
+        _underReport = n;
+    }
+
+    function liveCountAt(uint64 t) external view returns (uint256) { return _at(_count, t) + _extraLive - _underReport; }
 }
 
 /// @notice Target a passed proposal calls.
@@ -74,6 +80,10 @@ contract Box {
     function set(uint256 v) external {
         value = v;
         lastCaller = msg.sender;
+    }
+
+    function boom() external pure {
+        revert("boom");
     }
 }
 
@@ -606,10 +616,140 @@ contract SbtGovernorTest is Test {
         assertEq(forVotes, 1);
     }
 
+    // Owner 2026-11-30 05:20Z: a lapsed or quarantined SBT does not vote until it re-proves; it
+    // leaves the electorate (liveCount reflects it) and is excluded at the snapshot.
+    function test_lapsedTokenExcludedUntilReproof() public {
+        sbt.setLive(K3, false); // lapsed
+        _skip(1);
+        uint256 id1 = _propose(K1, bob);
+        assertEq(gov.getProposal(id1).electorate, 2 + EXTRA_LIVE, "lapsed token leaves the electorate");
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id1, K3));
+        gov.castVote(id1, K3, FOR, _none());
+        sbt.setLive(K3, true); // re-proved
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id1, K3));
+        gov.castVote(id1, K3, FOR, _none()); // still out of the proposal snapshotted while lapsed
+        _skip(1);
+        uint256 id2 = _propose(K1, bob);
+        assertEq(gov.getProposal(id2).electorate, 3 + EXTRA_LIVE);
+        _vote(id2, K3, dave, FOR, _none());
+    }
+
     // Finding 2: the governor holds no SALT, so a proposal carrying value is refused up front.
     function test_valueProposalRefused() public {
         vm.prank(bob);
         vm.expectRevert(SbtGovernor.ValueNotSupported.selector);
         gov.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(box), 1, "");
+    }
+
+    // ---------------------------------------------------------------- TOK-AUD A1-5 survivors
+
+    function test_suspendedTokenCannotDelegateOrReceive() public {
+        sbt.setLive(K2, false);
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotLive.selector, K2));
+        gov.delegate(K2, K1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotLive.selector, K2));
+        gov.delegate(K1, K2);
+    }
+
+    function test_undelegateWithoutDelegationReverts() public {
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotDelegating.selector, K2));
+        gov.undelegate(K2);
+    }
+
+    function test_badSupportReverts() public {
+        uint256 id = _propose(K1, bob);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.BadSupport.selector, uint8(3)));
+        gov.castVote(id, K1, 3, _none());
+    }
+
+    function test_countDelegatedNeedsAVote() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.HasNotVoted.selector, id, K1));
+        gov.countDelegated(id, K1, _one(K2));
+    }
+
+    function test_unknownProposalReverts() public {
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.UnknownProposal.selector, 7));
+        gov.state(7);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.UnknownProposal.selector, 7));
+        gov.tally(7);
+    }
+
+    // Defence in depth (INV-V2): if the electorate under-reports its snapshot count, the tally
+    // still never exceeds the recorded electorate.
+    function test_tallyNeverAboveRecordedElectorate() public {
+        sbt.setExtraLive(0);
+        sbt.setUnderReport(2); // electorate reports 1 of 3
+        _skip(1);
+        uint256 id = _propose(K1, bob);
+        assertEq(gov.getProposal(id).electorate, 1);
+        _vote(id, K1, bob, FOR, _none());
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.TallyAboveElectorate.selector, id));
+        gov.castVote(id, K2, FOR, _none());
+    }
+
+    function test_failedTargetCallRevertsExecute() public {
+        vm.prank(bob);
+        uint256 id = gov.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(box), 0,
+            abi.encodeCall(Box.boom, ()));
+        _vote(id, K1, bob, FOR, _none());
+        _skip(VOTING + 1);
+        gov.queue(id);
+        _skip(TIMELOCK);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.CallFailed.selector,
+            abi.encodeWithSignature("Error(string)", "boom")));
+        gov.execute(id);
+        assertEq(uint8(gov.state(id)), uint8(SbtGovernor.ProposalState.Queued), "still queued after a failed call");
+    }
+
+    // ---------------------------------------------------------------- TOK-AUD A1-5 (G1-5 guards)
+
+    function test_badClassReverts() public {
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.BadClass.selector, uint8(3)));
+        gov.propose(K1, 3, address(box), 0, "");
+    }
+
+    function test_sealedBallotCannotBeOverwritten() public {
+        uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
+        bytes32 h1 = gov.ballotHash(id, K1, FOR, keccak256("a"));
+        bytes32 h2 = gov.ballotHash(id, K1, AGAINST, keccak256("b"));
+        vm.prank(bob);
+        gov.commitVote(id, K1, h1);
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.AlreadyCommitted.selector, id, K1));
+        gov.commitVote(id, K1, h2);
+        assertEq(gov.commitment(id, K1), h1);
+    }
+
+    function test_delegatorCannotCommitSealedBallot() public {
+        vm.prank(carol);
+        gov.delegate(K2, K1);
+        _skip(1);
+        uint256 id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Attestor));
+        bytes32 h = gov.ballotHash(id, K2, FOR, keccak256("c"));
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegatedAtSnapshot.selector, K2));
+        gov.commitVote(id, K2, h);
+    }
+
+    function test_ineligibleTokenCannotCommit() public {
+        uint256 id;
+        sbt.setLive(K3, false);
+        _skip(1);
+        id = _proposeSealed(uint8(SbtGovernor.ProposalClass.Parameter));
+        vm.prank(dave);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotEligible.selector, id, K3));
+        gov.commitVote(id, K3, bytes32(uint256(1)));
     }
 }

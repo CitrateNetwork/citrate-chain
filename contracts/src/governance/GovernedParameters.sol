@@ -97,7 +97,7 @@ contract GovernedParameters {
             if (address(s) == address(0)) revert ZeroSunset();
             if (emergency_ == s.activator() || emergency_ == governor.guardian()) revert RoleOverlap(emergency_);
         }
-        bool sawFee;
+        bool sawFee = false;
         for (uint256 i; i < params.length; ++i) {
             Init memory q = params[i];
             if (q.id == MAX_SUPPLY || q.id == HALVING_PERIOD || q.id == ALLOCATION) revert Immutable(q.id);

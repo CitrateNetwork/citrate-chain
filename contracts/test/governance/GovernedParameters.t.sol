@@ -42,6 +42,12 @@ contract GovernedParametersTest is Test {
         a[0] = _init(FEE, E.FEES_MARKETPLACE_FEE_BPS, 0, E.FEES_MARKETPLACE_FEE_MAX_BPS, STEP);
     }
 
+    /// @dev Deploy through an external call: a constructor revert directly after
+    ///      vm.expectRevert in the test frame ends the test early (only the first check ran).
+    function deployParams(address g, GovernedParameters.Init[] memory a) external returns (GovernedParameters) {
+        return new GovernedParameters(g, a, address(0));
+    }
+
     function setUp() public {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
@@ -128,7 +134,7 @@ contract GovernedParametersTest is Test {
             a[0] = _feeOnly()[0];
             a[1] = _init(fixedIds[i], 1, 0, 2, 1);
             vm.expectRevert(abi.encodeWithSelector(GovernedParameters.Immutable.selector, fixedIds[i]));
-            new GovernedParameters(address(gov), a, address(0));
+            this.deployParams(address(gov), a);
         }
         bytes32 maxSupply = params.MAX_SUPPLY();
         uint256 id = _passParameter(abi.encodeCall(GovernedParameters.set, (maxSupply, 1)));
@@ -142,24 +148,24 @@ contract GovernedParametersTest is Test {
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = _init(FEE, 1_000, 0, 3_000, STEP); // bound above the paper's 15%
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.FixedValueMismatch.selector, FEE));
-        new GovernedParameters(address(gov), a, address(0));
+        this.deployParams(address(gov), a);
         a[0] = _init(FEE, 900, 0, 1_500, STEP); // start other than 10%
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.FixedValueMismatch.selector, FEE));
-        new GovernedParameters(address(gov), a, address(0));
+        this.deployParams(address(gov), a);
         a[0] = _init(FEE, 1_000, 0, 1_500, 0); // zero step
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, FEE));
-        new GovernedParameters(address(gov), a, address(0));
+        this.deployParams(address(gov), a);
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.MissingRequired.selector, FEE));
-        new GovernedParameters(address(gov), new GovernedParameters.Init[](0), address(0));
+        this.deployParams(address(gov), new GovernedParameters.Init[](0));
         GovernedParameters.Init[] memory d = new GovernedParameters.Init[](2);
         d[0] = _feeOnly()[0];
         d[1] = _feeOnly()[0];
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.Duplicate.selector, FEE));
-        new GovernedParameters(address(gov), d, address(0));
+        this.deployParams(address(gov), d);
         vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
-        new GovernedParameters(address(0), _feeOnly(), address(0));
+        this.deployParams(address(0), _feeOnly());
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new GovernedParameters(InitialAdmin.CREATE2_FACTORY, _feeOnly(), address(0));
+        this.deployParams(InitialAdmin.CREATE2_FACTORY, _feeOnly());
     }
 
     function testFuzz_setStaysInBoundsAndOneStep(uint256 to) public {
@@ -172,5 +178,70 @@ contract GovernedParametersTest is Test {
         assertLe(delta, STEP, "INV-P3");
         if (ok) assertEq(v, to);
         else assertEq(v, 1_000);
+    }
+
+    // TOK-AUD A1-5 survivors: genesis-time refusals (INV-P1) and unknown ids.
+    function test_constructorRefusesOutOfBoundsParameters() public {
+        bytes32 other = keccak256("test.other");
+        GovernedParameters.Init[] memory a = new GovernedParameters.Init[](2);
+        a[0] = _feeOnly()[0];
+        a[1] = _init(other, 5, 6, 10, 1); // value below min
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, other));
+        this.deployParams(address(gov), a);
+        a[1] = _init(other, 11, 0, 10, 1); // value above max
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, other));
+        this.deployParams(address(gov), a);
+        a[1] = _init(other, 5, 10, 4, 1); // min above max
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, other));
+        this.deployParams(address(gov), a);
+        a[1] = _init(other, 5, 0, 10, 0); // zero step
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, other));
+        this.deployParams(address(gov), a);
+    }
+
+    function test_constructorRefusesDuplicateParameter() public {
+        bytes32 other = keccak256("test.other");
+        GovernedParameters.Init[] memory a = new GovernedParameters.Init[](3);
+        a[0] = _feeOnly()[0];
+        a[1] = _init(other, 5, 0, 10, 1);
+        a[2] = _init(other, 6, 0, 10, 1);
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.Duplicate.selector, other));
+        this.deployParams(address(gov), a);
+    }
+
+    function test_constructorRequiresFeeParameter() public {
+        GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
+        a[0] = _init(keccak256("test.other"), 5, 0, 10, 1);
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.MissingRequired.selector, FEE));
+        this.deployParams(address(gov), a);
+    }
+
+    function test_unknownIdViewsRevert() public {
+        bytes32 nope = keccak256("nope");
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.UnknownParameter.selector, nope));
+        params.value(nope);
+        vm.expectRevert(abi.encodeWithSelector(GovernedParameters.UnknownParameter.selector, nope));
+        params.bounds(nope);
+        bytes32[] memory ids = params.ids();
+        assertEq(ids.length, 1);
+        assertEq(ids[0], FEE);
+        (uint256 lo, uint256 hi, uint256 step) = params.bounds(FEE);
+        assertEq(lo, 0);
+        assertEq(hi, 1_500);
+        assertEq(step, STEP);
+    }
+
+    function test_setUnknownOrNoChangeRefused() public {
+        bytes32 nope = keccak256("nope");
+        uint256 id = _passParameter(abi.encodeCall(GovernedParameters.set, (nope, 1)));
+        _skip(TIMELOCK);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.CallFailed.selector,
+            abi.encodeWithSelector(GovernedParameters.UnknownParameter.selector, nope)));
+        gov.execute(id);
+        uint256 id2 = _passParameter(abi.encodeCall(GovernedParameters.set, (FEE, 1_000)));
+        _skip(TIMELOCK);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.CallFailed.selector,
+            abi.encodeWithSelector(GovernedParameters.NoChange.selector, FEE)));
+        gov.execute(id2);
     }
 }

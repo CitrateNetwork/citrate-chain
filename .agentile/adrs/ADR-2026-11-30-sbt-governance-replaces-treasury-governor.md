@@ -24,17 +24,28 @@ cancel a queued governance action, both expiring 12 months after mainnet (INV-P5
 
 ## Decision
 
-1. The TOK1B genesis deploys `SbtGovernor`, `GovernedParameters` and `PrivilegedSunset`
-   (`contracts/src/governance/`) and does not deploy `TreasuryGovernor`. Treasury SALT sits in the
-   timelocked treasury contract of ECON-S2 E2-5 (crosswalk X9), whose spending authority is the
-   SbtGovernor.
+1. The TOK1B genesis deploys `SbtGovernor`, `GovernedParameters`, `PrivilegedSunset` and
+   `EmergencyPause` (`contracts/src/governance/`) and does not deploy `TreasuryGovernor`.
+   Treasury SALT sits in the timelocked treasury contract of ECON-S2 E2-5 (crosswalk X9). Lead
+   ruling 2026-11-30: the treasury spends ONLY when the governance timelock (SbtGovernor's
+   queue, timelock and execute) executes a passed SbtGovernor proposal, and only within an
+   enabled spending category; categories are set by such proposals; the guardian can cancel a
+   queued spend proposal until the sunset. Neither SbtGovernor outside an executed proposal nor
+   any EOA can spend.
 2. Guardian: `SbtGovernor.cancel(id)` only, only on a Queued proposal, only while
    `PrivilegedSunset.privilegedActive()`.
-3. Emergency multisig: `GovernedParameters.rollback(id)` only, which restores the value before the
-   last governed change (always within bounds), only while `privilegedActive()`. It cannot set a
-   new value, cannot touch the immutable constants and cannot act on the governor.
-4. Expiry: `PrivilegedSunset.recordMainnet()` is called once by the activator the genesis builder
-   names, at mainnet (GM), and no later than the immutable backstop `latestGm` set at genesis.
+3. Emergency multisig: `GovernedParameters.rollback(id)`, which restores the value before the
+   last governed change (always within bounds), and `EmergencyPause.pause(target, d)`, both only
+   while `privilegedActive()`. Pause (owner 2026-11-30 05:20Z, 06:45Z): only contracts named at
+   genesis, at most 72 hours (259,200 s), expires on its own, and a contract once paused cannot be
+   paused again by the multisig until a passed governance proposal calls `rearm`. The multisig
+   cannot set a new parameter value, cannot touch the immutable constants and cannot act on the
+   governor.
+4. Expiry: `PrivilegedSunset.recordMainnet()` is called once by the activator, which is the
+   SbtGovernor, so GM is recorded by a passed, timelocked governance proposal (owner 2026-11-30
+   05:20Z), and no later than the immutable backstop `latestGm`: genesis-builder input
+   2027-12-31T23:59:59Z (owner 05:20Z), refused at construction if not in the future or more than
+   5 years ahead.
    Both roles end at min(GM, latestGm) + 12 months
    (`SaltEconomics.GOVERNANCE_PRIVILEGED_EXPIRY_MONTHS_AFTER_GM`) whatever the activator does or
    fails to do, and nothing can move that time. There is one sunset: GovernedParameters reads it
@@ -44,15 +55,16 @@ cancel a queued governance action, both expiring 12 months after mainnet (INV-P5
    that removes TreasuryGovernor from the TOK1B genesis spec. Until then the file stays for the
    r1007 tooling that still builds it.
 
-## Open (owner)
+## Owner decisions (2026-11-30 05:20Z, 06:45Z)
 
-- Pause: the paper lets the multisig pause, but no source says what is paused or for how long.
-  An unbounded pause would be a standing veto. Not implemented until the owner decides.
-- The backstop value `latestGm` (latest mainnet date). It is a constructor argument today; the
-  owner may want it in salt-economics.toml. The TLA+ model (SPEC-S1 T1-5) should gain an action
-  that records GM at any time up to the backstop, with INV-P5 still holding (TOK-ECON).
-- The activator: who records GM (the owner's activation key, or a General proposal of the
-  governor itself).
+- Pause scope, duration and renewal: as in decision 3.
+- Backstop 2027-12-31T23:59:59Z and GM by timelocked proposal: as in decision 4.
+- Governance values (constructor inputs until the generated constants land): voting 7 days,
+  reveal 2 days, timelock 14 days (1,209,600 s), execution window 14 days, quorum 2,000 bps of
+  the snapshot electorate with a simple majority for every class; marketplace fee bounds
+  [0, 1,500] bps, step 100.
+- The TLA+ model (SPEC-S1 T1-5) still owes a RecordGM action at any time up to the backstop,
+  with INV-P5 holding (TOK-ECON).
 
 ## Consequences
 

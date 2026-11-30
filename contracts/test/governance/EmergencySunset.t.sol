@@ -8,6 +8,7 @@ import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedParameters.sol";
 import {FixtureElectorate, Box} from "./SbtGovernor.t.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
+import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 
 /// @title EmergencySunsetTest: TOK1B GOV-S1 G1-3, INV-P5, white paper G.7 privileged roles
 contract EmergencySunsetTest is Test {
@@ -31,6 +32,24 @@ contract EmergencySunsetTest is Test {
 
     function _skip(uint256 secs) internal {
         vm.warp(vm.getBlockTimestamp() + secs);
+    }
+
+    // External deploy helpers: a constructor revert right after vm.expectRevert in the test frame
+    // would end the test after its first case.
+    function deploySunset(address a, uint64 latest) external returns (PrivilegedSunset) {
+        return new PrivilegedSunset(a, latest);
+    }
+
+    function deployGov(address g, PrivilegedSunset s) external returns (SbtGovernor) {
+        return new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, g, s);
+    }
+
+    function deployParams(address g, GovernedParameters.Init[] memory a, address e) external returns (GovernedParameters) {
+        return new GovernedParameters(g, a, e);
+    }
+
+    function deployPause(address e, address g, PrivilegedSunset s, address[] memory t) external returns (EmergencyPause) {
+        return new EmergencyPause(e, g, s, t);
     }
 
     function setUp() public {
@@ -159,37 +178,35 @@ contract EmergencySunsetTest is Test {
 
     function test_configChecks() public {
         vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
-        new PrivilegedSunset(address(0), uint64(block.timestamp + 1));
+        this.deploySunset(address(0), uint64(block.timestamp + 1));
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new PrivilegedSunset(InitialAdmin.CREATE2_FACTORY, uint64(block.timestamp + 1));
+        this.deploySunset(InitialAdmin.CREATE2_FACTORY, uint64(block.timestamp + 1));
         vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, uint64(block.timestamp)));
-        new PrivilegedSunset(activator, uint64(block.timestamp));
+        this.deploySunset(activator, uint64(block.timestamp));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian,
+        this.deployGov(guardian,
             PrivilegedSunset(address(0)));
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1,
-            InitialAdmin.CREATE2_FACTORY, sunset);
+        this.deployGov(InitialAdmin.CREATE2_FACTORY, sunset);
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
-        SbtGovernor noRoles = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1,
-            address(0), PrivilegedSunset(address(0)));
+        SbtGovernor noRoles = this.deployGov(address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(GovernedParameters.ZeroSunset.selector);
-        new GovernedParameters(address(noRoles), a, emergency);
+        this.deployParams(address(noRoles), a, emergency);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new GovernedParameters(address(gov), a, InitialAdmin.CREATE2_FACTORY);
+        this.deployParams(address(gov), a, InitialAdmin.CREATE2_FACTORY);
     }
 
     // Review #519 finding 2: no role may be the account that records GM, and the two multisigs differ.
     function test_roleOverlapRefused() public {
         vm.expectRevert(abi.encodeWithSelector(SbtGovernor.RoleOverlap.selector, activator));
-        new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, activator, sunset);
+        this.deployGov(activator, sunset);
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.RoleOverlap.selector, activator));
-        new GovernedParameters(address(gov), a, activator);
+        this.deployParams(address(gov), a, activator);
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.RoleOverlap.selector, guardian));
-        new GovernedParameters(address(gov), a, guardian);
+        this.deployParams(address(gov), a, guardian);
     }
 
     // Review #519 finding 1 (INV-P5): if GM is never recorded the roles still end at latestGm + 12 months.
@@ -231,5 +248,164 @@ contract EmergencySunsetTest is Test {
         vm.prank(address(0));
         vm.expectRevert(abi.encodeWithSelector(SbtGovernor.NotGuardian.selector, address(0)));
         g2.cancel(0);
+    }
+
+    // ---------------------------------------------------------------- owner 2026-11-30 05:20Z / 06:45Z
+
+    uint64 constant OWNER_LATEST_GM = 1_830_297_599; // 2027-12-31T23:59:59Z, genesis-builder input (Q7)
+
+    function test_ownerBackstopAcceptedAtGenesis() public {
+        vm.warp(1_795_996_800); // 2026-11-30T00:00:00Z
+        PrivilegedSunset s = this.deploySunset(activator, OWNER_LATEST_GM);
+        assertEq(s.latestGm(), OWNER_LATEST_GM);
+        assertEq(uint256(s.expiresAt()), uint256(OWNER_LATEST_GM) + s.TERM());
+    }
+
+    // TOK-REV-5 on #519: the backstop is bounded and expiresAt cannot overflow.
+    function test_backstopHundredYearsRefused() public {
+        uint64 far = uint64(vm.getBlockTimestamp() + 100 * 365 days);
+        vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, far));
+        this.deploySunset(activator, far);
+    }
+
+    function test_backstopUint64MaxRefused() public {
+        vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, type(uint64).max));
+        this.deploySunset(activator, type(uint64).max);
+    }
+
+    function test_backstopAtFiveYearsAcceptedAndOneSecondMoreRefused() public {
+        uint64 limit = uint64(vm.getBlockTimestamp()) + sunset.MAX_BACKSTOP_DELAY();
+        PrivilegedSunset s = this.deploySunset(activator, limit);
+        assertGt(s.expiresAt(), limit);
+        vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, limit + 1));
+        this.deploySunset(activator, limit + 1);
+    }
+
+    // Q8: mainnet is recorded by a timelocked governance proposal (activator = the governor).
+    function test_mainnetRecordedByGovernanceProposal() public {
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        PrivilegedSunset s = new PrivilegedSunset(predicted, uint64(vm.getBlockTimestamp() + BACKSTOP));
+        SbtGovernor g = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian, s);
+        assertEq(address(g), predicted);
+        vm.prank(bob);
+        uint256 id = g.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(s), 0,
+            abi.encodeCall(PrivilegedSunset.recordMainnet, ()));
+        vm.prank(bob);
+        g.castVote(id, K1, 1, new uint256[](0));
+        _skip(VOTING + 1);
+        g.queue(id);
+        assertFalse(s.gmRecorded(), "not before the timelock");
+        _skip(TIMELOCK);
+        g.execute(id);
+        assertTrue(s.gmRecorded());
+        assertEq(s.gmAt(), uint64(vm.getBlockTimestamp()));
+    }
+
+    // Q9: emergency pause, named contracts only, at most 72 h, auto-expiry, no renewal without governance.
+    function _pauseFor(address t) internal returns (EmergencyPause p) {
+        address[] memory targets = new address[](1);
+        targets[0] = t;
+        p = this.deployPause(emergency, address(gov), sunset, targets);
+    }
+
+    function test_pauseUnnamedRefused() public {
+        EmergencyPause p = _pauseFor(address(box));
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotNamed.selector, address(params)));
+        p.pause(address(params), 1 hours);
+    }
+
+    function test_pausePast72HoursRefused() public {
+        EmergencyPause p = _pauseFor(address(box));
+        assertEq(p.MAX_PAUSE(), 259_200);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.PauseTooLong.selector, uint64(72 hours + 1)));
+        p.pause(address(box), 72 hours + 1);
+        vm.prank(emergency);
+        vm.expectRevert(EmergencyPause.ZeroDuration.selector);
+        p.pause(address(box), 0);
+    }
+
+    function test_pauseExpiresOnItsOwn() public {
+        EmergencyPause p = _pauseFor(address(box));
+        vm.prank(emergency);
+        p.pause(address(box), 72 hours);
+        assertTrue(p.isPaused(address(box)));
+        _skip(72 hours - 1);
+        assertTrue(p.isPaused(address(box)));
+        _skip(1);
+        assertFalse(p.isPaused(address(box)));
+    }
+
+    function test_noRenewalWithoutGovernance() public {
+        EmergencyPause p = _pauseFor(address(box));
+        vm.prank(emergency);
+        p.pause(address(box), 1 hours);
+        _skip(1 hours);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.PauseUsed.selector, address(box)));
+        p.pause(address(box), 1 hours);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotGovernor.selector, emergency));
+        p.rearm(address(box));
+        // A passed, timelocked General proposal re-arms it.
+        vm.prank(bob);
+        uint256 id = gov.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(p), 0,
+            abi.encodeCall(EmergencyPause.rearm, (address(box))));
+        vm.prank(bob);
+        gov.castVote(id, K1, 1, new uint256[](0));
+        _skip(VOTING + 1);
+        gov.queue(id);
+        _skip(TIMELOCK);
+        gov.execute(id);
+        vm.prank(emergency);
+        p.pause(address(box), 1 hours);
+        assertTrue(p.isPaused(address(box)));
+    }
+
+    function test_pauseOnlyEmergencyAndBeforeSunset() public {
+        EmergencyPause p = _pauseFor(address(box));
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotEmergency.selector, guardian));
+        p.pause(address(box), 1 hours);
+        vm.warp(sunset.expiresAt());
+        vm.prank(emergency);
+        vm.expectRevert(EmergencyPause.EmergencyExpired.selector);
+        p.pause(address(box), 1 hours);
+    }
+
+    function test_pauseConfigChecks() public {
+        address[] memory dup = new address[](2);
+        dup[0] = address(box);
+        dup[1] = address(box);
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.DuplicateTarget.selector, address(box)));
+        this.deployPause(emergency, address(gov), sunset, dup);
+        address[] memory none = new address[](0);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
+        this.deployPause(address(0), address(gov), sunset, none);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
+        this.deployPause(emergency, address(0), sunset, none);
+        EmergencyPause p = _pauseFor(address(box));
+        vm.prank(address(gov));
+        vm.expectRevert(abi.encodeWithSelector(EmergencyPause.NotNamed.selector, address(params)));
+        p.rearm(address(params));
+    }
+
+    // Owner 06:45Z values as constructor inputs (generated constants once the values PR lands).
+    function test_ownerGovernanceValues() public {
+        SbtGovernor g = new SbtGovernor(ISbtElectorate(address(sbt)), 7 days, 2 days, 14 days, 14 days, 2_000,
+            guardian, sunset);
+        assertEq(g.votingPeriod(), 7 days);
+        assertEq(g.revealPeriod(), 2 days);
+        assertEq(g.timelockDelay(), 1_209_600);
+        assertEq(g.executionWindow(), 14 days);
+        assertEq(g.quorumBps(), 2_000);
+        GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
+        a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
+        GovernedParameters q = new GovernedParameters(address(g), a, emergency);
+        (uint256 lo, uint256 hi, uint256 step) = q.bounds(FEE);
+        assertEq(lo, 0);
+        assertEq(hi, 1_500);
+        assertEq(step, 100);
     }
 }
