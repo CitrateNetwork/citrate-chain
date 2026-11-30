@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "about": "TOK1B A1-4, ADR CV-13: one signed audit-freeze tag on the genesis commit 0.6.0 ships (TOK1B block 0 with the V60-GEN contracts). commit and genesis.hash stay null until GEN-S1 tags it; checked by verification/check_audit_freeze.py",
+  "freeze": {
+    "tag": "audit-freeze/tok1b-genesis",
+    "commit": null,
+    "scope": [
+      "contracts/src/governance/",
+      "contracts/src/genesis/",
+      "contracts/src/core_membership/",
+      "contracts/src/lib/SaltEconomics.sol",
+      "contracts/src/ValidatorRegistry.sol",
+      "contracts/script/lib/V060GenesisSpec.sol",
+      "contracts/script/DeployV060Genesis.s.sol",
+      "core/genesis/",
+      "core/economics/",
+      "core/consensus/",
+      "specs/tla/tok1b/"
+    ]
+  },
+  "allowed_signers": null,
+  "genesis": {
+    "hash": null,
+    "pins": []
+  }
+}
