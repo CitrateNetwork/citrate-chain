@@ -93,7 +93,12 @@ abstract contract NonRevocationReproof {
         a.attestor = attestor;
         a.asOf = asOf;
         emit Attested(tokenId, attestor, asOf, asOf + revocationLimit, 0);
+        _onAttested(tokenId, asOf);
     }
+
+    /// @dev Called after every accepted attestation (mint bind and each re-proof). MemberSBT v2
+    ///      records its attestation history here and rejoins a lapsed token (A2C-15). Default: none.
+    function _onAttested(uint256 tokenId, uint64 asOf) internal virtual {}
 
     // ── re-proof ───────────────────────────────────────────────────────
 
@@ -147,6 +152,7 @@ abstract contract NonRevocationReproof {
         a.asOf = asOf;
         a.nonce = nonce + 1;
         emit Attested(tokenId, attestor, asOf, asOf + revocationLimit, nonce + 1);
+        _onAttested(tokenId, asOf);
     }
 
     // ── views (X5 / X7 / payout consumers) ─────────────────────────────

@@ -135,3 +135,13 @@ The 50 Medium findings are NOT enumerated here. They're a separate Sprint-1.5 pu
 ### T4-T5. `timestamp` (Low, 2)
 
 - `CitrateMembershipVerifier.verify` (`block.timestamp - supersededAt >= rootGrace`) and `NonRevocationReproof.attestationStatus` (`block.timestamp < attestedUntil`): 🟢 **FALSE-POSITIVE / design**. The mechanism is time-based by specification (grace window of 1 hour, d = 30 days); producer timestamp skew of seconds is negligible at those scales. Modelled in `specs/tla/tok1b/NonRevocation.tla`.
+
+## TOK1B identity contracts (MemberSBT v2, chain#530): Medium triage (TOK-A2C A2-3, 2026-11-30)
+
+TOK1B class-C bar: no new High or Medium. TOK-A2C's Slither 0.11.3 run (solc 0.8.36) at ab822637 reported four new Medium results in `src/identity/MemberSBTv2.sol`.
+
+| Id | Detector | Location | Disposition | Rationale |
+|---|---|---|---|---|
+| TOK1B-I3-3-EQ | incorrect-equality | `_record` (assert on push results) | FIXED | The assert was removed. |
+| TOK1B-I3-3-UR | unused-return (x2) | `_record`: `Checkpoints.Trace208.push` | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the argument just written and the previous one is not needed; OZ Votes ignores them the same way. The write happens whatever the return value. |
+| TOK1B-I3-3-RE | reentrancy-no-eth | `mint` (state written after `registry.consumeMint`) | FIXED | `registry.consumeMint` is now the last statement (checks, effects, interactions). `verify` is a view (staticcall). The callees are immutable: the verifier and the registry. |

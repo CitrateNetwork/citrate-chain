@@ -9,6 +9,7 @@ import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.s
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {Governable} from "../../src/lib/Governable.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
+import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S3 I3-3. BDD planset 04 F2; invariants INV-I1..I6, INV-I8; ISbtElectorate
 ///         (TOK-GOV, chain#514) conformance; X5 chain-side ABI (codex/LOG.md). Runs the REAL
@@ -19,6 +20,7 @@ contract MemberSBTv2Test is Test {
     MemberSBTv2 internal sbt;
     CitrateMembershipVerifier internal ver;
     SignalBoundSemaphoreVerifier internal sem;
+    ClassGovernorHarness internal regGov; // SbtGovernor stand-in for the registry (Attestor class)
 
     address internal gov = address(0x60F);
     address internal kycA = address(0xA1);
@@ -41,16 +43,27 @@ contract MemberSBTv2Test is Test {
 
     function setUp() public {
         vm.warp(T0);
-        reg = new AttestorRegistry(gov, 3600, 500, 3300); // owner 2026-11-30 06:45Z
+        regGov = new ClassGovernorHarness();
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](3);
+        init[0] = AttestorRegistry.InitialAttestor(kycA, 1, 100, 3300);
+        init[1] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 2500);
+        init[2] = AttestorRegistry.InitialAttestor(kybB, 2, 100, 3300);
+        reg = new AttestorRegistry(
+            AttestorRegistry.Config({
+                governor: address(regGov),
+                guardian: address(0x6A7D),
+                sunset: address(new SunsetHarness()),
+                mintEpochSeconds: 3600, // owner 2026-11-30 06:45Z
+                maxMintCap: 500,
+                maxGovCapBps: 3300
+            }),
+            address(0),
+            init
+        );
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, GRACE);
         sbt = new MemberSBTv2(reg, ver, gov, WINDOW, slasher);
-        vm.startPrank(gov);
-        reg.addAttestor(kycA, 1, 100, 3300);
-        reg.addAttestor(kycC, 1, 100, 2500);
-        reg.addAttestor(kybB, 2, 100, 3300);
-        reg.setMinter(1, address(sbt));
-        vm.stopPrank();
+        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setMinter, (uint8(1), address(sbt))));
         _commit(kycA, 7, ROOT);
         _commit(kycC, 8, ROOT + 1);
     }
@@ -263,8 +276,7 @@ contract MemberSBTv2Test is Test {
     }
 
     function test_mint_capReached_reverts() public {
-        vm.prank(gov);
-        reg.setMintCap(kycA, 1);
+        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setMintCap, (kycA, uint32(1))));
         _mintAlice();
         _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA), bob, kycA, ROOT, N_BOB);
     }
@@ -456,9 +468,9 @@ contract MemberSBTv2Test is Test {
         vm.warp(back);
         _reproveNow(1, ROOT + 50, N_ALICE);
         assertTrue(sbt.isAttested(1));
-        assertFalse(sbt.isLive(1)); // still Lapsed: rejoining takes the (permissionless) sync
+        assertTrue(sbt.isLive(1)); // the re-proof itself rejoins (A2C-15 hook)
         vm.prank(stranger);
-        assertTrue(sbt.syncAttestation(1));
+        assertFalse(sbt.syncAttestation(1)); // nothing left to sync
         assertEq(sbt.statusOf(1), 1);
         assertEq(sbt.liveCount(), 1);
         assertEq(sbt.liveByAttestor(kycA), 1);
@@ -505,6 +517,76 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
         assertFalse(sbt.isLive(1));
         assertEq(sbt.liveCount(), 0);
+    }
+
+    // ── internal audit A2C-02 / A2C-15 (TOK-A2C, chain#530) ───────────
+
+    /// A2C-02: a lapsed token suspended mid-flight stays suspended after a re-proof and a sync.
+    function test_suspend_lapsedToken_staysSuspendedAfterReproof() public {
+        _mintAlice();
+        uint64 lapsedAt = T0 + WINDOW + 1;
+        vm.warp(lapsedAt);
+        vm.prank(alice);
+        sbt.syncAttestation(1); // the holder moves it to Lapsed itself
+        assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
+        vm.prank(slasher);
+        sbt.suspend(1); // evidence lands while Lapsed: accepted
+        assertEq(sbt.statusOf(1), 2);
+        vm.warp(lapsedAt + 1 hours);
+        _commit(kycA, 9500, ROOT + 95);
+        CitrateMembershipVerifier.MembershipProof memory p =
+            _proofMsg(ROOT + 95, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
+        vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, uint256(1)));
+        sbt.reprove(1, p);
+        vm.prank(stranger);
+        assertFalse(sbt.syncAttestation(1));
+        assertEq(sbt.statusOf(1), 2);
+        assertFalse(sbt.isLive(1));
+        assertEq(sbt.liveCount(), 0);
+        // only the slasher or governance lifts it; it then lands Lapsed (not attested)
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotStatusAuthority.selector, stranger));
+        sbt.unsuspend(1);
+        vm.prank(gov);
+        sbt.unsuspend(1);
+        assertEq(sbt.statusOf(1), sbt.STATUS_LAPSED());
+    }
+
+    /// A2C-02: an atomic suspend works on an unsynced lapsed token too.
+    function test_suspend_unsyncedLapsedToken() public {
+        _mintAlice();
+        vm.warp(T0 + WINDOW + 1);
+        vm.prank(slasher);
+        sbt.suspend(1);
+        assertEq(sbt.statusOf(1), 2);
+        assertEq(sbt.liveCount(), 0);
+    }
+
+    /// A2C-15: liveAt uses the attestation in force at t, not the current one: a token lapsed at
+    /// t, never synced, then re-proved later, reads NOT live at t.
+    function test_liveAt_usesAttestationAtT() public {
+        _mintAlice();
+        uint64 t = T0 + WINDOW + 1 days; // lapsed here, nobody syncs
+        vm.warp(t + 1 days);
+        _reproveNow(1, ROOT + 96, N_ALICE);
+        assertTrue(sbt.isLive(1));
+        assertFalse(sbt.liveAt(1, t));
+        assertTrue(sbt.liveAt(1, T0 + 1 days));
+        assertTrue(sbt.liveAt(1, t + 1 days));
+    }
+
+    /// A2C-15: metadata names each status, Lapsed included.
+    function test_statusName_coversLapsed() public {
+        _mintAlice();
+        _mint(bob, kycC, ROOT + 1, N_BOB);
+        assertEq(sbt.statusName(1), "active");
+        vm.prank(slasher);
+        sbt.suspend(2);
+        assertEq(sbt.statusName(2), "suspended");
+        vm.warp(T0 + WINDOW + 1);
+        sbt.syncAttestation(1);
+        assertEq(sbt.statusName(1), "lapsed");
+        assertEq(sbt.statusName(99), "none");
     }
 
     // ── X5 addendum for NodeGrantPool (TOK-ECON2, chain#528): identityOf, isEligible ──
@@ -560,9 +642,7 @@ contract MemberSBTv2Test is Test {
         vm.warp(late + 1);
         _reproveNow(2, ROOT + 80, N_BOB);
         assertTrue(sbt.isPayoutEligible(2));
-        assertFalse(sbt.isEligible(2));
-        sbt.syncAttestation(2);
-        assertTrue(sbt.isEligible(2));
+        assertTrue(sbt.isEligible(2)); // the re-proof rejoins at once (A2C-15 hook)
     }
 
     /// X7 (TOK-CONS, chain#524): attestedUntil(uint256) returns (uint64) is a public view on

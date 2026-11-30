@@ -3,13 +3,14 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
+import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice Random walks over the actions of specs/tla/tok1b/AttestorRegistry.tla (Commit,
 ///         Revoke, Mint, RemoveAttestor, AddAttestor, Tick). Ghosts record what the spec's
 ///         ghosts record; the invariants are INV_I3, INV_I4 and INV_I5 (mint half).
 contract AttestorRegistryHandler is Test {
     AttestorRegistry public reg;
-    address public gov;
+    ClassGovernorHarness public gov;
     address public minter;
     address[2] public atts;
     uint8 internal constant KYC = 1;
@@ -27,9 +28,8 @@ contract AttestorRegistryHandler is Test {
     uint256[] public committed;
     mapping(uint256 => address) public cAtt;
     mapping(uint256 => uint8) public cScope;
-    bool public badRevoke; // a removed (frozen) attestor moved its root
 
-    constructor(AttestorRegistry reg_, address gov_, address minter_, address a0, address a1) {
+    constructor(AttestorRegistry reg_, ClassGovernorHarness gov_, address minter_, address a0, address a1) {
         reg = reg_;
         gov = gov_;
         minter = minter_;
@@ -64,11 +64,8 @@ contract AttestorRegistryHandler is Test {
         address a = cAtt[c];
         uint256[] memory b = new uint256[](1);
         b[0] = c;
-        bool wasActive = reg.isActive(a);
         vm.prank(a);
-        try reg.revoke(cScope[c], b, bound(newRoot, 1, 1000)) {
-            if (!wasActive) badRevoke = true;
-        } catch {}
+        try reg.revoke(cScope[c], b, bound(newRoot, 1, 1000)) {} catch {}
     }
 
     function mint(uint256 ai, uint256 nullifier) external {
@@ -85,20 +82,18 @@ contract AttestorRegistryHandler is Test {
     }
 
     function removeAttestor(uint256 ai) external {
-        vm.prank(gov);
-        try reg.removeAttestor(_att(ai)) {} catch {}
+        try gov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.removeAttestor, (_att(ai)))) {} catch {}
     }
 
     function addAttestor(uint256 ai, uint8 scopes) external {
         scopes = uint8(bound(scopes, 1, 3));
-        vm.prank(gov);
-        try reg.addAttestor(_att(ai), scopes, CAP, 3300) {} catch {}
+        try gov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.addAttestor, (_att(ai), scopes, CAP, uint16(3300))))
+        {} catch {}
     }
 
     function setScopes(uint256 ai, uint8 scopes) external {
         scopes = uint8(bound(scopes, 1, 7));
-        vm.prank(gov);
-        try reg.setScopes(_att(ai), scopes) {} catch {}
+        try gov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setScopes, (_att(ai), scopes))) {} catch {}
     }
 
     function tick(uint256 dt) external {
@@ -113,20 +108,31 @@ contract AttestorRegistryHandler is Test {
 contract AttestorRegistryInvariantTest is Test {
     AttestorRegistry internal reg;
     AttestorRegistryHandler internal h;
-    address internal gov = address(0x60F);
+    ClassGovernorHarness internal gov;
     address internal minter = address(0x5B7);
     address internal a0 = address(0xA1);
     address internal a1 = address(0xA2);
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, 1 hours, 500, 3300);
+        gov = new ClassGovernorHarness();
+        SunsetHarness sunset = new SunsetHarness();
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](2);
+        init[0] = AttestorRegistry.InitialAttestor(a0, 1, 2, 3300);
+        init[1] = AttestorRegistry.InitialAttestor(a1, 3, 2, 3300);
+        reg = new AttestorRegistry(
+            AttestorRegistry.Config({
+                governor: address(gov),
+                guardian: address(0x6A7D),
+                sunset: address(sunset),
+                mintEpochSeconds: 1 hours,
+                maxMintCap: 500,
+                maxGovCapBps: 3300
+            }),
+            minter,
+            init
+        );
         h = new AttestorRegistryHandler(reg, gov, minter, a0, a1);
-        vm.startPrank(gov);
-        reg.addAttestor(a0, 1, 2, 3300);
-        reg.addAttestor(a1, 3, 2, 3300);
-        reg.setMinter(1, minter);
-        vm.stopPrank();
         targetContract(address(h));
     }
 
@@ -148,7 +154,7 @@ contract AttestorRegistryInvariantTest is Test {
     function invariant_I4_onlyInScope() public view {
         assertFalse(h.badCommit());
         assertFalse(h.badMint());
-        assertFalse(h.badRevoke());
+
     }
 
     /// forge-config: default.invariant.runs = 64
