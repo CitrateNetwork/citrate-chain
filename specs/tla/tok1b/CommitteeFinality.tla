@@ -1,0 +1,226 @@
+-------------------------- MODULE CommitteeFinality --------------------------
+(***************************************************************************)
+(* TOK1B SPEC-S2 T2-4. Identity-weighted committee finality (CONS-S2 C2-2,  *)
+(* C2-3, C2-4; key binding CONS-S1 C1-3). Source: white paper v0.4 Part H.3 *)
+(* and Internal annex 1; planset 02_ARCHITECTURE section 3.2, 03_TLA_SPECS  *)
+(* (INV-C1..C6), 04_FEATURES_BDD F3. Base: specs/tla/consensus/            *)
+(* CheckpointFinalitySafety.tla; its _committees config (committees per    *)
+(* candidate block) is the finding this module closes. Context:            *)
+(* docs/tok1b/T2-1_AUDIT_CONTEXT.md sections 5 and 7.                      *)
+(*                                                                         *)
+(* Each checkpoint step has ONE committee, fixed when the step begins, for  *)
+(* every candidate block. While eligible weight is below FullSetBelow      *)
+(* (10 x C in the protocol) the committee is the whole eligible set; above  *)
+(* it members self-select by private VRF from the beacon. The VRF draw is   *)
+(* abstracted as any committee that satisfies assumption A-2 (faulty weight *)
+(* below one third of the committee's weight); the sampling probability is  *)
+(* the separate analytic result (gate g4-sampling). A checkpoint finalizes  *)
+(* with more than two thirds of the committee's weight voting for it.       *)
+(* Honest members keep a durable signed-vote record (one vote per step).   *)
+(* Faulty members vote freely. A faulty member that registered an           *)
+(* aggregation key without a proof of possession (a rogue key) can forge    *)
+(* an aggregate that appears to contain other members' votes.              *)
+(* A member that misses MissLimit consecutive steps (24 in the protocol)    *)
+(* leaves the eligible set until it votes again (INV-C6).                  *)
+(*                                                                         *)
+(* Fairness (for INV_C3): evidence submission is weakly fair; anyone may   *)
+(* submit, so an equivocation is eventually slashed.                       *)
+(*                                                                         *)
+(* Modes (mutation switches for the negative configs):                     *)
+(*   PerCandidate  FALSE: one committee per step (design); TRUE: each       *)
+(*                 candidate block draws its own (the r1007 _committees model) *)
+(*   AssumeA2      TRUE: every committee has < 1/3 faulty weight            *)
+(*   PoPCheck      TRUE: aggregation keys need a proof of possession        *)
+(*   KeyBindCheck  TRUE: one VRF key per token                              *)
+(*   LivenessRule  TRUE: MissLimit missed steps leave the eligible set      *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+    Members,        \* membership tokens with weight (from IdentityWeight)
+    Faulty,         \* faulty tokens (subset of Members)
+    Weight,         \* [Members -> Nat \ {0}], capped weight
+    Hashes,         \* candidate checkpoint blocks per step (siblings)
+    NSteps,         \* number of checkpoint steps modelled
+    FullSetBelow,   \* eligible weight below which the full set votes (10 x C)
+    MinCommittee,   \* smallest committee that may finalize
+    MissLimit,      \* consecutive missed steps before leaving the eligible set (24)
+    MaxVrfKeys,
+    PerCandidate, AssumeA2, PoPCheck, KeyBindCheck, LivenessRule
+
+UnitWeight == [m \in Members |-> 1]
+
+Steps == 1..NSteps
+Honest == Members \ Faulty
+
+RECURSIVE SumW(_)
+SumW(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Weight[x] + SumW(S \ {x})
+
+\* More than two thirds of the committee's weight.
+Quorum(S) == (2 * SumW(S)) \div 3 + 1
+
+VARIABLES
+    cur,        \* current checkpoint step (0 before the first)
+    comm,       \* [Steps \X Hashes -> SUBSET Members]: committee counting for (step, block)
+    votes,      \* SUBSET (Members \X Steps \X Hashes): votes sent (or forged into aggregates)
+    fin,        \* [Steps -> SUBSET Hashes]: finalized blocks per step
+    blsKey,     \* [Members -> {"none", "pop", "rogue"}]
+    vrfKeys,    \* [Members -> 0..MaxVrfKeys]
+    missed,     \* [Members -> 0..MissLimit]: consecutive missed steps
+    slashed,    \* [Members -> BOOLEAN]
+    selOK       \* ghost: every committee met the full-set rule when drawn
+
+vars == <<cur, comm, votes, fin, blsKey, vrfKeys, missed, slashed, selOK>>
+
+TypeOK ==
+    /\ cur \in 0..NSteps
+    /\ comm \in [Steps \X Hashes -> SUBSET Members]
+    /\ votes \subseteq Members \X Steps \X Hashes
+    /\ fin \in [Steps -> SUBSET Hashes]
+    /\ blsKey \in [Members -> {"none", "pop", "rogue"}]
+    /\ vrfKeys \in [Members -> 0..MaxVrfKeys]
+    /\ missed \in [Members -> 0..MissLimit]
+    /\ slashed \in [Members -> BOOLEAN]
+    /\ selOK \in BOOLEAN
+
+Eligible ==
+    {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1
+                     /\ (LivenessRule => missed[m] < MissLimit)}
+
+\* A committee the VRF draw may produce from the eligible set (A-2 when assumed).
+Drawable(S) ==
+    /\ S \subseteq Eligible
+    /\ Cardinality(S) >= MinCommittee
+    /\ AssumeA2 => 3 * SumW(S \cap Faulty) < SumW(S)
+    /\ SumW(Eligible) < FullSetBelow => S = Eligible
+
+VotedAt(m, s) == \E h \in Hashes : <<m, s, h>> \in votes
+Equivocated(m) == \E s \in Steps, h1, h2 \in Hashes : h1 # h2 /\ <<m, s, h1>> \in votes /\ <<m, s, h2>> \in votes
+
+Init ==
+    /\ cur = 0
+    /\ comm = [x \in Steps \X Hashes |-> {}]
+    /\ votes = {}
+    /\ fin = [s \in Steps |-> {}]
+    /\ blsKey = [m \in Members |-> IF m \in Honest THEN "pop" ELSE "none"]
+    /\ vrfKeys = [m \in Members |-> 1]
+    /\ missed = [m \in Members |-> 0]
+    /\ slashed = [m \in Members |-> FALSE]
+    /\ selOK = TRUE
+
+\* Aggregation key registration (BLS12-381); a rogue key is possible only without PoP.
+RegisterBls(m, kind) ==
+    /\ blsKey[m] = "none"
+    /\ kind \in {"pop"} \cup (IF ~PoPCheck /\ m \in Faulty THEN {"rogue"} ELSE {})
+    /\ blsKey' = [blsKey EXCEPT ![m] = kind]
+    /\ UNCHANGED <<cur, comm, votes, fin, vrfKeys, missed, slashed, selOK>>
+
+\* A token binds a further VRF key (grinding surface, CRY-M2) only without the check.
+AddVrfKey(m) ==
+    /\ ~KeyBindCheck
+    /\ vrfKeys[m] < MaxVrfKeys
+    /\ vrfKeys' = [vrfKeys EXCEPT ![m] = @ + 1]
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, missed, slashed, selOK>>
+
+\* Step s begins: the previous committee's non-voters miss a step, voters reset;
+\* then the committee for s is drawn from the eligible set.
+BeginStep ==
+    /\ cur < NSteps
+    /\ LET s == cur + 1
+           prev == IF cur = 0 THEN {} ELSE UNION {comm[<<cur, h>>] : h \in Hashes}
+           missed1 == [m \in Members |->
+                         IF cur = 0 \/ m \notin prev THEN missed[m]
+                         ELSE IF VotedAt(m, cur) THEN 0
+                         ELSE IF missed[m] < MissLimit THEN missed[m] + 1 ELSE MissLimit]
+           el1 == {m \in Members : /\ ~slashed[m] /\ blsKey[m] # "none" /\ vrfKeys[m] >= 1
+                                   /\ (LivenessRule => missed1[m] < MissLimit)}
+           Draw(S) == /\ S \subseteq el1
+                      /\ Cardinality(S) >= MinCommittee
+                      /\ AssumeA2 => 3 * SumW(S \cap Faulty) < SumW(S)
+                      /\ SumW(el1) < FullSetBelow => S = el1
+       IN /\ missed' = missed1
+          /\ cur' = s
+          /\ IF PerCandidate
+               THEN \E f \in [Hashes -> SUBSET el1] :
+                      /\ \A h \in Hashes : Draw(f[h])
+                      /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN f[x[2]] ELSE comm[x]]
+                      /\ selOK' = (selOK /\ \A h \in Hashes : (SumW(el1) < FullSetBelow => f[h] = el1))
+               ELSE \E S \in SUBSET el1 :
+                      /\ Draw(S)
+                      /\ comm' = [x \in Steps \X Hashes |-> IF x[1] = s THEN S ELSE comm[x]]
+                      /\ selOK' = (selOK /\ (SumW(el1) < FullSetBelow => S = el1))
+    /\ UNCHANGED <<votes, fin, blsKey, vrfKeys, slashed>>
+
+\* A committee member votes for a candidate of the current step. Honest members
+\* sign at most one block per step (durable signed-vote record).
+Vote(m, h) ==
+    /\ cur >= 1
+    /\ m \in comm[<<cur, h>>]
+    /\ m \in Honest => ~VotedAt(m, cur)
+    /\ votes' = votes \cup {<<m, cur, h>>}
+    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, selOK>>
+
+\* A faulty member with a rogue aggregation key forges an aggregate for h that
+\* verifies as if every committee member had signed it.
+ForgeAggregate(f, h) ==
+    /\ cur >= 1 /\ f \in Faulty /\ blsKey[f] = "rogue"
+    /\ f \in comm[<<cur, h>>]
+    /\ votes' = votes \cup {<<m, cur, h>> : m \in comm[<<cur, h>>]}
+    /\ UNCHANGED <<cur, comm, fin, blsKey, vrfKeys, missed, slashed, selOK>>
+
+\* A node finalizes h at the current step on a weight quorum of its committee.
+Finalize(h) ==
+    /\ cur >= 1
+    /\ LET S == comm[<<cur, h>>]
+       IN /\ SumW({m \in S : <<m, cur, h>> \in votes}) >= Quorum(S)
+    /\ fin' = [fin EXCEPT ![cur] = @ \cup {h}]
+    /\ UNCHANGED <<cur, comm, votes, blsKey, vrfKeys, missed, slashed, selOK>>
+
+\* Anyone submits two conflicting signatures of m at one step: slash (100%).
+SubmitEvidence(m) ==
+    /\ Equivocated(m) /\ ~slashed[m]
+    /\ slashed' = [slashed EXCEPT ![m] = TRUE]
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, missed, selOK>>
+
+\* An inactive member votes again (a liveness vote) and rejoins the eligible set.
+Rejoin(m) ==
+    /\ missed[m] = MissLimit /\ ~slashed[m]
+    /\ missed' = [missed EXCEPT ![m] = 0]
+    /\ UNCHANGED <<cur, comm, votes, fin, blsKey, vrfKeys, slashed, selOK>>
+
+Next ==
+    \/ BeginStep
+    \/ \E m \in Members, h \in Hashes : Vote(m, h)
+    \/ \E f \in Faulty, h \in Hashes : ForgeAggregate(f, h)
+    \/ \E h \in Hashes : Finalize(h)
+    \/ \E m \in Members : SubmitEvidence(m) \/ Rejoin(m) \/ AddVrfKey(m)
+    \/ \E m \in Members, k \in {"pop", "rogue"} : RegisterBls(m, k)
+
+Spec == Init /\ [][Next]_vars
+LiveSpec == Spec /\ \A m \in Members : WF_vars(SubmitEvidence(m))
+
+-----------------------------------------------------------------------------
+(* Invariants, named after the white paper tags *)
+
+\* INV-C1: one committee per checkpoint step for every candidate, drawn from the
+\* eligible set; the full eligible set while its weight is below FullSetBelow.
+INV_C1 ==
+    /\ \A s \in Steps, h1, h2 \in Hashes : comm[<<s, h1>>] = comm[<<s, h2>>]
+    /\ selOK
+
+\* INV-C2: no two conflicting checkpoints finalize at one step.
+INV_C2 == \A s \in Steps : Cardinality(fin[s]) <= 1
+
+\* INV-C3: any equivocation leads to slashing (liveness, under LiveSpec).
+INV_C3 == \A m \in Members : Equivocated(m) ~> slashed[m]
+
+\* INV-C4: every eligible member's aggregation key came with a proof of possession.
+INV_C4 == \A m \in Eligible : blsKey[m] = "pop"
+
+\* INV-C5: each token has exactly one bound VRF key.
+INV_C5 == \A m \in Members : vrfKeys[m] = 1
+
+\* INV-C6: a member that missed MissLimit consecutive steps is not eligible.
+INV_C6 == \A m \in Members : missed[m] >= MissLimit => m \notin Eligible
+
+=============================================================================
