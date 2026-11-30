@@ -65,3 +65,24 @@ fn total_supply_is_the_tok1b_canon() {
     // not the 1T SALT of the r1007 testnet. Flips green in the owner-merged genesis PR.
     assert_eq!(citrate_economics::TOTAL_SUPPLY, g::SUPPLY_MAX_SUPPLY_SALT);
 }
+
+#[test]
+fn open_constants_fail_closed() {
+    // salt-economics.toml [open.key.*]: no value until the owner sets one, and require()
+    // refuses every one of them (consumers E1-1, E1-3, E2-1, E2-4, C2-4).
+    assert!(!g::OPEN_CONSTANTS.is_empty());
+    for (name, value) in g::OPEN_CONSTANTS {
+        assert_eq!(
+            value, None,
+            "{name} must stay unset until the owner decides"
+        );
+        assert_eq!(g::require(value, name), Err(g::OpenConstant(name)));
+    }
+    assert_eq!(
+        g::require(g::ORACLE_STALENESS_SECONDS, "ORACLE_STALENESS_SECONDS")
+            .unwrap_err()
+            .to_string(),
+        "economics constant ORACLE_STALENESS_SECONDS is [open]: no owner value yet"
+    );
+    assert_eq!(g::require(Some(7), "X"), Ok(7));
+}
