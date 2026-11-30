@@ -144,10 +144,16 @@ class EconConfig(unittest.TestCase):
         self.assertFalse(any("base_stake" in n for n in c["open"]["names"]))
         # Still open: the security-floor bounds are ceremony inputs (never in a repo file) and the
         # treasury timelock awaits an owner value.
-        oracle_v2 = {"oracle_min_update_interval_seconds", "oracle_max_report_lag_seconds",
-                     "oracle_quote_twap_window_seconds", "oracle_max_venue_dispersion_bps",
-                     "oracle_committee_min_members", "oracle_committee_quorum_bps",
-                     "oracle_committee_min_quorum_count", "oracle_committee_max_term_seconds"}
+        # Oracle v2 (ADR fed#745): five keys set by the LEAD DECISION (OWNER-DELEGATED) Q24
+        # (2026-11-30 07:39Z); report lag, venue dispersion and seat term still await a value.
+        o = c["oracle"]
+        self.assertEqual((o["committee_min_members"], o["committee_quorum_bps"],
+                          o["committee_min_quorum_count"], o["quote_twap_window_seconds"],
+                          o["min_update_interval_seconds"], o["staleness_seconds"],
+                          o["max_move_bps_per_update"], o["min_venues"]),
+                         (5, 6_700, 3, 1_800, 60, 900, 500, 3))
+        oracle_v2 = {"oracle_max_report_lag_seconds", "oracle_max_venue_dispersion_bps",
+                     "oracle_committee_max_term_seconds"}
         self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
                                                 "emission_topup_trigger_floor_max"} | oracle_v2)
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
