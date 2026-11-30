@@ -33,7 +33,9 @@ contract ValidatorRegistryV2KeysTest is Test {
         fresh = new FixtureFreshness();
         stk = new FixtureStake();
         att = new FixtureAttestors();
-        reg = new ValidatorRegistryV2(sbt, fresh, stk, att);
+        reg = new ValidatorRegistryV2(address(this), fresh, stk, att);
+        vm.roll(0);
+        reg.bindMemberSbt(address(sbt));
         _verifiers(true, true);
         ka = sbt.mint(alice);
         kb = sbt.mint(bob);
