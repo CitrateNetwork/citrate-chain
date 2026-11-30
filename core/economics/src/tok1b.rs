@@ -265,6 +265,7 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
         )));
     }
 
+    let holder_set: HashSet<Address> = holders.keys().copied().collect();
 
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
@@ -323,6 +324,7 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
             "bucket {EMISSION_BUCKET}: the protocol account is not in the alloc"
         )));
     }
+    check_code_accounts(&f, &accounts, &holder_set)?;
     if held != U256::from(MAX_SUPPLY_GRAINS) {
         return Err(invalid(
             "the buckets do not sum to MAX_SUPPLY_GRAINS (INV-S2)",
@@ -349,11 +351,10 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
 /// Every account with code is a bucket holder, a `contracts` book entry on [`KEEP_LIST`], or
 /// the Arachnid factory with its pinned runtime; every book entry is a distinct account with
 /// code in the alloc.
-#[allow(dead_code)]
 fn check_code_accounts(
     f: &AllocFile,
     accounts: &[GenesisAccount],
-    holders: &HashMap<Address, &str>,
+    holders: &HashSet<Address>,
 ) -> Result<(), GenesisError> {
     use crate::genesis::{
         ARACHNID_DETERMINISTIC_DEPLOYER_ADDRESS as ARACHNID,
@@ -395,7 +396,7 @@ fn check_code_accounts(
             }
             continue;
         }
-        if !holders.contains_key(&acct.address) && !book.contains_key(&acct.address) {
+        if !holders.contains(&acct.address) && !book.contains_key(&acct.address) {
             return Err(invalid(format!(
                 "0x{}: code that is neither a bucket holder, a keep-list book entry nor the \
                  Arachnid factory (no system predeploys in the TOK1B block 0)",
@@ -1412,9 +1413,17 @@ mod tests {
             json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
         );
         v["contracts"] = json!({"TreasuryGovernor": BOOK_AT});
-        assert!(err(&v).contains("not on the block-0 keep list"), "{}", err(&v));
+        assert!(
+            err(&v).contains("not on the block-0 keep list"),
+            "{}",
+            err(&v)
+        );
         v["contracts"] = json!({"MembershipStakeVault": BOOK_AT});
-        assert!(err(&v).contains("not on the block-0 keep list"), "{}", err(&v));
+        assert!(
+            err(&v).contains("not on the block-0 keep list"),
+            "{}",
+            err(&v)
+        );
     }
 
     #[test]
@@ -1443,10 +1452,21 @@ mod tests {
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
         assert_eq!(unique.len(), 26, "no name twice");
         for out in [
-            "TreasuryGovernor", "LoRAFactory", "IPFSIncentives", "ComputeMarketplace",
-            "ComputePool", "ComputeVerifier", "ModelMarketplace", "NematocystSlashing",
-            "X402Paywall", "BulkComputeGateway", "CitrateMemberSBT", "MemberBond",
-            "MembershipStakeVault", "MembershipStakeVaultImpl", "ValidatorRegistry",
+            "TreasuryGovernor",
+            "LoRAFactory",
+            "IPFSIncentives",
+            "ComputeMarketplace",
+            "ComputePool",
+            "ComputeVerifier",
+            "ModelMarketplace",
+            "NematocystSlashing",
+            "X402Paywall",
+            "BulkComputeGateway",
+            "CitrateMemberSBT",
+            "MemberBond",
+            "MembershipStakeVault",
+            "MembershipStakeVaultImpl",
+            "ValidatorRegistry",
         ] {
             assert!(!KEEP_LIST.contains(&out), "{out} is not a block-0 contract");
         }
@@ -1491,7 +1511,10 @@ mod tests {
         assert!(is_tok1b_config(&cfg));
         let seed = |h: Option<u64>| {
             set_mpt_state_root_height(h);
-            let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), cfg.chain_id));
+            let ex = Arc::new(Executor::with_chain_id(
+                Arc::new(StateDB::new()),
+                cfg.chain_id,
+            ));
             crate::genesis::initialize_shared_genesis_state(&ex, &cfg).map(|r| (ex, r))
         };
         // Refused under any schedule but MPT from 0 (legacy, or MPT only from block 1).
@@ -1504,13 +1527,20 @@ mod tests {
         let (ex, r0) = seed(Some(0)).expect("builds under MPT from 0");
         let mut seen = U256::zero();
         for a in &cfg.accounts {
-            assert_eq!(ex.get_balance(&a.address), a.balance, "block 0 seeds the bucket balances");
+            assert_eq!(
+                ex.get_balance(&a.address),
+                a.balance,
+                "block 0 seeds the bucket balances"
+            );
             seen += a.balance;
         }
         assert_eq!(seen + cfg.mining_pool_max, U256::from(MAX_SUPPLY_GRAINS));
         ex.state_db().set_root_height(1);
         let r1 = *ex.state_db().get_root_hash().expect("root").as_bytes();
-        assert_eq!(r0, r1, "block 1 over an unchanged state must keep block 0's root");
+        assert_eq!(
+            r0, r1,
+            "block 1 over an unchanged state must keep block 0's root"
+        );
         set_mpt_state_root_height(None);
     }
 }

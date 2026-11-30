@@ -816,7 +816,8 @@ fn seed_genesis_state(
     // TOK1B (STATE-ROOT RULE, crate::tok1b module docs): block 0 is rooted under the MPT
     // state root rule from 0, the rule the node runs for every block after it on this
     // genesis. Building it under any other schedule is refused, as for r1007.
-    if false && crate::tok1b::is_tok1b_config(config)
+    if crate::tok1b::is_tok1b_config(config)
+        && citrate_execution::mpt_state_root::mpt_state_root_height() != Some(0)
     {
         return Err(GenesisError::Invalid(format!(
             "the TOK1B genesis is rooted under the MPT state root rule from block 0, but this \
