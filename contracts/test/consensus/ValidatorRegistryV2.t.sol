@@ -241,7 +241,8 @@ contract ValidatorRegistryV2Test is Test {
 
     /// TRIPWIRE (IdentityWeight.negative.cfg / _staff.negative.cfg): the fleet and the staff bound
     /// are on the owner's aggregate. Two registrations of one owner, 110 nodes and 65 staff each:
-    /// aggregate min(fleet(220), 2 x 130) = 200; summed per registration it would be 2 x 130 = 260.
+    /// aggregate min(fleet(220), 2 x 130) = 200; summed per registration it would be 2 x min(fleet(110), 130)
+    /// = 2 x 110 = 220 (fleet(N) <= N, owner ruling 2026-11-30 05:20Z).
     function test_F3_fleetSplitIsAggregatedPerOwner() public {
         _institution(INST_A, OWNER, admin);
         _institution(INST_B, OWNER, admin2);
@@ -250,8 +251,8 @@ contract ValidatorRegistryV2Test is Test {
         uint256 perRegistration = 2 * M.ownerRawQ(110, 65);
         assertEq(reg.ownerNodes(OWNER), 220);
         assertEq(reg.ownerStaffCount(OWNER), 130);
-        assertEq(reg.ownerRaw(OWNER), 200 * Q, "min(fleet(220), 260)");
-        assertEq(perRegistration, 260 * Q);
+        assertEq(reg.ownerRaw(OWNER), 200 * Q, "min(fleet(220), 2 x 130)");
+        assertEq(perRegistration, 220 * Q);
         assertLt(reg.ownerRaw(OWNER), perRegistration, "splitting adds no weight");
     }
 
@@ -521,13 +522,13 @@ contract ValidatorRegistryV2Test is Test {
     }
 
     /// TRIPWIRE: two companies first registered as separate owners are merged into one owner
-    /// group; from then on the aggregate fleet, staff bound and cap apply (200, not 130 + 130).
+    /// group; from then on the aggregate fleet, staff bound and cap apply (200, not 110 + 110).
     function test_ownerMergeAppliesAggregateBoundAndCap() public {
         _institution(INST_A, OWNER, admin);
         _institution(INST_B, OWNER2, admin2);
         _staffedFleet(INST_A, admin, 110, 65, 1_000);
         _staffedFleet(INST_B, admin2, 110, 65, 2_000);
-        assertEq(reg.ownerRaw(OWNER) + reg.ownerRaw(OWNER2), 260 * Q, "split: 130 + 130");
+        assertEq(reg.ownerRaw(OWNER) + reg.ownerRaw(OWNER2), 220 * Q, "split: 110 + 110");
         vm.prank(kyb);
         reg.setInstitutionOwner(INST_B, OWNER);
         assertEq(reg.ownerNodes(OWNER), 220);
