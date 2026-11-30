@@ -568,10 +568,32 @@ pub(crate) fn genesis_block_at(
         cfg.chain_id,
     ));
     let root = crate::genesis::initialize_shared_genesis_state(&ex, cfg)?;
+    Ok(block_with_root(root, timestamp))
+}
+
+/// TEST-ONLY: block 0 of a PRIOR (1T-era) layout as the node built it before the TOK1B cap
+/// ([`crate::genesis::initialize_prior_genesis_state`]); reproduces the prior pins.
+#[cfg(test)]
+pub(crate) fn prior_genesis_block_at(
+    cfg: &GenesisConfig,
+    timestamp: u64,
+) -> Result<citrate_consensus::types::Block, GenesisError> {
+    use citrate_execution::executor::Executor;
+    use citrate_execution::state::state_db::StateDB;
+    use std::sync::Arc;
+    let ex = Arc::new(Executor::with_chain_id(
+        Arc::new(StateDB::new()),
+        cfg.chain_id,
+    ));
+    let root = crate::genesis::initialize_prior_genesis_state(&ex, cfg)?;
+    Ok(block_with_root(root, timestamp))
+}
+
+fn block_with_root(root: [u8; 32], timestamp: u64) -> citrate_consensus::types::Block {
     let mut b = crate::genesis::create_canonical_genesis_block(timestamp);
     b.state_root = citrate_consensus::types::Hash::new(root);
     b.header.block_hash = crate::genesis::calculate_canonical_block_hash(&b);
-    Ok(b)
+    b
 }
 
 #[cfg(test)]
@@ -617,6 +639,25 @@ mod tests {
             .accounts
             .iter()
             .any(|a| a.address == GENESIS_NOTE_ADDRESS && !a.storage.is_empty()));
+    }
+
+    /// The r1006 pin is still reproduced from the layout the TOK1B builder and the N1-7
+    /// nonce floor read (chain#541 review, finding 3), twice over, through the TEST-ONLY
+    /// prior fixture (never a node path; the node path refuses it, below).
+    #[test]
+    fn r1006_genesis_hash_is_pinned_and_reproducible_from_the_prior_layout() {
+        let at = crate::genesis::CANONICAL_GENESIS_TIMESTAMP;
+        let a = prior_genesis_block_at(&prior_layout().expect("r1006 layout"), at)
+            .expect("prior fixture");
+        let b = prior_genesis_block_at(&prior_layout().expect("r1006 layout"), at)
+            .expect("prior fixture");
+        assert_eq!(a.header.block_hash, b.header.block_hash, "two builds differ");
+        assert_eq!(
+            *a.header.block_hash.as_bytes(),
+            citrate_consensus::hardening::R1006_GENESIS,
+            "R1006_GENESIS no longer matches its layout: the prior layout builds 0x{}",
+            hex::encode(a.header.block_hash.as_bytes())
+        );
     }
 
     /// Under the TOK1B cap the r1006 block 0 cannot be built: the profile is refused and the

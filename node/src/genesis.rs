@@ -77,6 +77,19 @@ impl Default for GenesisConfig {
     }
 }
 
+/// The genesis profiles this build compiles. The TOK1B profile
+/// (`citrate_economics::tok1b::PROFILE`) joins with GEN-S1 N1-3/N1-4, and only after the
+/// pool-debit emission (crosswalk X17; see the `tok1b_is_compiled_only_after_emission_debits
+/// _the_pool` test).
+pub const COMPILED_GENESIS_PROFILES: &[&str] = &[
+    "default",
+    "testnet_beta",
+    "team_testnet",
+    "mainnet",
+    R1006_PROFILE,
+    R1007_PROFILE,
+];
+
 /// The genesis profile whose block 0 holds the ceremony's contracts (r1006).
 pub const R1006_PROFILE: &str = "r1006";
 
@@ -418,16 +431,10 @@ pub async fn initialize_genesis_state_with_profile(
     config: &GenesisConfig,
     genesis_profile: Option<&str>,
 ) -> anyhow::Result<Hash> {
-    // A 1T-era profile (testnet_beta, r1006, r1007) is refused by a build with the TOK1B
-    // 1B SALT cap (crosswalk X4), before any block 0 is built.
-    let refused = match genesis_profile {
-        Some(p) => citrate_economics::genesis::retired_profile(p),
-        None if config.chain_id == 40204 => {
-            citrate_economics::genesis::retired_profile("testnet_beta")
-        }
-        None => None,
-    };
-    if let Some(why) = refused {
+    // A profile this build refuses (crosswalk X4) is refused before any block 0 is built.
+    if let Some(why) =
+        citrate_economics::genesis::profile_refusal(config.chain_id, genesis_profile)
+    {
         anyhow::bail!("[chain] genesis_profile = {genesis_profile:?} is refused by this build: {why}");
     }
 
@@ -472,8 +479,9 @@ pub async fn initialize_genesis_state_with_profile(
         Some(other) => {
             anyhow::bail!(
                 "[chain] genesis_profile = {other:?} is not compiled into this build (known: \
-                 default, testnet_beta, team_testnet, mainnet, r1006, r1007); refusing to build a \
-                 genesis instead of falling back to the chain-id default"
+                 {}); refusing to build a genesis instead of falling back to the chain-id \
+                 default",
+                COMPILED_GENESIS_PROFILES.join(", ")
             );
         }
         None => {
@@ -711,14 +719,136 @@ mod tests {
         }
     }
 
-    /// Negative control: the known profiles, and no profile at all, still build.
+    /// Crosswalk X4/X19 (lead decision 2026-11-30, chain#541 TOK-REV-5 finding 1): on the
+    /// TOK1B chain id this build builds the `tok1b` profile and nothing else, so one release
+    /// has exactly one buildable 40204 block 0. `tok1b` is not compiled before N1-3/N1-4
+    /// (X17), so today nothing builds on 40204. The legacy `mainnet` layout is refused on
+    /// every chain id.
+    #[tokio::test]
+    async fn only_the_tok1b_profile_may_build_on_the_tok1b_chain_id() {
+        let tok1b = citrate_economics::tok1b::PROFILE;
+        for p in [
+            None,
+            Some("default"),
+            Some("team_testnet"),
+            Some("mainnet"),
+            Some(tok1b),
+        ] {
+            let e = match build_with_profile(40204, p).await {
+                Ok(h) => panic!(
+                    "genesis_profile {p:?} built a 40204 block 0 {} that is not the TOK1B one",
+                    hex::encode(h.as_bytes())
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(e.contains("genesis_profile"), "{p:?}: {e}");
+        }
+        let e = build_with_profile(crate::config::DEV_CHAIN_ID, Some("mainnet"))
+            .await
+            .expect_err("the legacy mainnet layout is refused on every chain id");
+        assert!(format!("{e:#}").contains("refused by this build"), "{e:#}");
+        assert!(!COMPILED_GENESIS_PROFILES.contains(&"mainnet"));
+        assert!(!COMPILED_GENESIS_PROFILES.contains(&tok1b));
+    }
+
+    /// Negative control: the dev profiles, and no profile at all, still build on a devnet
+    /// chain id (X19).
     #[tokio::test]
     async fn known_genesis_profiles_still_build() {
-        for p in [Some("default"), Some("team_testnet"), Some("mainnet")] {
-            build_with_profile(40204, p)
+        for p in [None, Some("default"), Some("team_testnet")] {
+            build_with_profile(crate::config::DEV_CHAIN_ID, p)
                 .await
-                .expect("known profile builds");
+                .expect("dev profile builds on the devnet chain id");
         }
+    }
+
+    /// The node's default genesis config (what tests and `init` start from) is a devnet
+    /// one, never the TOK1B chain id (X19).
+    #[test]
+    fn the_default_genesis_config_is_a_devnet_one() {
+        assert_eq!(GenesisConfig::default().chain_id, crate::config::DEV_CHAIN_ID);
+        assert_eq!(
+            crate::config::DEV_CHAIN_ID,
+            citrate_economics::genesis::DEVNET_CHAIN_ID
+        );
+    }
+
+    /// Crosswalk X17 merge order (chain#541 review note; first lead 06:05Z): the TOK1B
+    /// block 0 already holds the whole 1e27-grain cap, so a node that MINTS emission would
+    /// exceed MAX_SUPPLY at its first reward. The `tok1b` profile may be compiled only once
+    /// emission debits the EMISSION_POOL account (TOK-EMIT chain#535 plus the E1 wiring).
+    /// Probe: one accepting block's settlement through the node's ONE emission rule
+    /// (`canonical_emission`, shared by the producer and every applier) on a state where
+    /// the EMISSION_POOL account holds its bucket; if the total of the touched accounts
+    /// grows, emission mints. The E1 wiring changes what this probe sees (or the probe must
+    /// move with it to the live path, under the TOK1B genesis): it fails closed.
+    #[tokio::test]
+    async fn tok1b_is_compiled_only_after_emission_debits_the_pool() {
+        let mints = emission_mints_on_a_settled_block().await;
+        if COMPILED_GENESIS_PROFILES.contains(&citrate_economics::tok1b::PROFILE) {
+            assert!(
+                !mints,
+                "the tok1b profile is compiled while emission still mints (X17): block 0 \
+                 holds the 1e27 cap, so the first reward would exceed MAX_SUPPLY"
+            );
+        } else {
+            // Negative control while tok1b is not compiled: today's emission mints, so the
+            // probe is live. When the pool-debit wiring lands this flips: N1-3 then compiles
+            // tok1b and drops this branch.
+            assert!(mints, "the probe no longer sees a minting emission (X17: see above)");
+        }
+    }
+
+    /// Whether settling one accepting block with a blue member creates SALT (see
+    /// [`tok1b_is_compiled_only_after_emission_debits_the_pool`]).
+    async fn emission_mints_on_a_settled_block() -> bool {
+        use citrate_consensus::acceptance::InclusionColor;
+        use citrate_consensus::types::BlockBuilder;
+        use citrate_execution::acceptance::AcceptedBlock;
+        use citrate_execution::types::Address;
+        use citrate_execution::StateDB;
+        use primitive_types::U256;
+        let ex = Executor::with_chain_id(Arc::new(StateDB::new()), crate::config::DEV_CHAIN_ID);
+        let pool = citrate_economics::tok1b::EMISSION_POOL_ADDRESS;
+        let pool_grains = citrate_economics::tok1b::bucket_grains(
+            citrate_economics::tok1b::EMISSION_BUCKET,
+        )
+        .expect("the EMISSION_POOL bucket");
+        ex.set_balance(&Address(pool.0), U256::from(pool_grains));
+        let coinbase = [0x77u8; 20];
+        let blue = BlockBuilder::new()
+            .height(1)
+            .coinbase(coinbase)
+            .proposer(PublicKey::new([0x55; 32]))
+            .build_unhashed();
+        let header = BlockBuilder::new().height(2).build_unhashed().header;
+        let calc = citrate_economics::RewardCalculator::new(
+            crate::canonical_apply::canonical_reward_config(),
+        );
+        let emission = |h: u64,
+                        t: &[citrate_consensus::types::Transaction],
+                        r: &[citrate_execution::types::TransactionReceipt]| {
+            crate::canonical_apply::canonical_emission(&calc, h, t, r)
+        };
+        let treasury = crate::canonical_apply::canonical_reward_config().treasury_address;
+        let touched = |ex: &Executor| {
+            [Address(pool.0), Address(coinbase), treasury]
+            .iter()
+            .fold(U256::zero(), |acc, a| acc + ex.get_balance(a))
+        };
+        let before = touched(&ex);
+        ex.execute_mergeset(
+            &header,
+            &[AcceptedBlock {
+                block: &blue,
+                color: InclusionColor::Blue,
+            }],
+            &emission,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("settles");
+        touched(&ex) > before
     }
 
     #[test]

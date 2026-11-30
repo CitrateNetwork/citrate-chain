@@ -378,3 +378,69 @@ pub fn compute_genesis_hash_for_ceremony() -> Result<[u8; 32], GenesisError> {
     citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
     genesis_block_hash(&GenesisConfig::r1007()?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The child-process switch: the r1007 block 0 is rooted under the MPT state root rule,
+    /// which is process-wide, so its reproduction runs in a child of this test binary.
+    const PRIOR_CHILD_ENV: &str = "CITRATE_ECON_R1007_PRIOR_CHILD";
+
+    /// The r1007 pin is still reproduced from [`prior_layout`] (the layout the TOK1B builder
+    /// and the N1-7 nonce floor read; chain#541 review, finding 3), at the r1007 ceremony
+    /// timestamp and under the MPT rule from 0, through the TEST-ONLY prior fixture. The
+    /// node path refuses r1007 (`GenesisConfig::r1007`, the shared genesis function).
+    #[test]
+    fn r1007_genesis_hash_is_pinned_and_reproducible_from_the_prior_layout() {
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "r1007::tests::r1007_prior_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PRIOR_CHILD_ENV, "1")
+            .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the r1007 prior-genesis reproduction failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn r1007_prior_child() {
+        if std::env::var(PRIOR_CHILD_ENV).is_err() {
+            return;
+        }
+        citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
+        let cfg = prior_layout().expect("r1007 layout");
+        let a = r1006::prior_genesis_block_at(&cfg, GENESIS_TIMESTAMP).expect("prior fixture");
+        let b = r1006::prior_genesis_block_at(&prior_layout().expect("r1007"), GENESIS_TIMESTAMP)
+            .expect("prior fixture");
+        assert_eq!(a.header.block_hash, b.header.block_hash, "two builds differ");
+        assert_eq!(a.header.timestamp, GENESIS_TIMESTAMP, "stamped at the ceremony");
+        assert_eq!(
+            *a.header.block_hash.as_bytes(),
+            citrate_consensus::hardening::R1007_GENESIS,
+            "R1007_GENESIS no longer matches its layout: the prior layout builds 0x{}",
+            hex::encode(a.header.block_hash.as_bytes())
+        );
+        // The ceremony timestamp is in the hash, and the D-K3 fresh keys move block 0.
+        let later = r1006::prior_genesis_block_at(&cfg, GENESIS_TIMESTAMP + 1).expect("later");
+        assert_ne!(later.header.block_hash, a.header.block_hash);
+        let old_keys = r1006::prior_genesis_block_at(
+            &candidate_layout_with_r1006_role_keys().expect("r1006-keys layout"),
+            GENESIS_TIMESTAMP,
+        )
+        .expect("candidate");
+        assert_ne!(old_keys.header.block_hash, a.header.block_hash);
+        // The node path still refuses it under the TOK1B cap.
+        assert!(genesis_block_hash(&cfg).is_err());
+    }
+}

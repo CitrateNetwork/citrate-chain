@@ -632,6 +632,21 @@ pub fn retired_profile(name: &str) -> Option<&'static str> {
         .map(|(_, why)| *why)
 }
 
+/// Chain id of local dev chains (the node's `DEV_CHAIN_ID`, `devnet.toml`). Never a release
+/// network's id.
+pub const DEVNET_CHAIN_ID: u64 = 1337;
+
+/// Why this build refuses to build the genesis profile `profile` (`None`: the chain-id
+/// default) for a node on `chain_id`, or `None` when it may build it (crosswalk X4).
+pub fn profile_refusal(chain_id: u64, profile: Option<&str>) -> Option<String> {
+    let name = match profile {
+        Some(p) => p,
+        None if chain_id == 40204 => "testnet_beta",
+        None => return None,
+    };
+    retired_profile(name).map(str::to_string)
+}
+
 // Helper function to create Address from hex string (test-only since PANIC-S1:
 // mainnet() now writes its constants as byte arrays).
 #[cfg(test)]
@@ -731,6 +746,30 @@ pub fn initialize_shared_genesis_state(
     config: &GenesisConfig,
 ) -> Result<[u8; 32], GenesisError> {
     config.validate()?;
+    seed_genesis_state(executor, config)
+}
+
+/// TEST-ONLY fixture (chain#541 review, finding 3): seeds a PRIOR (1T-era) 40204 layout
+/// exactly as the shared genesis function seeded it before the TOK1B cap, so the pinned
+/// prior genesis hashes (`R1006_GENESIS`, `R1007_GENESIS`, r1005's `RELEASE_GENESIS` row)
+/// stay tied to the layouts the TOK1B builder and the N1-7 nonce floor read. Compiled only
+/// into this crate's own unit tests (`#[cfg(test)]`), never into a node build, which builds
+/// block 0 only through [`initialize_shared_genesis_state`] (the compiled cap).
+#[cfg(test)]
+pub(crate) fn initialize_prior_genesis_state(
+    executor: &Arc<Executor>,
+    config: &GenesisConfig,
+) -> Result<[u8; 32], GenesisError> {
+    config.validate()?;
+    seed_genesis_state(executor, config)
+}
+
+/// The shared seeding step after validation: the r1007 MPT-rule guard, the accounts, the
+/// genesis model, the state root.
+fn seed_genesis_state(
+    executor: &Arc<Executor>,
+    config: &GenesisConfig,
+) -> Result<[u8; 32], GenesisError> {
 
     // r1007 (S3-6, CV-14): block 0 is rooted under the MPT state root rule. A caller that
     // has not published the rule from 0 (a GUI or light node building the profile
@@ -826,6 +865,86 @@ mod tests {
 
             assert_eq!(account.balance, latt_to_wei(10_000));
         }
+    }
+
+    /// Crosswalk X4/X19 (lead decision 2026-11-30 on chain#541, TOK-REV-5 finding 1): on
+    /// the TOK1B chain id this build builds the `tok1b` profile and nothing else, so one
+    /// release has exactly one buildable 40204 block 0. The legacy `mainnet` layout and the
+    /// 1T-era profiles are refused on every chain id; `default` and `team_testnet` (and the
+    /// chain-id default) build on a devnet chain id only.
+    #[test]
+    fn only_the_tok1b_profile_may_build_on_the_tok1b_chain_id() {
+        let tok1b_chain =
+            u64::try_from(crate::generated::GENESIS_CHAIN_ID).expect("chain id fits u64");
+        for p in [
+            None,
+            Some("default"),
+            Some("team_testnet"),
+            Some("mainnet"),
+            Some("testnet_beta"),
+            Some("r1006"),
+            Some("r1007"),
+        ] {
+            let why = profile_refusal(tok1b_chain, p)
+                .unwrap_or_else(|| panic!("{p:?} must be refused on {tok1b_chain}"));
+            assert!(why.contains("TOK1B"), "{p:?}: {why}");
+        }
+        assert_eq!(profile_refusal(tok1b_chain, Some(crate::tok1b::PROFILE)), None);
+        for p in [None, Some("default"), Some("team_testnet")] {
+            assert_eq!(profile_refusal(DEVNET_CHAIN_ID, p), None, "{p:?}");
+        }
+        for p in ["mainnet", "testnet_beta", "r1006", "r1007"] {
+            assert!(
+                profile_refusal(DEVNET_CHAIN_ID, Some(p)).is_some(),
+                "{p} must be refused on every chain id"
+            );
+            assert!(retired_profile(p).is_some(), "{p}");
+        }
+    }
+
+    /// The dev profiles carry the devnet chain id, never the TOK1B one (X19).
+    #[test]
+    fn dev_profiles_carry_the_devnet_chain_id() {
+        assert_ne!(
+            u128::from(DEVNET_CHAIN_ID),
+            crate::generated::GENESIS_CHAIN_ID
+        );
+        assert_eq!(GenesisConfig::default().chain_id, DEVNET_CHAIN_ID);
+        assert_eq!(
+            GenesisConfig::team_testnet_genesis().chain_id,
+            DEVNET_CHAIN_ID
+        );
+    }
+
+    /// The prior 40204 rows of `RELEASE_GENESIS` that are not ceremony geneses (r1005's
+    /// testnet_beta, team_testnet, the legacy mainnet layout) are still reproduced from
+    /// their layouts: testnet_beta through the TEST-ONLY prior fixture (it allocates 1T),
+    /// team_testnet and mainnet through the shared genesis function (they fit 1B). The
+    /// r1006 and r1007 rows are reproduced in their own modules.
+    #[test]
+    fn prior_release_genesis_rows_are_reproduced_from_their_layouts() {
+        use citrate_consensus::hardening::RELEASE_GENESIS;
+        let at = CANONICAL_GENESIS_TIMESTAMP;
+        let beta = crate::r1006::prior_genesis_block_at(&GenesisConfig::testnet_beta(), at)
+            .expect("prior fixture");
+        assert_eq!(*beta.header.block_hash.as_bytes(), RELEASE_GENESIS[0].1, "r1005");
+        let shared = |cfg: &GenesisConfig| {
+            *crate::r1006::genesis_block_at(cfg, at)
+                .expect("builds under the 1B cap")
+                .header
+                .block_hash
+                .as_bytes()
+        };
+        assert_eq!(
+            shared(&GenesisConfig::team_testnet_genesis()),
+            RELEASE_GENESIS[1].1,
+            "team_testnet"
+        );
+        assert_eq!(
+            shared(&GenesisConfig::mainnet()),
+            RELEASE_GENESIS[4].1,
+            "legacy mainnet"
+        );
     }
 
     #[test]
@@ -990,7 +1109,7 @@ mod tests {
     fn test_team_testnet_genesis_valid() {
         let config = GenesisConfig::team_testnet_genesis();
         assert!(config.validate().is_ok());
-        assert_eq!(config.chain_id, 40204);
+        assert_eq!(config.chain_id, DEVNET_CHAIN_ID);
 
         // 3 system + 10 validators + 1 dev deployer + 1 Larry deployer + 1 faucet
         // signing key + 1 Arachnid CREATE2 deployer = 17 total.
