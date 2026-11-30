@@ -536,18 +536,18 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(address(reg.freshness()), address(sbt), "freshness is the SBT");
         assertEq(address(reg.grantPool()), address(stk));
         assertTrue(reg.isSealed());
-        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        vm.expectRevert(ValidatorRegistryV2.Sealed.selector);
         reg.bindMemberSbt(address(sbt));
-        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        vm.expectRevert(ValidatorRegistryV2.Sealed.selector);
         reg.bindGrantPool(address(stk));
-        vm.expectRevert(ValidatorRegistryV2.AlreadySealed.selector);
+        vm.expectRevert(ValidatorRegistryV2.Sealed.selector);
         reg.seal();
 
         vm.roll(987_654); // RED (TOK-REV-6): a devnet far past block 0 must still bind
         ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), att);
-        vm.expectRevert(ValidatorRegistryV2.NotBound.selector);
-        r2.isAttested(1); // unbound: every SBT read refuses
-        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        vm.expectRevert(ValidatorRegistryV2.NotSealed.selector);
+        r2.isAttested(1); // before the seal: every read of a bound peer refuses
+        vm.expectRevert(ValidatorRegistryV2.BindMissing.selector);
         r2.seal(); // nothing bound yet
         FixtureSBT s2 = new FixtureSBT(address(r2));
         FixturePool p2 = new FixturePool(address(r2));
@@ -566,7 +566,7 @@ contract ValidatorRegistryV2Test is Test {
         r2.bindMemberSbt(address(s2));
         vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
         r2.bindMemberSbt(address(s2)); // second bind
-        vm.expectRevert(ValidatorRegistryV2.NotSealable.selector);
+        vm.expectRevert(ValidatorRegistryV2.BindMissing.selector);
         r2.seal(); // the pool is still missing
         r2.bindGrantPool(address(p2));
         vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
@@ -574,8 +574,11 @@ contract ValidatorRegistryV2Test is Test {
         vm.prank(address(0xBAD));
         vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
         r2.seal();
+        vm.expectRevert(ValidatorRegistryV2.NotSealed.selector);
+        r2.isAttested(1); // bound but not sealed: still refused
         r2.seal();
         assertTrue(r2.isSealed());
+        assertFalse(r2.isAttested(1));
         assertEq(address(r2.freshness()), address(s2));
     }
 

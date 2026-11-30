@@ -28,15 +28,19 @@ interface IMemberSBTv2 is IMemberSBTv2View, IAttestationFreshness {
 
 /// @notice NodeGrantPool (TOK1B E2-1, chain#528, interface X8 amendment 8): the registry reads the
 ///         bond and, as the pool's `registry`, releases it at exit and slashes it on evidence.
-interface INodeGrantPool {
+/// @notice The stake views (#528 X8) the weight function reads.
+interface IValidatorStake {
+    /// @dev Granted + self stake of an ACTIVE bond, 0 otherwise.
+    function stakeOf(uint256 tokenId) external view returns (uint256);
+    /// @dev s_min, the grant size: stake s_min gives weight 1.
+    function minStake() external view returns (uint256);
+}
+
+interface INodeGrantPool is IValidatorStake {
     /// @dev NodeGrantPool.bondOf(uint256) returns (Status, owner, granted, selfStake, unbondAt); the
     ///      registry needs only the status, the first ABI word, so it declares that one return
     ///      (same selector). status: 0 None, 1 Active, 2 Unbonding, 3 Exited, 4 Suspended.
     function bondOf(uint256 tokenId) external view returns (uint8 status);
-    /// @dev Granted + self stake of an ACTIVE bond, 0 otherwise (#528 X8).
-    function stakeOf(uint256 tokenId) external view returns (uint256);
-    /// @dev s_min, the grant size: stake s_min gives weight 1 (#528 X8).
-    function minStake() external view returns (uint256);
     function registry() external view returns (address);
     function release(uint256 tokenId) external;
     function slash(uint256 tokenId, bytes32 evidence) external;
@@ -150,7 +154,7 @@ contract ValidatorRegistryV2 {
 
     event MemberSbtBound(address indexed sbt);
     event GrantPoolBound(address indexed pool);
-    event Sealed();
+    event RegistrySealed();
     event ExitRequested(uint256 indexed tokenId, uint64 effectiveAt);
     event ExitFinalized(uint256 indexed tokenId, bool released);
     event InstitutionRegistered(bytes32 indexed instId, bytes32 indexed beneficialOwner, address admin, address attestor);
@@ -163,10 +167,12 @@ contract ValidatorRegistryV2 {
     event NodeRemoved(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId);
 
     error ZeroAddress();
+    // TOK1B BIND/SEAL INTERFACE (canonical, TOK-GEN-B 08:41Z): NotCeremonyDeployer, Sealed,
+    // NotSealed, BindMissing, AlreadyBound, ZeroAddress.
     error AlreadyBound();
-    error NotBound();
-    error AlreadySealed();
-    error NotSealable();
+    error Sealed();
+    error NotSealed();
+    error BindMissing();
     error NotPaired(address target);
     error ExitPending(uint256 tokenId);
     error NoExitPending(uint256 tokenId);
@@ -222,13 +228,14 @@ contract ValidatorRegistryV2 {
     }
 
     /// @notice Ends the ceremony for this contract: only the deployer, only once both peers are
-    ///         bound. Afterwards no bind can run and the deployer is never consulted again.
+    ///         bound (else BindMissing). Afterwards no bind can run (Sealed), the deployer is never
+    ///         consulted again, and only now do reads of the bound peers work (NotSealed before).
     function seal() external {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (isSealed) revert AlreadySealed();
-        if (address(sbt) == address(0) || address(grantPool) == address(0)) revert NotSealable();
+        if (isSealed) revert Sealed();
+        if (address(sbt) == address(0) || address(grantPool) == address(0)) revert BindMissing();
         isSealed = true;
-        emit Sealed();
+        emit RegistrySealed();
     }
 
     // ──────────────────────────────── exit (#547) ────────────────────────────────
@@ -583,18 +590,18 @@ contract ValidatorRegistryV2 {
     // ─────────────────────────────── internals ───────────────────────────────
 
     function _sbt() internal view returns (IMemberSBTv2 s) {
+        if (!isSealed) revert NotSealed(); // nothing that depends on a bound peer works before the seal
         s = sbt;
-        if (address(s) == address(0)) revert NotBound();
     }
 
     function _pool() internal view returns (INodeGrantPool p) {
+        if (!isSealed) revert NotSealed();
         p = grantPool;
-        if (address(p) == address(0)) revert NotBound();
     }
 
     function _onlyUnsealedDeployer() private view {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (isSealed) revert AlreadySealed();
+        if (isSealed) revert Sealed();
     }
 
     function _activeInst(bytes32 instId) private view returns (Institution storage inst) {
