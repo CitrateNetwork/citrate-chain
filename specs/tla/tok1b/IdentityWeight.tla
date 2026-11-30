@@ -1,0 +1,300 @@
+--------------------------- MODULE IdentityWeight ---------------------------
+(***************************************************************************)
+(* TOK1B SPEC-S2 T2-2. Identity-weighted consensus weight (ValidatorRegistry *)
+(* v2, CONS-S1 C1-1). Source: white paper v0.4 Part H.3 and Internal annex 1; *)
+(* planset 02_ARCHITECTURE section 3.2, 03_TLA_SPECS (INV-W1..W5, INV-F2,     *)
+(* INV-I7), 04_FEATURES_BDD F3. Context: docs/tok1b/T2-1_AUDIT_CONTEXT.md.   *)
+(*                                                                         *)
+(* Weight belongs to a membership token K (one verified person), never to a *)
+(* node. An individual's weight is                                         *)
+(*     w(K) = attest(K) x f(selfStake(K)),  f = clamp(sqrt(s / SMin), 1, 2) *)
+(* in fixed point with Q units per weight unit, however many nodes K runs. *)
+(* Institutions draw from a separate pool. For institution I with N live   *)
+(* nodes on its hardware and S distinct eligible staff operators:          *)
+(*     raw(I) = min(fleet(N), 2 x S) x Q,                                  *)
+(*     fleet(N) = N if N <= FleetFull else FleetFull + FleetMul x isqrt(N - FleetFull) *)
+(* aggregated per beneficial owner, capped per owner and as a pool, with no *)
+(* redistribution of clamped weight.                                       *)
+(*                                                                         *)
+(* Cap base (a spec decision, flagged for the owner): the paper caps an    *)
+(* owner at cap(n_inst) x W_total and the pool at PoolBps of W_total, where *)
+(* W_total itself contains institution weight. To stay non-circular and    *)
+(* integer-exact in node and contract, this module evaluates both caps on  *)
+(* the individual total W_ind:                                             *)
+(*     ownerCap = CapBps(n_inst) x W_ind / 10000                           *)
+(*     poolCap  = W_ind x PoolBps / (10000 - PoolBps)                      *)
+(* which implies the paper's bounds (owner <= cap x W_total because        *)
+(* W_ind <= W_total; pool / W_total <= PoolBps / 10000). When the capped   *)
+(* owner sum exceeds poolCap every owner is scaled by poolCap / sum (floor), *)
+(* so no owner gains weight another lost.                                  *)
+(*                                                                         *)
+(* Assumptions: A-1 (one person per token: Persons are tokens of distinct  *)
+(* people), A-3 (employer hardware is declared: hw[n]). The non-revocation *)
+(* proof is abstracted as an event Prove(K) allowed only while K is not    *)
+(* revoked; its age must stay within D epochs.                             *)
+(*                                                                         *)
+(* Fixed point: Q is a constant. The protocol value is 2^16 (Q16.16); TLC  *)
+(* integers are 32-bit, so the small models use a smaller Q and the Q16.16 *)
+(* instance is covered by the Rust and Solidity property tests of C1-1.    *)
+(*                                                                         *)
+(* Modes (mutation switches for the negative configs):                     *)
+(*   AggregateBy = "owner"  the design: caps per beneficial owner          *)
+(*               = "registration"  caps per institution registration, so   *)
+(*                 one owner splitting its fleet across registrations      *)
+(*                 escapes the owner cap (05 T2-2 negative)                *)
+(*   WeightPer   = "token"  the design: one weight per token               *)
+(*               = "node"   weight per node, so running more nodes raises  *)
+(*                 a person's weight (the pre-TOK1B registry's per-key rule) *)
+(***************************************************************************)
+EXTENDS Naturals, Integers, FiniteSets, TLC
+
+CONSTANTS
+    Persons,      \* membership tokens of natural persons
+    Insts,        \* institution registrations (KYB)
+    Nodes,        \* node identities
+    Self,         \* hw marker: a node on its operator's own hardware
+    None,         \* no operator
+    BenOwner,     \* [Insts -> owner]: beneficial owner of each registration
+    Q,            \* fixed-point units per weight unit (protocol: 65536)
+    SMin,         \* granted stake (weight 1)
+    Stakes,       \* finite set of self-stake values to explore
+    HolderStakes, \* finite set of holder-tier stake values (must not matter)
+    FleetFull,    \* nodes counted fully (protocol: 100)
+    FleetMul,     \* sqrt multiplier beyond FleetFull (protocol: 10)
+    CapT1, CapT2, \* institution-count thresholds (protocol: 200, 1000)
+    CapHi, CapMid, CapLo, \* owner cap in bps below CapT1, CapT2, above (100, 50, 25)
+    PoolBps,      \* institution pool share of total weight in bps (2500)
+    D,            \* revocation time limit / proof freshness in epochs
+    MaxEpoch,     \* bound on time for model checking
+    AggregateBy,  \* "owner" | "registration"
+    WeightPer     \* "token" | "node"
+
+\* Beneficial-owner maps for the configs: every registration under one owner (the
+\* fleet-split attack surface) or one owner per registration.
+SameOwner == [i \in Insts |-> "owner1"]
+DistinctOwners == [i \in Insts |-> i]
+
+ASSUME Q \in Nat \ {0} /\ SMin \in Nat \ {0} /\ D \in Nat /\ MaxEpoch \in Nat
+ASSUME PoolBps \in 1..9999
+ASSUME AggregateBy \in {"owner", "registration"} /\ WeightPer \in {"token", "node"}
+
+-----------------------------------------------------------------------------
+(* Integer arithmetic shared with the code (C1-1 implements the same steps) *)
+
+Min(a, b) == IF a <= b THEN a ELSE b
+Max(a, b) == IF a >= b THEN a ELSE b
+
+RECURSIVE ISqrtBS(_, _, _)
+ISqrtBS(n, lo, hi) ==
+    IF lo >= hi THEN lo
+    ELSE LET mid == (lo + hi + 1) \div 2
+         IN IF mid * mid <= n THEN ISqrtBS(n, mid, hi) ELSE ISqrtBS(n, lo, mid - 1)
+
+\* floor(sqrt(n)) for 0 <= n < 2^31
+ISqrt(n) == ISqrtBS(n, 0, Min(n, 46340))
+
+\* f in fixed point: clamp(isqrt(s x Q^2 / SMin), Q, 2Q); stake above 4 x SMin
+\* is clamped first so the radicand stays bounded.
+StakeFactor(s) ==
+    LET sc == Min(s, 4 * SMin)
+    IN Max(Q, Min(2 * Q, ISqrt((sc * Q * Q) \div SMin)))
+
+FleetOf(n, full, mul) == IF n <= full THEN n ELSE full + mul * ISqrt(n - full)
+Fleet(n) == FleetOf(n, FleetFull, FleetMul)
+
+CapBps(nInst) == IF nInst < CapT1 THEN CapHi ELSE IF nInst < CapT2 THEN CapMid ELSE CapLo
+
+RECURSIVE SumF(_, _)
+SumF(f, S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + SumF(f, S \ {x})
+
+\* Paper's formula on the paper's constants (BDD F3: 10,000 nodes -> 1,090); the
+\* fleet weight never decreases as nodes are added.
+ASSUME FleetOf(10000, 100, 10) = 1090
+ASSUME \A n \in 0..300 : FleetOf(n, 100, 10) <= FleetOf(n + 1, 100, 10)
+ASSUME \A n \in 0..30 : Fleet(n) <= Fleet(n + 1)
+
+\* OPEN FINDING (T2-2, for the owner): H.3 says a fleet "counts its first 100 nodes
+\* fully and further nodes at a square-root rate", which implies fleet(N) <= N. The
+\* formula 100 + 10 x isqrt(N - 100) exceeds N for 101 <= N <= 199 (fleet(101) = 110).
+\* IdentityWeight_fleet.negative.cfg checks this on the configured constants and is
+\* expected to fail until the formula is settled (for example min(N, ...)).
+FleetCheckMax == 300
+H3_FleetNeverExceedsNodes == \A n \in 0..FleetCheckMax : Fleet(n) <= n
+
+-----------------------------------------------------------------------------
+VARIABLES
+    now,          \* current epoch
+    op,           \* [Nodes -> Persons \cup {None}]: the node's operator
+    hw,           \* [Nodes -> Insts \cup {Self}]: whose hardware the node runs on
+    selfStake,    \* [Persons -> Stakes]
+    holderStake,  \* [Persons -> HolderStakes]
+    proofAt,      \* [Persons -> -1..MaxEpoch]: epoch of the last non-revocation proof
+    revokedAt     \* [Persons -> -1..MaxEpoch]: epoch of revocation, -1 if live
+
+vars == <<now, op, hw, selfStake, holderStake, proofAt, revokedAt>>
+
+Epochs == -1..MaxEpoch
+
+TypeOK ==
+    /\ now \in 0..MaxEpoch
+    /\ op \in [Nodes -> Persons \cup {None}]
+    /\ hw \in [Nodes -> Insts \cup {Self}]
+    /\ selfStake \in [Persons -> Stakes]
+    /\ holderStake \in [Persons -> HolderStakes]
+    /\ proofAt \in [Persons -> Epochs]
+    /\ revokedAt \in [Persons -> Epochs]
+
+-----------------------------------------------------------------------------
+(* Derived quantities *)
+
+Live(n) == op[n] # None
+
+\* A token's attestation is current: a proof within D epochs, made while not revoked.
+Attested(k) ==
+    /\ proofAt[k] >= 0
+    /\ now - proofAt[k] <= D
+    /\ (revokedAt[k] = -1 \/ proofAt[k] < revokedAt[k])
+
+OwnNodes(k) == {n \in Nodes : op[n] = k /\ hw[n] = Self}
+
+\* The specified individual weight (design).
+SpecInd(k) == IF Attested(k) /\ OwnNodes(k) # {} THEN StakeFactor(selfStake[k]) ELSE 0
+
+\* The implemented individual weight (mode switch WeightPer).
+ImplInd(k) ==
+    IF WeightPer = "token" THEN SpecInd(k)
+    ELSE IF Attested(k) THEN StakeFactor(selfStake[k]) * Cardinality(OwnNodes(k)) ELSE 0
+
+WInd == SumF([k \in Persons |-> ImplInd(k)], Persons)
+
+InstNodes(i) == {n \in Nodes : Live(n) /\ hw[n] = i}
+Staff(i) == {k \in Persons : Attested(k) /\ \E n \in InstNodes(i) : op[n] = k}
+Raw(i) == Min(Fleet(Cardinality(InstNodes(i))), 2 * Cardinality(Staff(i))) * Q
+
+ActiveInsts == {i \in Insts : InstNodes(i) # {}}
+Owners == {BenOwner[i] : i \in Insts}
+OwnerInsts(o) == {i \in Insts : BenOwner[i] = o}
+
+OwnerCap == (CapBps(Cardinality(ActiveInsts)) * WInd) \div 10000
+PoolCap == (WInd * PoolBps) \div (10000 - PoolBps)
+
+\* Capping unit: a beneficial owner (design) or a single registration (mutation).
+Units == IF AggregateBy = "owner" THEN Owners ELSE Insts
+UnitRaw(u) == IF AggregateBy = "owner" THEN SumF([i \in Insts |-> Raw(i)], OwnerInsts(u)) ELSE Raw(u)
+Capped(u) == Min(UnitRaw(u), OwnerCap)
+CappedSum == SumF([u \in Units |-> Capped(u)], Units)
+UnitWeight(u) == IF CappedSum <= PoolCap THEN Capped(u) ELSE (Capped(u) * PoolCap) \div CappedSum
+
+\* Weight attributed to a beneficial owner (whatever the capping unit was).
+OwnerWeight(o) ==
+    IF AggregateBy = "owner" THEN UnitWeight(o)
+    ELSE SumF([i \in Insts |-> UnitWeight(i)], OwnerInsts(o))
+OwnerRaw(o) == SumF([i \in Insts |-> Raw(i)], OwnerInsts(o))
+
+WInst == SumF([o \in Owners |-> OwnerWeight(o)], Owners)
+WTotal == WInd + WInst
+
+-----------------------------------------------------------------------------
+(* Actions *)
+
+Init ==
+    /\ now = 0
+    /\ op = [n \in Nodes |-> None]
+    /\ hw = [n \in Nodes |-> Self]
+    /\ selfStake \in [Persons -> Stakes]
+    /\ holderStake \in [Persons -> HolderStakes]
+    /\ proofAt = [k \in Persons |-> -1]
+    /\ revokedAt = [k \in Persons |-> -1]
+
+\* A verified person enrols a node, on own or employer hardware (declared, A-3).
+AddNode(n, k, h) ==
+    /\ op[n] = None
+    /\ op' = [op EXCEPT ![n] = k]
+    /\ hw' = [hw EXCEPT ![n] = h]
+    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt>>
+
+RemoveNode(n) ==
+    /\ op[n] # None
+    /\ op' = [op EXCEPT ![n] = None]
+    /\ hw' = [hw EXCEPT ![n] = Self]
+    /\ UNCHANGED <<now, selfStake, holderStake, proofAt, revokedAt>>
+
+SetSelfStake(k, s) ==
+    /\ selfStake' = [selfStake EXCEPT ![k] = s]
+    /\ UNCHANGED <<now, op, hw, holderStake, proofAt, revokedAt>>
+
+SetHolderStake(k, s) ==
+    /\ holderStake' = [holderStake EXCEPT ![k] = s]
+    /\ UNCHANGED <<now, op, hw, selfStake, proofAt, revokedAt>>
+
+\* Non-revocation proof against the current roots: impossible once revoked.
+Prove(k) ==
+    /\ revokedAt[k] = -1
+    /\ proofAt' = [proofAt EXCEPT ![k] = now]
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, revokedAt>>
+
+\* The attestor revokes the credential (sanctions designation, proven fraud).
+Revoke(k) ==
+    /\ revokedAt[k] = -1
+    /\ revokedAt' = [revokedAt EXCEPT ![k] = now]
+    /\ UNCHANGED <<now, op, hw, selfStake, holderStake, proofAt>>
+
+Tick ==
+    /\ now < MaxEpoch
+    /\ now' = now + 1
+    /\ UNCHANGED <<op, hw, selfStake, holderStake, proofAt, revokedAt>>
+
+Next ==
+    \/ \E n \in Nodes, k \in Persons, h \in Insts \cup {Self} : AddNode(n, k, h)
+    \/ \E n \in Nodes : RemoveNode(n)
+    \/ \E k \in Persons, s \in Stakes : SetSelfStake(k, s)
+    \/ \E k \in Persons, s \in HolderStakes : SetHolderStake(k, s)
+    \/ \E k \in Persons : Prove(k)
+    \/ \E k \in Persons : Revoke(k)
+    \/ Tick
+
+Spec == Init /\ [][Next]_vars
+
+\* Nodes are interchangeable, and so are registrations under one owner (SameOwner).
+Symm == Permutations(Nodes) \cup Permutations(Insts)
+
+-----------------------------------------------------------------------------
+(* Invariants, named after the white paper tags *)
+
+\* INV-W1: weight only with a non-revocation proof no older than D, made unrevoked.
+INV_W1 ==
+    \A k \in Persons : ImplInd(k) > 0 =>
+        /\ proofAt[k] >= 0 /\ now - proofAt[k] <= D
+        /\ (revokedAt[k] = -1 \/ proofAt[k] < revokedAt[k])
+
+\* INV-W2: an eligible token weighs between 1 and 2, however many nodes it runs.
+INV_W2 ==
+    \A k \in Persons :
+        /\ ImplInd(k) = 0 \/ (Q <= ImplInd(k) /\ ImplInd(k) <= 2 * Q)
+        /\ (Attested(k) /\ OwnNodes(k) # {}) => ImplInd(k) >= Q
+
+\* INV-W3: institution raw weight is exactly min(fleet(N), 2 x staff) in fixed point.
+INV_W3 ==
+    \A i \in Insts :
+        Raw(i) = Min(Fleet(Cardinality(InstNodes(i))), 2 * Cardinality(Staff(i))) * Q
+
+\* INV-W4: each beneficial owner <= cap(n_inst) x W_total; pool <= PoolBps of W_total;
+\* no owner is ever credited more than its own raw weight (no redistribution).
+INV_W4 ==
+    /\ \A o \in Owners : OwnerWeight(o) * 10000 <= CapBps(Cardinality(ActiveInsts)) * WTotal
+    /\ WInst * 10000 <= PoolBps * WTotal
+    /\ \A o \in Owners : OwnerWeight(o) <= OwnerRaw(o)
+
+\* INV-W5: a natural person's individual weight is at most 2; nodes on employer
+\* hardware add nothing to it (they count to the employer's capped fleet).
+INV_W5 == \A k \in Persons : ImplInd(k) <= 2 * Q
+
+\* INV-F2: holder-tier stake gives no weight; self-stake acts only through f.
+INV_F2 ==
+    \A k \in Persons : ImplInd(k) = IF Attested(k) /\ OwnNodes(k) # {}
+                                    THEN StakeFactor(selfStake[k]) ELSE 0
+
+\* INV-I7: a revocation reaches weight within D epochs.
+INV_I7 == \A k \in Persons : (revokedAt[k] # -1 /\ now > revokedAt[k] + D) => ImplInd(k) = 0
+
+=============================================================================
