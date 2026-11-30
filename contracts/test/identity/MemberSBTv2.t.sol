@@ -88,6 +88,15 @@ contract MemberSBTv2Test is Test {
         return sbt.mint(to, att, root, rev, n, t, pr);
     }
 
+    /// Prepares the mint arguments first, then arms expectRevert for the mint call itself.
+    function _expectMintRevert(bytes memory err, address to, address att, uint256 root, uint256 n) internal {
+        uint256 rev = reg.revocationRoot(att, 1);
+        uint64 t = uint64(block.timestamp);
+        uint256[8] memory pr = _proof(_pub(root, rev, n, to, t));
+        vm.expectRevert(err);
+        sbt.mint(to, att, root, rev, n, t, pr);
+    }
+
     function _mintAlice() internal returns (uint256) {
         return _mint(alice, kycA, ROOT, N_ALICE);
     }
@@ -151,15 +160,13 @@ contract MemberSBTv2Test is Test {
     /// BDD F2 "A second SBT for the same person is refused"; INV-I2, INV-I3.
     function test_mint_sameNullifier_reverts() public {
         _mintAlice();
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE));
-        _mint(bob, kycA, ROOT, N_ALICE);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), bob, kycA, ROOT, N_ALICE);
     }
 
     /// The same person's renewal at a second attestor shares the nullifier: still refused.
     function test_mint_sameNullifierOtherAttestor_reverts() public {
         _mintAlice();
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE));
-        _mint(bob, kycC, ROOT + 1, N_ALICE);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), bob, kycC, ROOT + 1, N_ALICE);
     }
 
     function test_mint_badProof_reverts() public {
@@ -265,8 +272,7 @@ contract MemberSBTv2Test is Test {
         vm.prank(gov);
         reg.setMintCap(kycA, 1);
         _mintAlice();
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA));
-        _mint(bob, kycA, ROOT, N_BOB);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA), bob, kycA, ROOT, N_BOB);
     }
 
     // ── BDD F2: the SBT cannot be transferred (INV-I6) ─────────────────
@@ -355,8 +361,7 @@ contract MemberSBTv2Test is Test {
         sbt.ownerOf(1);
         (uint256 tid,,) = sbt.memberOf(alice);
         assertEq(tid, 0);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE));
-        _mintAlice();
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), alice, kycA, ROOT, N_ALICE);
         vm.prank(gov);
         vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.BadStatus.selector, uint256(1), uint8(3)));
         sbt.revoke(1);
@@ -514,8 +519,7 @@ contract MemberSBTv2Test is Test {
         vm.assume(to1 != address(0) && to2 != address(0) && to1 != to2);
         vm.assume(to1.code.length == 0 && to2.code.length == 0);
         _mint(to1, kycA, ROOT, n);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n));
-        _mint(to2, kycA, ROOT, n);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n), to2, kycA, ROOT, n);
     }
 
     function _indexOf(string memory hay, string memory needle) internal pure returns (uint256) {
