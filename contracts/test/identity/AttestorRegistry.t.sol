@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {IMembershipRootSource} from "../../src/identity/zk/IMembershipRootSource.sol";
-import {Governable} from "../../src/lib/Governable.sol";
+import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S2 I2-2. Each test names the invariant of specs/tla/tok1b/AttestorRegistry.tla
 ///         (T2-3) or the BDD scenario of planset 04 F2. Revocation model: Semaphore v4 unchanged
@@ -13,7 +13,10 @@ import {Governable} from "../../src/lib/Governable.sol";
 contract AttestorRegistryTest is Test {
     AttestorRegistry internal reg;
 
-    address internal gov = address(0x60F);
+    ClassGovernorHarness internal gov;
+    SunsetHarness internal sunset;
+    address internal guardian = address(0x6A7D);
+    uint8 internal constant ATTESTOR_CLASS = 2;
     address internal kycA = address(0xA1); // scoped KYC-individual
     address internal kybB = address(0xB2); // scoped KYB-org
     address internal minter = address(0x5B7); // the MemberSBT v2 stand-in
@@ -32,18 +35,39 @@ contract AttestorRegistryTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        reg = new AttestorRegistry(gov, EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
+        gov = new ClassGovernorHarness();
+        sunset = new SunsetHarness();
+        reg = _newRegistry(EPOCH, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
         KYC = reg.SCOPE_KYC_INDIVIDUAL();
         KYB = reg.SCOPE_KYB_ORG();
         DEVICE = reg.SCOPE_DEVICE();
-        vm.startPrank(gov);
-        reg.addAttestor(kycA, KYC, 3, 3300);
-        reg.addAttestor(kybB, KYB, 3, 3300);
-        reg.setMinter(KYC, minter);
-        vm.stopPrank();
+                _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kycA, KYC, 3, 3300)));
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kybB, KYB, 3, 3300)));
+        _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYC, minter)));
     }
 
     // ── helpers ────────────────────────────────────────────────────────
+
+    function _newRegistry(uint64 epoch, uint32 maxCap, uint16 maxGov) internal returns (AttestorRegistry) {
+        AttestorRegistry.InitialAttestor[] memory none = new AttestorRegistry.InitialAttestor[](0);
+        return new AttestorRegistry(
+            AttestorRegistry.Config({
+                governor: address(gov),
+                guardian: guardian,
+                sunset: address(sunset),
+                mintEpochSeconds: epoch,
+                maxMintCap: maxCap,
+                maxGovCapBps: maxGov
+            }),
+            address(0),
+            none
+        );
+    }
+
+    /// Runs a registry call as a passed Attestor-class proposal (SbtGovernor.execute window).
+    function _gov(bytes memory data) internal {
+        gov.exec(ATTESTOR_CLASS, address(reg), data);
+    }
 
     function _one(uint256 c) internal pure returns (uint256[] memory a) {
         a = new uint256[](1);
@@ -76,61 +100,57 @@ contract AttestorRegistryTest is Test {
 
     function test_addAttestor_onlyGovernance() public {
         vm.prank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.addAttestor(address(0xC3), KYC, 1, 100);
     }
 
     function test_removeAttestor_onlyGovernance() public {
         vm.prank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.removeAttestor(kycA);
     }
 
     function test_setMinter_onlyGovernance() public {
         vm.prank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.setMinter(KYC, stranger);
     }
 
     function test_setScopesAndCaps_onlyGovernance() public {
         vm.startPrank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.setScopes(kycA, KYC | KYB);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.setMintCap(kycA, 100);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
         reg.setGovCapBps(kycA, 10_000);
         vm.stopPrank();
     }
 
     function test_addAttestor_validatesInputs() public {
-        vm.startPrank(gov);
-        vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
-        reg.addAttestor(address(0), KYC, 1, 100);
+                vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0), KYC, 1, 100)));
         vm.expectRevert(AttestorRegistry.InvalidScope.selector);
-        reg.addAttestor(address(0xC3), 0, 1, 100);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), 0, 1, 100)));
         vm.expectRevert(AttestorRegistry.InvalidScope.selector);
-        reg.addAttestor(address(0xC3), 8, 1, 100);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), 8, 1, 100)));
         vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
-        reg.addAttestor(address(0xC3), KYC, 0, 100);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), KYC, 0, 100)));
         vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
-        reg.addAttestor(address(0xC3), KYC, 1, 10_001);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), KYC, 1, 10_001)));
         vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
-        reg.addAttestor(address(0xC3), KYC, 1, MAX_GOV_CAP_BPS + 1);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), KYC, 1, MAX_GOV_CAP_BPS + 1)));
         vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
-        reg.addAttestor(address(0xC3), KYC, MAX_MINT_CAP + 1, 100);
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), KYC, MAX_MINT_CAP + 1, 100)));
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorActive.selector, kycA));
-        reg.addAttestor(kycA, KYC, 1, 100);
-        vm.stopPrank();
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kycA, KYC, 1, 100)));
     }
 
     function test_setMinter_requiresSingleScopeAndNonZero() public {
-        vm.startPrank(gov);
-        vm.expectRevert(AttestorRegistry.InvalidScope.selector);
-        reg.setMinter(KYC | KYB, minter);
+                vm.expectRevert(AttestorRegistry.InvalidScope.selector);
+        _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYC | KYB, minter)));
         vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
-        reg.setMinter(KYB, address(0));
-        vm.stopPrank();
+        _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYB, address(0))));
     }
 
     function test_addAttestor_recordsScopeCapAndActive() public view {
@@ -169,8 +189,7 @@ contract AttestorRegistryTest is Test {
 
     /// INV-I4: removal stops new attestations.
     function test_commit_afterRemoval_reverts() public {
-        vm.prank(gov);
-        reg.removeAttestor(kycA);
+        _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
         assertFalse(reg.isActive(kycA));
         assertFalse(reg.hasScope(kycA, KYC));
         vm.prank(kycA);
@@ -180,8 +199,7 @@ contract AttestorRegistryTest is Test {
 
     /// INV-I4: a governance scope change applies to the next commit.
     function test_commit_afterScopeWithdrawn_reverts() public {
-        vm.prank(gov);
-        reg.setScopes(kycA, DEVICE);
+        _gov(abi.encodeCall(AttestorRegistry.setScopes, (kycA, DEVICE)));
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.OutOfScope.selector, kycA, KYC));
         reg.commit(KYC, _one(7), 99);
@@ -196,8 +214,7 @@ contract AttestorRegistryTest is Test {
 
     /// TOK-REV-2 #521 P3: another attestor cannot grief a batch by front-running its values.
     function test_commit_sameValueOtherAttestor_doesNotBlock() public {
-        vm.prank(gov);
-        reg.setScopes(kybB, KYB | KYC);
+        _gov(abi.encodeCall(AttestorRegistry.setScopes, (kybB, KYB | KYC)));
         _commit(kybB, KYC, 7, 500);
         _commit(kycA, KYC, 7, 99);
         (address att,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
@@ -304,8 +321,7 @@ contract AttestorRegistryTest is Test {
         reg.revoke(KYC, _one(7), 555);
 
         _commit(kycA, KYC, 7, 99);
-        vm.prank(gov);
-        reg.setScopes(kycA, KYC | DEVICE);
+        _gov(abi.encodeCall(AttestorRegistry.setScopes, (kycA, KYC | DEVICE)));
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(DEVICE, _one(7), 555);
@@ -320,22 +336,10 @@ contract AttestorRegistryTest is Test {
     /// Only the committing attestor can revoke its leaf: another attestor's tree is separate.
     function test_revoke_otherAttestorsCommitment_reverts() public {
         _commit(kycA, KYC, 7, 99);
-        vm.prank(gov);
-        reg.setScopes(kybB, KYB | KYC);
+        _gov(abi.encodeCall(AttestorRegistry.setScopes, (kybB, KYB | KYC)));
         vm.prank(kybB);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
         reg.revoke(KYC, _one(7), 555);
-    }
-
-    /// TOK-REV-2 #521 P1 (a): a removed attestor is frozen; its roots cannot move.
-    function test_removedAttestor_isFrozen() public {
-        _commit(kycA, KYC, 7, 99);
-        vm.prank(gov);
-        reg.removeAttestor(kycA);
-        vm.prank(kycA);
-        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
-        reg.revoke(KYC, _one(7), 555);
-        assertEq(reg.commitmentRoot(kycA, KYC), 99);
     }
 
     // ── consumeMint: nullifier (INV-I2, INV-I3), scope (INV-I4), cap (INV-I5) ──
@@ -365,12 +369,10 @@ contract AttestorRegistryTest is Test {
     function test_consumeMint_nullifierNeverReusable() public {
         _mint(42);
         address minter2 = address(0x5B8);
-        vm.startPrank(gov);
-        reg.setMinter(KYC, minter2);
-        reg.removeAttestor(kycA);
-        reg.addAttestor(kycA, KYC, 3, 3300);
-        reg.setScopes(kybB, KYB | KYC);
-        vm.stopPrank();
+                _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYC, minter2)));
+        _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
+        _gov(abi.encodeCall(AttestorRegistry.addAttestor, (kycA, KYC, 3, 3300)));
+        _gov(abi.encodeCall(AttestorRegistry.setScopes, (kybB, KYB | KYC)));
         vm.warp(block.timestamp + 10 * EPOCH);
 
         vm.startPrank(minter2);
@@ -392,8 +394,7 @@ contract AttestorRegistryTest is Test {
 
     /// INV-I4: a removed attestor's tree no longer admits mints.
     function test_consumeMint_removedAttestor_reverts() public {
-        vm.prank(gov);
-        reg.removeAttestor(kycA);
+        _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.consumeMint(KYC, kycA, 42);
@@ -401,8 +402,7 @@ contract AttestorRegistryTest is Test {
 
     /// INV-I4: an out-of-scope attestation cannot mint.
     function test_consumeMint_outOfScope_reverts() public {
-        vm.prank(gov);
-        reg.setMinter(KYB, minter);
+        _gov(abi.encodeCall(AttestorRegistry.setMinter, (KYB, minter)));
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.OutOfScope.selector, kycA, KYB));
         reg.consumeMint(KYB, kycA, 42);
@@ -427,8 +427,7 @@ contract AttestorRegistryTest is Test {
     function test_consumeMint_capLoweredMidEpoch_applies() public {
         _mint(1);
         _mint(2);
-        vm.prank(gov);
-        reg.setMintCap(kycA, 2);
+        _gov(abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 2)));
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.MintCapReached.selector, kycA));
         reg.consumeMint(KYC, kycA, 3);
@@ -436,11 +435,11 @@ contract AttestorRegistryTest is Test {
 
     function test_constructor_validates() public {
         vm.expectRevert(AttestorRegistry.InvalidEpoch.selector);
-        new AttestorRegistry(gov, 0, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
+        _newRegistry(0, MAX_MINT_CAP, MAX_GOV_CAP_BPS);
         vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
-        new AttestorRegistry(gov, EPOCH, 0, MAX_GOV_CAP_BPS);
+        _newRegistry(EPOCH, 0, MAX_GOV_CAP_BPS);
         vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
-        new AttestorRegistry(gov, EPOCH, MAX_MINT_CAP, 10_001);
+        _newRegistry(EPOCH, MAX_MINT_CAP, 10_001);
     }
 
     /// owner 2026-11-30 06:45Z: epoch 3,600 s, mint cap <= 500 per epoch, governance share cap
@@ -449,24 +448,21 @@ contract AttestorRegistryTest is Test {
         assertEq(reg.mintEpochSeconds(), 3600);
         assertEq(reg.maxMintCap(), 500);
         assertEq(reg.maxGovCapBps(), 3300);
-        vm.startPrank(gov);
-        reg.setMintCap(kycA, 500);
-        reg.setGovCapBps(kycA, 3300);
+                _gov(abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 500)));
+        _gov(abi.encodeCall(AttestorRegistry.setGovCapBps, (kycA, 3300)));
         vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
-        reg.setMintCap(kycA, 501);
+        _gov(abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 501)));
         vm.expectRevert(AttestorRegistry.InvalidGovCap.selector);
-        reg.setGovCapBps(kycA, 3301);
-        reg.setMintCap(kycA, 10);
-        reg.setGovCapBps(kycA, 1000);
-        vm.stopPrank();
+        _gov(abi.encodeCall(AttestorRegistry.setGovCapBps, (kycA, 3301)));
+        _gov(abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 10)));
+        _gov(abi.encodeCall(AttestorRegistry.setGovCapBps, (kycA, 1000)));
         assertEq(reg.mintCap(kycA), 10);
         assertEq(reg.govCapBps(kycA), 1000);
     }
 
     /// 500 mints fit in one 3,600 s epoch; the 501st waits for the next epoch.
     function test_ownerCap_500PerHourEpoch() public {
-        vm.prank(gov);
-        reg.setMintCap(kycA, 500);
+        _gov(abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 500)));
         vm.warp((block.timestamp / EPOCH) * EPOCH); // start of an epoch
         for (uint256 n = 1; n <= 500; ++n) {
             vm.prank(minter);
@@ -484,6 +480,111 @@ contract AttestorRegistryTest is Test {
         IMembershipRootSource src = IMembershipRootSource(address(reg));
         assertTrue(src.hasScope(kycA, KYC));
         assertEq(src.lastRevocationAt(kycA, KYC), 0);
+    }
+
+    // ── A2C-06: governance setters only inside a passed Attestor-class proposal ──
+
+    /// The governor calling outside an execution, or while executing a General or Parameter
+    /// proposal, is refused: a General (open ballot) proposal cannot add attestors, raise caps or
+    /// change the minter.
+    function test_A2C06_settersRequireAttestorClass() public {
+        bytes memory add_ = abi.encodeCall(AttestorRegistry.addAttestor, (address(0xC3), KYC, 1, 100));
+        vm.prank(address(gov));
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(gov)));
+        reg.addAttestor(address(0xC3), KYC, 1, 100);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(gov)));
+        gov.exec(0, address(reg), add_); // General
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(gov)));
+        gov.exec(1, address(reg), add_); // Parameter
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(gov)));
+        gov.exec(0, address(reg), abi.encodeCall(AttestorRegistry.setMinter, (KYC, stranger)));
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, address(gov)));
+        gov.exec(0, address(reg), abi.encodeCall(AttestorRegistry.setMintCap, (kycA, 500)));
+        gov.exec(ATTESTOR_CLASS, address(reg), add_);
+        assertTrue(reg.isActive(address(0xC3)));
+    }
+
+    /// Block 0 needs attestors and the KYC minter before any vote can pass: the constructor seeds
+    /// them, within the same bounds.
+    function test_A2C06_constructorSeedsGenesisAttestorsAndMinter() public {
+        AttestorRegistry.InitialAttestor[] memory init = new AttestorRegistry.InitialAttestor[](2);
+        init[0] = AttestorRegistry.InitialAttestor(kycA, KYC, 500, 3300);
+        init[1] = AttestorRegistry.InitialAttestor(kybB, KYB, 10, 0);
+        AttestorRegistry.Config memory cfg = AttestorRegistry.Config({
+            governor: address(gov),
+            guardian: guardian,
+            sunset: address(sunset),
+            mintEpochSeconds: EPOCH,
+            maxMintCap: MAX_MINT_CAP,
+            maxGovCapBps: MAX_GOV_CAP_BPS
+        });
+        AttestorRegistry r = new AttestorRegistry(cfg, minter, init);
+        assertTrue(r.hasScope(kycA, KYC));
+        assertTrue(r.hasScope(kybB, KYB));
+        assertEq(r.mintCap(kycA), 500);
+        assertEq(r.govCapBps(kycA), 3300);
+        assertEq(r.minterOf(KYC), minter);
+        assertEq(address(r.governor()), address(gov));
+        init[1] = AttestorRegistry.InitialAttestor(kybB, KYB, 501, 0);
+        vm.expectRevert(AttestorRegistry.InvalidMintCap.selector);
+        new AttestorRegistry(cfg, minter, init);
+        cfg.governor = address(0);
+        vm.expectRevert(AttestorRegistry.ZeroAddress.selector);
+        new AttestorRegistry(cfg, minter, new AttestorRegistry.InitialAttestor[](0));
+    }
+
+    // ── A2C-07: guardian freeze until the sunset; revocation never blocked ──
+
+    function test_A2C07_guardianFreezesAttestorImmediately() public {
+        _commit(kycA, KYC, 7, 99);
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotGuardian.selector, stranger));
+        reg.freezeAttestor(kycA);
+        vm.prank(guardian);
+        reg.freezeAttestor(kycA);
+        assertTrue(reg.isFrozen(kycA));
+        assertFalse(reg.hasScope(kycA, KYC)); // the verifier refuses its roots at once
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
+        reg.commit(KYC, _one(8), 100);
+        vm.prank(minter);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
+        reg.consumeMint(KYC, kycA, 42);
+        // a frozen attestor can still revoke (revocation only ever removes)
+        vm.prank(kycA);
+        reg.revoke(KYC, _one(7), 555);
+        assertEq(reg.lastRevocationAt(kycA, KYC), block.timestamp);
+        // only an Attestor-class proposal lifts the freeze
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, guardian));
+        reg.unfreezeAttestor(kycA);
+        _gov(abi.encodeCall(AttestorRegistry.unfreezeAttestor, (kycA)));
+        assertFalse(reg.isFrozen(kycA));
+        assertTrue(reg.hasScope(kycA, KYC));
+    }
+
+    function test_A2C07_freezeExpiresAtSunset() public {
+        sunset.end();
+        vm.prank(guardian);
+        vm.expectRevert(AttestorRegistry.GuardianExpired.selector);
+        reg.freezeAttestor(kycA);
+    }
+
+    /// A removed attestor can still post revocations (A2C-07), never commits or mints.
+    function test_A2C07_removedAttestorCanStillRevoke() public {
+        _commit(kycA, KYC, 7, 99);
+        _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
+        vm.prank(kycA);
+        reg.revoke(KYC, _one(7), 555);
+        (,, bool revoked) = reg.commitmentInfo(kycA, KYC, 7);
+        assertTrue(revoked);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
+        reg.commit(KYC, _one(8), 100);
+        // a stranger never could
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
+        reg.revoke(KYC, _one(7), 556);
     }
 
     // ── fuzz ───────────────────────────────────────────────────────────

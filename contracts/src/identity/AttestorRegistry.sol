@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
-import {Governable} from "../lib/Governable.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 import {IAttestorRegistry} from "./IAttestorRegistry.sol";
 import {IMembershipRootSource} from "./zk/IMembershipRootSource.sol";
+
+/// @notice SbtGovernor's execution surface (chain#514): true only while it executes a passed
+///         proposal of `class_` (ProposalClass: 0 General, 1 Parameter, 2 Attestor).
+interface IAttestorClassGovernor {
+    function isExecuting(uint8 class_) external view returns (bool);
+}
+
+/// @notice PrivilegedSunset (chain#519): the guardian may act only while this is true.
+interface IGuardianSunset {
+    function privilegedActive() external view returns (bool);
+}
 
 /// @title AttestorRegistry: governed attestors, their commitment roots, nullifiers and mint caps
 /// @notice TOK1B ID-S2 I2-2. Spec: specs/tla/tok1b/AttestorRegistry.tla (SPEC-S2 T2-3); planset
@@ -31,16 +42,26 @@ import {IMembershipRootSource} from "./zk/IMembershipRootSource.sol";
 ///         tree and compare each posted root. Attestor monitoring for that check is an AUD-S1
 ///         item. Nullifier uniqueness does not depend on roots.
 ///
-///         Governance (SbtGovernor's executor, via `Governable`) adds and removes attestors,
-///         sets scopes, mint caps and governance caps, and names the one minter per scope
-///         (MemberSBT v2 for SCOPE_KYC_INDIVIDUAL).
-contract AttestorRegistry is Governable, IAttestorRegistry {
+///         Governance. Every setter (add, remove, scopes, caps, minter, unfreeze) runs only inside a
+///         passed ATTESTOR-class SbtGovernor proposal (sealed ballot, timelock;
+///         `governor.isExecuting(ATTESTOR_CLASS)`, as GovernedParameters does): a General
+///         open-ballot proposal cannot reach them (internal audit A2C-06). The block-0 attestors
+///         and the KYC minter are seeded by the constructor, because no vote can pass at genesis.
+///
+///         Guardian (A2C-07). Until the PrivilegedSunset expiry the guardian may FREEZE an
+///         attestor at once: no commits, no mints, and its roots stop verifying (hasScope false).
+///         Only an Attestor-class proposal unfreezes (or removes) it. A frozen or removed
+///         attestor can still revoke its own commitments: revocation only ever removes members.
+contract AttestorRegistry is IAttestorRegistry {
     // ── scopes (single bits of the scope bitmap) ───────────────────────
 
     uint8 public constant SCOPE_KYC_INDIVIDUAL = 1;
     uint8 public constant SCOPE_KYB_ORG = 2;
     uint8 public constant SCOPE_DEVICE = 4;
     uint8 internal constant ALL_SCOPES = 7;
+
+    /// @notice SbtGovernor.ProposalClass.Attestor.
+    uint8 public constant ATTESTOR_CLASS = 2;
 
     /// @notice BN254 scalar field order; every commitment, root and nullifier is a field element.
     uint256 public constant SNARK_SCALAR_FIELD =
@@ -56,6 +77,25 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         uint32 mintCap; // mints per epoch
         uint16 govCapBps; // INV-I8 cap for attestor-governance votes
         bool known; // ever added (keeps parameters readable after removal)
+        bool frozen; // guardian freeze (A2C-07)
+    }
+
+    /// @notice Construction inputs (genesis builder; owner 2026-11-30 06:45Z bounds).
+    struct Config {
+        address governor; // SbtGovernor (its precomputed CREATE2 address)
+        address guardian; // the transitional guardian (G.7), freeze power only
+        address sunset; // PrivilegedSunset
+        uint64 mintEpochSeconds; // owner 06:45Z: 3,600
+        uint32 maxMintCap; // owner 06:45Z: 500
+        uint16 maxGovCapBps; // owner 06:45Z: 3,300
+    }
+
+    /// @notice A block-0 attestor seeded by the constructor.
+    struct InitialAttestor {
+        address attestor;
+        uint8 scopes;
+        uint32 mintCap;
+        uint16 govCapBps;
     }
 
     struct Tree {
@@ -85,6 +125,11 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     ///         live electorate. Owner 2026-11-30 06:45Z: 3,300 (the attestor-class quorum sits
     ///         below it).
     uint16 public immutable maxGovCapBps;
+    /// @notice The only caller of the setters, and only inside an Attestor-class execution.
+    IAttestorClassGovernor public immutable governor;
+    /// @notice May freeze an attestor while `sunset.privilegedActive()`.
+    address public immutable guardian;
+    IGuardianSunset public immutable sunset;
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
@@ -116,6 +161,10 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     error NotMinter(address caller);
     error NullifierUsed(uint256 nullifier);
     error MintCapReached(address attestor);
+    error NotAttestorClass(address caller);
+    error NotGuardian(address caller);
+    error GuardianExpired();
+    error AttestorFrozen(address attestor);
 
     // ── events (public log; no identity data) ──────────────────────────
 
@@ -125,6 +174,8 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     event MintCapSet(address indexed attestor, uint32 mintCap);
     event GovCapSet(address indexed attestor, uint16 govCapBps);
     event MinterSet(uint8 indexed scope, address indexed minter);
+    event AttestorFrozenByGuardian(address indexed attestor);
+    event AttestorUnfrozen(address indexed attestor);
     event CommitmentsAdded(
         address indexed attestor,
         uint8 indexed scope,
@@ -140,28 +191,48 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
 
     // ── construction ───────────────────────────────────────────────────
 
-    /// Constructor inputs until TOK-ECON-B's generated constants land (salt-economics.toml keys
-    /// attestor_mint_epoch_seconds, attestor_mint_cap_per_epoch, attestor gov share cap); the
-    /// genesis builder passes the owner's 06:45Z values: 3600, 500, 3300.
-    /// @param governance_       SbtGovernor's executor (timelocked, bounded)
-    /// @param mintEpochSeconds_ epoch length for mint caps
-    /// @param maxMintCap_       bound on every attestor's mint cap per epoch
-    /// @param maxGovCapBps_     bound on every attestor's governance share cap
-    constructor(address governance_, uint64 mintEpochSeconds_, uint32 maxMintCap_, uint16 maxGovCapBps_)
-        Governable(governance_)
-    {
-        if (mintEpochSeconds_ == 0) revert InvalidEpoch();
-        if (maxMintCap_ == 0) revert InvalidMintCap();
-        if (maxGovCapBps_ > BPS) revert InvalidGovCap();
-        mintEpochSeconds = mintEpochSeconds_;
-        maxMintCap = maxMintCap_;
-        maxGovCapBps = maxGovCapBps_;
+    /// Bounds are constructor inputs until TOK-ECON-B's generated constants land (salt-economics
+    /// keys attestor_mint_epoch_seconds, attestor_mint_cap_per_epoch, attestor gov share cap);
+    /// the genesis builder passes the owner's 06:45Z values: 3600, 500, 3300.
+    /// @param cfg      governor, guardian, sunset and the bounds
+    /// @param kycMinter MemberSBT v2's precomputed address (0 = set later by an Attestor proposal)
+    /// @param initial  block-0 attestors, each within the bounds
+    constructor(Config memory cfg, address kycMinter, InitialAttestor[] memory initial) {
+        if (cfg.governor == address(0) || cfg.guardian == address(0) || cfg.sunset == address(0)) {
+            revert ZeroAddress();
+        }
+        governor = IAttestorClassGovernor(InitialAdmin.check(cfg.governor));
+        guardian = InitialAdmin.check(cfg.guardian);
+        sunset = IGuardianSunset(cfg.sunset);
+        if (cfg.mintEpochSeconds == 0) revert InvalidEpoch();
+        if (cfg.maxMintCap == 0) revert InvalidMintCap();
+        if (cfg.maxGovCapBps > BPS) revert InvalidGovCap();
+        mintEpochSeconds = cfg.mintEpochSeconds;
+        maxMintCap = cfg.maxMintCap;
+        maxGovCapBps = cfg.maxGovCapBps;
+        for (uint256 i; i < initial.length; ++i) {
+            InitialAttestor memory x = initial[i];
+            _addAttestor(x.attestor, x.scopes, x.mintCap, x.govCapBps);
+        }
+        if (kycMinter != address(0)) _setMinter(SCOPE_KYC_INDIVIDUAL, kycMinter);
+    }
+
+    /// @dev Only SbtGovernor, only while it executes a passed Attestor-class proposal (A2C-06).
+    modifier onlyAttestorClass() {
+        if (msg.sender != address(governor) || !governor.isExecuting(ATTESTOR_CLASS)) {
+            revert NotAttestorClass(msg.sender);
+        }
+        _;
     }
 
     // ── governance ─────────────────────────────────────────────────────
 
     /// @notice Governs in a new attestor, or re-adds a removed one with fresh parameters.
-    function addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) external onlyGovernance {
+    function addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) external onlyAttestorClass {
+        _addAttestor(attestor, scopes, cap, govCap);
+    }
+
+    function _addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) internal {
         if (attestor == address(0)) revert ZeroAddress();
         _requireScopes(scopes);
         if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
@@ -170,6 +241,7 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         if (a.active) revert AttestorActive(attestor);
         a.active = true;
         a.known = true;
+        a.frozen = false;
         a.scopes = scopes;
         a.mintCap = cap;
         a.govCapBps = govCap;
@@ -177,26 +249,26 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     }
 
     /// @notice Removes an attestor: its roots freeze; no commits, revocations or mints through it.
-    function removeAttestor(address attestor) external onlyGovernance {
+    function removeAttestor(address attestor) external onlyAttestorClass {
         Attestor storage a = _attestors[attestor];
         if (!a.active) revert NotActiveAttestor(attestor);
         a.active = false;
         emit AttestorRemoved(attestor);
     }
 
-    function setScopes(address attestor, uint8 scopes) external onlyGovernance {
+    function setScopes(address attestor, uint8 scopes) external onlyAttestorClass {
         _requireScopes(scopes);
         _requireKnown(attestor).scopes = scopes;
         emit ScopesSet(attestor, scopes);
     }
 
-    function setMintCap(address attestor, uint32 cap) external onlyGovernance {
+    function setMintCap(address attestor, uint32 cap) external onlyAttestorClass {
         if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
         _requireKnown(attestor).mintCap = cap;
         emit MintCapSet(attestor, cap);
     }
 
-    function setGovCapBps(address attestor, uint16 govCap) external onlyGovernance {
+    function setGovCapBps(address attestor, uint16 govCap) external onlyAttestorClass {
         if (govCap > maxGovCapBps) revert InvalidGovCap();
         _requireKnown(attestor).govCapBps = govCap;
         emit GovCapSet(attestor, govCap);
@@ -204,11 +276,36 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
 
     /// @notice Names the contract that may consume mints in `scope`. Nullifiers live here, so a
     ///         new minter can never re-use one consumed through the old minter.
-    function setMinter(uint8 scope, address minter) external onlyGovernance {
+    function setMinter(uint8 scope, address minter) external onlyAttestorClass {
+        _setMinter(scope, minter);
+    }
+
+    function _setMinter(uint8 scope, address minter) internal {
         _requireSingleScope(scope);
         if (minter == address(0)) revert ZeroAddress();
         minterOf[scope] = minter;
         emit MinterSet(scope, minter);
+    }
+
+    /// @notice Lifts a guardian freeze (Attestor-class proposal only).
+    function unfreezeAttestor(address attestor) external onlyAttestorClass {
+        _requireKnown(attestor).frozen = false;
+        emit AttestorUnfrozen(attestor);
+    }
+
+    // ── guardian (A2C-07) ──────────────────────────────────────────────
+
+    /// @notice Freezes `attestor` at once (no commits, no mints, roots stop verifying). Guardian
+    ///         only, and only until the PrivilegedSunset expiry. Revocation stays open.
+    function freezeAttestor(address attestor) external {
+        if (msg.sender != guardian) revert NotGuardian(msg.sender);
+        if (!sunset.privilegedActive()) revert GuardianExpired();
+        _requireKnown(attestor).frozen = true;
+        emit AttestorFrozenByGuardian(attestor);
+    }
+
+    function isFrozen(address attestor) external view returns (bool) {
+        return _attestors[attestor].frozen;
     }
 
     // ── attestor actions ───────────────────────────────────────────────
@@ -239,8 +336,9 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
 
     /// @notice Revokes the caller's own commitments in `scope` (their leaves are zeroed in the
     ///         off-chain tree) and posts the tree's new root.
+    /// @dev A frozen or removed attestor may still revoke (A2C-07): it only ever removes members.
     function revoke(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
-        _requireActiveInScope(msg.sender, scope);
+        _requireSingleScope(scope);
         uint256 n = commitments.length;
         if (n == 0) revert EmptyBatch();
 
@@ -295,7 +393,7 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
     /// @inheritdoc IMembershipRootSource
     function hasScope(address attestor, uint8 scope) public view returns (bool) {
         Attestor storage a = _attestors[attestor];
-        return a.active && _isSingleScope(scope) && (a.scopes & scope) != 0;
+        return a.active && !a.frozen && _isSingleScope(scope) && (a.scopes & scope) != 0;
     }
 
     /// @inheritdoc IMembershipRootSource
@@ -381,6 +479,7 @@ contract AttestorRegistry is Governable, IAttestorRegistry {
         _requireSingleScope(scope);
         Attestor storage a = _attestors[attestor];
         if (!a.active) revert NotActiveAttestor(attestor);
+        if (a.frozen) revert AttestorFrozen(attestor);
         if ((a.scopes & scope) == 0) revert OutOfScope(attestor, scope);
     }
 
