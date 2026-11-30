@@ -18,6 +18,7 @@ contract FixtureSBT is IMemberSBTv2 {
     mapping(uint256 => bool) public live;
     mapping(uint256 => uint64) public until;
     mapping(uint256 => bool) public suspended;
+    mapping(uint256 => bool) public lapsed;
     uint256 public next = 1;
     address public immutable slasher;
 
@@ -53,10 +54,31 @@ contract FixtureSBT is IMemberSBTv2 {
         return until[id];
     }
 
+    /// MemberSBTv2 Lapsed status (out of the electorate until a re-proof).
+    function setLapsed(uint256 id, bool l) external {
+        lapsed[id] = l;
+        if (l) live[id] = false;
+    }
+
+    function reprove(uint256 id) external {
+        require(!suspended[id], "suspended is sticky");
+        lapsed[id] = false;
+        live[id] = true;
+    }
+
+    function statusOf(uint256 id) external view returns (uint8) {
+        if (holder[id] == address(0)) return 0;
+        if (suspended[id]) return 2;
+        if (lapsed[id]) return 3;
+        return live[id] ? 1 : 0;
+    }
+
+    /// As MemberSBTv2 (A2C-02): from Active or Lapsed only.
     function suspend(uint256 id) external {
         require(msg.sender == slasher, "not slasher");
-        require(live[id], "not active");
+        require((live[id] || lapsed[id]) && !suspended[id], "bad status");
         live[id] = false;
+        lapsed[id] = false;
         suspended[id] = true;
     }
 }
@@ -115,6 +137,34 @@ contract FixturePool {
     }
 }
 
+/// SbtGovernor stand-in: exposes the three views the registry checks and executes one call as a
+/// passed proposal of a given class (isExecuting true only during that call).
+contract FixtureGovernor {
+    uint64 public timelockDelay;
+    uint16 public quorumBps;
+    uint8 private _executing; // class + 1
+
+    constructor(uint64 timelock_, uint16 quorum_) {
+        timelockDelay = timelock_;
+        quorumBps = quorum_;
+    }
+
+    function isExecuting(uint8 c) external view returns (bool) {
+        return _executing == c + 1;
+    }
+
+    function execute(uint8 class_, address target, bytes calldata data) external {
+        _executing = class_ + 1;
+        (bool ok, bytes memory ret) = target.call(data);
+        _executing = 0;
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+    }
+}
+
 contract FixtureAttestors is IAttestorScopes {
     mapping(address => uint8) public scopes;
 
@@ -142,6 +192,7 @@ contract ValidatorRegistryV2Test is Test {
     FixtureSBT internal sbt;
     FixtureSBT internal fresh; // the same contract: freshness lives on the SBT
     FixturePool internal stk;
+    FixtureGovernor internal gov;
     FixtureAttestors internal att;
 
     address internal kyb = address(0xA77E);
@@ -164,14 +215,44 @@ contract ValidatorRegistryV2Test is Test {
         vm.roll(1_234); // the ceremony runs on a devnet that has already mined blocks
         reg.bindMemberSbt(address(sbt));
         reg.bindGrantPool(address(stk));
+        gov = new FixtureGovernor(14 days, 2000);
+        reg.bindGovernor(address(gov));
         reg.seal();
         _ed25519(true);
     }
 
     // ───────────── helpers ─────────────
 
+    address internal constant P256_VERIFIER = 0xc2b78104907F722DABAc4C69f826a522B2754De4;
+
     function _ed25519(bool ok) internal {
         vm.mockCall(address(0x0120), bytes(""), abi.encode(uint256(ok ? 1 : 0)));
+        vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(1)));
+    }
+
+    uint256 internal consensusKeySeq;
+
+    function _keyMaterial() internal returns (bytes32 ed, uint256[4] memory vrf, bytes memory bls) {
+        uint256 n = ++consensusKeySeq;
+        ed = keccak256(abi.encode("ed", n));
+        vrf[0] = 1_000 + 2 * n;
+        vrf[1] = 1_001 + 2 * n;
+        vrf[2] = 7;
+        vrf[3] = 9;
+        bls = abi.encodePacked(keccak256(abi.encode("bls", n)), bytes16(0));
+    }
+
+    /// Weight is castable only with a live key set (A2C-14): bind one on the token's node.
+    function _bindTokenKeys(uint256 id, address who, bytes32 node) internal {
+        (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
+        vm.prank(who);
+        reg.bindKeys(id, node, ed, new bytes(64), vrf, bls, new bytes(96));
+    }
+
+    function _bindInstKeys(bytes32 group, address instAdmin, bytes32 node) internal {
+        (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
+        vm.prank(instAdmin);
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, bls, new bytes(96));
     }
 
     /// A live, freshly attested member with stake `mult` x s_min (in 1/100 units).
@@ -189,9 +270,10 @@ contract ValidatorRegistryV2Test is Test {
         return keccak256(abi.encode("node-key", ++keySeq));
     }
 
-    function _ownNode(uint256 id, address who) internal returns (bytes32) {
+    function _ownNode(uint256 id, address who) internal returns (bytes32 n) {
         vm.prank(who);
-        return reg.registerNode(_nextKey(), _sig(), id, bytes32(0), HOME);
+        n = reg.registerNode(_nextKey(), _sig(), id, bytes32(0), HOME);
+        if (!reg.keySetOf(id).live) _bindTokenKeys(id, who, n);
     }
 
     function _instNode(bytes32 inst, address instAdmin, uint256 id) internal returns (bytes32) {
@@ -312,7 +394,13 @@ contract ValidatorRegistryV2Test is Test {
             staff[i] = _member(who, 100);
             _bindStaff(inst, instAdmin, staff[i], who);
         }
-        for (uint256 i; i < nNodes; ++i) _instNode(inst, instAdmin, staff[i % nStaff]);
+        bytes32 first;
+        for (uint256 i; i < nNodes; ++i) {
+            bytes32 n = _instNode(inst, instAdmin, staff[i % nStaff]);
+            if (i == 0) first = n;
+        }
+        (bytes32 group,,,,) = reg.institutions(inst);
+        if (nNodes > 0 && !reg.institutionKeySetOf(group).live) _bindInstKeys(group, instAdmin, first);
     }
 
     // ───────────── staff counting (spec Staff(i)) ─────────────
@@ -372,7 +460,9 @@ contract ValidatorRegistryV2Test is Test {
         _ownNode(k, alice);
         _institution(INST_A, OWNER, admin);
         _bindStaff(INST_A, admin, k, alice);
-        for (uint256 i; i < 10; ++i) _instNode(INST_A, admin, k);
+        bytes32 firstI = _instNode(INST_A, admin, k);
+        for (uint256 i; i < 9; ++i) _instNode(INST_A, admin, k);
+        _bindInstKeys(OWNER, admin, firstI); // institution weight is cast by the group's own key set
         (uint256[] memory ids, uint256[] memory iq,, uint256[] memory ow,,) = reg.computeWeights();
         assertEq(ow[0], 2 * Q, "the company holds 2 x 1 as institution weight");
         bool seen;
@@ -571,6 +661,15 @@ contract ValidatorRegistryV2Test is Test {
         r2.bindGrantPool(address(p2));
         vm.expectRevert(ValidatorRegistryV2.AlreadyBound.selector);
         r2.bindGrantPool(address(p2));
+        vm.expectRevert(ValidatorRegistryV2.BindMissing.selector);
+        r2.seal(); // the governor is still missing
+        FixtureGovernor weakT = new FixtureGovernor(14 days - 1, 2000);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(weakT)));
+        r2.bindGovernor(address(weakT)); // timelock below GOVERNANCE_TIMELOCK_SECONDS
+        FixtureGovernor weakQ = new FixtureGovernor(14 days, 1999);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotPaired.selector, address(weakQ)));
+        r2.bindGovernor(address(weakQ)); // quorum below GOVERNANCE_QUORUM_BPS
+        r2.bindGovernor(address(new FixtureGovernor(14 days, 2000)));
         vm.prank(address(0xBAD));
         vm.expectRevert(ValidatorRegistryV2.NotCeremonyDeployer.selector);
         r2.seal();
@@ -621,6 +720,8 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(reg.ownerRaw(OWNER) + reg.ownerRaw(OWNER2), 220 * Q, "split: 110 + 110");
         vm.prank(kyb);
         reg.setInstitutionOwner(INST_B, OWNER);
+        assertFalse(reg.institutionKeySetOf(OWNER2).live, "A2C-13: OWNER2's set signed on B; it is retired");
+        assertTrue(reg.institutionKeySetOf(OWNER).live, "the group's own set (on A) stays");
         assertEq(reg.ownerNodes(OWNER), 220);
         assertEq(reg.ownerNodes(OWNER2), 0);
         assertEq(reg.ownerStaffCount(OWNER), 130, "B's staff moved to the group");
