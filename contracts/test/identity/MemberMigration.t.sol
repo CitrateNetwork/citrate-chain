@@ -50,21 +50,24 @@ contract MemberMigrationTest is Test {
         init[0] = AttestorRegistry.InitialAttestor(kycA, 1, 100, 3300);
         init[1] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 3300);
         reg = new AttestorRegistry(
-            AttestorRegistry.Config({
-                governor: address(regGov),
+            address(this), // ceremonyDeployer (block-0 deploy method)
+            AttestorRegistry.Bounds({
                 guardian: address(0x6A7D),
-                sunset: address(new SunsetHarness()),
                 mintEpochSeconds: 3600, // owner 2026-11-30 06:45Z
                 maxMintCap: 500,
                 maxGovCapBps: 3300
             }),
-            address(0),
             init
         );
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, 1 hours);
-        v2 = new MemberSBTv2(reg, ver, gov, 30 days, slasher);
-        regGov.exec(2, address(reg), abi.encodeCall(AttestorRegistry.setMinter, (uint8(1), address(v2))));
+        v2 = new MemberSBTv2(reg, ver, address(this), 30 days, slasher);
+        reg.bindGovernor(address(regGov));
+        reg.bindSunset(address(new SunsetHarness()));
+        reg.bindMinter(address(v2));
+        reg.seal();
+        v2.bindGovernor(gov);
+        v2.seal();
         uint256[] memory c = new uint256[](1);
         c[0] = 7;
         vm.prank(kycA);
