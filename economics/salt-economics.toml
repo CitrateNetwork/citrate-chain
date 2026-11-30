@@ -133,6 +133,11 @@ burn_share_bps = 5_000             # INV-F1, INV-F4: buys and burns SALT
 stakers_share_bps = 2_500          # INV-F1
 treasury_share_bps = 2_500         # INV-F1
 base_fee_burned = true             # INV-F3
+# Block-0 marketplace amounts in GRAINS (lead decision 2026-11-30: ModelRegistry and InferenceRouter
+# are in block 0; owner L5 Q2 and the SALT SUPPLY SCALE rule). Each is the 1T-era value / 1,000;
+# grains because 0.0001 SALT is not a whole-SALT amount. The generator requires each > 0.
+model_registration_fee_grains = 100_000_000_000_000         # ModelRegistry.REGISTRATION_FEE: 0.0001 SALT (was 0.1)
+inference_provider_min_stake_grains = 100_000_000_000_000_000   # InferenceRouter default minProviderStake: 0.1 SALT (was 100)
 
 [staking]
 loyalty_multiplier_bps = 10_000    # INV-F5: 1.0x, no loyalty boost at genesis (owner 06:45Z)

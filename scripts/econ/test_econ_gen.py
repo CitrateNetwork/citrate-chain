@@ -154,6 +154,16 @@ class EconConfig(unittest.TestCase):
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
             self.assertNotIn(k, c["emission"])
 
+    # X20 (owner L5 Q2, SALT SUPPLY SCALE): block-0 marketplace amounts are exactly 1/1000 of the
+    # 1T-era values and nonzero.
+    def test_block0_marketplace_amounts_scaled(self):
+        f = self.cfg["fees"]
+        grain = 10 ** self.cfg["units"]["decimals"]
+        self.assertEqual(f["model_registration_fee_grains"] * 1000, grain // 10)        # was 0.1 SALT
+        self.assertEqual(f["inference_provider_min_stake_grains"] * 1000, 100 * grain)  # was 100 SALT
+        self.assertGreater(f["model_registration_fee_grains"], 0)
+        self.assertGreater(f["inference_provider_min_stake_grains"], 0)
+
     def test_owner_value_relations_bite(self):
         cases = [
             (lambda c: c["grant_pool"].update(unbonding_seconds=1_209_600), "must exceed"),
@@ -169,6 +179,8 @@ class EconConfig(unittest.TestCase):
             (lambda c: c["oracle"].update(committee_min_members=2), ">= 3"),
             (lambda c: c["oracle"].update(committee_quorum_bps=5_000), "strict majority"),
             (lambda c: c["oracle"].update(committee_min_members=4, committee_min_quorum_count=2), "over half"),
+            (lambda c: c["fees"].update(model_registration_fee_grains=0), "must be >= 1"),
+            (lambda c: c["fees"].pop("inference_provider_min_stake_grains"), "inference_provider_min_stake_grains: missing"),
         ]
         for mutate, needle in cases:
             with self.subTest(needle=needle):

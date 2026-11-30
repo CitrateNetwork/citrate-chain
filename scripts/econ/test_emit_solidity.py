@@ -69,8 +69,12 @@ class EmitSolidity(unittest.TestCase):
         self.assertEqual(names, list(self.cfg["allocation"]))
 
     def test_open_items_absent(self):
-        for word in ("TIMELOCK", "STALENESS", "PER_UPDATE", "LOYALTY", "MINT_CAP", "QUORUM_BPS"):
-            self.assertNotIn(word, self.sol)
+        # Derived from the current [open] keys: #550 gave values to items the first list named
+        # (timelock, staleness, loyalty, ...), which are now real constants.
+        keys = self.cfg["open"]["key"]
+        self.assertTrue(keys)
+        for k in keys:
+            self.assertNotIn(f" {k.upper()} =", self.sol, k)
 
     def test_table_getters_cover_every_row_and_revert_past_the_end(self):
         tiers = self.cfg["staking"]["tier"]

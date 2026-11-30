@@ -174,6 +174,9 @@ def validate_owner_values(cfg: dict) -> None:
     if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
             or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
         raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    # X20: block-0 marketplace amounts are grains and never round to zero (SALT SUPPLY SCALE).
+    for k in ("model_registration_fee_grains", "inference_provider_min_stake_grains"):
+        _req_int(f, k, "fees", 1)
     o = cfg["oracle"]
     for k in ("staleness_seconds", "max_move_bps_per_update"):
         _req_int(o, k, "oracle", 1)

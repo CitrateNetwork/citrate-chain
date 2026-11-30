@@ -46,10 +46,12 @@
       "burn_share_bps": 5000,
       "buy_and_burn_band_bps": 200,
       "buy_and_burn_max_delay_seconds": 86400,
+      "inference_provider_min_stake_grains": 100000000000000000,
       "marketplace_fee_bps": 1000,
       "marketplace_fee_max_bps": 1500,
       "marketplace_fee_min_bps": 0,
       "marketplace_fee_step_bps": 100,
+      "model_registration_fee_grains": 100000000000000,
       "stakers_share_bps": 2500,
       "treasury_share_bps": 2500
     },
@@ -291,5 +293,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "2fe5dee57868404332e023f7aab64af346d12df34b27c4f6e32fcef85dfa6c2a"
+  "source_sha256": "dc333ae9c978c657e9a6de39bba5a1d2ca27014013f464cc6a30ffa4a49e4616"
 }
