@@ -28,7 +28,20 @@
 (* worst case over beacons, so nothing here assumes the beacon is fair;     *)
 (* what the spec does need is that keys cannot change after the beacon.     *)
 (*                                                                         *)
+(* Seats (lead decision, owner-delegated, 2026-11-30, from TOK-CONS3's    *)
+(* C3-2 simulation, citrate-simulation#9): the committee is CommitteeSize   *)
+(* WEIGHT-UNIT seats. Each of m's w(m) weight units is drawn on its own     *)
+(* with probability CommitteeSize / W (VRF over key, beacon and unit index), *)
+(* m wins Seats(m) seats, and its vote counts Seats(m), never w(m). Counting *)
+(* a selected member's full weight (the earlier member-weighted rule) gives  *)
+(* realized weight about 1.151 C and fails Q14 at 30% faulty in the sim;    *)
+(* TLC cannot see that probability, but it does see the counting rule:      *)
+(* INV_SeatCounting fails under SeatCount = FALSE with non-unit weights     *)
+(* (_memberweight.negative).                                                *)
+(*                                                                         *)
 (* Modes (mutation switches for the negative configs):                     *)
+(*   SeatCount    TRUE: votes count seats won (design); FALSE: a member     *)
+(*                selected with probability C x w / W counts its full w     *)
 (*   KeyFreeze    TRUE: selection uses the key frozen at the step's start;  *)
 (*                FALSE: a member may rotate its VRF key after seeing the  *)
 (*                beacon and vote with whichever key selects it (grinding)  *)
@@ -45,12 +58,14 @@ CONSTANTS
     CommitteeSize,  \* salt-economics committee.committee_size (protocol: 51,000)
     QuorumNum, QuorumDen, \* quorum fraction (protocol: 673 / 1000, owner 06:45Z)
     StepSeconds,    \* 12 (owner Q6); not used by the logic
-    KeyFreeze, FullSetRule
+    KeyFreeze, FullSetRule, SeatCount
 
 ASSUME StepSeconds = 12
 ASSUME QuorumNum < QuorumDen
 
 UnitWeight == [m \in Members |-> 1]
+\* Non-unit weights (1 and 2, the INV-W2 range): the faulty members and one honest weigh 2.
+MixedWeight == [m \in Members |-> IF m \in Faulty \/ m = CHOOSE h \in Members \ Faulty : TRUE THEN 2 ELSE 1]
 Steps == 1..NSteps
 Honest == Members \ Faulty
 
@@ -58,12 +73,24 @@ RECURSIVE SumW(_)
 SumW(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Weight[x] + SumW(S \ {x})
 
 W == SumW(Members)
+
 FullSet == FullSetRule /\ W < CommitteeSize
 
 \* Deterministic stand-in for the VRF output of key k on beacon b.
-Vrf(k, b) == (k * 5 + b * 3 + 1) % R
+Vrf(k, b, u) == (k * 5 + b * 3 + u * 7 + 1) % R
 
-Selects(m, k, b) == FullSet \/ Vrf(k, b) * W < CommitteeSize * Weight[m] * R
+\* Weight-unit seats: unit u of m is drawn iff Vrf(k, b, u) / R < CommitteeSize / W.
+DrawnUnits(m, k, b) ==
+    IF FullSet THEN 1..Weight[m] ELSE {u \in 1..Weight[m] : Vrf(k, b, u) * W < CommitteeSize * R}
+\* The member-weighted rule (negative only): one draw with probability C x w / W.
+MemberDrawn(m, k, b) == FullSet \/ Vrf(k, b, 0) * W < CommitteeSize * Weight[m] * R
+
+\* What m's vote counts at a step with key k and beacon b.
+Counted(m, k, b) ==
+    IF SeatCount THEN Cardinality(DrawnUnits(m, k, b))
+    ELSE IF MemberDrawn(m, k, b) THEN Weight[m] ELSE 0
+
+Selects(m, k, b) == Counted(m, k, b) > 0
 
 \* The weight the quorum is measured against: expected committee weight, or W in the full set.
 Ref == IF FullSet THEN W ELSE CommitteeSize
@@ -76,24 +103,35 @@ VARIABLES
     key,      \* [Members -> Keys]: current VRF key
     beacon,   \* [Steps -> Beacons \cup {-1}]
     comm,     \* [Steps -> SUBSET Members]: committee from the keys frozen at the step's start
+    seats,    \* [Steps -> [Members -> Nat]]: what each member's vote counts at the step
+    keyAt,    \* [Steps -> [Members -> Keys]]: the keys in force when the step's beacon was revealed
     votes,    \* SUBSET (Members \X Steps \X Hashes)
     fin       \* [Steps -> SUBSET Hashes]
 
-vars == <<cur, key, beacon, comm, votes, fin>>
+vars == <<cur, key, beacon, comm, seats, keyAt, votes, fin>>
 
 TypeOK ==
     /\ cur \in 0..NSteps
     /\ key \in [Members -> Keys]
     /\ beacon \in [Steps -> Beacons \cup {-1}]
     /\ comm \in [Steps -> SUBSET Members]
+    /\ seats \in [Steps -> [Members -> Nat]]
+    /\ keyAt \in [Steps -> [Members -> Keys]]
     /\ votes \subseteq Members \X Steps \X Hashes
     /\ fin \in [Steps -> SUBSET Hashes]
+
+\* Seats counted for a set of members at step s.
+RECURSIVE SumSeatsR(_, _)
+SumSeatsR(S, s) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN seats[s][x] + SumSeatsR(S \ {x}, s)
+SumSeats(S, s) == SumSeatsR(S, s)
 
 Init ==
     /\ cur = 0
     /\ key \in [Members -> Keys]
     /\ beacon = [s \in Steps |-> -1]
     /\ comm = [s \in Steps |-> {}]
+    /\ seats = [s \in Steps |-> [m \in Members |-> 0]]
+    /\ keyAt = [s \in Steps |-> key]
     /\ votes = {}
     /\ fin = [s \in Steps |-> {}]
 
@@ -103,6 +141,8 @@ BeginStep ==
     /\ \E b \in Beacons :
          /\ beacon' = [beacon EXCEPT ![cur + 1] = b]
          /\ comm' = [comm EXCEPT ![cur + 1] = {m \in Members : Selects(m, key[m], b)}]
+         /\ seats' = [seats EXCEPT ![cur + 1] = [m \in Members |-> Counted(m, key[m], b)]]
+    /\ keyAt' = [keyAt EXCEPT ![cur + 1] = key]
     /\ cur' = cur + 1
     /\ UNCHANGED <<key, votes, fin>>
 
@@ -110,7 +150,7 @@ BeginStep ==
 RotateKey(m, k) ==
     /\ m \in Faulty /\ k # key[m]
     /\ key' = [key EXCEPT ![m] = k]
-    /\ UNCHANGED <<cur, beacon, comm, votes, fin>>
+    /\ UNCHANGED <<cur, beacon, comm, seats, keyAt, votes, fin>>
 
 \* Who may vote at the current step: with KeyFreeze, the committee fixed at the
 \* step's start; without it, whoever the CURRENT key selects.
@@ -121,13 +161,13 @@ Vote(m, h) ==
     /\ cur >= 1 /\ MayVote(m)
     /\ m \in Honest => ~(\E h2 \in Hashes : <<m, cur, h2>> \in votes)
     /\ votes' = votes \cup {<<m, cur, h>>}
-    /\ UNCHANGED <<cur, key, beacon, comm, fin>>
+    /\ UNCHANGED <<cur, key, beacon, comm, seats, keyAt, fin>>
 
 Finalize(h) ==
     /\ cur >= 1
-    /\ HasQuorum(SumW({m \in Members : <<m, cur, h>> \in votes}))
+    /\ HasQuorum(SumSeats({m \in Members : <<m, cur, h>> \in votes}, cur))
     /\ fin' = [fin EXCEPT ![cur] = @ \cup {h}]
-    /\ UNCHANGED <<cur, key, beacon, comm, votes>>
+    /\ UNCHANGED <<cur, key, beacon, comm, seats, keyAt, votes>>
 
 Next ==
     \/ BeginStep
@@ -155,10 +195,15 @@ INV_FullSetLive == (W < CommitteeSize) => QuorumW <= W
 INV_QuorumAboveTwoThirds == 3 * QuorumW > 2 * Ref
 
 \* Q14 bound for step s: realized + faulty committee weight < 2 x quorum.
-Bound(s) == SumW(comm[s]) + SumW(comm[s] \cap Faulty) < 2 * QuorumW
+Bound(s) == SumSeats(comm[s], s) + SumSeats(comm[s] \cap Faulty, s) < 2 * QuorumW
 
 \* INV-C2 under the Q14 bound: no two conflicting checkpoints finalize at one step.
 INV_C2_UnderBound == \A s \in 1..cur : Bound(s) => Cardinality(fin[s]) <= 1
+
+\* Seat counting (lead decision from sim#9): a vote counts exactly the weight units its
+\* signer's frozen key drew at the step, never the signer's whole weight.
+INV_SeatCounting == \A s \in 1..cur, m \in Members :
+    seats[s][m] = Cardinality(DrawnUnits(m, keyAt[s][m], beacon[s]))
 
 \* Without the Q14 bound (used only by the _bound negative, which expects a violation).
 INV_C2_Unconditional == \A s \in Steps : Cardinality(fin[s]) <= 1
