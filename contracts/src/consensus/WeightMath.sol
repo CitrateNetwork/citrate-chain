@@ -116,12 +116,4 @@ library WeightMath {
             }
         }
     }
-
-    /// @notice An owner's institution weight spread evenly over its attested staff keys
-    ///         (floor; the remainder is dropped, never redistributed). Each share is at most
-    ///         2 x Q because ownerRawQ <= 2 x S_O x Q.
-    function staffShareQ(uint256 ownerWeightQ, uint256 staffCount) internal pure returns (uint256) {
-        if (staffCount == 0) return 0;
-        return ownerWeightQ / staffCount;
-    }
 }

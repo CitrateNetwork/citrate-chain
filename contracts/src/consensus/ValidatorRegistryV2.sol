@@ -3,26 +3,42 @@ pragma solidity ^0.8.26;
 
 import {WeightMath as M} from "./WeightMath.sol";
 import {P256} from "../aa/lib/webauthn/P256.sol";
+import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 
-/// @notice MemberSBT v2 (TOK1B I3-3, interface X5): the membership token K.
+/// @notice MemberSBT v2 (TOK1B I3-3, chain#530, interface X5): the membership token K.
 interface IMemberSBTv2View {
     /// @dev Reverts when K is not minted or revoked.
     function ownerOf(uint256 tokenId) external view returns (address);
-    /// @dev Minted, not quarantined, not revoked.
+    /// @dev Minted, not suspended, not revoked.
     function isLive(uint256 tokenId) external view returns (bool);
 }
 
-/// @notice Non-revocation re-proof record (TOK1B I3-8, interface X7 amendment 1).
+/// @notice Non-revocation re-proof record (TOK1B I3-8; lives on MemberSBTv2 itself, TOK-ID2 06:30Z).
 interface IAttestationFreshness {
-    /// @dev Time of the last accepted non-revocation re-proof plus d (30 days); 0 if none.
+    /// @dev Time of the last accepted non-revocation re-proof plus d; 0 if none. Attested while
+    ///      block.timestamp < attestedUntil (MemberSBTv2.attestationStatus).
     function attestedUntil(uint256 tokenId) external view returns (uint64);
 }
 
-/// @notice Granted plus self stake bonded to a token (TOK1B E2-1 NodeGrantPool, interface X8).
-interface IValidatorStake {
-    function stakeOf(uint256 tokenId) external view returns (uint256);
-    /// @dev s_min, the grant size: stake s_min gives weight 1.
-    function minStake() external view returns (uint256);
+/// @notice The MemberSBTv2 surface the registry needs as its slasher (chain#530).
+interface IMemberSBTv2 is IMemberSBTv2View, IAttestationFreshness {
+    function slasher() external view returns (address);
+    function suspend(uint256 tokenId) external;
+}
+
+/// @notice NodeGrantPool (TOK1B E2-1, chain#528, interface X8 amendment 8): the registry reads the
+///         bond and, as the pool's `registry`, releases it at exit and slashes it on evidence.
+interface INodeGrantPool {
+    /// @dev status: 0 None, 1 Active, 2 Unbonding, 3 Exited, 4 Suspended (NodeGrantPool.Status).
+    function bondOf(uint256 tokenId)
+        external
+        view
+        returns (uint8 status, address owner, uint256 granted, uint256 selfStake, uint64 unbondAt);
+    /// @dev s_min: the granted bond per node; stake s_min gives weight 1.
+    function bondRequirement() external view returns (uint256);
+    function registry() external view returns (address);
+    function release(uint256 tokenId) external;
+    function slash(uint256 tokenId, bytes32 evidence) external;
 }
 
 /// @notice AttestorRegistry (TOK1B I2-2, interface X5).
@@ -43,8 +59,8 @@ interface IAttestorScopes {
 ///           - employer hardware is declared by the institution admin (assumption A-3), so a
 ///             staff member's nodes on it add nothing to the person's own weight (INV-W5).
 ///         There is no active-set ceiling. The registry holds no SALT: stake, membership and
-///         freshness are read from their contracts at view time (data sources: the X5 MemberSBT
-///         v2 and AttestorRegistry, the I3-8 re-proof record, the X8 stake contract).
+///         freshness are read from their contracts at view time (data sources: MemberSBT v2 for
+///         status and the I3-8 re-proof, AttestorRegistry, NodeGrantPool bonds).
 /// @dev The node's registry_sync (C1-2) reads tokenSnapshot / ownerSnapshot page by page and
 ///      applies WeightMath.capAndScale exactly as computeWeights does here; computeWeights is the
 ///      reference for the conformance test (gate g4-registry). Its gas grows with the number of
@@ -71,13 +87,22 @@ contract ValidatorRegistryV2 {
     /// @notice The 0x0120 ed25519-verify precompile: input pubkey(32) || sig(64) || message, output 1 if valid.
     address public constant ED25519_VERIFY = address(0x0120);
 
-    /// @notice MemberSBT v2, bound once in block 0 by the ceremony deployer (MemberSBT v2 also
-    ///         needs this registry's address, so neither can take the other at construction).
-    IMemberSBTv2View public sbt;
+    uint8 internal constant BOND_ACTIVE = 1;
+    uint8 internal constant BOND_UNBONDING = 2;
+    uint8 internal constant BOND_EXITED = 3;
+
+    /// @notice MemberSBT v2 (also the freshness source) and NodeGrantPool are bound once each in
+    ///         block 0 by the ceremony deployer: both take this registry's address at construction
+    ///         (slasher, registry), so this registry cannot take theirs (A2C-12).
+    IMemberSBTv2 public sbt;
+    IAttestationFreshness public freshness;
+    INodeGrantPool public grantPool;
     address public immutable ceremonyDeployer;
-    IAttestationFreshness public immutable freshness;
-    IValidatorStake public immutable stake;
     IAttestorScopes public immutable attestors;
+
+    /// @notice Exit (#547 exitEff rule): the token keeps weight and signs until exitEffectiveAt, the
+    ///         end of the last epoch whose snapshot holds it; finalizeExit then releases the bond.
+    mapping(uint256 => uint64) public exitEffectiveAt;
 
     /// @notice Declared hardware class of a node, for the yearly energy figure (paper Part J).
     ///         It never affects weight. Institution nodes are always InstitutionalFleet.
@@ -159,6 +184,9 @@ contract ValidatorRegistryV2 {
     mapping(uint256 => uint256) private _staffIndexPlusOne;
 
     event MemberSbtBound(address indexed sbt);
+    event GrantPoolBound(address indexed pool);
+    event ExitRequested(uint256 indexed tokenId, uint64 effectiveAt);
+    event ExitFinalized(uint256 indexed tokenId, bool released);
     event InstitutionRegistered(bytes32 indexed instId, bytes32 indexed beneficialOwner, address admin, address attestor);
     event InstitutionRetired(bytes32 indexed instId);
     event InstitutionOwnerChanged(bytes32 indexed instId, bytes32 indexed fromOwner, bytes32 indexed toOwner);
@@ -178,6 +206,12 @@ contract ValidatorRegistryV2 {
 
     error ZeroAddress();
     error SbtAlreadyBound();
+    error GrantPoolAlreadyBound();
+    error GrantPoolNotBound();
+    error NotPaired(address target);
+    error ExitPending(uint256 tokenId);
+    error NoExitPending(uint256 tokenId);
+    error ExitNotEffective(uint256 tokenId, uint64 effectiveAt);
     error SbtNotBound();
     error NotCeremonyDeployer();
     error NotBlockZero();
@@ -208,31 +242,60 @@ contract ValidatorRegistryV2 {
     error InstitutionKeysNotBound(bytes32 ownerGroup);
     error NotOwnerGroupAdmin(bytes32 ownerGroup);
 
-    constructor(
-        address ceremonyDeployer_,
-        IAttestationFreshness freshness_,
-        IValidatorStake stake_,
-        IAttestorScopes attestors_
-    ) {
-        if (
-            ceremonyDeployer_ == address(0) || address(freshness_) == address(0) || address(stake_) == address(0)
-                || address(attestors_) == address(0)
-        ) revert ZeroAddress();
+    constructor(address ceremonyDeployer_, IAttestorScopes attestors_) {
+        if (ceremonyDeployer_ == address(0) || address(attestors_) == address(0)) revert ZeroAddress();
         ceremonyDeployer = ceremonyDeployer_;
-        freshness = freshness_;
-        stake = stake_;
         attestors = attestors_;
     }
 
-    /// @notice One-time bind of MemberSBT v2: exactly once, by the ceremony deployer, in block 0.
-    ///         Immutable afterwards (GenesisCheck asserts the two contracts name each other).
+    /// @notice One-time bind of MemberSBT v2, which is also the freshness source: exactly once, by
+    ///         the ceremony deployer, in block 0, and only to an SBT whose slasher is this registry.
     function bindMemberSbt(address sbt_) external {
-        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (block.number != 0) revert NotBlockZero();
+        _onlyBlockZeroDeployer();
         if (address(sbt) != address(0)) revert SbtAlreadyBound();
         if (sbt_ == address(0)) revert ZeroAddress();
-        sbt = IMemberSBTv2View(sbt_);
+        if (IMemberSBTv2(sbt_).slasher() != address(this)) revert NotPaired(sbt_);
+        sbt = IMemberSBTv2(sbt_);
+        freshness = IAttestationFreshness(sbt_);
         emit MemberSbtBound(sbt_);
+    }
+
+    /// @notice One-time bind of NodeGrantPool: exactly once, by the ceremony deployer, in block 0,
+    ///         and only to a pool whose registry is this registry.
+    function bindGrantPool(address pool_) external {
+        _onlyBlockZeroDeployer();
+        if (address(grantPool) != address(0)) revert GrantPoolAlreadyBound();
+        if (pool_ == address(0)) revert ZeroAddress();
+        if (INodeGrantPool(pool_).registry() != address(this)) revert NotPaired(pool_);
+        grantPool = INodeGrantPool(pool_);
+        emit GrantPoolBound(pool_);
+    }
+
+    // ──────────────────────────────── exit (#547) ────────────────────────────────
+
+    /// @notice The holder asks to leave. The token keeps its weight until exitEffectiveAt (the end
+    ///         of the epoch after the current one), then anyone may finalize.
+    function requestExit(uint256 tokenId) external {
+        _onlyHolder(tokenId);
+        if (exitEffectiveAt[tokenId] != 0) revert ExitPending(tokenId);
+        uint256 epoch = E.COMMITTEE_EPOCH_SECONDS;
+        uint64 eff = uint64(((block.timestamp / epoch) + 2) * epoch);
+        exitEffectiveAt[tokenId] = eff;
+        emit ExitRequested(tokenId, eff);
+    }
+
+    /// @notice Permissionless once exitEffectiveAt has passed: releases the bond to the pool's
+    ///         unbonding clock (NodeGrantPool.release, INV-G2) when it is still active.
+    function finalizeExit(uint256 tokenId) external {
+        uint64 eff = exitEffectiveAt[tokenId];
+        if (eff == 0) revert NoExitPending(tokenId);
+        if (block.timestamp < eff) revert ExitNotEffective(tokenId, eff);
+        delete exitEffectiveAt[tokenId];
+        INodeGrantPool pool = _pool();
+        (uint8 status,,,,) = pool.bondOf(tokenId);
+        bool released = status == BOND_ACTIVE;
+        if (released) pool.release(tokenId);
+        emit ExitFinalized(tokenId, released);
     }
 
     // ───────────────────────────── institutions ─────────────────────────────
@@ -584,15 +647,23 @@ contract ValidatorRegistryV2 {
         return _liveNodesByClass[nodeClass];
     }
 
-    /// @notice Spec Attested(K): live and a fresh non-revocation re-proof (INV-W1, INV-I7).
+    /// @notice Spec Attested(K): live and a fresh non-revocation re-proof (INV-W1, INV-I7), with the
+    ///         same strict comparison as MemberSBTv2.attestationStatus (A2C-22).
     function isAttested(uint256 tokenId) public view returns (bool) {
-        return _sbt().isLive(tokenId) && freshness.attestedUntil(tokenId) >= block.timestamp;
+        return _sbt().isLive(tokenId) && block.timestamp < freshness.attestedUntil(tokenId);
     }
 
-    /// @notice Individual weight in Q16.16 (spec SpecInd). Holder-tier stake plays no part (INV-F2).
+    /// @notice Individual weight in Q16.16 (spec SpecInd). Stake is the token's NodeGrantPool bond
+    ///         (granted + self stake) while the bond is Active; s_min is the pool's bondRequirement.
+    ///         Holder-tier stake plays no part (INV-F2). An exit past its effective time weighs 0.
     function individualWeight(uint256 tokenId) public view returns (uint256) {
         if (ownNodesOf[tokenId] == 0 || !isAttested(tokenId)) return 0;
-        return M.stakeFactorQ(stake.stakeOf(tokenId), stake.minStake());
+        uint64 eff = exitEffectiveAt[tokenId];
+        if (eff != 0 && block.timestamp >= eff) return 0;
+        INodeGrantPool pool = _pool();
+        (uint8 status,, uint256 granted, uint256 selfStake,) = pool.bondOf(tokenId);
+        if (status != BOND_ACTIVE) return 0;
+        return M.stakeFactorQ(granted + selfStake, pool.bondRequirement());
     }
 
     /// @notice Spec Staff(i) membership: attested and operating a live node on an active institution.
@@ -696,9 +767,19 @@ contract ValidatorRegistryV2 {
 
     // ─────────────────────────────── internals ───────────────────────────────
 
-    function _sbt() private view returns (IMemberSBTv2View s) {
+    function _sbt() internal view returns (IMemberSBTv2 s) {
         s = sbt;
         if (address(s) == address(0)) revert SbtNotBound();
+    }
+
+    function _pool() internal view returns (INodeGrantPool p) {
+        p = grantPool;
+        if (address(p) == address(0)) revert GrantPoolNotBound();
+    }
+
+    function _onlyBlockZeroDeployer() private view {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
+        if (block.number != 0) revert NotBlockZero();
     }
 
     function _activeInst(bytes32 instId) private view returns (Institution storage inst) {
