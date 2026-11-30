@@ -46,6 +46,7 @@ ASSUME Mutation \in {"none", "stale_view", "shared_clock", "blocks", "post_time"
                      "unbounded_move", "no_cooldown", "thin"}
 ASSUME InitPrice \in Prices /\ \A p \in Prices : p > 0
 ASSUME MaxReportLagSecs <= StaleSecs /\ NominalBlockSecs > 0 /\ MinReporters > 0
+ASSUME MinIntervalSecs > 0
 
 \* The consumer register (ADR section "Consumers"); every one must fail closed.
 Feeds == {"salt", "compute"}
@@ -60,23 +61,24 @@ Uses(c) ==
 UncheckedView == "quote_view"
 
 VARIABLES
-    now,        \* block timestamp (seconds)
-    height,     \* block number
-    price,      \* [Feeds -> Prices]
-    prevPrice,  \* [Feeds -> Prices]: the price the last update replaced
-    obsAt,      \* [Feeds -> Int]: observation time (TWAP window end) of the current price
-    postAt,     \* [Feeds -> Int]: block timestamp of the last update
-    prevPostAt, \* [Feeds -> Int]: block timestamp of the update before it
-    postHeight, \* [Feeds -> Nat]: block number of the last update
-    venues,     \* [Feeds -> Nat]: venue count behind the current price
-    lastAnyPost, \* block timestamp of the last update of any feed (v1 shared lastUpdateBlock)
-    servedAge   \* true age in seconds of the oldest feed behind the last served read (0: none)
+    now,         \* block timestamp (seconds)
+    height,      \* block number (kept at 0 unless Mutation = "blocks")
+    price,       \* [Feeds -> Prices]
+    obsAt,       \* [Feeds -> Int]: observation time (TWAP window end) of the current price
+    postAt,      \* [Feeds -> Int]: block timestamp of the last update
+    postHeight,  \* [Feeds -> Nat]: block number of the last update ("blocks" only, else 0)
+    venues,      \* [Feeds -> Nat]: venue count behind the current price
+    moveOk,      \* [Feeds -> BOOLEAN]: ghost, the last update moved within MaxMoveBps
+    spacedOk,    \* [Feeds -> BOOLEAN]: ghost, the last update came >= MinIntervalSecs after the one before
+    lastAnyPost, \* block timestamp of the last update of any feed ("shared_clock" only, else 0)
+    servedAge    \* true age of the oldest feed behind the last served read, capped at StaleSecs + 1
 
-vars == <<now, height, price, prevPrice, obsAt, postAt, prevPostAt, postHeight, venues,
+vars == <<now, height, price, obsAt, postAt, postHeight, venues, moveOk, spacedOk,
           lastAnyPost, servedAge>>
 
 Abs(x) == IF x < 0 THEN -x ELSE x
 Max(a, b) == IF a > b THEN a ELSE b
+Min(a, b) == IF a < b THEN a ELSE b
 StaleBlocks == StaleSecs \div NominalBlockSecs
 
 \* True age of a feed: seconds since the observation its price reflects.
@@ -87,55 +89,57 @@ Fresh(f) ==
     CASE Mutation = "shared_clock" -> now - lastAnyPost <= StaleSecs
       [] Mutation = "blocks"       -> height - postHeight[f] <= StaleBlocks
       [] Mutation = "post_time"    -> now - postAt[f] <= StaleSecs
-      [] OTHER                     -> now - lastAnyPost <= StaleSecs  \* RED: v1 semantics
+      [] OTHER                     -> Age(f) <= StaleSecs
 
-Checked(c) == c # UncheckedView  \* RED: v1 public views do not check staleness
+Checked(c) == ~(Mutation = "stale_view" /\ c = UncheckedView)
 
 Init ==
     /\ now = 0 /\ height = 0
     /\ price = [f \in Feeds |-> InitPrice]
-    /\ prevPrice = [f \in Feeds |-> InitPrice]
     /\ obsAt = [f \in Feeds |-> 0]
     /\ postAt = [f \in Feeds |-> 0]
-    /\ prevPostAt = [f \in Feeds |-> -MinIntervalSecs]
     /\ postHeight = [f \in Feeds |-> 0]
     /\ venues = [f \in Feeds |-> MinReporters]
+    /\ moveOk = [f \in Feeds |-> TRUE]
+    /\ spacedOk = [f \in Feeds |-> TRUE]
     /\ lastAnyPost = 0
     /\ servedAge = 0
 
 \* A block: the timestamp advances by dt seconds.
 Block(dt) ==
     /\ now + dt <= MaxTime
-    /\ now' = now + dt /\ height' = height + 1
-    /\ UNCHANGED <<price, prevPrice, obsAt, postAt, prevPostAt, postHeight, venues,
-                   lastAnyPost, servedAge>>
+    /\ now' = now + dt
+    /\ height' = IF Mutation = "blocks" THEN height + 1 ELSE 0
+    /\ UNCHANGED <<price, obsAt, postAt, postHeight, venues, moveOk, spacedOk, lastAnyPost,
+                   servedAge>>
 
-\* The committee posts feed f at price p, observed at o, from k venues (INV-O1, INV-O3).
-MoveOk(old, p) == Abs(p - old) * 10000 <= old * MaxMoveBps
+\* The committee posts feed f at price p (the median of its quorum), observed at o, from k
+\* venues (INV-O1, INV-O3). An update that fails a guard is refused: no state changes.
+MoveWithin(old, p) == Abs(p - old) * 10000 <= old * MaxMoveBps
 Update(f, p, o, k) ==
     /\ o >= obsAt[f]                                  \* never an older reading
     /\ o >= now - MaxReportLagSecs /\ o <= now        \* no stale or future observation
-    \* RED: v1 has no venue count
-    /\ (MoveOk(price[f], p) \/ Mutation = "unbounded_move")
+    /\ (k >= MinReporters \/ Mutation = "thin")
+    /\ (MoveWithin(price[f], p) \/ Mutation = "unbounded_move")
     /\ (now - postAt[f] >= MinIntervalSecs \/ Mutation = "no_cooldown")
-    /\ prevPrice' = [prevPrice EXCEPT ![f] = price[f]]
+    /\ moveOk' = [moveOk EXCEPT ![f] = MoveWithin(price[f], p)]
+    /\ spacedOk' = [spacedOk EXCEPT ![f] = (now - postAt[f] >= MinIntervalSecs)]
     /\ price' = [price EXCEPT ![f] = p]
     /\ obsAt' = [obsAt EXCEPT ![f] = o]
-    /\ prevPostAt' = [prevPostAt EXCEPT ![f] = postAt[f]]
     /\ postAt' = [postAt EXCEPT ![f] = now]
     /\ postHeight' = [postHeight EXCEPT ![f] = height]
     /\ venues' = [venues EXCEPT ![f] = k]
-    /\ lastAnyPost' = now
+    /\ lastAnyPost' = IF Mutation = "shared_clock" THEN now ELSE 0
     /\ UNCHANGED <<now, height, servedAge>>
 
 \* Consumer c reads its feeds. Served only if every feed it reads is fresh (INV-O2, INV-E8);
 \* otherwise the action is disabled: the call reverts and no state changes.
 Read(c) ==
     /\ \A f \in Uses(c) : Fresh(f) \/ ~Checked(c)
-    /\ servedAge' = LET ages == {Age(f) : f \in Uses(c)}
+    /\ servedAge' = LET ages == {Min(Age(f), StaleSecs + 1) : f \in Uses(c)}
                     IN CHOOSE a \in ages : \A b \in ages : a >= b
-    /\ UNCHANGED <<now, height, price, prevPrice, obsAt, postAt, prevPostAt, postHeight,
-                   venues, lastAnyPost>>
+    /\ UNCHANGED <<now, height, price, obsAt, postAt, postHeight, venues, moveOk, spacedOk,
+                   lastAnyPost>>
 
 Next ==
     \/ \E dt \in BlockSecs : Block(dt)
@@ -147,17 +151,17 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ now \in 0..MaxTime /\ height \in Nat
-    /\ price \in [Feeds -> Prices] /\ prevPrice \in [Feeds -> Prices]
-    /\ venues \in [Feeds -> Nat] /\ servedAge \in Nat
+    /\ price \in [Feeds -> Prices]
+    /\ venues \in [Feeds -> Nat] /\ servedAge \in 0..(StaleSecs + 1)
 
 \* INV-O2 / INV-E8: no consumer is ever served a price older than the staleness bound, measured
 \* in seconds from the observation it reflects.
 NoStaleRead == servedAge <= StaleSecs
-\* INV-O3: each update moves its feed by at most MaxMoveBps of the replaced price.
-PriceMoveBounded == \A f \in Feeds : MoveOk(prevPrice[f], price[f])
+\* INV-O3: every update in force moved its feed by at most MaxMoveBps of the replaced price.
+PriceMoveBounded == \A f \in Feeds : moveOk[f]
 \* INV-O3 (rate): updates of one feed are at least MinIntervalSecs apart, so bounded moves
 \* cannot compound within one block.
-UpdatesSpaced == \A f \in Feeds : postAt[f] - prevPostAt[f] >= MinIntervalSecs
+UpdatesSpaced == \A f \in Feeds : spacedOk[f]
 \* INV-O1: every price in force comes from at least MinReporters independent venues.
 EnoughVenues == \A f \in Feeds : venues[f] >= MinReporters
 
