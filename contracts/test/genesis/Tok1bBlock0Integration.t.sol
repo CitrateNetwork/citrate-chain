@@ -302,7 +302,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             "CITRATE-CHECKPOINT-V2",
             _le64(uint64(block.chainid)),
             genesis,
-            _le64(3),
+            _le64(uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS)), // the current committee epoch (fresh evidence)
             _le64(height),
             blockHash,
             bytes32(uint256(5)),
@@ -614,6 +614,9 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(pool.registry(), address(vr), "NodeGrantPool.registry() == VR2");
         (bool okG, address gp) = _addrView(address(vr), "grantPool()");
         assertTrue(okG && gp == address(pool), "VR2's grant pool == NodeGrantPool");
+        (bool okGo, address vg) = _addrView(address(vr), "governor()");
+        assertTrue(okGo && vg == address(gov), "VR2's governor == SbtGovernor");
+        assertEq(vr.genesisHash(), bytes32(0), "the genesis hash is never set in the ceremony (recorded after block 0)");
         address[7] memory sealedOnes =
             [address(sunset), address(attestors), address(sbt), address(vr), address(treasury), address(pool), address(router)];
         for (uint256 i; i < sealedOnes.length; ++i) {

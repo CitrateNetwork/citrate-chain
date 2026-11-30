@@ -373,6 +373,7 @@ library Tok1bCeremony {
         _bind(r, r.memberSbt, abi.encodeWithSignature("seal()"), "MemberSBTv2.seal() (TOK-ID2 #530)");
         _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindMemberSbt(address)", r.memberSbt), "ValidatorRegistryV2.bindMemberSbt(memberSbt), no block-number gate (TOK-CONS #524/#548)");
         _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindGrantPool(address)", r.grantPool), "ValidatorRegistryV2.bindGrantPool(grantPool) (TOK-CONS #524/#548)");
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindGovernor(address)", r.governor), "ValidatorRegistryV2.bindGovernor(governor) (TOK-CONS #548)");
         _bind(r, r.validatorRegistry, abi.encodeWithSignature("seal()"), "ValidatorRegistryV2.seal() (TOK-CONS #524/#548)");
         _bindPauseAndSeal(r, r.treasury, "Treasury (TOK-ECON2 #543)");
         _bindPauseAndSeal(r, r.grantPool, "NodeGrantPool (TOK-ECON2 #528)");
