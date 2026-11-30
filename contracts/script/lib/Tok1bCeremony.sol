@@ -29,16 +29,15 @@ import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 ///         AMENDMENT 1 (09:00Z): EmergencyPause needs a SEALED sunset and its named targets at
 ///         construction, so every named pause target (AttestorRegistry, Treasury, NodeGrantPool,
 ///         FeeRouter; IPausable, chain#564) takes the pause by a one-shot `bindPause(address)`,
-///         and its `seal()` requires it. Treasury, NodeGrantPool and FeeRouter therefore take
-///         `ceremonyDeployer` as their FIRST constructor argument (TOK-GEN-C interface line,
-///         codex LOG.md), like AttestorRegistry, ValidatorRegistryV2 and PrivilegedSunset.
+///         and its `seal()` requires it. Treasury, NodeGrantPool and FeeRouter take
+///         `ceremonyDeployer` as their LAST constructor argument (TOK-ECON2 #528/#542/#543).
 ///
 ///         Values: every owner-fixed value comes from the generated SaltEconomics constants
 ///         (salt-economics.toml, owner 2026-11-30 06:45Z, chain#550); `Params` holds only the
 ///         ceremony inputs (accounts, the backstop, the initial attestors, values the owner has
-///         not fixed). The Treasury has NO delay of its own: its controller is the governor, and
-///         the governor's timelock (governance.timelock_seconds, 14 d) is the treasury delay
-///         (lead decision 2026-11-30 07:39Z).
+///         not fixed). There is no separate treasury delay key: the Treasury's controller is the
+///         governor and its delay is governance.timelock_seconds (lead decision 2026-11-30
+///         07:39Z; chain#565).
 ///
 ///         Binds and seals go through low-level calls, so this compiles against the PR heads
 ///         before the authors land the interface: a missing piece is reported by name in
@@ -186,16 +185,20 @@ library Tok1bCeremony {
         );
     }
 
-    /// Treasury(ceremonyDeployer, governance, controller, guardian, sunset): no delay argument
-    /// (the governor's timelock is the treasury delay); bindPause + seal (amendment 1).
+    /// Treasury(governance, controller, guardian, sunset, delay, ceremonyDeployer): controller
+    /// == governance == the governor; the delay is governance.timelock_seconds (no separate
+    /// treasury key, lead decision 07:39Z, chain#565); bindPause + seal (amendment 1).
     function treasuryInit(Params memory p, address governor_, address sunset_) internal pure returns (bytes memory) {
         return abi.encodePacked(
-            type(Treasury).creationCode, abi.encode(p.ceremonyDeployer, governor_, governor_, p.guardian, sunset_)
+            type(Treasury).creationCode,
+            abi.encode(
+                governor_, governor_, p.guardian, sunset_, uint64(E.GOVERNANCE_TIMELOCK_SECONDS), p.ceremonyDeployer
+            )
         );
     }
 
-    /// NodeGrantPool(ceremonyDeployer, governance, orchestrator, registry, treasury, eligibility,
-    /// burner, grantGrains, unbondingSeconds, evidenceWindowSeconds); bindPause + seal.
+    /// NodeGrantPool(governance, orchestrator, registry, treasury, eligibility, burner,
+    /// grantGrains, unbondingSeconds, evidenceWindowSeconds, ceremonyDeployer); bindPause + seal.
     function grantPoolInit(
         Params memory p,
         address governor_,
@@ -207,7 +210,6 @@ library Tok1bCeremony {
         return abi.encodePacked(
             type(NodeGrantPool).creationCode,
             abi.encode(
-                p.ceremonyDeployer,
                 governor_,
                 p.orchestrator,
                 registry_,
@@ -216,7 +218,8 @@ library Tok1bCeremony {
                 burner_,
                 grantGrains(),
                 uint64(E.GRANT_POOL_UNBONDING_SECONDS),
-                uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS)
+                uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS),
+                p.ceremonyDeployer
             )
         );
     }
@@ -239,14 +242,14 @@ library Tok1bCeremony {
         return abi.encodePacked(type(GovernedParameters).creationCode, abi.encode(governor_, init, p.emergency));
     }
 
-    /// FeeRouter(ceremonyDeployer, burner, stakers, treasury, params); bindPause + seal.
+    /// FeeRouter(burner, stakers, treasury, params, ceremonyDeployer); bindPause + seal.
     function feeRouterInit(Params memory p, address burner_, address staking_, address treasury_, address params_)
         internal
         pure
         returns (bytes memory)
     {
         return abi.encodePacked(
-            type(FeeRouter).creationCode, abi.encode(p.ceremonyDeployer, burner_, staking_, treasury_, params_)
+            type(FeeRouter).creationCode, abi.encode(burner_, staking_, treasury_, params_, p.ceremonyDeployer)
         );
     }
 
@@ -325,14 +328,14 @@ library Tok1bCeremony {
             r,
             "Genesis.Treasury",
             treasuryInit(p, r.governor, r.sunset),
-            "Treasury(ceremonyDeployer, governor, governor, guardian, sunset), no own delay (TOK-ECON2 #543, amendment 1)"
+            "Treasury(governor, governor, guardian, sunset, governance timelock, ceremonyDeployer) (TOK-ECON2 #543, amendment 1)"
         );
         r.burner = _deploy(r, "Genesis.Burner", type(Burner).creationCode, "Burner");
         r.grantPool = _deploy(
             r,
             "Genesis.NodeGrantPool",
             grantPoolInit(p, r.governor, r.validatorRegistry, r.treasury, r.memberSbt, r.burner),
-            "NodeGrantPool(ceremonyDeployer, governor, orchestrator, VR2, treasury, SBT, burner, generated grant/unbonding/evidence) (TOK-ECON2 #528, amendment 1)"
+            "NodeGrantPool(governor, orchestrator, VR2, treasury, SBT, burner, generated grant/unbonding/evidence, ceremonyDeployer) (TOK-ECON2 #528, amendment 1)"
         );
         r.stakingTiers =
             _deploy(r, "Genesis.StakingTiers", stakingInit(p), "StakingTiers(rewardPeriodSeconds) (TOK-ECON2 #544)");
@@ -351,7 +354,7 @@ library Tok1bCeremony {
             r,
             "Genesis.FeeRouter",
             feeRouterInit(p, r.burner, r.stakingTiers, r.treasury, r.parameters),
-            "FeeRouter(ceremonyDeployer, burner, stakers, treasury, params) (TOK-ECON2 #542, amendment 1)"
+            "FeeRouter(burner, stakers, treasury, params, ceremonyDeployer) (TOK-ECON2 #542, amendment 1)"
         );
         if (bytes(r.failure).length == 0) {
             r.emergencyPause = _deploy(

@@ -335,9 +335,9 @@ contract Tok1bBlock0IntegrationTest is Test {
         gaps = _shape(gaps, "Genesis.AttestorRegistry#t4", ar, "bindPause(address)", "TOK-ID2 #521 AttestorRegistry (amendment 1)");
         gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t", Tok1bCeremony.registryInit(p, peer), "bindMemberSbt(address)", "TOK-CONS #524/#548 ValidatorRegistryV2");
         gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t2", Tok1bCeremony.registryInit(p, peer), "bindGrantPool(address)", "TOK-CONS #524/#548 ValidatorRegistryV2");
-        gaps = _shape(gaps, "Genesis.Treasury#t", Tok1bCeremony.treasuryInit(p, peer, peer), "bindPause(address)", "TOK-ECON2 #543 Treasury (amendment 1: ceremonyDeployer first, no delay arg)");
-        gaps = _shape(gaps, "Genesis.NodeGrantPool#t", Tok1bCeremony.grantPoolInit(p, address(0x9EEA), address(0x9EEB), address(0x9EEC), peer, peer), "bindPause(address)", "TOK-ECON2 #528 NodeGrantPool (amendment 1: ceremonyDeployer first)");
-        gaps = _shape(gaps, "Genesis.FeeRouter#t", Tok1bCeremony.feeRouterInit(p, peer, peer, peer, peer), "bindPause(address)", "TOK-ECON2 #542 FeeRouter (amendment 1: ceremonyDeployer first)");
+        gaps = _shape(gaps, "Genesis.Treasury#t", Tok1bCeremony.treasuryInit(p, peer, peer), "bindPause(address)", "TOK-ECON2 #543 Treasury (amendment 1: ceremonyDeployer last)");
+        gaps = _shape(gaps, "Genesis.NodeGrantPool#t", Tok1bCeremony.grantPoolInit(p, address(0x9EEA), address(0x9EEB), address(0x9EEC), peer, peer), "bindPause(address)", "TOK-ECON2 #528 NodeGrantPool (amendment 1: ceremonyDeployer last)");
+        gaps = _shape(gaps, "Genesis.FeeRouter#t", Tok1bCeremony.feeRouterInit(p, peer, peer, peer, peer), "bindPause(address)", "TOK-ECON2 #542 FeeRouter (amendment 1: ceremonyDeployer last)");
         // MemberSBTv2's constructor reads verifier.rootSource(): give it a real registry + verifier.
         address arShape = Tok1bCeremony.create2("Genesis.AttestorRegistry#v", ar);
         address verShape = arShape == address(0)
@@ -471,8 +471,8 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertFalse(sbt.isLive(tA), "GAP TOK-CONS/TOK-ID2 (#524/#530): equivocation did not suspend the SBT (MemberSBTv2.suspend by the slasher, VR2)");
     }
 
-    /// A spend passes the governor (its generated 14 d timelock) and then executes with NO
-    /// further treasury delay (lead decision 07:39Z: the governor's timelock is the delay).
+    /// A spend passes the governor and then waits the treasury delay, which is the generated
+    /// governance timelock (no separate treasury key: lead decision 07:39Z, chain#565).
     function test_07_treasurySpendThroughTheGovernor() public {
         if (!_ready()) return;
         _members();
@@ -482,12 +482,11 @@ contract Tok1bBlock0IntegrationTest is Test {
         _pass(address(treasury), abi.encodeCall(Treasury.setCategory, (bytes32("grants"), address(0), bytes4(0), 100 ether, true)));
         bytes memory ret = _pass(address(treasury), abi.encodeCall(Treasury.propose, (bytes32("grants"), payee, 10 ether)));
         uint256 spendId = abi.decode(ret, (uint256));
-        (bool ok,) = _step(
-            address(treasury),
-            abi.encodeCall(Treasury.execute, (spendId)),
-            "TOK-ECON2 (#543): the spend does not execute right after the governor's timelock (a separate treasury delay; lead 07:39Z)"
-        );
-        if (!ok) return;
+        assertEq(uint256(treasury.delay()), E.GOVERNANCE_TIMELOCK_SECONDS, "the treasury delay is governance.timelock_seconds");
+        vm.expectRevert();
+        treasury.execute(spendId); // not before the delay
+        vm.warp(block.timestamp + treasury.delay() + 1);
+        treasury.execute(spendId);
         assertEq(payee.balance, 10 ether, "the spend reached the payee only through the governor");
         vm.prank(guardian);
         vm.expectRevert();
