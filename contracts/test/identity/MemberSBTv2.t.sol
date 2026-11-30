@@ -41,14 +41,14 @@ contract MemberSBTv2Test is Test {
 
     function setUp() public {
         vm.warp(T0);
-        reg = new AttestorRegistry(gov, 1 days);
+        reg = new AttestorRegistry(gov, 3600, 500, 3300); // owner 2026-11-30 06:45Z
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, GRACE);
         sbt = new MemberSBTv2(reg, ver, gov, WINDOW, slasher);
         vm.startPrank(gov);
-        reg.addAttestor(kycA, 1, 100, 5000);
+        reg.addAttestor(kycA, 1, 100, 3300);
         reg.addAttestor(kycC, 1, 100, 2500);
-        reg.addAttestor(kybB, 2, 100, 5000);
+        reg.addAttestor(kybB, 2, 100, 3300);
         reg.setMinter(1, address(sbt));
         vm.stopPrank();
         _commit(kycA, 7, ROOT);
@@ -565,16 +565,31 @@ contract MemberSBTv2Test is Test {
         assertTrue(sbt.isEligible(2));
     }
 
+    /// X7 (TOK-CONS, chain#524): attestedUntil(uint256) returns (uint64) is a public view on
+    /// MemberSBTv2 itself, reachable by its plain selector.
+    function test_attestedUntil_publicViewForValidatorRegistry() public {
+        _mintAlice();
+        (bool ok, bytes memory r) =
+            address(sbt).staticcall(abi.encodeWithSignature("attestedUntil(uint256)", uint256(1)));
+        assertTrue(ok);
+        assertEq(abi.decode(r, (uint64)), T0 + WINDOW);
+        (ok, r) = address(sbt).staticcall(abi.encodeWithSignature("attestedUntil(uint256)", uint256(99)));
+        assertTrue(ok);
+        assertEq(abi.decode(r, (uint64)), 0);
+    }
+
     // ── INV-I8: attestor share for attestor-governance votes ───────────
 
     function test_countedForAttestorVote_capsShare() public {
-        _mintAlice(); // kycA, cap 50%
+        _mintAlice(); // kycA, cap 33% (owner 06:45Z bound 3,300 bps)
         _mint(bob, kycA, ROOT, N_BOB); // kycA
         _mint(address(0xD0), kycC, ROOT + 1, 6161); // kycC, cap 25%
         _mint(address(0xD1), kycC, ROOT + 1, 7171); // kycC
-        assertEq(sbt.liveCount(), 4);
-        assertEq(sbt.countedForAttestorVote(kycA), 2); // min(2, 50% of 4)
-        assertEq(sbt.countedForAttestorVote(kycC), 1); // min(2, 25% of 4)
+        _mint(address(0xD2), kycA, ROOT, 8181); // kycA
+        _mint(address(0xD3), kycA, ROOT, 9191); // kycA
+        assertEq(sbt.liveCount(), 6);
+        assertEq(sbt.countedForAttestorVote(kycA), 1); // min(4, floor(33% of 6) = 1)
+        assertEq(sbt.countedForAttestorVote(kycC), 1); // min(2, floor(25% of 6) = 1)
         assertEq(sbt.countedForAttestorVote(kybB), 0);
     }
 
