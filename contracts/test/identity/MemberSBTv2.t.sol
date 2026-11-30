@@ -44,13 +44,12 @@ contract MemberSBTv2Test is Test {
         reg = new AttestorRegistry(gov, 1 days);
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, GRACE);
-        sbt = new MemberSBTv2(reg, ver, gov, WINDOW);
+        sbt = new MemberSBTv2(reg, ver, gov, WINDOW, slasher);
         vm.startPrank(gov);
         reg.addAttestor(kycA, 1, 100, 5000);
         reg.addAttestor(kycC, 1, 100, 2500);
         reg.addAttestor(kybB, 2, 100, 5000);
         reg.setMinter(1, address(sbt));
-        sbt.bindSlasher(slasher);
         vm.stopPrank();
         _commit(kycA, 7, ROOT);
         _commit(kycC, 8, ROOT + 1);
@@ -119,9 +118,9 @@ contract MemberSBTv2Test is Test {
 
     function test_constructor_validates() public {
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW);
+        new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW, slasher);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevocationLimitOutOfBounds.selector, uint64(0)));
-        new MemberSBTv2(reg, ver, gov, 0);
+        new MemberSBTv2(reg, ver, gov, 0, slasher);
     }
 
     // ── BDD F2: member mints with a zero-knowledge proof ───────────────
@@ -369,22 +368,15 @@ contract MemberSBTv2Test is Test {
         sbt.unsuspend(1);
     }
 
-    /// The slasher is bound once, by governance, and never again; unbound, nobody suspends.
-    function test_bindSlasher_onceAndOnlyGovernance() public {
-        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, gov, WINDOW);
-        vm.prank(address(0));
-        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotSlasher.selector, address(0)));
-        fresh.suspend(1);
-        vm.prank(stranger);
-        vm.expectRevert(Governable.Governable_NotGovernance.selector);
-        fresh.bindSlasher(stranger);
-        vm.startPrank(gov);
+    /// TOK-REV-1 #530 P2: the slasher is fixed at construction; governance cannot bind or
+    /// change one, so it can never suspend through a slasher it controls.
+    function test_slasher_immutable_noGovernanceBind() public {
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        fresh.bindSlasher(address(0));
-        fresh.bindSlasher(slasher);
-        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.SlasherAlreadyBound.selector, slasher));
-        fresh.bindSlasher(stranger);
-        vm.stopPrank();
+        new MemberSBTv2(reg, ver, gov, WINDOW, address(0));
+        vm.prank(gov);
+        (bool ok,) = address(sbt).call(abi.encodeWithSignature("bindSlasher(address)", stranger));
+        assertFalse(ok);
+        assertEq(sbt.slasher(), slasher);
     }
 
     // ── re-proof through NonRevocationReproof (I3-8, chain#529) ────────
