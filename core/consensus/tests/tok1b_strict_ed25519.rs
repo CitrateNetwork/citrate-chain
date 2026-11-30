@@ -92,16 +92,27 @@ fn wycheproof_strict_rule_accepts_exactly_the_valid_vectors() {
             wrong.push(format!("{} ({}, {:?})", v.id, v.result, v.flags));
         }
     }
-    assert!(wrong.is_empty(), "strict rule disagrees with Wycheproof: {wrong:#?}");
+    assert!(
+        wrong.is_empty(),
+        "strict rule disagrees with Wycheproof: {wrong:#?}"
+    );
 }
 
 #[test]
 fn wycheproof_mixed_and_small_order_keys_are_rejected() {
     let mut n = 0;
     for v in wycheproof() {
-        if v.flags.iter().any(|f| f == "MixedOrderPublicKey" || f == "SmallOrderPublicKey") {
+        if v.flags
+            .iter()
+            .any(|f| f == "MixedOrderPublicKey" || f == "SmallOrderPublicKey")
+        {
             n += 1;
-            assert!(!strict(&v.pk, &v.msg, &v.sig), "{} {:?} accepted", v.id, v.flags);
+            assert!(
+                !strict(&v.pk, &v.msg, &v.sig),
+                "{} {:?} accepted",
+                v.id,
+                v.flags
+            );
         }
     }
     assert_eq!(n, 30, "21 + 1 mixed-order and 8 small-order key vectors");
@@ -110,7 +121,10 @@ fn wycheproof_mixed_and_small_order_keys_are_rejected() {
 #[test]
 fn speccheck_strict_rule_rejects_every_edge_case() {
     for (i, (pk, msg, sig)) in speccheck().iter().enumerate() {
-        assert!(!strict(pk, msg, sig), "speccheck case {i} accepted by the strict rule");
+        assert!(
+            !strict(pk, msg, sig),
+            "speccheck case {i} accepted by the strict rule"
+        );
     }
 }
 
@@ -133,8 +147,14 @@ fn block_signature_rule_switches_only_with_the_tok1b_flag() {
         &hash,
         &key.sign(&hash).to_bytes(),
     );
-    assert!(matches!(verify_block_signature_with_rule(&honest, false), Ok(true)));
-    assert!(matches!(verify_block_signature_with_rule(&honest, true), Ok(true)));
+    assert!(matches!(
+        verify_block_signature_with_rule(&honest, false),
+        Ok(true)
+    ));
+    assert!(matches!(
+        verify_block_signature_with_rule(&honest, true),
+        Ok(true)
+    ));
 
     // The TOK1B block rule refuses every speccheck edge case (all messages are 32 bytes,
     // like a block hash), and with no TOK1B genesis published the process path is exactly
@@ -147,7 +167,10 @@ fn block_signature_rule_switches_only_with_the_tok1b_flag() {
             "case {i}"
         );
         assert_eq!(
-            format!("{:?}", citrate_consensus::crypto::verify_block_signature(&block)),
+            format!(
+                "{:?}",
+                citrate_consensus::crypto::verify_block_signature(&block)
+            ),
             format!("{:?}", verify_block_signature_with_rule(&block, false)),
             "case {i}: default path differs from the legacy path"
         );

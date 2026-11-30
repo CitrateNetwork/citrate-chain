@@ -64,7 +64,10 @@ mod tests {
                 hex::encode(genesis)
             );
         }
-        assert!(!is_tok1b_genesis(40204, Some(&crate::hardening::R1007_GENESIS)));
+        assert!(!is_tok1b_genesis(
+            40204,
+            Some(&crate::hardening::R1007_GENESIS)
+        ));
         assert!(!is_tok1b_genesis(40204, None));
     }
 
