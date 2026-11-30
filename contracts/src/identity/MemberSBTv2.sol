@@ -61,7 +61,6 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     struct Token {
         uint64 mintedAt;
-        uint8 status;
         address mintAttestor; // the attestor whose tree backed the mint (INV-I8)
         uint256 nullifier;
     }
@@ -71,6 +70,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     address public immutable slasher;
 
     mapping(uint256 => Token) private _tokens;
+    /// Status kept apart from the time fields (Slither incorrect-equality on a mixed struct).
+    mapping(uint256 => uint8) private _status;
     mapping(uint256 => uint256) private _tokenOfNullifier;
     mapping(address => uint256) private _tokenOfWallet;
     mapping(address => uint256) private _liveByAttestor;
@@ -142,10 +143,10 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         tokenId = ++_minted;
         _tokens[tokenId] = Token({
             mintedAt: uint64(block.timestamp),
-            status: STATUS_ACTIVE,
             mintAttestor: attestor,
             nullifier: p.nullifier
         });
+        _status[tokenId] = STATUS_ACTIVE;
         _tokenOfNullifier[p.nullifier] = tokenId;
         _tokenOfWallet[to] = tokenId;
         _enterLive(tokenId, attestor);
@@ -157,7 +158,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     /// @dev NonRevocationReproof hook: a re-proof is accepted only for a live token.
     function _isTokenLive(uint256 tokenId) internal view override returns (bool) {
-        return _tokens[tokenId].status == STATUS_ACTIVE;
+        return _status[tokenId] == STATUS_ACTIVE;
     }
 
     // ── suspension ─────────────────────────────────────────────────────
@@ -165,9 +166,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @notice Consensus misconduct (the slasher only): out of the electorate and validation.
     function suspend(uint256 tokenId) external {
         if (msg.sender != slasher) revert NotSlasher(msg.sender);
-        Token storage t = _requireStatus(tokenId, STATUS_ACTIVE);
-        t.status = STATUS_SUSPENDED;
-        _leaveLive(tokenId, t.mintAttestor);
+        _requireStatus(tokenId, STATUS_ACTIVE);
+        _status[tokenId] = STATUS_SUSPENDED;
+        _leaveLive(tokenId, _tokens[tokenId].mintAttestor);
         emit Suspended(tokenId);
     }
 
@@ -176,9 +177,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         if (msg.sender != governance() && msg.sender != slasher) {
             revert NotStatusAuthority(msg.sender);
         }
-        Token storage t = _requireStatus(tokenId, STATUS_SUSPENDED);
-        t.status = STATUS_ACTIVE;
-        _enterLive(tokenId, t.mintAttestor);
+        _requireStatus(tokenId, STATUS_SUSPENDED);
+        _status[tokenId] = STATUS_ACTIVE;
+        _enterLive(tokenId, _tokens[tokenId].mintAttestor);
         emit Unsuspended(tokenId);
     }
 
@@ -192,7 +193,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     /// @inheritdoc ISbtElectorate
     function isLive(uint256 tokenId) public view returns (bool) {
-        return _tokens[tokenId].status == STATUS_ACTIVE;
+        return _status[tokenId] == STATUS_ACTIVE;
     }
 
     /// @inheritdoc ISbtElectorate
@@ -224,7 +225,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     }
 
     function statusOf(uint256 tokenId) external view returns (uint8) {
-        return _tokens[tokenId].status;
+        return _status[tokenId];
     }
 
     /// @notice The attestor whose tree backed the mint; INV-I8 counts the token for it even if a
@@ -256,7 +257,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @notice The wallet's token (0 = none), its status and attestation expiry (L3-WP06 cards).
     function memberOf(address wallet) external view returns (uint256 tokenId, uint8 status, uint64 until) {
         tokenId = _tokenOfWallet[wallet];
-        return (tokenId, _tokens[tokenId].status, attestedUntil(tokenId));
+        return (tokenId, _status[tokenId], attestedUntil(tokenId));
     }
 
     /// @notice ERC-5192.
@@ -274,8 +275,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     ///         status only. No identifier of any kind (INV-I1).
     function tokenURI(uint256 tokenId) public view override returns (string memory) {
         address holder = _requireOwned(tokenId);
-        (string memory svg,) = MemberEmblem.render(holder);
-        string memory status = _tokens[tokenId].status == STATUS_ACTIVE ? "active" : "suspended";
+        (string memory svg, uint256 palette) = MemberEmblem.render(holder);
+        string memory status = _status[tokenId] == STATUS_ACTIVE ? "active" : "suspended";
         bytes memory json = abi.encodePacked(
             '{"name":"Citrate Member #',
             tokenId.toString(),
@@ -283,6 +284,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
             Base64.encode(bytes(svg)),
             '","attributes":[{"trait_type":"Status","value":"',
             status,
+            '"},{"trait_type":"Palette","value":"',
+            palette.toString(),
             '"}]}'
         );
         return string(abi.encodePacked("data:application/json;base64,", Base64.encode(json)));
@@ -316,9 +319,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     // ── internals ──────────────────────────────────────────────────────
 
-    function _requireStatus(uint256 tokenId, uint8 want) internal view returns (Token storage t) {
-        t = _tokens[tokenId];
-        if (t.status != want) revert BadStatus(tokenId, t.status);
+    function _requireStatus(uint256 tokenId, uint8 want) internal view {
+        uint8 st = _status[tokenId];
+        if (st != want) revert BadStatus(tokenId, st);
     }
 
     function _enterLive(uint256 tokenId, address attestor) internal {
@@ -336,8 +339,9 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @dev A second change in the same block overwrites the first (Checkpoints same-key push).
     function _record(uint256 tokenId, uint208 liveFlag, uint256 live) internal {
         uint48 nowKey = uint48(block.timestamp);
-        _liveHistory[tokenId].push(nowKey, liveFlag);
-        _liveCountHistory.push(nowKey, uint208(live));
+        (, uint208 flagNow) = _liveHistory[tokenId].push(nowKey, liveFlag);
+        (, uint208 countNow) = _liveCountHistory.push(nowKey, uint208(live));
+        assert(flagNow == liveFlag && countNow == live);
     }
 
     function _key(uint64 t) internal pure returns (uint48) {
