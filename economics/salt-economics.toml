@@ -145,6 +145,10 @@ min_venues = 3                     # INV-O1
 # No value is fixed yet: the mint cap, its epoch and the governance share cap are named keys
 # under [open.key.attestor_*] below (INV-I5, INV-I8).
 
+[treasury]
+# No value is fixed yet: the treasury timelock is a named key under [open.key.treasury_*]
+# below (INV-T2). It is separate from governance.timelock_seconds (INV-P2).
+
 [genesis]
 chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
 nonce_floor_margin = 1_000         # INV-S4 (02 s6)
@@ -179,7 +183,7 @@ names = [
 ]
 
 # Named open keys, requested 2026-11-30 by the consumers ECON-S1 E1-1/E1-3, ECON-S2 E2-1/E2-4,
-# CONS-S2 C2-4 and ID-S2 I2-2. No values.
+# CONS-S2 C2-4, ID-S2 I2-2 and ECON-S2 E2-5. No values.
 [open.key.oracle_staleness_seconds]
 unit = "seconds"
 invariants = "INV-O2, INV-E8"
@@ -246,3 +250,10 @@ unit = "bps of the live electorate"
 invariants = "INV-I8"
 meaning = "largest share of the live electorate one attestor's mints may hold for attestor-governance votes"
 consumers = "I2-2 AttestorRegistry, SbtGovernor"
+
+# Requested 2026-11-30 by the consumer ECON-S2 E2-5 (Treasury, chain#528 stack).
+[open.key.treasury_timelock_seconds]
+unit = "seconds"
+invariants = "INV-T2, INV-T1"
+meaning = "delay between queueing a treasury spend and executing it; separate from the governance timelock"
+consumers = "E2-5 Treasury constructor (delay), genesis builder"

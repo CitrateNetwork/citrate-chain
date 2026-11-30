@@ -101,6 +101,7 @@
     "tla": {
       "supply_unit_salt": 100000
     },
+    "treasury": {},
     "units": {
       "decimals": 18,
       "seconds_per_day": 86400,
@@ -273,7 +274,13 @@
       "invariants": "INV-O2, INV-E8",
       "meaning": "oldest oracle reading any consumer accepts; older readings are stale (no top-up, no quote)",
       "unit": "seconds"
+    },
+    "treasury_timelock_seconds": {
+      "consumers": "E2-5 Treasury constructor (delay), genesis builder",
+      "invariants": "INV-T2, INV-T1",
+      "meaning": "delay between queueing a treasury spend and executing it; separate from the governance timelock",
+      "unit": "seconds"
     }
   },
-  "source_sha256": "3f2dbd3edd6da8247f37391bc5e5aaddcd6931e24d8b40586cbad3528151d8cb"
+  "source_sha256": "1c5db12bec1cf9917143ec5bd1263018293eb0e42153b99210a8b3067c3b7742"
 }
