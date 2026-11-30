@@ -12,7 +12,7 @@ use citrate_economics::tok1b_emission::{
 };
 
 fn p() -> EmissionParams {
-    EmissionParams::tok1b()
+    EmissionParams::tok1b().expect("generated constants fit")
 }
 
 fn month() -> u64 {
@@ -97,11 +97,17 @@ fn beta_release_is_flat_and_bounded() {
     let per_month = p.beta_per_month_grains;
     assert_eq!(beta_owed(&p, &s, START).expect("owed"), 0);
     assert_eq!(beta_owed(&p, &s, START + month()).expect("owed"), per_month);
-    assert_eq!(beta_owed(&p, &s, START + 3 * month()).expect("owed"), 3 * per_month);
+    assert_eq!(
+        beta_owed(&p, &s, START + 3 * month()).expect("owed"),
+        3 * per_month
+    );
     let max = u128::from(p.beta_max_months) * per_month;
     assert_eq!(beta_owed(&p, &s, START + 40 * month()).expect("owed"), max);
     let s = mainnet_at(4);
-    assert_eq!(beta_owed(&p, &s, START + 9 * month()).expect("owed"), 4 * per_month);
+    assert_eq!(
+        beta_owed(&p, &s, START + 9 * month()).expect("owed"),
+        4 * per_month
+    );
     // Before the beta start nothing is owed.
     assert_eq!(beta_owed(&p, &s, START - 1).expect("owed"), 0);
 }
@@ -173,7 +179,11 @@ fn per_block_payments_telescope_to_the_schedule() {
     }
     let owed = beta_owed(&p, &s, clock).expect("beta") + base_owed(&p, &s, clock).expect("base");
     assert_eq!(paid, owed.min(initial_pool));
-    assert_eq!(pool + paid, initial_pool, "INV-S1: grains only leave the pool");
+    assert_eq!(
+        pool + paid,
+        initial_pool,
+        "INV-S1: grains only leave the pool"
+    );
 }
 
 /// EmissionClock_rawts.negative.cfg: the clock is the median of the window and never moves
@@ -184,7 +194,10 @@ fn the_clock_is_a_monotone_median() {
     assert_eq!(advance_clock(125, &[90, 120, 130]).expect("median"), 125);
     assert_eq!(advance_clock(0, &[5, 1, 3]).expect("median"), 3);
     // One producer far in the future does not move the median.
-    assert_eq!(advance_clock(100, &[101, u64::MAX, 102]).expect("median"), 102);
+    assert_eq!(
+        advance_clock(100, &[101, u64::MAX, 102]).expect("median"),
+        102
+    );
     assert_eq!(advance_clock(0, &[]), Err(EmissionError::BadWindow(0)));
     assert_eq!(advance_clock(0, &[1, 2]), Err(EmissionError::BadWindow(2)));
     let p = p();
@@ -216,7 +229,11 @@ fn t0_before_beta_start_is_refused() {
 fn amounts_scale_exactly_with_the_supply_scale() {
     let big = p();
     let small = EmissionParams {
-        epoch_schedule_grains: big.epoch_schedule_grains.iter().map(|a| a / 1_000).collect(),
+        epoch_schedule_grains: big
+            .epoch_schedule_grains
+            .iter()
+            .map(|a| a / 1_000)
+            .collect(),
         floor_epoch_grains: big.floor_epoch_grains / 1_000,
         beta_per_month_grains: big.beta_per_month_grains / 1_000,
         ..big.clone()
