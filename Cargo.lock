@@ -706,7 +706,6 @@ checksum = "db40d3dfbeab4e031d78c844642fa0caa0b0db11ce1607ac9d2986dff1405c69"
 dependencies = [
  "bs58",
  "hmac",
- "k256",
  "rand_core 0.6.4",
  "ripemd",
  "secp256k1 0.27.0",
@@ -1842,6 +1841,7 @@ dependencies = [
  "rand 0.8.6",
  "reqwest",
  "rlp",
+ "secp256k1 0.27.0",
  "serde",
  "serde_json",
  "sha2",
