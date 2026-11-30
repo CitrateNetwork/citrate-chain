@@ -104,22 +104,14 @@ contract WeightMathTest is Test {
         assertLe(M.fleet(n), M.fleet(n + 1), "fleet never decreases as nodes are added");
     }
 
-    /// OPEN FINDING (chain#513, IdentityWeight_fleet.negative.cfg): the formula as specified
-    /// exceeds N for 88 values, 101 <= N <= 189 except N = 180 (fleet(101) = 110, the largest
-    /// excess). Pinned here so a formula change is a deliberate edit of this test, the TLA spec
-    /// and salt-economics.toml together.
-    function test_openFinding_fleetExceedsNodesBelow190() public pure {
-        assertEq(M.fleet(101), 110, "fleet(101) = 110 > 101 (open, owner ruling pending)");
-        assertEq(M.fleet(189), 190, "fleet(189) = 190 > 189, the last excess");
-        assertEq(M.fleet(180), 180, "fleet(180) = 180");
-        uint256 exceeding;
-        for (uint256 n; n <= 2_000; ++n) {
-            if (M.fleet(n) > n) {
-                ++exceeding;
-                assertTrue(n >= 101 && n <= 189, "excess only inside 101..189");
-            }
-        }
-        assertEq(exceeding, 88, "88 node counts exceed N");
+    /// Owner ruling 2026-11-30 05:20Z: fleet(N) = min(N, 100 + 10 x isqrt(N - 100)), so a fleet
+    /// never counts more than its nodes (closes the 101..189 excess, IdentityWeight_fleet.negative.cfg).
+    function test_ownerRuling_fleetNeverExceedsNodes() public pure {
+        assertEq(M.fleet(101), 101, "fleet(101) = 101, not 110");
+        assertEq(M.fleet(189), 189, "fleet(189) = 189, not 190");
+        assertEq(M.fleet(190), 190, "100 + 10 x isqrt(90) = 190");
+        assertEq(M.fleet(199), 190);
+        for (uint256 n; n <= 2_000; ++n) assertLe(M.fleet(n), n, "fleet(N) <= N");
     }
 
     function test_F3_largeFleetScenario() public pure {
@@ -232,7 +224,7 @@ contract WeightMathTest is Test {
         assertEq(M.stakeFactorQ(2 * S_MIN, S_MIN), 92_681, "sqrt(2) in Q16.16, floor");
         assertEq(M.stakeFactorQ(3 * S_MIN, S_MIN), 113_511, "sqrt(3) in Q16.16, floor");
         assertEq(M.stakeFactorQ((S_MIN * 3) / 2, S_MIN), 80_264, "sqrt(1.5) in Q16.16, floor");
-        assertEq(M.fleet(101), 110);
+        assertEq(M.fleet(101), 101);
         assertEq(M.fleet(1_000_100), 100 + 10 * 1_000);
         assertEq(M.ownerRawQ(10_000, 600), 71_434_240);
         assertEq(M.ownerCapQ(10_000 * Q, 3), 6_553_600);

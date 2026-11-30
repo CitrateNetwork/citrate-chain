@@ -105,6 +105,9 @@ contract ValidatorRegistryV2 {
     mapping(uint256 => bool) private _tokenListed;
     bytes32[] private _owners;                           // every beneficial owner ever registered
     mapping(bytes32 => uint256) private _ownerIndexPlusOne;
+    // Written through storage pointers (acceptStaff, releaseStaff, setInstitutionOwner); Slither
+    // does not follow them.
+    // slither-disable-next-line uninitialized-state
     mapping(bytes32 => uint256[]) private _ownerStaff;   // tokens bound as staff of the owner's institutions
     mapping(uint256 => uint256) private _staffIndexPlusOne;
 
@@ -483,7 +486,9 @@ contract ValidatorRegistryV2 {
 
     function _ed25519Verify(bytes32 pubkey, bytes calldata sig, bytes memory message) private view returns (bool) {
         if (sig.length != 64) return false;
-        (bool ok, bytes memory out) = ED25519_VERIFY.staticcall(abi.encodePacked(pubkey, sig, message));
+        // sig is exactly 64 bytes, passed as two words so only `message` is dynamic.
+        (bool ok, bytes memory out) =
+            ED25519_VERIFY.staticcall(abi.encodePacked(pubkey, bytes32(sig[0:32]), bytes32(sig[32:64]), message));
         if (!ok || out.length != 32) return false;
         return abi.decode(out, (uint256)) == 1;
     }

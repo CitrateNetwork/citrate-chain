@@ -523,4 +523,46 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(ow[0], Q, "merged group capped at 1% of W_ind");
         assertEq(ow[1], 0, "the emptied owner id holds nothing");
     }
+    // ───────────── owner rulings 2026-11-30 05:20Z ─────────────
+
+    /// n_inst counts institutions with at least one LIVE node: a registered shell without nodes
+    /// does not move the cap tier, and removing the last node takes it out again.
+    function test_ownerRuling_nInstCountsLiveNodeInstitutionsOnly() public {
+        _institution(INST_A, OWNER, admin);
+        _institution(INST_B, OWNER2, admin2);
+        assertEq(reg.nActiveInstitutions(), 0, "registered, no live node: not counted");
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        _bindStaff(INST_A, admin, k, alice);
+        bytes32 n = _instNode(INST_A, admin, k);
+        assertEq(reg.nActiveInstitutions(), 1, "one institution with a live node");
+        vm.prank(admin);
+        reg.removeNode(n);
+        assertEq(reg.nActiveInstitutions(), 0, "last node removed");
+    }
+
+    /// A lapsed or quarantined SBT carries no weight, individual or as counted staff.
+    function test_ownerRuling_lapsedOrQuarantinedCarriesNoWeight() public {
+        address alice = _addr(1);
+        address bob = _addr(2);
+        uint256 ka = _member(alice, 400);
+        uint256 kb = _member(bob, 400);
+        _ownNode(ka, alice);
+        _institution(INST_A, OWNER, admin);
+        _bindStaff(INST_A, admin, kb, bob);
+        _instNode(INST_A, admin, kb);
+        assertEq(reg.individualWeight(ka), 2 * Q);
+        assertEq(reg.ownerStaffCount(OWNER), 1);
+        sbt.setLive(ka, false); // quarantined
+        sbt.setLive(kb, false);
+        assertEq(reg.individualWeight(ka), 0, "quarantined: no individual weight");
+        assertEq(reg.ownerStaffCount(OWNER), 0, "quarantined staff: not counted");
+        sbt.setLive(ka, true);
+        sbt.setLive(kb, true);
+        fresh.set(ka, uint64(vm.getBlockTimestamp() - 1)); // lapsed re-proof
+        fresh.set(kb, uint64(vm.getBlockTimestamp() - 1));
+        assertEq(reg.individualWeight(ka), 0, "lapsed: no individual weight");
+        assertEq(reg.ownerStaffCount(OWNER), 0, "lapsed staff: not counted");
+        assertEq(reg.ownerRaw(OWNER), 0);
+    }
 }

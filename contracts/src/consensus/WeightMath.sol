@@ -16,11 +16,9 @@ import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 ///         Weights are Q16.16: Q = 2^16 is weight 1.
 /// @dev Node registry_sync (C1-2) ports these steps to Rust and must reproduce the golden
 ///      vectors in test/consensus/WeightMath.t.sol bit for bit, so keep every step a plain
-///      integer operation with floor division, in this order. Spec decisions still open for
-///      the owner (chain#513): both caps are evaluated on the individual total W_ind (the
-///      paper writes W_total); fleet(N) exceeds N for 101 <= N <= 189
-    ///      (except 180). This library follows
-///      the spec as written until those are ruled.
+///      integer operation with floor division, in this order. Owner rulings 2026-11-30 05:20Z:
+///      both caps apply to individual weight W_ind; fleet(N) <= N; n_inst counts institutions
+///      with at least one live node.
 library WeightMath {
     /// @notice The grant size s_min must be positive: it is the divisor of the stake factor.
     error ZeroMinStake();
@@ -55,11 +53,13 @@ library WeightMath {
         return r;
     }
 
-    /// @notice fleet(N) = N for N <= 100, else 100 + 10 x isqrt(N - 100) (whole nodes).
+    /// @notice fleet(N) = min(N, 100 + 10 x isqrt(N - 100)) for N > 100, else N (whole nodes;
+    ///         owner ruling 2026-11-30 05:20Z: a fleet never counts more than its nodes).
     function fleet(uint256 n) internal pure returns (uint256) {
         uint256 full = E.WEIGHT_FLEET_FULL_COUNT_NODES;
         if (n <= full) return n;
-        return full + E.WEIGHT_FLEET_SQRT_COEFFICIENT * isqrt(n - full);
+        uint256 f = full + E.WEIGHT_FLEET_SQRT_COEFFICIENT * isqrt(n - full);
+        return f < n ? f : n;
     }
 
     /// @notice A beneficial owner's raw institution weight, min(fleet(N_O), 2 x S_O) x Q, where
@@ -104,7 +104,7 @@ library WeightMath {
         uint256 pool = poolCapQ(wIndQ);
         uint256 len = rawQ.length;
         w = new uint256[](len);
-        uint256 sum;
+        uint256 sum = 0;
         for (uint256 i; i < len; ++i) {
             uint256 c = rawQ[i] < cap ? rawQ[i] : cap;
             w[i] = c;
