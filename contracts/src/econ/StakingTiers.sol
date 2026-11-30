@@ -15,13 +15,18 @@ import {IFeeShareSink} from "./FeeRouter.sol";
 ///         consensus weight and no votes (INV-F2): nothing here is read by the registry or the
 ///         governor.
 ///
-///         Fee share only: rewards accrue per unit of weight (principal x multiplier bps) with
-///         a 1e18 accumulator. Fee shares that arrive while nothing is staked, and the integer
-///         remainder of each distribution, are carried to the next distribution, so the
-///         contract never pays out more than it received.
+///         Fee share only: each fee share is streamed to stakers over `rewardPeriodSeconds`
+///         (added to whatever is still streaming), and accrues per second per unit of weight
+///         (principal x multiplier bps), so a position earns only for the time it is staked: a
+///         stake and unstake wrapped around one FeeRouter settlement captures almost nothing
+///         of it (internal audit A2C-10). Shares that stream while nothing is staked, and
+///         integer remainders, are carried into the next stream, so the contract never pays
+///         out more than it received. `rewardPeriodSeconds` is a constructor input (no source
+///         fixes it yet; `staking.reward_period_seconds` asked of the owner).
 ///
-///         Not here, by the sources: the loyalty multiplier (`staking.loyalty_multiplier` is
-///         [open] in salt-economics.toml). Not upgradeable; no owner.
+///         Any holder may stake and payouts need no membership token (owner 2026-11-30 06:45Z,
+///         Q22 (a)); the loyalty multiplier is 1.0x, so there is none to apply. Not upgradeable;
+///         no owner.
 contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     struct Position {
         address owner;
@@ -37,11 +42,17 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     ///      precision lost per distribution is carried, not dropped.
     uint256 internal constant ACC = 1e18;
 
+    uint256 public immutable rewardPeriodSeconds;
+
     uint256 public accPerWeight;
     uint256 public totalWeight;
     uint256 public totalPrincipal;
-    /// @notice Fee share received but not yet credited to any weight.
+    /// @notice Fee share received but not yet streamed (whole grains).
     uint256 public carry;
+    /// @notice Stream rate in grains x ACC per second, until `periodFinish`.
+    uint256 public rateScaled;
+    uint64 public periodFinish;
+    uint64 public lastUpdate;
     uint256 public positionCount;
     mapping(uint256 => Position) internal _positions;
 
@@ -58,22 +69,43 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     error PaymentFailed();
     error PlainTransfer();
 
+    constructor(uint256 rewardPeriodSeconds_) {
+        if (rewardPeriodSeconds_ == 0) revert ZeroAmount();
+        rewardPeriodSeconds = rewardPeriodSeconds_;
+        lastUpdate = uint64(block.timestamp);
+    }
+
     // ------------------------------------------------------------------ intake
 
     /// @notice The FeeRouter's stakers share (anyone may add to it).
     function notifyReward() external payable {
-        uint256 amount = msg.value + carry;
-        if (totalWeight == 0 || amount == 0) {
-            carry = amount;
-            emit RewardNotified(msg.sender, msg.value, carry);
-            return;
-        }
-        uint256 inc = amount * ACC / totalWeight;
-        accPerWeight += inc;
-        // Count the distributed part rounded up, so the positions' floored shares never sum
-        // above what this contract received; the rest is carried.
-        carry = amount - _ceilDiv(inc * totalWeight, ACC);
+        _update();
+        uint256 total = (msg.value + carry) * ACC;
+        carry = 0;
+        if (periodFinish > block.timestamp) total += (periodFinish - block.timestamp) * rateScaled;
+        rateScaled = total / rewardPeriodSeconds;
+        // The integer remainder of the rate (under one grain) is carried in whole grains.
+        carry = (total - rateScaled * rewardPeriodSeconds) / ACC;
+        periodFinish = uint64(block.timestamp + rewardPeriodSeconds);
+        lastUpdate = uint64(block.timestamp);
         emit RewardNotified(msg.sender, msg.value, carry);
+    }
+
+    /// @dev Stream from lastUpdate to min(now, periodFinish) into the accumulator, or into
+    ///      `carry` while nothing is staked.
+    function _update() internal {
+        uint256 t = block.timestamp < periodFinish ? block.timestamp : periodFinish;
+        if (t <= lastUpdate) return;
+        uint256 streamed = (t - lastUpdate) * rateScaled;
+        if (totalWeight == 0) {
+            carry += streamed / ACC;
+        } else {
+            uint256 inc = streamed / totalWeight;
+            accPerWeight += inc;
+            // What the floored increment leaves undistributed goes back to carry.
+            carry += (streamed - inc * totalWeight) / ACC;
+        }
+        lastUpdate = uint64(t);
     }
 
     // ------------------------------------------------------------------ positions
@@ -81,6 +113,7 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     function stake(uint8 tier) external payable returns (uint256 id) {
         if (tier >= E.STAKING_TIER_COUNT) revert BadTier(tier);
         if (msg.value == 0) revert ZeroAmount();
+        _update();
         (uint256 lockMonths, uint256 multiplierBps) = E.stakingTier(tier);
         uint64 unlockAt = uint64(block.timestamp + lockMonths * E.UNITS_SECONDS_PER_MONTH);
         uint256 weight = msg.value * multiplierBps;
@@ -100,6 +133,7 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     }
 
     function claim(uint256 id) external nonReentrant {
+        _update();
         Position storage p = _owned(id);
         uint256 r = _pending(p);
         p.debt += r;
@@ -109,6 +143,7 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
 
     /// @notice Exit after the lock: exactly the principal plus the accrued fee share.
     function unstake(uint256 id) external nonReentrant {
+        _update();
         Position storage p = _owned(id);
         if (block.timestamp < p.unlockAt) revert StillLocked(p.unlockAt);
         uint256 principal = p.principal;
@@ -125,7 +160,11 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     function pending(uint256 id) external view returns (uint256) {
         Position storage p = _positions[id];
         if (p.owner == address(0)) revert NoPosition(id);
-        return _pending(p);
+        uint256 acc = accPerWeight;
+        uint256 t = block.timestamp < periodFinish ? block.timestamp : periodFinish;
+        if (t > lastUpdate && totalWeight != 0) acc += (t - lastUpdate) * rateScaled / totalWeight;
+        uint256 accrued = p.weight * acc / ACC;
+        return accrued > p.debt ? accrued - p.debt : 0;
     }
 
     function positionOf(uint256 id)
@@ -151,13 +190,14 @@ contract StakingTiers is IFeeShareSink, ReentrancyGuard {
     }
 
     function _ceilDiv(uint256 a, uint256 b) internal pure returns (uint256) {
-        return a == 0 ? 0 : (a - 1) / b + 1;
+        return a > 0 ? (a - 1) / b + 1 : 0;
     }
 
     function _pay(address to, uint256 amount) internal {
-        if (amount == 0) return;
-        (bool ok,) = to.call{value: amount}("");
-        if (!ok) revert PaymentFailed();
+        if (amount > 0) {
+            (bool ok,) = to.call{value: amount}("");
+            if (!ok) revert PaymentFailed();
+        }
     }
 
     /// @dev Value enters only through `stake` and `notifyReward`.
