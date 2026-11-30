@@ -78,20 +78,18 @@ jobs:
             ~/.cargo/git
           key: rust-ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-ci-${{ runner.os }}-
-      - name: Render the components (genesis, params, vote layout)
-        env:
-          CONSENSUS_FP_OUT: ${{ runner.temp }}/consensus-fp-components
-        run: cargo test --locked -p citrate-economics --test consensus_fingerprint -- --test-threads=1
-      - name: Check every component is declared
+      # One step: the check and the seeded pair read the rendered components, so they must
+      # never run where the render did not (a runner or a local replay that skips cargo).
+      - name: Render the components, check they are declared, run the seeded pair
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           COMPONENTS: ${{ runner.temp }}/consensus-fp-components
         run: |
           set -euo pipefail
+          rm -f "$COMPONENTS"
+          CONSENSUS_FP_OUT="$COMPONENTS" cargo test --locked -p citrate-economics \
+            --test consensus_fingerprint -- --test-threads=1
           args=(check --components "$COMPONENTS")
           if [ -n "${BASE:-}" ]; then args+=(--base "$BASE"); fi
           python3 -I scripts/ci/consensus_fingerprint.py "${args[@]}"
-      - name: Seeded pair on this checkout (undeclared fails, declared passes)
-        env:
-          COMPONENTS: ${{ runner.temp }}/consensus-fp-components
-        run: python3 -I scripts/ci/consensus_fingerprint.py --live-self-test --components "$COMPONENTS"
+          python3 -I scripts/ci/consensus_fingerprint.py --live-self-test --components "$COMPONENTS"
