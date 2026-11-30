@@ -101,7 +101,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.emergency = emergency;
         p.orchestrator = orchestrator;
         p.latestGm = BACKSTOP;
-        p.mintEpochSeconds = 3600; // owner 2026-11-30 06:45Z
+        p.mintEpochSeconds = 3600; // owner 2026-11-30 06:45Z (uint64)
         p.maxMintCap = 500;
         p.maxGovCapBps = 3300;
         p.initialAttestors = new AttestorRegistry.InitialAttestor[](1);
@@ -287,13 +287,22 @@ contract Tok1bBlock0IntegrationTest is Test {
         Tok1bCeremony.Params memory p = _params();
         address peer = address(0x9EE9); // a stand-in peer: the shape check needs no real one
         string memory gaps;
-        gaps = _shape(gaps, "Genesis.PrivilegedSunset#t", Tok1bCeremony.sunsetInit(p), "bindActivator(address)", "TOK-GOV-B #519 PrivilegedSunset");
-        gaps = _shape(gaps, "Genesis.AttestorRegistry#t", Tok1bCeremony.attestorsInit(p, peer), "bindKycMinter(address)", "TOK-ID2 #521 AttestorRegistry");
-        gaps = _shape(gaps, "Genesis.AttestorRegistry#t2", Tok1bCeremony.attestorsInit(p, peer), "bindGovernor(address)", "TOK-ID2 #521 AttestorRegistry");
-        gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t", Tok1bCeremony.registryInit(p, peer), "bindGrantPool(address)", "TOK-CONS #524 ValidatorRegistryV2");
-        gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t2", Tok1bCeremony.registryInit(p, peer), "bindMemberSbt(address)", "TOK-CONS #524 ValidatorRegistryV2");
-        gaps = _shape(gaps, "Genesis.MemberSBTv2#t", Tok1bCeremony.sbtInit(p, peer, peer), "bindSlasher(address)", "TOK-ID2 #530 MemberSBTv2");
-        gaps = _shape(gaps, "Genesis.MemberSBTv2#t2", Tok1bCeremony.sbtInit(p, peer, peer), "bindGovernance(address)", "TOK-ID2 #530 MemberSBTv2");
+        gaps = _shape(gaps, "Genesis.PrivilegedSunset#t", Tok1bCeremony.sunsetInit(p), "bindGovernor(address)", "TOK-GOV-B #519 PrivilegedSunset");
+        gaps = _shape(gaps, "Genesis.AttestorRegistry#t", Tok1bCeremony.attestorsInit(p), "bindGovernor(address)", "TOK-ID2 #521 AttestorRegistry");
+        gaps = _shape(gaps, "Genesis.AttestorRegistry#t2", Tok1bCeremony.attestorsInit(p), "bindSunset(address)", "TOK-ID2 #521 AttestorRegistry");
+        gaps = _shape(gaps, "Genesis.AttestorRegistry#t3", Tok1bCeremony.attestorsInit(p), "bindMinter(address)", "TOK-ID2 #521 AttestorRegistry");
+        gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t", Tok1bCeremony.registryInit(p, peer), "bindMemberSbt(address)", "TOK-CONS #524 ValidatorRegistryV2");
+        gaps = _shape(gaps, "Genesis.ValidatorRegistryV2#t2", Tok1bCeremony.registryInit(p, peer), "bindGrantPool(address)", "TOK-CONS #524 ValidatorRegistryV2");
+        // MemberSBTv2's constructor reads verifier.rootSource(): give it a real registry + verifier.
+        address arShape = Tok1bCeremony.create2("Genesis.AttestorRegistry#v", Tok1bCeremony.attestorsInit(p));
+        address verShape = arShape == address(0)
+            ? address(0)
+            : Tok1bCeremony.create2("Genesis.CitrateMembershipVerifier#v", Tok1bCeremony.verifierInit(p, arShape));
+        if (verShape == address(0)) {
+            gaps = string.concat(gaps, " | TOK-ID2 #521: no AttestorRegistry/verifier for the MemberSBTv2 shape check");
+        } else {
+            gaps = _shape(gaps, "Genesis.MemberSBTv2#t", Tok1bCeremony.sbtInit(p, arShape, verShape, peer), "bindGovernor(address)", "TOK-ID2 #530 MemberSBTv2");
+        }
         if (bytes(gaps).length != 0) fail(string.concat("GAP", gaps));
     }
 
@@ -314,8 +323,8 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.prank(address(0xBAD));
         (bool okS, bytes memory rs) = a.call(abi.encodeWithSignature("seal()"));
         if (okS || rs.length < 4) gaps = string.concat(gaps, " | ", who, ": no seal() (or callable by anyone)");
-        (bool okSealed,) = a.staticcall(abi.encodeWithSignature("sealed()"));
-        if (!okSealed) gaps = string.concat(gaps, " | ", who, ": no sealed() view");
+        (bool okSealed,) = a.staticcall(abi.encodeWithSignature("isSealed()"));
+        if (!okSealed) gaps = string.concat(gaps, " | ", who, ": no isSealed() view");
         return gaps;
     }
 
@@ -471,7 +480,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(okG && gp == address(pool), "VR2's grant pool == NodeGrantPool");
         address[4] memory sealedOnes = [address(sunset), address(attestors), address(sbt), address(vr)];
         for (uint256 i; i < sealedOnes.length; ++i) {
-            (bool okSl, bytes memory sl) = sealedOnes[i].staticcall(abi.encodeWithSignature("sealed()"));
+            (bool okSl, bytes memory sl) = sealedOnes[i].staticcall(abi.encodeWithSignature("isSealed()"));
             assertTrue(okSl && sl.length == 32 && abi.decode(sl, (bool)), "every block-0 contract with binds is sealed");
         }
         vm.prank(deployer);
@@ -487,6 +496,8 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(okGv && sbtGov == address(gov), "MemberSBTv2 governance == the governor");
         (bool okAg, address arGov) = _addrView(address(attestors), "governor()");
         assertTrue(okAg && arGov == address(gov), "AttestorRegistry governor == the governor");
+        (bool okAs, address arSun) = _addrView(address(attestors), "sunset()");
+        assertTrue(okAs && arSun == address(sunset), "AttestorRegistry sunset == PrivilegedSunset");
         (bool okMi, bytes memory mi) = address(attestors).staticcall(abi.encodeWithSignature("minterOf(uint8)", uint8(1)));
         assertTrue(okMi && mi.length == 32 && abi.decode(mi, (address)) == address(sbt), "the KYC minter == MemberSBTv2");
         assertEq(treasury.controller(), address(gov), "Treasury.controller() == the governor (its timelock)");
@@ -503,7 +514,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_10a_theBookRefusesAnAbsentContract() public {
         DeployTok1bGenesis script = new DeployTok1bGenesis();
         Tok1bCeremony.Run memory empty;
-        vm.expectRevert(bytes("book: PrivilegedSunset is absent"));
+        vm.expectRevert(bytes("book: AttestorRegistry is absent"));
         script.bookJson(deployer, empty);
     }
 

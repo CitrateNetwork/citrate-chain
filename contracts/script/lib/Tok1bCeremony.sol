@@ -21,8 +21,8 @@ import {Burner} from "../../src/lib/Burner.sol";
 ///         gated on the block number: the ceremony runs on a devnet whose state is dumped into
 ///         block 0.
 ///
-///         The target shapes below are the interface posted in codex LOG.md ("TOK1B INTERFACE
-///         BLOCK-0 BIND/SEAL"). Binds and seals go through low-level calls, so this compiles
+///         The shapes below are the canonical "TOK1B BIND/SEAL INTERFACE" in codex LOG.md
+///         (TOK-ID2's names and order, TOK-GOV-B's sunset). Binds and seals go through low-level calls, so this compiles
 ///         against the PR heads before the authors land the interface: a missing piece is
 ///         reported by name in `Run.failure` (the integration test fails with it), never
 ///         skipped. The address book is computed from the init codes (`book`), never predicted
@@ -42,7 +42,7 @@ library Tok1bCeremony {
         address emergency;
         address orchestrator;
         uint64 latestGm; // G1-3 backstop (owner 05:20Z: 2027-12-31T23:59:59Z)
-        uint32 mintEpochSeconds;
+        uint64 mintEpochSeconds;
         uint32 maxMintCap;
         uint16 maxGovCapBps;
         AttestorRegistry.InitialAttestor[] initialAttestors;
@@ -98,18 +98,17 @@ library Tok1bCeremony {
         return abi.encodePacked(type(PrivilegedSunset).creationCode, abi.encode(p.ceremonyDeployer, p.latestGm));
     }
 
-    function attestorsInit(Params memory p, address sunset_) internal pure returns (bytes memory) {
-        // Config without governor and minter (both bound): (guardian, sunset, epoch, cap, govCap),
-        // then the ceremony deployer and the initial attestors.
+    function attestorsInit(Params memory p) internal pure returns (bytes memory) {
         return abi.encodePacked(
             type(AttestorRegistry).creationCode,
             abi.encode(
-                p.guardian,
-                sunset_,
-                p.mintEpochSeconds,
-                p.maxMintCap,
-                p.maxGovCapBps,
                 p.ceremonyDeployer,
+                AttestorRegistry.Bounds({
+                    guardian: p.guardian,
+                    mintEpochSeconds: p.mintEpochSeconds,
+                    maxMintCap: p.maxMintCap,
+                    maxGovCapBps: p.maxGovCapBps
+                }),
                 p.initialAttestors
             )
         );
@@ -125,9 +124,14 @@ library Tok1bCeremony {
         return abi.encodePacked(type(ValidatorRegistryV2).creationCode, abi.encode(p.ceremonyDeployer, attestors_));
     }
 
-    function sbtInit(Params memory p, address attestors_, address verifier_) internal pure returns (bytes memory) {
+    function sbtInit(Params memory p, address attestors_, address verifier_, address registryV2_)
+        internal
+        pure
+        returns (bytes memory)
+    {
         return abi.encodePacked(
-            type(MemberSBTv2).creationCode, abi.encode(attestors_, verifier_, p.revocationLimit, p.ceremonyDeployer)
+            type(MemberSBTv2).creationCode,
+            abi.encode(attestors_, verifier_, p.ceremonyDeployer, p.revocationLimit, registryV2_)
         );
     }
 
@@ -191,19 +195,14 @@ library Tok1bCeremony {
         if (!ok) r.failure = gap;
     }
 
-    /// Deploy, bind, seal. Stops at the first failing step and names it in `failure`.
+    /// Deploy, bind, seal (canonical TOK1B BIND/SEAL INTERFACE, codex LOG). Stops at the first
+    /// failing step and names it in `failure`.
     function run(Params memory p) internal returns (Run memory r) {
-        r.sunset = _deploy(
-            r,
-            "Genesis.PrivilegedSunset",
-            sunsetInit(p),
-            "PrivilegedSunset(ceremonyDeployer, latestGm) (TOK-GOV-B #519)"
-        );
         r.attestors = _deploy(
             r,
             "Genesis.AttestorRegistry",
-            attestorsInit(p, r.sunset),
-            "AttestorRegistry((guardian, sunset, epoch, cap, govCap), ceremonyDeployer, initial) with governor and KYC minter by bind (TOK-ID2 #521)"
+            attestorsInit(p),
+            "AttestorRegistry(ceremonyDeployer, Bounds, initial) (TOK-ID2 #521)"
         );
         r.membershipVerifier = _deploy(
             r, "Genesis.CitrateMembershipVerifier", verifierInit(p, r.attestors), "CitrateMembershipVerifier (TOK-ZK #525)"
@@ -212,19 +211,22 @@ library Tok1bCeremony {
             r,
             "Genesis.ValidatorRegistryV2",
             registryInit(p, r.attestors),
-            "ValidatorRegistryV2(ceremonyDeployer, attestors) with sbt, freshness and grant pool by bind (TOK-CONS #524)"
+            "ValidatorRegistryV2(ceremonyDeployer, attestors), sbt/freshness and grant pool by bind (TOK-CONS #524)"
         );
         r.memberSbt = _deploy(
             r,
             "Genesis.MemberSBTv2",
-            sbtInit(p, r.attestors, r.membershipVerifier),
-            "MemberSBTv2(registry, verifier, revocationLimit, ceremonyDeployer) with slasher and governance by bind (TOK-ID2 #530)"
+            sbtInit(p, r.attestors, r.membershipVerifier, r.validatorRegistry),
+            "MemberSBTv2(registry, verifier, ceremonyDeployer, revocationLimit, slasher = VR2) (TOK-ID2 #530)"
+        );
+        r.sunset = _deploy(
+            r, "Genesis.PrivilegedSunset", sunsetInit(p), "PrivilegedSunset(ceremonyDeployer, latestGm) (TOK-GOV-B #519)"
         );
         r.governor = _deploy(
             r,
             "Genesis.SbtGovernor",
             governorInit(p, r.memberSbt, r.sunset),
-            "SbtGovernor(electorate, ..., sunset) without the activator check at construction (TOK-GOV-B #514/#519)"
+            "SbtGovernor(electorate = MemberSBTv2, ..., sunset) (TOK-GOV-B #514/#519)"
         );
         r.treasury =
             _deploy(r, "Genesis.Treasury", treasuryInit(p, r.governor, r.sunset), "Treasury (TOK-ECON2 #543)");
@@ -236,36 +238,37 @@ library Tok1bCeremony {
             "NodeGrantPool (TOK-ECON2 #528)"
         );
 
-        _bind(r, r.sunset, abi.encodeWithSignature("bindActivator(address)", r.governor), "PrivilegedSunset.bindActivator(governor) (TOK-GOV-B #519)");
+        _bind(r, r.sunset, abi.encodeWithSignature("bindGovernor(address)", r.governor), "PrivilegedSunset.bindGovernor(governor) (TOK-GOV-B #519)");
+        _bind(r, r.sunset, abi.encodeWithSignature("seal()"), "PrivilegedSunset.seal() (TOK-GOV-B #519)");
         _bind(r, r.attestors, abi.encodeWithSignature("bindGovernor(address)", r.governor), "AttestorRegistry.bindGovernor(governor) (TOK-ID2 #521)");
-        _bind(r, r.attestors, abi.encodeWithSignature("bindKycMinter(address)", r.memberSbt), "AttestorRegistry.bindKycMinter(memberSbt) (TOK-ID2 #521)");
-        _bind(r, r.memberSbt, abi.encodeWithSignature("bindSlasher(address)", r.validatorRegistry), "MemberSBTv2.bindSlasher(validatorRegistry) (TOK-ID2 #530)");
-        _bind(r, r.memberSbt, abi.encodeWithSignature("bindGovernance(address)", r.governor), "MemberSBTv2.bindGovernance(governor) (TOK-ID2 #530)");
-        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindMemberSbt(address)", r.memberSbt), "ValidatorRegistryV2.bindMemberSbt(memberSbt) without a block-number check (TOK-CONS #524)");
+        _bind(r, r.attestors, abi.encodeWithSignature("bindSunset(address)", r.sunset), "AttestorRegistry.bindSunset(sunset) (TOK-ID2 #521)");
+        _bind(r, r.attestors, abi.encodeWithSignature("bindMinter(address)", r.memberSbt), "AttestorRegistry.bindMinter(memberSbt) (TOK-ID2 #521)");
+        _bind(r, r.attestors, abi.encodeWithSignature("seal()"), "AttestorRegistry.seal() (TOK-ID2 #521)");
+        _bind(r, r.memberSbt, abi.encodeWithSignature("bindGovernor(address)", r.governor), "MemberSBTv2.bindGovernor(governor) (TOK-ID2 #530)");
+        _bind(r, r.memberSbt, abi.encodeWithSignature("seal()"), "MemberSBTv2.seal() (TOK-ID2 #530)");
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindMemberSbt(address)", r.memberSbt), "ValidatorRegistryV2.bindMemberSbt(memberSbt), no block-number gate (TOK-CONS #524)");
         _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindGrantPool(address)", r.grantPool), "ValidatorRegistryV2.bindGrantPool(grantPool) (TOK-CONS #524)");
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("seal()"), "ValidatorRegistryV2.seal() (TOK-CONS #524)");
 
         if (bytes(r.failure).length == 0) {
-            address[] memory named = new address[](4);
-            (named[0], named[1], named[2], named[3]) = (r.grantPool, r.treasury, r.validatorRegistry, r.memberSbt);
-            r.emergencyPause =
-                _deploy(r, "Genesis.EmergencyPause", pauseInit(p, r.sunset, named), "EmergencyPause (TOK-GOV-B #519)");
+            // Named pause targets (TOK-GOV-B 08:30Z); FeeRouter joins with the full keep list.
+            address[] memory named = new address[](3);
+            (named[0], named[1], named[2]) = (r.treasury, r.grantPool, r.attestors);
+            r.emergencyPause = _deploy(
+                r, "Genesis.EmergencyPause", pauseInit(p, r.sunset, named), "EmergencyPause on the sealed sunset (TOK-GOV-B #519)"
+            );
         }
-
-        _bind(r, r.sunset, abi.encodeWithSignature("seal()"), "PrivilegedSunset.seal() (TOK-GOV-B #519)");
-        _bind(r, r.attestors, abi.encodeWithSignature("seal()"), "AttestorRegistry.seal() (TOK-ID2 #521)");
-        _bind(r, r.memberSbt, abi.encodeWithSignature("seal()"), "MemberSBTv2.seal() (TOK-ID2 #530)");
-        _bind(r, r.validatorRegistry, abi.encodeWithSignature("seal()"), "ValidatorRegistryV2.seal() (TOK-CONS #524)");
     }
 
     /// The block-0 contracts this ceremony deploys, by book name (X22 shape is applied by the
     /// book writer; an absent contract is never written as the zero address).
     function names() internal pure returns (string[10] memory n) {
         n = [
-            "PrivilegedSunset",
             "AttestorRegistry",
             "CitrateMembershipVerifier",
             "ValidatorRegistryV2",
             "MemberSBTv2",
+            "PrivilegedSunset",
             "SbtGovernor",
             "Treasury",
             "Burner",
@@ -276,11 +279,11 @@ library Tok1bCeremony {
 
     function addresses(Run memory r) internal pure returns (address[10] memory a) {
         a = [
-            r.sunset,
             r.attestors,
             r.membershipVerifier,
             r.validatorRegistry,
             r.memberSbt,
+            r.sunset,
             r.governor,
             r.treasury,
             r.burner,
