@@ -63,6 +63,38 @@ abstract contract PiiInAbstractBase {
     bytes32 internal emailHash;
 }
 
+// TOK-REV-2 #523 bypass cases (ordinary spellings of the same data).
+contract PiiOrdinarySpellings {
+    // ruleid: tok1b-i3-7-pii-state-variable
+    mapping(bytes32 => uint256) private tokenOfSubHash;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    mapping(bytes32 => uint256) private subHashToToken;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    bytes32 public hashedSub;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    bytes32 public nameHash;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    string public userName;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    bytes32 public kycTag;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    uint16 public birthYear;
+    // ruleid: tok1b-i3-7-pii-state-variable
+    bytes32 public emailHash;
+
+    // ruleid: tok1b-i3-7-pii-event-param
+    event Bound(uint256 id, bytes32 hashedSub, string userName);
+
+    bytes32 public last;
+
+    function reg(string calldata name, string calldata oidcSubject) external {
+        // ruleid: tok1b-i3-7-pii-hash-of-string
+        last = keccak256(bytes(oidcSubject));
+        // ok: tok1b-i3-7-pii-hash-of-string
+        last = keccak256(bytes(name));
+    }
+}
+
 contract AllowedInStorage {
     // ok: tok1b-i3-7-pii-state-variable
     mapping(uint8 => mapping(uint256 => bool)) private _nullifierUsed;
@@ -76,6 +108,10 @@ contract AllowedInStorage {
     uint256 public liveCount;
     // ok: tok1b-i3-7-pii-state-variable
     address public subscriber;
+    // ok: tok1b-i3-7-pii-state-variable
+    string public className;
+    // ok: tok1b-i3-7-pii-state-variable
+    uint256 public subscriptionCount;
     // ok: tok1b-i3-7-pii-state-variable
     mapping(address => uint256) public submissions;
     // ok: tok1b-i3-7-pii-state-variable

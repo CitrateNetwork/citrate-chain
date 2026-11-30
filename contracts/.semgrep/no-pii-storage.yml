@@ -4,7 +4,15 @@
 # Wired into .github/workflows/solidity-ci.yml (blocking): `--test` proves each rule fires on
 # no-pii-storage.sol, then the tree under src/ must be clean.
 #
-# Run:  semgrep --metrics=off --error --config contracts/.semgrep/no-pii-storage.yml contracts/src
+# Run (paths are relative to contracts/, the CI working directory):
+#   cd contracts && semgrep --metrics=off --error --config .semgrep/no-pii-storage.yml src
+#
+# Names: unambiguous stems match anywhere in the name (tokenOfSubHash, hashedSub, kycTag,
+# userName); short or ambiguous words (sub, dob, ssn, document) match only the whole name.
+# Inside src/identity/ a stricter, name-independent rule set applies (no-pii-identity.yml: no
+# strings at all, no hashing of caller-supplied string or bytes, no storage keyed by an
+# in-contract hash).
+# Exclusion paths are anchored at the repository root (semgrep resolves them from the git root).
 #
 # Exclusions are the pre-TOK1B identity contracts that store an identifier or its hash. They are
 # NOT part of the TOK1B genesis (MemberSBT v2 replaces them; migration plan I3-5). Removing an
@@ -32,18 +40,18 @@ rules:
           - pattern: $T $X = $V;
       - metavariable-regex:
           metavariable: $X
-          regex: &pii (?i)^_*(sub|oidcsub|subhash|sub_hash|.*bysub|.*forsub|email.*|.*email|phone.*|.*phone|mobile.*|dob|dateofbirth|.*birth.*|ssn|.*passport.*|nationalid.*|national_id.*|nationality|.*legalname|givenname|familyname|surname|fullname|firstname|lastname|middlename|homeaddress|postaladdress|streetaddress|postcode|zipcode|(.*_)?face(hash|template|embedding|vector|print|image|scan)?|.*biometric.*|.*selfie.*|document|documenthash|documentid|documentnumber|docnumber|.*idnumber|kycidentity|identityhash|identitytag|.*blindindex.*|dedup.*|.*taxid.*|.*driverlicen.*)$
+          regex: '(?i)(^_*(sub|oidcsub|dob|ssn|subject_id|document|documentid|documentnumber|docnumber|postcode|zipcode|middlename)$|.*(email|phone|mobilenumber|birth|passport|nationalid|national_id|nationality|biometric|selfie|faceprint|facetemplate|faceembedding|facehash|faceimage|facescan|legalname|fullname|surname|givenname|familyname|firstname|lastname|username|namehash|kyc(identity|tag|hash|id|subject|ref)|identityhash|identitytag|blindindex|dedup|taxid|tax_id|oidc|subhash|sub_hash|hashedsub|bysub|forsub|driverlicen|homeaddress|postaladdress|streetaddress|idnumber|documenthash|documentnumber|docnumber))'
     paths:
       include:
         - "*.sol"
       exclude: &legacy
         # Pre-TOK1B: CitrateMemberSBT stores keccak256(OIDC sub) (subHash). Replaced by
         # MemberSBT v2 at the TOK1B genesis (I3-3, I3-5).
-        - "**/core_membership/CitrateMemberSBT.sol"
+        - "/contracts/src/core_membership/CitrateMemberSBT.sol"
         # Pre-TOK1B vendored coop contracts key seats by a KYC identity tag. Replaced by the
         # nullifier set (I3-5).
-        - "**/coop/MembershipSBT.sol"
-        - "**/KYCRegistry.sol"
+        - "/contracts/src/coop/MembershipSBT.sol"
+        - "/contracts/src/KYCRegistry.sol"
 
   - id: tok1b-i3-7-pii-struct-field
     languages: [solidity]
@@ -57,7 +65,7 @@ rules:
       - pattern: $T $X;
       - metavariable-regex:
           metavariable: $X
-          regex: *pii
+          regex: '(?i)(^_*(sub|oidcsub|dob|ssn|subject_id|document|documentid|documentnumber|docnumber|postcode|zipcode|middlename)$|.*(email|phone|mobilenumber|birth|passport|nationalid|national_id|nationality|biometric|selfie|faceprint|facetemplate|faceembedding|facehash|faceimage|facescan|legalname|fullname|surname|givenname|familyname|firstname|lastname|username|namehash|kyc(identity|tag|hash|id|subject|ref)|identityhash|identitytag|blindindex|dedup|taxid|tax_id|oidc|subhash|sub_hash|hashedsub|bysub|forsub|driverlicen|homeaddress|postaladdress|streetaddress|idnumber|documenthash|documentnumber|docnumber))'
     paths:
       include:
         - "*.sol"
@@ -75,7 +83,7 @@ rules:
           - pattern: event $E(..., $T indexed $X, ...);
       - metavariable-regex:
           metavariable: $X
-          regex: *pii
+          regex: '(?i)(^_*(sub|oidcsub|dob|ssn|subject_id|document|documentid|documentnumber|docnumber|postcode|zipcode|middlename)$|.*(email|phone|mobilenumber|birth|passport|nationalid|national_id|nationality|biometric|selfie|faceprint|facetemplate|faceembedding|facehash|faceimage|facescan|legalname|fullname|surname|givenname|familyname|firstname|lastname|username|namehash|kyc(identity|tag|hash|id|subject|ref)|identityhash|identitytag|blindindex|dedup|taxid|tax_id|oidc|subhash|sub_hash|hashedsub|bysub|forsub|driverlicen|homeaddress|postaladdress|streetaddress|idnumber|documenthash|documentnumber|docnumber))'
     paths:
       include:
         - "*.sol"
@@ -105,7 +113,7 @@ rules:
           - pattern: sha256(<... $P ...>)
       - metavariable-regex:
           metavariable: $P
-          regex: *pii
+          regex: '(?i)(^_*(sub|oidcsub|dob|ssn|subject_id|document|documentid|documentnumber|docnumber|postcode|zipcode|middlename)$|.*(email|phone|mobilenumber|birth|passport|nationalid|national_id|nationality|biometric|selfie|faceprint|facetemplate|faceembedding|facehash|faceimage|facescan|legalname|fullname|surname|givenname|familyname|firstname|lastname|username|namehash|kyc(identity|tag|hash|id|subject|ref)|identityhash|identitytag|blindindex|dedup|taxid|tax_id|oidc|subhash|sub_hash|hashedsub|bysub|forsub|driverlicen|homeaddress|postaladdress|streetaddress|idnumber|documenthash|documentnumber|docnumber))'
     paths:
       include:
         - "*.sol"

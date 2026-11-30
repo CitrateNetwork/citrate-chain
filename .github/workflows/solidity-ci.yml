@@ -112,6 +112,9 @@ jobs:
         run: |
           semgrep --metrics=off --test --config .semgrep/no-pii-storage.yml .semgrep/no-pii-storage.sol
           semgrep --metrics=off --error --config .semgrep/no-pii-storage.yml src
+          # Strict, name-independent rules for the TOK1B identity contracts (src/identity/).
+          semgrep --metrics=off --test --config .semgrep/no-pii-identity.yml .semgrep/no-pii-identity.sol
+          if [ -d src/identity ]; then semgrep --metrics=off --error --config .semgrep/no-pii-identity.yml src/identity; fi
       # Compile first (serialized via FOUNDRY_THREADS=1 + swap) so the cache
       # is warm; keeps the heavy via-IR work in one observable step.
       - name: Build contracts (bounded concurrency)
