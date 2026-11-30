@@ -22,15 +22,38 @@
 \*   early_clock   : the base schedule counts from the beta start, not T0   -> NoBaseBeforeT0
 \*   raw_timestamp : the clock follows the raw producer timestamp (may go back) -> PaidMatchesOwed
 \*   mint          : a payment is credited without debiting the pool          -> PoolConservation
+\*
+\* E1-1 part 2 / E1-2 (the executor wiring, core/execution/src/executor/mergeset.rs
+\* settle_tok1b): the released amount is split (INV-E6); only the consensus share leaves the
+\* pool, the participation share is RETAINED in it (owner 2026-11-30 05:20Z, Q16). The
+\* recipient of a block is an account without code ("eoa"), a contract that accepts the
+\* value through its own code ("code_accepts"), or one that refuses it ("code_refuses"): an
+\* account with code is paid by an EVM call, so its accounting records every grain it gets,
+\* and a refused share stays in the pool (retained). The release is limited by the pool minus
+\* the retained total, so retained grains are never released twice. Mutations:
+\*   balance_write     : a code account is credited by a balance write (its code never
+\*                       runs; a refusing contract is credited anyway)  -> NoStrandedPayout
+\*   pay_participation : the participation share is paid out too      -> ConsensusOnly
+\*   reserve_recycled  : the release is limited by the whole pool balance, so the retained
+\*                       share is released again at the tail (TOK-REV-7 on chain#537):
+\*                       more than the pool is released          -> PaidMatchesOwed
 EXTENDS Naturals, Sequences, FiniteSets, EconConstants
 
-CONSTANTS InitialPool, Window, MaxTime, Drift, Mutation
-ASSUME Mutation \in {"none", "early_clock", "raw_timestamp", "mint"}
+CONSTANTS InitialPool, Window, MaxTime, Drift, Mutation, Kinds
+ASSUME Kinds \subseteq {"eoa", "code_accepts", "code_refuses"} /\ Kinds # {}
+ASSUME Mutation \in {"none", "early_clock", "raw_timestamp", "mint", "balance_write",
+                     "pay_participation", "reserve_recycled"}
 ASSUME Window \in Nat /\ Window % 2 = 1
 
 \* mainnet: whether T0 has been set; t0: its value (meaningful only when mainnet).
-VARIABLES now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase
-vars == <<now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase>>
+\* paidBeta/paidBase: RELEASED by the schedule; paidOut: left the pool to recipients;
+\* retained: released but kept in the pool; credited: what recipients' own accounting
+\* recorded (an account without code records its balance; a contract records what its code
+\* saw).
+VARIABLES now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
+          credited
+vars == <<now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
+          credited>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
@@ -64,45 +87,66 @@ Init ==
     /\ mainnet = FALSE /\ t0 = 0
     /\ pool = InitialPool
     /\ paidBeta = 0 /\ paidBase = 0
+    /\ paidOut = 0 /\ retained = 0 /\ credited = 0
 
 \* Real time advances.
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
-    /\ UNCHANGED <<stamps, clock, mainnet, t0, pool, paidBeta, paidBase>>
+    /\ UNCHANGED <<stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, retained,
+                   credited>>
 
-\* A block with producer timestamp ts within Drift of real time; pays the schedule delta.
-Produce(ts) ==
+\* A block with producer timestamp ts within Drift of real time, whose recipient is of kind k;
+\* releases the schedule delta and pays its consensus share.
+Produce(ts, k) ==
     LET s2 == [i \in 1..Window |-> IF i < Window THEN stamps[i + 1] ELSE ts]
         c2 == IF Mutation = "raw_timestamp" THEN ts ELSE Max(clock, Median(s2))
         db == Sub0(BetaOwed(c2, mainnet, t0), BetaOwed(clock, mainnet, t0))
         dB == Sub0(BaseOwed(c2, mainnet, t0), BaseOwed(clock, mainnet, t0))
-        pb == Min(db, pool)
-        pB == Min(dB, pool - pb)
+        avail == IF Mutation = "reserve_recycled" THEN pool ELSE pool - retained
+        pb == Min(db, avail)
+        pB == Min(dB, avail - pb)
+        rel == pb + pB
+        cons == IF Mutation = "pay_participation" THEN rel
+                ELSE (rel * ConsensusShareBps) \div 10000
+        \* What leaves the pool, and what the recipient's own accounting records.
+        out == IF k = "code_refuses" /\ Mutation # "balance_write" THEN 0 ELSE cons
+        rec == IF k # "eoa" /\ Mutation = "balance_write" THEN 0 ELSE out
     IN /\ stamps' = s2
        /\ clock' = c2
        /\ paidBeta' = paidBeta + pb
        /\ paidBase' = paidBase + pB
-       /\ pool' = IF Mutation = "mint" THEN pool - pb ELSE pool - pb - pB
+       /\ pool' = IF Mutation = "mint" THEN pool ELSE pool - out
+       /\ paidOut' = paidOut + out
+       /\ retained' = retained + (rel - out)
+       /\ credited' = credited + rec
        /\ UNCHANGED <<now, mainnet, t0>>
 
 \* Mainnet activation at admission: T0 is the emission clock at that moment (INV-E2).
 Activate ==
     /\ ~mainnet /\ clock >= BetaDurationMinMonths
     /\ mainnet' = TRUE /\ t0' = clock
-    /\ UNCHANGED <<now, stamps, clock, pool, paidBeta, paidBase>>
+    /\ UNCHANGED <<now, stamps, clock, pool, paidBeta, paidBase, paidOut, retained, credited>>
 
 Next ==
     \/ Tick
     \/ Activate
-    \/ \E ts \in Sub0(now, Drift)..(now + Drift) : Produce(ts)
+    \/ \E ts \in Sub0(now, Drift)..(now + Drift), k \in Kinds : Produce(ts, k)
 
 Spec == Init /\ [][Next]_vars
 
-TypeOK == pool \in Nat /\ paidBeta \in Nat /\ paidBase \in Nat /\ clock \in Nat
+TypeOK == /\ pool \in Nat /\ paidBeta \in Nat /\ paidBase \in Nat /\ clock \in Nat
+          /\ paidOut \in Nat /\ retained \in Nat /\ credited \in Nat
 
-\* INV-S1 (pool part) / INV-S3: every grain paid left the pool; none was created.
-PoolConservation == pool + paidBeta + paidBase = InitialPool
+\* INV-S1 (pool part) / INV-S3: every grain paid out left the pool; none was created.
+PoolConservation == pool + paidOut = InitialPool
+\* Every released grain is either paid out or retained in the pool.
+ReleaseSplit == paidBeta + paidBase = paidOut + retained
+\* INV-E6 with owner Q16: only the consensus share is ever paid out.
+ConsensusOnly == paidOut * 10000 <= (paidBeta + paidBase) * ConsensusShareBps
+\* Payout rule: every grain that left the pool is recorded by its recipient's own accounting
+\* (no reward stranded in a contract that cannot account for it).
+NoStrandedPayout == credited = paidOut
 \* INV-E1, INV-E3, INV-E7 refinement: what was paid is exactly the schedule at the clock,
 \* limited by the pool (so per-block payments neither double-pay nor skip time).
 PaidMatchesOwed == paidBeta + paidBase = Min(BetaOwed(clock, mainnet, t0) + BaseOwed(clock, mainnet, t0), InitialPool)
@@ -111,11 +155,12 @@ NoBaseBeforeT0 == ~mainnet => paidBase = 0
 \* INV-E7: the beta release never exceeds the flat release over the maximum beta duration.
 BetaBounded == paidBeta <= BetaPerMonth * BetaDurationMaxMonths
 \* INV-E4 (safety half): nothing is paid beyond the pool.
-NoOverdraw == paidBeta + paidBase <= InitialPool
+NoOverdraw == paidBeta + paidBase <= InitialPool /\ paidOut <= InitialPool
 
 \* Reachability probes (each has a cfg that must report it violated, so the passing runs above
 \* are known to cover an exhausted pool and a clock past the first halving after T0).
-PoolNeverEmpty == pool > 0
+\* (Released to exhaustion: the pool minus the retained total is empty.)
+PoolNeverEmpty == pool - retained > 0
 NeverPastFirstHalving == ~(mainnet /\ clock >= t0 + P)
 
 ====
