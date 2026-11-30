@@ -61,7 +61,7 @@ GOV_DIR = "src/governance"
 ELECTORATE = ("ISbtElectorate", "src/governance/ISbtElectorate.sol")
 
 # Everything SbtGovernor may read from the membership SBT (TOK1B INTERFACE, codex/LOG.md
-# 01:59Z and 03:34Z; countedForAttestorVote added for INV-I8 / A2C-05). Adding a name here is a
+# 01:59Z and 03:34Z; mintAttestorOf and countedForAttestorVote for INV-I8 / A2C-05, 08:08Z). Adding a name here is a
 # reviewed interface change; a balance, stake or vote-checkpoint read never belongs here.
 ELECTORATE_ABI = {
     "ownerOf",
@@ -70,6 +70,7 @@ ELECTORATE_ABI = {
     "liveCount",
     "liveAt",
     "liveCountAt",
+    "mintAttestorOf",
     "countedForAttestorVote",
 }
 
