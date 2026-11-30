@@ -117,11 +117,6 @@ pub fn cap_and_scale(w_ind_q: u128, n_active: u128, raw_q: &[u128]) -> Result<Ve
         .collect()
 }
 
-/// An owner's weight spread evenly over its counted staff keys (floor; WeightMath.staffShareQ).
-pub fn staff_share_q(owner_weight_q: u128, staff_count: u128) -> u128 {
-    owner_weight_q.checked_div(staff_count).unwrap_or(0)
-}
-
 /// One beneficial owner as read from ValidatorRegistryV2.ownerSnapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerInput {
@@ -144,7 +139,10 @@ pub struct ConsensusWeights {
 }
 
 /// The reference aggregation of ValidatorRegistryV2.computeWeights, step for step: the input
-/// is individualWeight per token (tokenSnapshot) and ownerSnapshot per beneficial owner.
+/// is the CASTABLE weight per token (tokenSnapshot: 0 without a live key set) and the castable
+/// owner snapshot (0 without a live institution key set), A2C-14. registry_sync zeroes, before
+/// calling this, every key set whose BLS PoP fails or whose BLS key an earlier live set (lower
+/// bindSeq) holds (A2C-01), so W and the caps count only weight that can sign.
 pub fn compute_consensus_weights(
     individual_q: &[u128],
     owners: &[OwnerInput],
@@ -268,7 +266,6 @@ mod tests {
         assert_eq!(owner_cap_q(10_000 * Q, 3), Ok(6_553_600));
         assert_eq!(pool_cap_q(300 * Q), Ok(6_553_600));
         assert_eq!((cap_bps(199), cap_bps(200), cap_bps(1_000)), (100, 50, 25));
-        assert_eq!(staff_share_q(5 * Q, 0), 0);
     }
 
     #[test]
