@@ -115,6 +115,9 @@ pub struct Config {
     pub confidence: String,
     pub weight: String,
     pub max_values: u64,
+    /// FL_ROUND_V2 (SEC6-01): the per-member L2 bound on the Q16 grid. Absent in a v1 config.
+    #[serde(default)]
+    pub clip_l2: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -813,6 +816,79 @@ mod tests {
         raw[last] += 27;
         assert_eq!(recover(&digest, &raw).expect("recover"), addr);
         assert!(recover(&digest, &raw[..64]).is_err());
+    }
+
+    fn sample(clip: Option<u64>) -> Config {
+        let mut v = serde_json::json!({
+            "chain_id": 1337,
+            "ledger": hex0x(&[0x11; 20]),
+            "cluster_id": hex0x(&[0x22; 32]),
+            "base_model_sha256": hex0x(&[0x33; 32]),
+            "start_adapter_sha256": hex0x(&[0x44; 32]),
+            "roster": [hex0x(&[0x01; 20]), hex0x(&[0x02; 20]), hex0x(&[0x03; 20])],
+            "min_participants": 3, "chunk_dim": 256, "value_scale_log2": 8,
+            "threshold_pos": 32768, "threshold_neg": -32768,
+            "confidence": "nonzero", "weight": "uniform", "max_values": 1u64 << 26,
+        });
+        if let Some(c) = clip {
+            v["clip_l2"] = serde_json::json!(c);
+        }
+        serde_json::from_value(v).expect("config")
+    }
+
+    fn packing(domain: &[u8], clip: Option<u64>) -> B32 {
+        let roster: Vec<u8> = [[0x01u8; 20], [0x02; 20], [0x03; 20]].concat();
+        let clip = clip.map(u64::to_be_bytes);
+        let mut parts: Vec<&[u8]> = vec![
+            domain,
+            &[0, 0, 0, 0, 0, 0, 0x05, 0x39],
+            &[0x11; 20],
+            &[0x22; 32],
+            &[0x33; 32],
+            &[0x44; 32],
+            &[0, 3],
+            &[0, 0, 1, 0],
+            &[8],
+            &[0, 0, 0, 0, 0, 0, 0x80, 0],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0],
+            &[1, 1],
+            &[0, 0, 0, 0, 0x04, 0, 0, 0],
+            &[0, 0, 0, 3],
+            &roster,
+        ];
+        if let Some(c) = clip.as_ref() {
+            parts.push(c);
+        }
+        keccak(&parts)
+    }
+
+    /// FL_ROUND_V2: the v1 packing under the `/2` domain with `be64(clip_l2)` last; the same
+    /// vector is pinned in citrate-compute-pool `training-worker/src/fl/round_tests.rs`.
+    #[test]
+    fn a_v2_config_hashes_under_the_v2_domain_with_the_clip_bound_last() {
+        let c = sample(Some(1 << 40));
+        let h = config_hash(&c).expect("hash");
+        assert_eq!(h, packing(b"citrate-fl-round-config/2", Some(1 << 40)));
+        assert_ne!(h, config_hash(&sample(Some((1 << 40) + 1))).expect("hash"));
+    }
+
+    /// A config without a clip bound is the v1 packing, byte for byte, so the devnet fixture
+    /// (and any v1 bundle) replays as before.
+    #[test]
+    fn a_v1_config_hashes_as_before() {
+        let h = config_hash(&sample(None)).expect("hash");
+        assert_eq!(h, packing(b"citrate-fl-round-config/1", None));
+    }
+
+    #[test]
+    fn the_l2_check_is_exact_at_the_boundary() {
+        assert!(within_l2(&[3, 4], 5));
+        assert!(within_l2(&[-3, -4], 5));
+        assert!(!within_l2(&[3, 4], 4));
+        assert!(within_l2(&[], 1));
+        assert!(within_l2(&[1 << 46; 4096], 1 << 52));
+        assert!(!within_l2(&[1 << 46; 4096], (1 << 52) - 1));
+        assert!(!within_l2(&[i64::MIN; 4], u64::MAX));
     }
 
     #[test]
