@@ -44,13 +44,13 @@ contract MemberMigrationTest is Test {
         coop = new MembershipSBT(address(kyc), none, address(this), address(this));
 
         // TOK1B genesis contracts.
-        reg = new AttestorRegistry(gov, 1 days);
+        reg = new AttestorRegistry(gov, 3600, 500, 3300); // owner 2026-11-30 06:45Z
         sem = new SignalBoundSemaphoreVerifier();
         ver = new CitrateMembershipVerifier(sem, reg, 1 hours);
         v2 = new MemberSBTv2(reg, ver, gov, 30 days, slasher);
         vm.startPrank(gov);
-        reg.addAttestor(kycA, 1, 100, 5000);
-        reg.addAttestor(kycC, 1, 100, 5000);
+        reg.addAttestor(kycA, 1, 100, 3300);
+        reg.addAttestor(kycC, 1, 100, 3300);
         reg.setMinter(1, address(v2));
         vm.stopPrank();
         uint256[] memory c = new uint256[](1);
