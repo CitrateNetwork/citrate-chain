@@ -9,9 +9,12 @@ import {ISbtElectorate} from "./ISbtElectorate.sol";
 ///         04 F5. Lineage: citrate-coop CooperativeGovernor (one member one vote, snapshot
 ///         electorate, voter cutoff, execution window), keyed here by SBT token id.
 ///
-///         Weight. A token that is live, was minted before the proposal's snapshot and was
-///         not delegating at the snapshot casts 1, plus 1 for each token that was delegating
-///         to it at the snapshot and is still live. Nothing else is read: no SALT balance,
+///         Weight. A token that was live at the snapshot and is still live, and was not
+///         delegating at the snapshot, casts 1, plus 1 for each token that was delegating to it
+///         at the snapshot and was live then and is still live. The electorate is the live
+///         count at the snapshot, so the tally can never exceed it. If a delegate is no longer
+///         live, its snapshot delegators may vote directly. "At the snapshot" means once every
+///         change with time <= snapshot - 1 applied, for liveness and for delegation edges alike. Nothing else is read: no SALT balance,
 ///         no stake, no token-vote checkpoint (tripwire G1-4). Each token counts at most once
 ///         per proposal, and a proposal's tally never exceeds its snapshotted electorate.
 ///
@@ -114,6 +117,7 @@ contract SbtGovernor {
     error HasNotVoted(uint256 id, uint256 voter);
     error TallyAboveElectorate(uint256 id);
     error CallFailed(bytes returndata);
+    error ValueNotSupported();
 
     constructor(
         ISbtElectorate electorate_,
@@ -198,6 +202,8 @@ contract SbtGovernor {
         returns (uint256 id)
     {
         if (class_ != uint8(ProposalClass.General)) revert ClassNotEnabled(class_);
+        // The governor holds no SALT (treasury funds sit in the treasury contract, E2-5).
+        if (value != 0) revert ValueNotSupported();
         if (!electorate.isLive(proposer) || electorate.mintedAt(proposer) >= block.timestamp) {
             revert NotLive(proposer);
         }
@@ -210,7 +216,7 @@ contract SbtGovernor {
         p.data = data;
         p.snapshot = uint64(block.timestamp);
         p.voteEnd = uint64(block.timestamp) + votingPeriod;
-        p.electorate = electorate.liveCount();
+        p.electorate = electorate.liveCountAt(uint64(block.timestamp) - 1);
         emit ProposalCreated(id, proposer, class_);
     }
 
@@ -223,7 +229,9 @@ contract SbtGovernor {
         if (support > ABSTAIN) revert BadSupport(support);
         if (counted[id][voter]) revert AlreadyCounted(id, voter);
         _requireEligible(id, p, voter);
-        if (delegateAt(voter, p.snapshot) != 0) revert DelegatedAtSnapshot(voter);
+        uint256 rep = delegateAt(voter, p.snapshot);
+        // A snapshot delegator votes directly only if its delegate can no longer vote.
+        if (rep != 0 && electorate.isLive(rep)) revert DelegatedAtSnapshot(voter);
         counted[id][voter] = true;
         _ballot[id][voter] = support + 1;
         uint256 weight = 1 + _countDelegators(id, p, voter, delegators);
@@ -294,9 +302,9 @@ contract SbtGovernor {
         if (block.timestamp > p.voteEnd) revert WrongState(id);
     }
 
-    /// @dev Live now and minted before the snapshot (no voter seated mid-ballot).
+    /// @dev Live at the snapshot and still live now (T1-5 Weight counts the snapshot set).
     function _requireEligible(uint256 id, Proposal storage p, uint256 tokenId) internal view {
-        if (!electorate.isLive(tokenId) || electorate.mintedAt(tokenId) >= p.snapshot) {
+        if (!electorate.liveAt(tokenId, p.snapshot - 1) || !electorate.isLive(tokenId)) {
             revert NotEligible(id, tokenId);
         }
     }
