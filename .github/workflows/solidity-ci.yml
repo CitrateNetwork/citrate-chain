@@ -104,6 +104,16 @@ jobs:
           # silently matching nothing), then must be clean on src/.
           semgrep --metrics=off --test --config .semgrep/pba-r2-tripwires.yml .semgrep/pba-r2-tripwires.sol
           semgrep --metrics=off --error --config .semgrep/pba-r2-tripwires.yml src
+      # TOK1B G1-4 (INV-V2, INV-F2): no balance- or stake-weighted governance voting. A check
+      # over the solc AST (the pinned solc above) that resolves every call in governance code to
+      # its declaration: vote-weight code may call only the canonical ISbtElectorate. Every
+      # fixture must give its verdict (33 cases, including each review bypass), then src/ must
+      # be clean. Blocking.
+      - name: TOK1B G1-4 no balance- or stake-weighted voting (solc AST)
+        working-directory: contracts
+        run: |
+          python3 .gov-ast/gov_vote_weight_ast.py --self-test --solc solc
+          python3 .gov-ast/gov_vote_weight_ast.py --root . --solc solc
       # Compile first (serialized via FOUNDRY_THREADS=1 + swap) so the cache
       # is warm; keeps the heavy via-IR work in one observable step.
       - name: Build contracts (bounded concurrency)
