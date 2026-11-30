@@ -328,10 +328,10 @@ INV_W2 ==
 \* INV-W3: W_owner(O) = min(fleet(N_O), 2 x S_O, cap(n_inst) x W_total), with N_O
 \* and S_O over all of O's registrations: the credited weight never exceeds the
 \* aggregate formula, and equals it (capped) whenever the pool cap does not bind.
-INV_W3 ==
-    \A o \in Owners :
-        /\ OwnerWeight(o) <= OwnerRawSpec(o)
-        /\ CappedSum <= PoolCap => OwnerWeight(o) = Min(OwnerRawSpec(o), OwnerCap)
+INV_W3_Bound == \A o \in Owners : OwnerWeight(o) <= OwnerRawSpec(o)
+INV_W3_Exact ==
+    \A o \in Owners : CappedSum <= PoolCap => OwnerWeight(o) = Min(OwnerRawSpec(o), OwnerCap)
+INV_W3 == INV_W3_Bound /\ INV_W3_Exact
 
 \* INV-W4: each beneficial owner <= cap(n_inst) x W_total; pool <= PoolBps of W_total;
 \* no owner is ever credited more than its own raw weight (no redistribution).
