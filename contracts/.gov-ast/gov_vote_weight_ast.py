@@ -29,6 +29,12 @@ Rules (each finding names its rule):
   balance-read    .balance of an address, or msg.value.
   create          contract creation with `new` (a deployed helper is unscanned code).
   electorate-abi  the canonical ISbtElectorate declares a function outside ELECTORATE_ABI.
+  electorate-handle  the electorate is reached only through the governor's ONE immutable state
+                  variable of type ISbtElectorate: every vote-weight call to ISbtElectorate must
+                  have that variable as its receiver; no conversion of an address to
+                  ISbtElectorate and no ISbtElectorate parameter, local or return value in
+                  governance code (constructor parameters excepted). GenesisCheck pins that one
+                  variable's value to the block-0 MemberSBT (review Claude R2 on #512).
   compile         solc failed; the check fails closed.
 
 Usage (from contracts/, as CI runs it):
@@ -38,6 +44,12 @@ Usage (from contracts/, as CI runs it):
 Fixtures: .gov-ast/fixtures/cases/*.sol, each with `// expect: <rule>` or `// expect: clean`,
 compiled on top of .gov-ast/fixtures/base/ as src/governance/Case.sol (`// file: <path>` starts
 another file). A red fixture passes only when its own rule fires, never through a compile error.
+
+Scope of the guarantee: this check proves that governance code reads no balance, stake or
+token-vote checkpoint on chain and reaches the electorate only through the pinned handle. It does
+not by itself prove "one live token, one vote" (INV-V2): a weight table written by a role holder
+would pass it. INV-V2 is the G1-1 forge suite's job (testFuzz_balanceNeverChangesWeight, each
+counted token adds exactly 1 outside the Attestor-class cap, tally never above the electorate).
 
 Placement: every governance contract in the TOK1B block 0 must live under src/governance/
 (GenesisCheck T2-6 condition), and the GenesisCheck pins the electorate handle to the block-0
@@ -205,9 +217,19 @@ class Checker:
     def canonical(self, contract: dict, name: str, path: str) -> bool:
         return contract["name"] == name and self.ast.unit_path[contract["id"]] == path
 
+    def is_electorate_type(self, type_name: dict | None) -> bool:
+        """True when a TypeName (or a type expression) resolves to the canonical ISbtElectorate."""
+        if not type_name:
+            return False
+        ref = type_name.get("referencedDeclaration")
+        if ref is None:
+            ref = (type_name.get("pathNode") or {}).get("referencedDeclaration")
+        d = self.ast.nodes.get(ref) if ref is not None else None
+        return d is not None and d["nodeType"] == "ContractDefinition" and self.canonical(d, *ELECTORATE)
+
     # A code unit is a function, modifier or state-variable initializer.
     def scan(self, unit: dict, level: str, owner: dict | None, queue: list):
-        key = (unit["id"], level)
+        key = (unit["id"], level, (owner or {}).get("id"))
         if key in self._seen:
             return
         self._seen.add(key)
@@ -248,10 +270,16 @@ class Checker:
                     follow(ref)
             elif t == "FunctionCall":
                 self.call(n, level, fn_name, owner)
+            elif t == "VariableDeclaration" and not n.get("stateVariable") and self.is_electorate_type(n.get("typeName")):
+                if not (fn_name == "constructor" and n["id"] in ctor_params):
+                    self.add("electorate-handle", n, f"ISbtElectorate-typed parameter, local or return value `{n.get('name')}`")
 
+        ctor_params: set[int] = set()
+        if fn_name == "constructor":
+            ctor_params = {v["id"] for v in (unit.get("parameters") or {}).get("parameters", [])}
         body_parts = []
         if unit["nodeType"] in ("FunctionDefinition", "ModifierDefinition"):
-            body_parts = [unit.get("body"), unit.get("modifiers"), unit.get("parameters")]
+            body_parts = [unit.get("body"), unit.get("modifiers"), unit.get("parameters"), unit.get("returnParameters")]
         elif unit["nodeType"] == "VariableDeclaration":
             body_parts = [unit.get("value")]
         for part in body_parts:
@@ -259,6 +287,8 @@ class Checker:
                 walk(part, visit)
 
     def call(self, n: dict, level: str, fn_name: str | None, owner: dict | None):
+        if n.get("kind") == "typeConversion" and self.is_electorate_type(n.get("expression")):
+            self.add("electorate-handle", n, "converts an address to ISbtElectorate (only the pinned handle reaches the electorate)")
         if n.get("kind") in ("typeConversion", "structConstructorCall"):
             return
         callee = strip_callee(n["expression"])
@@ -303,7 +333,7 @@ class Checker:
         if d["nodeType"] == "VariableDeclaration":
             scope = self.ast.nodes.get(d.get("scope", -1))
             if bt.startswith("contract ") and scope is not None and scope["nodeType"] == "ContractDefinition":
-                self.external(n, scope, member, level)  # public getter of another contract
+                self.external(n, scope, member, level, receiver=base, owner=owner)  # public getter of another contract
             else:
                 self.add("fn-pointer", n, f"call through function-type member `{member}`")
             return
@@ -313,14 +343,33 @@ class Checker:
         if scope is None:
             return  # free function: internal, followed
         if bt.startswith("contract "):
-            self.external(n, scope, member, level)
+            self.external(n, scope, member, level, receiver=base, owner=owner)
         elif scope.get("contractKind") == "library" and d.get("visibility") in ("public", "external"):
             self.external(n, scope, member, level, library=True)
         # else: internal call to a base (Base.f, super.f) or an internal library function
 
-    def external(self, n: dict, scope: dict, member: str, level: str, library: bool = False):
+    def external(
+        self,
+        n: dict,
+        scope: dict,
+        member: str,
+        level: str,
+        library: bool = False,
+        receiver: dict | None = None,
+        owner: dict | None = None,
+    ):
         name = scope["name"]
         if level == "vote":
+            if not library and self.canonical(scope, *ELECTORATE):
+                handles = (owner or {}).get("_electorate_ids", set())
+                r = strip_callee(receiver) if receiver else None
+                if r is None or r.get("nodeType") != "Identifier" or r.get("referencedDeclaration") not in handles:
+                    self.add(
+                        "electorate-handle",
+                        n,
+                        f"ISbtElectorate.{member} called on a receiver other than the governor's one immutable electorate handle",
+                    )
+                return
             if library or not self.canonical(scope, *ELECTORATE):
                 where = self.ast.unit_path[scope["id"]]
                 self.add(
@@ -366,6 +415,19 @@ def run(root: Path, solc: str) -> list[Finding]:
                 continue
             governor = top.get("contractKind") == "contract" and not top.get("abstract") and top["name"] not in NON_GOVERNORS
             top["_governor"] = governor
+            if governor:
+                handles = [
+                    v
+                    for b in top.get("linearizedBaseContracts", [top["id"]])
+                    for v in ast.nodes[b].get("nodes", [])
+                    if v["nodeType"] == "VariableDeclaration" and ck.is_electorate_type(v.get("typeName"))
+                ]
+                top["_electorate_ids"] = {v["id"] for v in handles if v.get("mutability") == "immutable"}
+                if len(handles) > 1:
+                    ck.add("electorate-handle", top, f"{top['name']} declares {len(handles)} ISbtElectorate state variables; exactly one is allowed")
+                for v in handles:
+                    if v.get("mutability") != "immutable":
+                        ck.add("electorate-handle", v, f"electorate handle `{v.get('name')}` must be immutable")
             for base_id in top.get("linearizedBaseContracts", [top["id"]]):
                 base = ast.nodes[base_id]
                 for m in base.get("nodes", []):
