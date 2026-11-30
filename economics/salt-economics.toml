@@ -8,7 +8,7 @@
 # Every consumer is GENERATED from this file by scripts/econ/econ_gen.py:
 #   core/economics/src/generated.rs                 (Rust constants)
 #   contracts/src/lib/SaltEconomics.sol             (Solidity constants; emitter owned by E0-2-sol)
-#   specs/tla/tok1b/generated/constants.tla         (TLA+ constants module, model units)
+#   specs/tla/tok1b/generated/EconConstants.tla     (TLA+ constants module, model units)
 #   economics/generated/constants.md                (white-paper constant tables)
 #   economics/generated/canonical.json              (citrate-simulation salt_1b/canonical.json)
 # scripts/ci/econ_parity_tripwire.sh regenerates every consumer and fails on any diff.
@@ -78,8 +78,6 @@ fleet_sqrt_coefficient = 10        # INV-W3: else 100 + 10 x isqrt(N - 100)
 fleet_staff_multiplier = 2         # INV-W3: <= 2 x distinct verified staff operators
 fleet_q_frac_bits = 16             # INV-W3: Q16.16 fixed point
 institution_pool_cap_bps = 2_500   # INV-W4: all institutions <= 25% of total weight
-base_stake_max_move_bps_per_month = 2_500        # R4: base stake moves at most 25% a month
-base_tier_stake_cap_bps_of_circulating = 2_500   # R4
 
 # INV-W4: per beneficial owner cap, by number of registered institutions (H.3).
 [[weight.institution_cap]]
@@ -100,8 +98,8 @@ reproof_interval_days = 30         # H.4: non-revocation re-proof every 30 days
 epoch_seconds = 3_600              # H.3: one-hour epochs
 committee_size = 10_000            # INV-C1: C
 full_set_below_multiple = 10       # INV-C1: full-set voting while eligible weight < 10 x C
-quorum_num = 2                     # INV-C2: quorum > 2/3 of expected committee weight
-quorum_den = 3
+quorum_num = 2                     # INV-C2: quorum > 2/3 of expected committee weight. STRICT:
+quorum_den = 3                     #   consumers compare signed x den > expected x num, never >=.
 liveness_missed_steps = 24         # INV-C6
 
 [fees]
@@ -154,15 +152,75 @@ supply_unit_salt = 100_000
 
 # Constants the register needs but the sources do not fix. The generator emits them as
 # absent (not zero); a consumer that needs one must fail closed until the owner sets it.
+# `names` is the free-text list. A constant a consumer already codes against is a NAMED key
+# under [open.key.<section>_<name>]: it carries metadata only and NEVER a value (the generator
+# refuses one). Rust gets `pub const <SECTION_NAME>: Option<u128> = None` and `require()`, which
+# returns Err(OpenConstant) while the value is unset; Solidity and TLA+ get nothing, so any
+# reference fails to compile or must use a small-model cfg constant. Values come only from the
+# owner: the PR that records an owner value moves the key to its section and drops the
+# consumers' `require()` in the same change.
 [open]
 names = [
   "units.calendar (Julian year assumed)",
   "governance.timelock_seconds (INV-P2)",
   "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
   "governance.quorum_and_thresholds_per_class",
-  "oracle.staleness_seconds (INV-O2, INV-E8)",
-  "oracle.max_move_bps_per_update (INV-O3)",
   "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
   "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
   "staking.loyalty_multiplier",
+  "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
+  "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
+  "weight.stake_factor_curve between its anchors (factor 1 at s_min, max at 4 x s_min)",
+  "weight.institution_pool_clamp_sharing (how a pool above 25% is shared; pro rata in the simulation)",
+  "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)",
 ]
+
+# Named open keys, requested 2026-11-30 by the consumers ECON-S1 E1-1/E1-3, ECON-S2 E2-1/E2-4
+# and CONS-S2 C2-4. No values.
+[open.key.oracle_staleness_seconds]
+unit = "seconds"
+invariants = "INV-O2, INV-E8"
+meaning = "oldest oracle reading any consumer accepts; older readings are stale (no top-up, no quote)"
+consumers = "E1-3 top-up trigger, E2-4 oracle consumer, FeeRouter quotes"
+
+[open.key.oracle_max_move_bps_per_update]
+unit = "bps"
+invariants = "INV-O3"
+meaning = "largest price change one oracle update may make; a larger move is refused"
+consumers = "E2-4 oracle consumer"
+
+[open.key.emission_topup_trigger_floor_min]
+unit = "fixed by the owner with the value"
+invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
+meaning = "lower governance bound of the E4 validation-reward floor that triggers the security top-up"
+consumers = "E1-3 top-up trigger, governance parameter bounds"
+
+[open.key.emission_topup_trigger_floor_max]
+unit = "fixed by the owner with the value"
+invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
+meaning = "upper governance bound of the same floor"
+consumers = "E1-3 top-up trigger, governance parameter bounds"
+
+[open.key.emission_clock_median_window]
+unit = "count of producer timestamps (odd, >= 1)"
+invariants = "INV-E1, INV-E2"
+meaning = "emission clock = max(previous clock, median of the last N selected-chain timestamps); the E1-1 author proposed N = 11 (a proposal, not a value)"
+consumers = "E1-1 emission clock (TOK1B_EMISSION_PROFILES clock window)"
+
+[open.key.grant_pool_grant_salt]
+unit = "whole SALT"
+invariants = "INV-G1, INV-W2"
+meaning = "granted node stake per eligible SBT holder (s_min)"
+consumers = "E2-1 NodeGrantPool constructor, genesis builder"
+
+[open.key.grant_pool_unbonding_seconds]
+unit = "seconds"
+invariants = "INV-G2, INV-G3, INV-C3"
+meaning = "bond unlock delay after exit; must be strictly greater than committee_evidence_window_seconds"
+consumers = "E2-1 NodeGrantPool constructor"
+
+[open.key.committee_evidence_window_seconds]
+unit = "seconds"
+invariants = "INV-C3, INV-G3"
+meaning = "how long equivocation evidence is accepted after the offence"
+consumers = "C2-4 equivocation evidence, E2-1 NodeGrantPool"

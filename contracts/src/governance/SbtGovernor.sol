@@ -13,8 +13,10 @@ import {ISbtElectorate} from "./ISbtElectorate.sol";
 ///         delegating at the snapshot, casts 1, plus 1 for each token that was delegating to it
 ///         at the snapshot and was live then and is still live. The electorate is the live
 ///         count at the snapshot, so the tally can never exceed it. If a delegate is no longer
-///         live, its snapshot delegators may vote directly. "At the snapshot" means once every
-///         change with time <= snapshot - 1 applied, for liveness and for delegation edges alike. Nothing else is read: no SALT balance,
+///         eligible, its snapshot delegators may vote directly. Liveness "at the snapshot" is the
+///         status once every change with time <= snapshot - 1 applied; a delegation edge counts
+///         at the snapshot if it opened before the snapshot second and closed after it (an
+///         edge closed in the snapshot second does not count, and that token votes directly). Nothing else is read: no SALT balance,
 ///         no stake, no token-vote checkpoint (tripwire G1-4). Each token counts at most once
 ///         per proposal, and a proposal's tally never exceeds its snapshotted electorate.
 ///
@@ -230,8 +232,8 @@ contract SbtGovernor {
         if (counted[id][voter]) revert AlreadyCounted(id, voter);
         _requireEligible(id, p, voter);
         uint256 rep = delegateAt(voter, p.snapshot);
-        // A snapshot delegator votes directly only if its delegate can no longer vote.
-        if (rep != 0 && electorate.isLive(rep)) revert DelegatedAtSnapshot(voter);
+        // A snapshot delegator votes directly only if its delegate cannot vote on this proposal.
+        if (rep != 0 && _eligible(p, rep)) revert DelegatedAtSnapshot(voter);
         counted[id][voter] = true;
         _ballot[id][voter] = support + 1;
         uint256 weight = 1 + _countDelegators(id, p, voter, delegators);
@@ -304,9 +306,11 @@ contract SbtGovernor {
 
     /// @dev Live at the snapshot and still live now (T1-5 Weight counts the snapshot set).
     function _requireEligible(uint256 id, Proposal storage p, uint256 tokenId) internal view {
-        if (!electorate.liveAt(tokenId, p.snapshot - 1) || !electorate.isLive(tokenId)) {
-            revert NotEligible(id, tokenId);
-        }
+        if (!_eligible(p, tokenId)) revert NotEligible(id, tokenId);
+    }
+
+    function _eligible(Proposal storage p, uint256 tokenId) internal view returns (bool) {
+        return electorate.liveAt(tokenId, p.snapshot - 1) && electorate.isLive(tokenId);
     }
 
     function _countDelegators(uint256 id, Proposal storage p, uint256 voter, uint256[] calldata delegators)
