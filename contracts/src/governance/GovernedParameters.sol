@@ -72,7 +72,7 @@ contract GovernedParameters {
     constructor(address governor_, Init[] memory params) {
         // PBA-L2-002: refuses zero and the CREATE2 factory.
         governor = IClassGovernor(InitialAdmin.check(governor_));
-        bool sawFee;
+        bool sawFee = false;
         for (uint256 i; i < params.length; ++i) {
             Init memory q = params[i];
             if (q.id == MAX_SUPPLY || q.id == HALVING_PERIOD || q.id == ALLOCATION) revert Immutable(q.id);
