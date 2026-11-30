@@ -7,6 +7,7 @@ import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedParameters.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
+import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {FixtureElectorate} from "./SbtGovernor.t.sol";
 
 /// @title GovernedParametersTest: TOK1B GOV-S1 G1-2, INV-P1..P4, BDD 04 F5
@@ -47,7 +48,7 @@ contract GovernedParametersTest is Test {
         sbt.mint(K1, bob);
         gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, address(0), PrivilegedSunset(address(0)));
         FEE = keccak256("fees.marketplace_fee_bps");
-        params = new GovernedParameters(IClassGovernor(address(gov)), _feeOnly(), address(0), PrivilegedSunset(address(0)));
+        params = new GovernedParameters(address(gov), _feeOnly(), address(0));
         _skip(30 days);
     }
 
@@ -127,7 +128,7 @@ contract GovernedParametersTest is Test {
             a[0] = _feeOnly()[0];
             a[1] = _init(fixedIds[i], 1, 0, 2, 1);
             vm.expectRevert(abi.encodeWithSelector(GovernedParameters.Immutable.selector, fixedIds[i]));
-            new GovernedParameters(IClassGovernor(address(gov)), a, address(0), PrivilegedSunset(address(0)));
+            new GovernedParameters(address(gov), a, address(0));
         }
         bytes32 maxSupply = params.MAX_SUPPLY();
         uint256 id = _passParameter(abi.encodeCall(GovernedParameters.set, (maxSupply, 1)));
@@ -141,22 +142,24 @@ contract GovernedParametersTest is Test {
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = _init(FEE, 1_000, 0, 3_000, STEP); // bound above the paper's 15%
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.FixedValueMismatch.selector, FEE));
-        new GovernedParameters(IClassGovernor(address(gov)), a, address(0), PrivilegedSunset(address(0)));
+        new GovernedParameters(address(gov), a, address(0));
         a[0] = _init(FEE, 900, 0, 1_500, STEP); // start other than 10%
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.FixedValueMismatch.selector, FEE));
-        new GovernedParameters(IClassGovernor(address(gov)), a, address(0), PrivilegedSunset(address(0)));
+        new GovernedParameters(address(gov), a, address(0));
         a[0] = _init(FEE, 1_000, 0, 1_500, 0); // zero step
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.BadBounds.selector, FEE));
-        new GovernedParameters(IClassGovernor(address(gov)), a, address(0), PrivilegedSunset(address(0)));
+        new GovernedParameters(address(gov), a, address(0));
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.MissingRequired.selector, FEE));
-        new GovernedParameters(IClassGovernor(address(gov)), new GovernedParameters.Init[](0), address(0), PrivilegedSunset(address(0)));
+        new GovernedParameters(address(gov), new GovernedParameters.Init[](0), address(0));
         GovernedParameters.Init[] memory d = new GovernedParameters.Init[](2);
         d[0] = _feeOnly()[0];
         d[1] = _feeOnly()[0];
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.Duplicate.selector, FEE));
-        new GovernedParameters(IClassGovernor(address(gov)), d, address(0), PrivilegedSunset(address(0)));
-        vm.expectRevert(GovernedParameters.ZeroGovernor.selector);
-        new GovernedParameters(IClassGovernor(address(0)), _feeOnly(), address(0), PrivilegedSunset(address(0)));
+        new GovernedParameters(address(gov), d, address(0));
+        vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
+        new GovernedParameters(address(0), _feeOnly(), address(0));
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new GovernedParameters(InitialAdmin.CREATE2_FACTORY, _feeOnly(), address(0));
     }
 
     function testFuzz_setStaysInBoundsAndOneStep(uint256 to) public {

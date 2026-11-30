@@ -2,12 +2,16 @@
 pragma solidity ^0.8.26;
 
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 import {PrivilegedSunset} from "./PrivilegedSunset.sol";
 
 /// @notice The SbtGovernor surface this contract reads.
 interface IClassGovernor {
     /// @dev ProposalClass.Parameter = 1 in SbtGovernor.
     function isExecuting(uint8 class_) external view returns (bool);
+    /// @dev The one PrivilegedSunset both transitional roles expire by (INV-P5).
+    function sunset() external view returns (PrivilegedSunset);
+    function guardian() external view returns (address);
 }
 
 /// @title GovernedParameters: bounded, timelocked, step-limited protocol parameters
@@ -61,14 +65,12 @@ contract GovernedParameters {
     IClassGovernor public immutable governor;
     /// @notice The emergency multisig (3 of 5); address(0) for none.
     address public immutable emergency;
-    PrivilegedSunset public immutable sunset;
     mapping(bytes32 => Param) internal _params;
     bytes32[] internal _ids;
 
     event ParameterSet(bytes32 indexed id, uint256 from, uint256 to);
     event ParameterRolledBack(bytes32 indexed id, uint256 from, uint256 to);
 
-    error ZeroGovernor();
     error Immutable(bytes32 id);
     error Duplicate(bytes32 id);
     error BadBounds(bytes32 id);
@@ -83,13 +85,18 @@ contract GovernedParameters {
     error EmergencyExpired();
     error NothingToRollBack(bytes32 id);
     error ZeroSunset();
+    error RoleOverlap(address account);
 
-    constructor(IClassGovernor governor_, Init[] memory params, address emergency_, PrivilegedSunset sunset_) {
-        if (address(governor_) == address(0)) revert ZeroGovernor();
-        if (emergency_ != address(0) && address(sunset_) == address(0)) revert ZeroSunset();
-        governor = governor_;
-        emergency = emergency_;
-        sunset = sunset_;
+    constructor(address governor_, Init[] memory params, address emergency_) {
+        // PBA-L2-002: refuses zero and the CREATE2 factory.
+        governor = IClassGovernor(InitialAdmin.check(governor_));
+        // The emergency multisig expires with the guardian: one sunset, read from the governor.
+        emergency = emergency_ == address(0) ? address(0) : InitialAdmin.check(emergency_);
+        if (emergency_ != address(0)) {
+            PrivilegedSunset s = governor.sunset();
+            if (address(s) == address(0)) revert ZeroSunset();
+            if (emergency_ == s.activator() || emergency_ == governor.guardian()) revert RoleOverlap(emergency_);
+        }
         bool sawFee;
         for (uint256 i; i < params.length; ++i) {
             Init memory q = params[i];
@@ -132,7 +139,7 @@ contract GovernedParameters {
     /// @notice Emergency rollback of `id` to its value before the last governed change.
     function rollback(bytes32 id) external {
         if (emergency == address(0) || msg.sender != emergency) revert NotEmergency(msg.sender);
-        if (!sunset.privilegedActive()) revert EmergencyExpired();
+        if (!governor.sunset().privilegedActive()) revert EmergencyExpired();
         Param storage q = _params[id];
         if (!q.exists) revert UnknownParameter(id);
         if (!q.hasPrevious) revert NothingToRollBack(id);

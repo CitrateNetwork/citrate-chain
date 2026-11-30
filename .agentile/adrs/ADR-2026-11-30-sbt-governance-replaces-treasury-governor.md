@@ -34,8 +34,12 @@ cancel a queued governance action, both expiring 12 months after mainnet (INV-P5
    last governed change (always within bounds), only while `privilegedActive()`. It cannot set a
    new value, cannot touch the immutable constants and cannot act on the governor.
 4. Expiry: `PrivilegedSunset.recordMainnet()` is called once by the activator the genesis builder
-   names, at mainnet (GM). From then both roles end at GM + 12 months
-   (`SaltEconomics.GOVERNANCE_PRIVILEGED_EXPIRY_MONTHS_AFTER_GM`), and nothing can move that time.
+   names, at mainnet (GM), and no later than the immutable backstop `latestGm` set at genesis.
+   Both roles end at min(GM, latestGm) + 12 months
+   (`SaltEconomics.GOVERNANCE_PRIVILEGED_EXPIRY_MONTHS_AFTER_GM`) whatever the activator does or
+   fails to do, and nothing can move that time. There is one sunset: GovernedParameters reads it
+   from the governor. The guardian and the emergency multisig are never the activator, never each
+   other, never zero or the CREATE2 factory (InitialAdmin.check, PBA-L2-002).
 5. The G1-4 tripwire's single exclusion (`src/TreasuryGovernor.sol`) is deleted in the same PR
    that removes TreasuryGovernor from the TOK1B genesis spec. Until then the file stays for the
    r1007 tooling that still builds it.
@@ -44,8 +48,9 @@ cancel a queued governance action, both expiring 12 months after mainnet (INV-P5
 
 - Pause: the paper lets the multisig pause, but no source says what is paused or for how long.
   An unbounded pause would be a standing veto. Not implemented until the owner decides.
-- Before GM is recorded the roles have no end. The paper fixes none; the owner may want a
-  backstop date in salt-economics.toml.
+- The backstop value `latestGm` (latest mainnet date). It is a constructor argument today; the
+  owner may want it in salt-economics.toml. The TLA+ model (SPEC-S1 T1-5) should gain an action
+  that records GM at any time up to the backstop, with INV-P5 still holding (TOK-ECON).
 - The activator: who records GM (the owner's activation key, or a General proposal of the
   governor itself).
 

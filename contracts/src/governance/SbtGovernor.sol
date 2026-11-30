@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {ISbtElectorate} from "./ISbtElectorate.sol";
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 import {PrivilegedSunset} from "./PrivilegedSunset.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @title SbtGovernor: one live membership SBT, one vote; delegation by token id
 /// @notice TOK1B GOV-S1 G1-1. White paper G.7; invariants INV-V2, INV-V3 and the governance
@@ -151,6 +152,7 @@ contract SbtGovernor {
     error CallFailed(bytes returndata);
     error NotGuardian(address caller);
     error GuardianExpired();
+    error RoleOverlap(address account);
 
     constructor(
         ISbtElectorate electorate_,
@@ -167,7 +169,10 @@ contract SbtGovernor {
                 || executionWindow_ == 0 || quorumBps_ == 0 || quorumBps_ > BPS
                 || (guardian_ != address(0) && address(sunset_) == address(0))
         ) revert BadConfig();
-        guardian = guardian_;
+        // PBA-L2-002: a set guardian is never zero or the CREATE2 factory, and never the
+        // account that records GM (its veto must not be able to keep itself alive).
+        guardian = guardian_ == address(0) ? address(0) : InitialAdmin.check(guardian_);
+        if (guardian_ != address(0) && guardian_ == sunset_.activator()) revert RoleOverlap(guardian_);
         sunset = sunset_;
         electorate = electorate_;
         votingPeriod = votingPeriod_;
