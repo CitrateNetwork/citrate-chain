@@ -4,11 +4,11 @@ import type { Book } from "../src/book.ts";
 import type { Reading, SupplySnapshot } from "../src/circulating.ts";
 import { BUCKET_IDS, type BucketId, type Economics } from "../src/economics.ts";
 
-const TAG = "0x1";
+const HEAD = "0x1";
 
 const bal = (address: string, grains: bigint, ref: string): Reading => ({
   grains,
-  source: { kind: "eth_getBalance", ref, address, block: TAG },
+  source: { kind: "balance", ref, address, head: HEAD },
 });
 
 export interface Moves {
@@ -31,7 +31,7 @@ export function snapshot(e: Economics, book: Book, m: Moves = {}): SupplySnapsho
   const pool = book.holders.NODE_GRANT_POOL;
   const call = (method: string, grains: bigint): Reading => ({
     grains,
-    source: { kind: "eth_call", ref: `NodeGrantPool.${method}`, address: pool, method, block: TAG },
+    source: { kind: "call", ref: `NodeGrantPool.${method}`, address: pool, method, head: HEAD },
   });
   return {
     chainId: book.chainId,
@@ -41,6 +41,6 @@ export function snapshot(e: Economics, book: Book, m: Moves = {}): SupplySnapsho
     holders,
     nodeGrantPool: { totalGranted: call("totalGranted()", m.totalGranted ?? 0n), totalSelfStake: call("totalSelfStake()", m.totalSelfStake ?? 0n) },
     burnerBalance: bal(book.burner, m.burner ?? 0n, "Burner balance"),
-    baseFeeBurned: { grains: m.baseFee ?? 0n, source: { kind: "indexer", ref: "test", throughBlock: TAG } },
+    baseFeeBurned: { grains: m.baseFee ?? 0n, source: { kind: "indexer", ref: "test", throughBlock: HEAD } },
   };
 }
