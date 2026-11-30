@@ -198,13 +198,64 @@
     "governance.timelock_seconds (INV-P2)",
     "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
     "governance.quorum_and_thresholds_per_class",
-    "oracle.staleness_seconds (INV-O2, INV-E8)",
-    "oracle.max_move_bps_per_update (INV-O3)",
     "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
     "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
     "staking.loyalty_multiplier",
     "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
-    "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)"
+    "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
+    "weight.stake_factor_curve between its anchors (factor 1 at s_min, max at 4 x s_min)",
+    "weight.institution_pool_clamp_sharing (how a pool above 25% is shared; pro rata in the simulation)",
+    "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)"
   ],
-  "source_sha256": "7ac70fcf13107160624972ea44c55da9d2ecda8bfc0ae8f859ad7bf7af30f7d7"
+  "open_keys": {
+    "committee_evidence_window_seconds": {
+      "consumers": "C2-4 equivocation evidence, E2-1 NodeGrantPool",
+      "invariants": "INV-C3, INV-G3",
+      "meaning": "how long equivocation evidence is accepted after the offence",
+      "unit": "seconds"
+    },
+    "emission_clock_median_window": {
+      "consumers": "E1-1 emission clock (TOK1B_EMISSION_PROFILES clock window)",
+      "invariants": "INV-E1, INV-E2",
+      "meaning": "emission clock = max(previous clock, median of the last N selected-chain timestamps); the E1-1 author proposed N = 11 (a proposal, not a value)",
+      "unit": "count of producer timestamps (odd, >= 1)"
+    },
+    "emission_topup_trigger_floor_max": {
+      "consumers": "E1-3 top-up trigger, governance parameter bounds",
+      "invariants": "INV-E5, INV-E8, INV-P1 (D-4)",
+      "meaning": "upper governance bound of the same floor",
+      "unit": "fixed by the owner with the value"
+    },
+    "emission_topup_trigger_floor_min": {
+      "consumers": "E1-3 top-up trigger, governance parameter bounds",
+      "invariants": "INV-E5, INV-E8, INV-P1 (D-4)",
+      "meaning": "lower governance bound of the E4 validation-reward floor that triggers the security top-up",
+      "unit": "fixed by the owner with the value"
+    },
+    "grant_pool_grant_salt": {
+      "consumers": "E2-1 NodeGrantPool constructor, genesis builder",
+      "invariants": "INV-G1, INV-W2",
+      "meaning": "granted node stake per eligible SBT holder (s_min)",
+      "unit": "whole SALT"
+    },
+    "grant_pool_unbonding_seconds": {
+      "consumers": "E2-1 NodeGrantPool constructor",
+      "invariants": "INV-G2, INV-G3, INV-C3",
+      "meaning": "bond unlock delay after exit; must be strictly greater than committee_evidence_window_seconds",
+      "unit": "seconds"
+    },
+    "oracle_max_move_bps_per_update": {
+      "consumers": "E2-4 oracle consumer",
+      "invariants": "INV-O3",
+      "meaning": "largest price change one oracle update may make; a larger move is refused",
+      "unit": "bps"
+    },
+    "oracle_staleness_seconds": {
+      "consumers": "E1-3 top-up trigger, E2-4 oracle consumer, FeeRouter quotes",
+      "invariants": "INV-O2, INV-E8",
+      "meaning": "oldest oracle reading any consumer accepts; older readings are stale (no top-up, no quote)",
+      "unit": "seconds"
+    }
+  },
+  "source_sha256": "c737eb95ab2f247c69be25ef3f1ba0546dc594bc7f44573cf7b39344fa35e3d1"
 }
