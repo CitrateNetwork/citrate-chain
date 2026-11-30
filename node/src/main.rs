@@ -651,7 +651,11 @@ async fn node_main() -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             // TOK1B consensus hardening: on only for a listed TOK1B genesis.
-            citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
+            citrate_consensus::tok1b_hardening::check_ready(
+                citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g),
+                citrate_consensus::tok1b_hardening::BOUND_VRF_KEY_FEED_WIRED,
+            )
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::storage_root_hardening::init_for_genesis(
@@ -1903,10 +1907,16 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
     // registry-bound RFC 9381 block VRF), published before the DAG store and the executor
     // are built. On only for a genesis listed in `tok1b_hardening::TOK1B_HARDENED_GENESES`;
     // every other genesis keeps its rules.
-    if citrate_consensus::tok1b_hardening::init_for_genesis(
+    let tok1b = citrate_consensus::tok1b_hardening::init_for_genesis(
         config.chain.chain_id,
         running_genesis.as_ref(),
-    ) {
+    );
+    citrate_consensus::tok1b_hardening::check_ready(
+        tok1b,
+        citrate_consensus::tok1b_hardening::BOUND_VRF_KEY_FEED_WIRED,
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))?;
+    if tok1b {
         info!("TOK1B consensus hardening active for this genesis");
     }
     // Supply-accounting hardening fork height, published before any execution

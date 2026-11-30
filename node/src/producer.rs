@@ -182,6 +182,27 @@ fn generate_block_vrf(
     prev_vrf: &Hash,
     slot: u64,
 ) -> anyhow::Result<VrfProof> {
+    generate_block_vrf_with_rule(
+        prover,
+        signing_key,
+        proposer_pubkey,
+        prev_vrf,
+        slot,
+        citrate_consensus::tok1b_hardening::active(),
+    )
+}
+
+/// [`generate_block_vrf`] with the rule chosen by the caller. `tok1b`: an RFC 9381 proof
+/// (81 bytes, no key inside) under the node's VRF key `ecvrf::derive_public_key(seed)`,
+/// the key it binds in ValidatorRegistryV2; peers check it against that bound key.
+fn generate_block_vrf_with_rule(
+    prover: &VrfProver,
+    signing_key: &Ed25519SigningKey,
+    proposer_pubkey: &PublicKey,
+    prev_vrf: &Hash,
+    slot: u64,
+    tok1b: bool,
+) -> anyhow::Result<VrfProof> {
     let seed_bytes = signing_key.to_bytes();
 
     // Build alpha: proposer_pubkey(32) || prev_vrf(32) || slot(8) = 72 bytes
@@ -189,6 +210,23 @@ fn generate_block_vrf(
     alpha.extend_from_slice(proposer_pubkey.as_bytes());
     alpha.extend_from_slice(prev_vrf.as_bytes());
     alpha.extend_from_slice(&slot.to_le_bytes());
+
+    if tok1b {
+        let (proof, beta) = citrate_consensus::ecvrf::prove_rfc9381_from_seed(&seed_bytes, &alpha)
+            .map_err(|e| anyhow::anyhow!("ECVRF prove error: {e}"))?;
+        let pi = proof.to_bytes();
+        let own_key = citrate_consensus::ecvrf::derive_public_key(&seed_bytes);
+        let reverified = citrate_consensus::ecvrf::verify_rfc9381(&own_key, &alpha, &pi)
+            .map_err(|e| anyhow::anyhow!("ECVRF proof does not verify for this header: {e}"))?;
+        if reverified != beta {
+            anyhow::bail!("ECVRF proof output does not match the committed output");
+        }
+        // VRF-PROOF-SOURCE: ecvrf::prove_rfc9381_from_seed output (RFC 9381), self-verified.
+        return Ok(VrfProof {
+            proof: pi, // 81 bytes
+            output: Hash::from_bytes(&beta),
+        });
+    }
 
     // A block may only ever carry a real ECVRF proof. If proving fails there is no
     // valid block to build for this slot: the caller skips it. (A stand-in proof would
@@ -4812,6 +4850,35 @@ mod tests {
         assert_eq!(vrf.proof.len(), 114, "ECVRF proof must be 114 bytes");
         // Output must be non-zero
         assert_ne!(vrf.output, Hash::default(), "VRF output must be non-zero");
+    }
+
+    /// TOK1B: an 81-byte RFC 9381 proof under the node's bound key
+    /// `derive_public_key(seed)`, admitted by a TOK1B selector holding that binding.
+    #[test]
+    fn tok1b_block_vrf_is_rfc9381_under_the_bound_key() {
+        let sk = test_signing_key();
+        let proposer = PublicKey::new(sk.verifying_key().to_bytes());
+        let prev_vrf = Hash::new([3u8; 32]);
+        let slot = 7u64;
+        let vrf =
+            generate_block_vrf_with_rule(&real_vrf_prover(), &sk, &proposer, &prev_vrf, slot, true)
+                .expect("RFC 9381 prove");
+        assert_eq!(vrf.proof.len(), citrate_consensus::ecvrf::RFC9381_PROOF_LEN);
+
+        let bound: [u8; 33] = citrate_consensus::ecvrf::derive_public_key(&sk.to_bytes())
+            .try_into()
+            .expect("33-byte key");
+        let selector =
+            citrate_consensus::VrfProposerSelector::production().with_tok1b_hardening(true);
+        selector.record_bound_vrf_keys(0, [(proposer, bound)].into_iter().collect());
+        assert!(selector
+            .verify_vrf_math_at(&proposer, &vrf, &prev_vrf, 1, slot)
+            .expect("verify"));
+
+        // The pre-TOK1B rule is what this process uses (no TOK1B genesis published).
+        let legacy = generate_block_vrf(&real_vrf_prover(), &sk, &proposer, &prev_vrf, slot)
+            .expect("ECVRF prove");
+        assert_eq!(legacy.proof.len(), 114);
     }
 
     #[test]
