@@ -169,3 +169,11 @@ Steps 4 and 5 above referred to the dispatch-only `slither` job in solidity-ci.y
 - Adding a baseline entry needs a reviewer note in the PR body under `## Slither baseline additions` that links the reviewer's comment, and it lands in a baseline-only PR: never together with a contracts/src, contracts/lib, remappings, foundry.toml or .gitmodules change.
 - Entries outside `lib/` (21 High, 104 Medium at generation) are accepted ONLY as pre-existing findings of main, pending the internal audit (AUD-S2); each High is triaged in the A1-4 remediation register (chain#522) before the TOK1B genesis freeze.
 - Entries for vendored code under `lib/` carry the file's sha256 and match only byte-identical audited code (owner rule 2026-11-30); the internal audit re-checks each.
+
+## TOK1B identity contracts (AttestorRegistry, chain#521): Medium triage (2026-11-30)
+
+TOK-ID2 base-vs-head run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, base origin/main vs the #521 head, closure of the changed contracts.
+
+| Id | Detector | Location | Disposition | Rationale |
+|---|---|---|---|---|
+| TOK1B-I2-2-UR | unused-return (x2) | `_addAttestor` and `setGovCapBps`: `_govCapHistory[attestor].push` (OZ `Checkpoints.Trace208.push`) | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the cap just written and the previous one is not needed; the write happens whatever the return value. OZ Votes ignores them the same way. |
