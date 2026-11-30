@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* TOK1B SPEC-S2 T2-3. Attestor registry and MemberSBT v2 mint (ID-S2 I2-2, *)
 (* ID-S3 I3-3). Source: white paper v0.4 Part H.4 and Internal annex 1;    *)
-(* planset 02_ARCHITECTURE section 2.2, 03_TLA_SPECS (INV-I1..I6, INV-I8), *)
+(* planset 02_ARCHITECTURE section 2.2, 03_TLA_SPECS (INV-I1..I6; see below), *)
 (* 04_FEATURES_BDD F2. Context: docs/tok1b/T2-1_AUDIT_CONTEXT.md.           *)
 (*                                                                         *)
 (* An attestor, active and scoped by governance, commits a hiding           *)
@@ -20,9 +20,21 @@
 (* Mint caps count per attestor per epoch. Payouts require a fresh          *)
 (* non-revocation proof at claim time (H.4).                                *)
 (*                                                                         *)
+(* Not covered by this module or its small model (honest bounds):          *)
+(*   INV-I7 (revocation reaches weight within d): IdentityWeight carries it. *)
+(*   INV-I8 (attestor share cap in attestor-governance votes): a property of *)
+(*     the vote tally, so it belongs to SbtGovernance (T1-5); the cap value  *)
+(*     is an open item in salt-economics.toml.                              *)
+(*   The quarantine half of INV-I5; a renewal presented from a different    *)
+(*   wallet (CredHolder ties the wallet to the person by construction);     *)
+(*   re-mint after revocation or recovery (I1-1 ADR); the 128-bit hiding    *)
+(*   randomness of INV-I1 (abstracted as kinds of stored value).            *)
+(*   Bounds: 2 attestors, 4 credentials (3 persons), 2 epochs.              *)
+(*                                                                         *)
 (* Modes (mutation switches for the negative configs):                     *)
 (*   NullifierCheck  TRUE: a used nullifier refuses the mint (design)       *)
 (*   ScopeCheck      TRUE: commits only by an active attestor in its scope  *)
+(*   CapCheck        TRUE: the per-attestor per-epoch mint cap is enforced  *)
 (*   StoreAttrHash   FALSE: the mint stores no identifier-derived value;    *)
 (*                   TRUE models CitrateMemberSBT v1, which stores subHash  *)
 (*   PayoutCheck     TRUE: payout re-checks the current revocation root     *)
@@ -42,12 +54,13 @@ CONSTANTS
     None,
     MintCap,        \* mints per attestor per epoch
     MaxEpoch,
-    NullifierCheck, ScopeCheck, StoreAttrHash, PayoutCheck, Soulbound
+    NullifierCheck, ScopeCheck, CapCheck, StoreAttrHash, PayoutCheck, Soulbound
 
-\* Configs: two credentials of one person (same secret, a renewal), one of another.
-\* Credentials of one person share the holder secret and, with it, the wallet.
-RenewalPair == [c \in Creds |-> IF c = "c3" THEN "s2" ELSE "s1"]
-RenewalHolders == [c \in Creds |-> IF c = "c3" THEN "h2" ELSE "h1"]
+\* Configs: c1 and c2 are two credentials of one person (same secret, a renewal),
+\* c3 an institution's (kyb), c4 a second person's (kyc, so the KYC attestor's cap
+\* can bind). Credentials of one person share the holder secret and the wallet.
+RenewalPair == [c \in Creds |-> CASE c = "c3" -> "s2" [] c = "c4" -> "s3" [] OTHER -> "s1"]
+RenewalHolders == [c \in Creds |-> CASE c = "c3" -> "h2" [] c = "c4" -> "h3" [] OTHER -> "h1"]
 KycKyb == [c \in Creds |-> IF c = "c3" THEN "kyb" ELSE "kyc"]
 OneScopeEach == [a \in Attestors |-> IF a = "a1" THEN {"kyc"} ELSE {"kyb"}]
 
@@ -109,9 +122,10 @@ Commit(a, c) ==
     /\ badCommit' = (badCommit \/ a \notin active \/ CredScope[c] \notin AttScope[a])
     /\ UNCHANGED <<now, active, revoked, used, tokCred, owner, mints, paidRevoked>>
 
-\* Only the committing attestor revokes its credential.
-Revoke(c) ==
-    /\ Committed(c) /\ c \notin revoked
+\* Only the committing attestor revokes its credential (also after its removal:
+\* revoking never admits anyone).
+Revoke(a, c) ==
+    /\ Committed(c) /\ commitBy[c] = a /\ c \notin revoked
     /\ revoked' = revoked \cup {c}
     /\ onchain' = onchain \cup {"revocation", "root"}
     /\ UNCHANGED <<now, active, commitBy, used, tokCred, owner, mints, badCommit, paidRevoked>>
@@ -120,7 +134,7 @@ Revoke(c) ==
 Mint(c) ==
     /\ Committed(c) /\ c \notin revoked /\ ~tokCred[c]
     /\ NullifierCheck => Nul(c) \notin used
-    /\ mints[commitBy[c]] < MintCap
+    /\ CapCheck => mints[commitBy[c]] < MintCap
     /\ used' = used \cup {Nul(c)}
     /\ tokCred' = [tokCred EXCEPT ![c] = TRUE]
     /\ owner' = [owner EXCEPT ![c] = CredHolder[c]]
@@ -160,7 +174,8 @@ Tick ==
 
 Next ==
     \/ \E a \in Attestors, c \in Creds : Commit(a, c)
-    \/ \E c \in Creds : Revoke(c) \/ Mint(c) \/ Payout(c)
+    \/ \E a \in Attestors, c \in Creds : Revoke(a, c)
+    \/ \E c \in Creds : Mint(c) \/ Payout(c)
     \/ \E a \in Attestors : RemoveAttestor(a) \/ AddAttestor(a)
     \/ \E c \in Creds, h \in Holders : Transfer(c, h)
     \/ Tick
@@ -185,20 +200,11 @@ INV_I3_Monotone == [][used \subseteq used']_vars
 INV_I4 == ~badCommit /\ \A c \in Creds : Committed(c) => CredScope[c] \in AttScope[commitBy[c]]
 
 \* INV-I5: mints per attestor per epoch within the cap; no payout to a revoked credential.
-INV_I5 == (\A a \in Attestors : mints[a] <= MintCap) /\ ~paidRevoked
+INV_I5_MintCap == \A a \in Attestors : mints[a] <= MintCap
+INV_I5_Payout == ~paidRevoked
+INV_I5 == INV_I5_MintCap /\ INV_I5_Payout
 
 \* INV-I6: the membership token never changes wallet.
 INV_I6 == \A c \in Creds : tokCred[c] => owner[c] = CredHolder[c]
-
-\* INV-I8 (with SbtGovernance T1-5): for attestor-governance votes an attestor's
-\* counted tokens are min(minted by it, its cap share of live tokens); the counted
-\* total never exceeds the live electorate.
-LiveTokens == {c \in Creds : Live(c)}
-MintedBy(a) == {c \in LiveTokens : commitBy[c] = a}
-GovCapBps == 5000
-Counted(a) == IF Cardinality(MintedBy(a)) * 10000 <= GovCapBps * Cardinality(LiveTokens)
-              THEN Cardinality(MintedBy(a))
-              ELSE (GovCapBps * Cardinality(LiveTokens)) \div 10000
-INV_I8 == \A a \in Attestors : Counted(a) * 10000 <= GovCapBps * Cardinality(LiveTokens)
 
 =============================================================================

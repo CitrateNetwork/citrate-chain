@@ -14,6 +14,9 @@
 (* Amounts are whole SALT (TLC integers are 32-bit; 1e9 SALT fits). The     *)
 (* 18-decimal grain total (1e27) is the Rust and Solidity parity test's job. *)
 (* Bucket identifiers are the neutral names approved for code.             *)
+(* Not covered here: the EIP-155 admission half of INV-S4 (a node admission *)
+(* test, 03); the real carry-over snapshot (beta, empty at the rehearsal)   *)
+(* and the generated module (E0-3, N1-1) are not wired yet.                 *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -34,10 +37,17 @@ CONSTANTS
     GrantedAtGenesis,   \* granted stake outstanding at block 0
     TeamVestedAtGenesis,\* team tokens vested at block 0 (cliff: 0)
     EmissionStarted,    \* the halving clock (T0) has started at block 0
-    GenesisChainKinds   \* kinds of identity-related value in block-0 contract storage
+    GenesisChainKinds,  \* kinds of identity-related value in block-0 contract storage
+    Accounts,           \* every funded account in the block-0 alloc
+    Alloc,              \* [Accounts -> Nat]: balance in whole SALT
+    AccountBucket,      \* [Accounts -> BucketIds \cup {None}]: the bucket an account holds
+    None
 
 RECURSIVE SumB(_)
 SumB(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Bucket[x] + SumB(S \ {x})
+
+RECURSIVE SumA(_)
+SumA(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN Alloc[x] + SumA(S \ {x})
 
 AllowedIdentityKinds == {"commitment", "root", "nullifier", "token", "revocation"}
 
@@ -53,13 +63,18 @@ TypeOK ==
     /\ {EmissionId, GrantPoolId, TreasuryId, TeamId} \subseteq BucketIds
     /\ PriorNonce \in [PriorAddrs -> Nat] /\ NonceFloor \in [PriorAddrs -> Nat]
     /\ RequireChainId \in BOOLEAN /\ EmissionStarted \in BOOLEAN
+    /\ Alloc \in [Accounts -> Nat] /\ AccountBucket \in [Accounts -> BucketIds \cup {None}]
 
 \* INV-S2: genesis buckets (the emission pool among them) sum to MAX_SUPPLY.
 INV_S2 == SumB(BucketIds) = MaxSupply
 
-\* INV-S1 at block 0: nothing is created outside the buckets (no bucket is empty
-\* of an owner and no amount exceeds the cap).
-INV_S1 == \A b \in BucketIds : Bucket[b] <= MaxSupply
+\* INV-S1 at block 0: the alloc creates nothing outside the buckets. Every funded
+\* account holds a bucket, each bucket's accounts sum to its amount, and the whole
+\* alloc sums to MAX_SUPPLY, so no earlier testnet balance is carried (H.2).
+INV_S1 ==
+    /\ SumA(Accounts) = MaxSupply
+    /\ \A a \in Accounts : Alloc[a] > 0 => AccountBucket[a] # None
+    /\ \A b \in BucketIds : SumA({a \in Accounts : AccountBucket[a] = b}) = Bucket[b]
 
 \* INV-S4: every earlier signer starts above its highest prior nonce plus the margin;
 \* transactions without an EIP-155 chain id are rejected. Companion (H.2): a genesis

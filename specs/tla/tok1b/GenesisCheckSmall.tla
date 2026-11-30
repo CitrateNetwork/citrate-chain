@@ -27,7 +27,18 @@ SmallPriorAddrs == {"addr1", "addr2"}
 SmallPriorNonce == [a \in SmallPriorAddrs |-> IF a = "addr1" THEN 7 ELSE 0]
 SmallNonceFloor == [a \in SmallPriorAddrs |-> SmallPriorNonce[a] + 1000]
 
+\* One block-0 account per bucket (the generated module lists the builder's alloc).
+SmallAccounts == SmallBuckets
+SmallAlloc == [a \in SmallAccounts |-> SmallBucket[a]]
+SmallAccountBucket == [a \in SmallAccounts |-> a]
+
 \* Mutations for the negative configs.
+\* A testnet EOA balance carried into block 0.
+CarryAccounts == SmallBuckets \cup {"testnet_eoa"}
+CarryAlloc == [a \in CarryAccounts |-> IF a = "testnet_eoa" THEN 5 ELSE SmallBucket[a]]
+CarryAccountBucket == [a \in CarryAccounts |-> IF a = "testnet_eoa" THEN None ELSE a]
+\* The treasury held by an EOA.
+EoaTreasuryHolder == [SmallHolder EXCEPT !["TREASURY"] = "eoa"]
 BadNonceFloor == [a \in SmallPriorAddrs |-> IF a = "addr1" THEN 7 ELSE 1000]
 BadBucket == [SmallBucket EXCEPT !["RESERVE_C"] = 20000001]
 =============================================================================
