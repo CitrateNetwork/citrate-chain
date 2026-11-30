@@ -7,10 +7,14 @@ import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembership
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
 import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
+import {FeeRouter} from "../../src/econ/FeeRouter.sol";
+import {StakingTiers} from "../../src/econ/StakingTiers.sol";
 import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
+import {GovernedParameters} from "../../src/governance/GovernedParameters.sol";
 import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 import {Burner} from "../../src/lib/Burner.sol";
+import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 
 /// @title Tok1bCeremony: the TOK1B block-0 deployment, the ONE reference path (GEN-S1 N1-3)
 /// @notice Lead decision BLOCK-0 DEPLOY METHOD (2026-11-30): every block-0 contract deploys by
@@ -21,43 +25,47 @@ import {Burner} from "../../src/lib/Burner.sol";
 ///         gated on the block number: the ceremony runs on a devnet whose state is dumped into
 ///         block 0.
 ///
-///         The shapes below are the canonical "TOK1B BIND/SEAL INTERFACE" in codex LOG.md
-///         (TOK-ID2's names and order, TOK-GOV-B's sunset). Binds and seals go through low-level calls, so this compiles
-///         against the PR heads before the authors land the interface: a missing piece is
-///         reported by name in `Run.failure` (the integration test fails with it), never
-///         skipped. The address book is computed from the init codes (`book`), never predicted
-///         from nonces.
+///         Shapes: the canonical "TOK1B BIND/SEAL INTERFACE" (codex LOG.md 08:41Z) with its
+///         AMENDMENT 1 (09:00Z): EmergencyPause needs a SEALED sunset and its named targets at
+///         construction, so every named pause target (AttestorRegistry, Treasury, NodeGrantPool,
+///         FeeRouter; IPausable, chain#564) takes the pause by a one-shot `bindPause(address)`,
+///         and its `seal()` requires it. Treasury, NodeGrantPool and FeeRouter therefore take
+///         `ceremonyDeployer` as their FIRST constructor argument (TOK-GEN-C interface line,
+///         codex LOG.md), like AttestorRegistry, ValidatorRegistryV2 and PrivilegedSunset.
+///
+///         Values: every owner-fixed value comes from the generated SaltEconomics constants
+///         (salt-economics.toml, owner 2026-11-30 06:45Z, chain#550); `Params` holds only the
+///         ceremony inputs (accounts, the backstop, the initial attestors, values the owner has
+///         not fixed). The Treasury has NO delay of its own: its controller is the governor, and
+///         the governor's timelock (governance.timelock_seconds, 14 d) is the treasury delay
+///         (lead decision 2026-11-30 07:39Z).
+///
+///         Binds and seals go through low-level calls, so this compiles against the PR heads
+///         before the authors land the interface: a missing piece is reported by name in
+///         `Run.failure` (the integration test fails with it), never skipped. The address book
+///         is computed from the init codes, never predicted from nonces.
 ///
 ///         The deployer must be the account that calls the factory and every bind/seal (the
-///         ceremony script's broadcaster; the integration test pranks it).
+///         ceremony script's broadcaster; the integration test pranks it). It ends holding no
+///         SALT: `relinquish` returns whatever is left of its gas money to `gasFunder` (a devnet
+///         account outside the block-0 alloc), and GenesisCheck asserts a zero balance.
 library Tok1bCeremony {
     address internal constant ARACHNID = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
     string internal constant SALT_VERSION = "citrate.v2.";
+    uint256 internal constant TRANSFER_GAS = 21_000;
 
-    /// Ceremony values. Ceremony inputs and generated constants in the real run; the
-    /// integration test passes harness values.
+    /// Ceremony inputs (never an owner-fixed value: those are read from SaltEconomics below).
     struct Params {
         address ceremonyDeployer;
         address guardian;
         address emergency;
         address orchestrator;
-        uint64 latestGm; // G1-3 backstop (owner 05:20Z: 2027-12-31T23:59:59Z)
-        uint64 mintEpochSeconds;
-        uint32 maxMintCap;
-        uint16 maxGovCapBps;
+        address gasFunder; // where the deployer's unused gas money goes back (devnet only)
+        uint64 latestGm; // G1-3 backstop, 1830297599 = 2027-12-31T23:59:59Z (owner 05:20Z)
         AttestorRegistry.InitialAttestor[] initialAttestors;
-        address semaphoreVerifier; // deployed by the caller's verifier step (its own profile)
-        uint64 rootGrace;
-        uint64 revocationLimit;
-        uint64 votingPeriod;
-        uint64 revealPeriod;
-        uint64 timelockDelay;
-        uint64 executionWindow;
-        uint16 quorumBps;
-        uint64 treasuryDelay;
-        uint256 grantGrains;
-        uint64 unbondingSeconds;
-        uint64 evidenceWindowSeconds;
+        address semaphoreVerifier; // deployed by the verifier step (own profile, C2-7 gate)
+        uint64 rootGrace; // not owner-fixed yet: ceremony input
+        uint256 stakingRewardPeriodSeconds; // staking.reward_period_seconds: asked of the owner
     }
 
     struct Run {
@@ -70,9 +78,36 @@ library Tok1bCeremony {
         address treasury;
         address burner;
         address grantPool;
+        address stakingTiers;
+        address parameters;
+        address feeRouter;
         address emergencyPause;
         string failure; // empty when every step succeeded
     }
+
+    // ── owner-fixed values (generated constants only) ──────────────────────────────────
+
+    function mintEpochSeconds() internal pure returns (uint64) {
+        return uint64(E.ATTESTOR_MINT_EPOCH_SECONDS);
+    }
+
+    function maxMintCap() internal pure returns (uint32) {
+        return uint32(E.ATTESTOR_MINT_CAP_PER_EPOCH);
+    }
+
+    function maxGovCapBps() internal pure returns (uint16) {
+        return uint16(E.ATTESTOR_GOVERNANCE_SHARE_CAP_BPS);
+    }
+
+    function revocationLimit() internal pure returns (uint64) {
+        return uint64(E.IDENTITY_REVOCATION_TIME_LIMIT_DAYS * E.UNITS_SECONDS_PER_DAY);
+    }
+
+    function grantGrains() internal pure returns (uint256) {
+        return E.GRANT_POOL_GRANT_SALT * E.GRAINS_PER_SALT;
+    }
+
+    // ── CREATE2 ─────────────────────────────────────────────────────────────────────────
 
     function salt(string memory name) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(SALT_VERSION, name));
@@ -105,9 +140,9 @@ library Tok1bCeremony {
                 p.ceremonyDeployer,
                 AttestorRegistry.Bounds({
                     guardian: p.guardian,
-                    mintEpochSeconds: p.mintEpochSeconds,
-                    maxMintCap: p.maxMintCap,
-                    maxGovCapBps: p.maxGovCapBps
+                    mintEpochSeconds: mintEpochSeconds(),
+                    maxMintCap: maxMintCap(),
+                    maxGovCapBps: maxGovCapBps()
                 }),
                 p.initialAttestors
             )
@@ -131,7 +166,7 @@ library Tok1bCeremony {
     {
         return abi.encodePacked(
             type(MemberSBTv2).creationCode,
-            abi.encode(attestors_, verifier_, p.ceremonyDeployer, p.revocationLimit, registryV2_)
+            abi.encode(attestors_, verifier_, p.ceremonyDeployer, revocationLimit(), registryV2_)
         );
     }
 
@@ -139,17 +174,28 @@ library Tok1bCeremony {
         return abi.encodePacked(
             type(SbtGovernor).creationCode,
             abi.encode(
-                sbt_, p.votingPeriod, p.revealPeriod, p.timelockDelay, p.executionWindow, p.quorumBps, p.guardian, sunset_
+                sbt_,
+                uint64(E.GOVERNANCE_VOTING_PERIOD_SECONDS),
+                uint64(E.GOVERNANCE_REVEAL_PERIOD_SECONDS),
+                uint64(E.GOVERNANCE_TIMELOCK_SECONDS),
+                uint64(E.GOVERNANCE_EXECUTION_WINDOW_SECONDS),
+                uint16(E.GOVERNANCE_QUORUM_BPS),
+                p.guardian,
+                sunset_
             )
         );
     }
 
+    /// Treasury(ceremonyDeployer, governance, controller, guardian, sunset): no delay argument
+    /// (the governor's timelock is the treasury delay); bindPause + seal (amendment 1).
     function treasuryInit(Params memory p, address governor_, address sunset_) internal pure returns (bytes memory) {
         return abi.encodePacked(
-            type(Treasury).creationCode, abi.encode(governor_, governor_, p.guardian, sunset_, p.treasuryDelay)
+            type(Treasury).creationCode, abi.encode(p.ceremonyDeployer, governor_, governor_, p.guardian, sunset_)
         );
     }
 
+    /// NodeGrantPool(ceremonyDeployer, governance, orchestrator, registry, treasury, eligibility,
+    /// burner, grantGrains, unbondingSeconds, evidenceWindowSeconds); bindPause + seal.
     function grantPoolInit(
         Params memory p,
         address governor_,
@@ -161,21 +207,58 @@ library Tok1bCeremony {
         return abi.encodePacked(
             type(NodeGrantPool).creationCode,
             abi.encode(
+                p.ceremonyDeployer,
                 governor_,
                 p.orchestrator,
                 registry_,
                 treasury_,
                 sbt_,
                 burner_,
-                p.grantGrains,
-                p.unbondingSeconds,
-                p.evidenceWindowSeconds
+                grantGrains(),
+                uint64(E.GRANT_POOL_UNBONDING_SECONDS),
+                uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS)
             )
+        );
+    }
+
+    function stakingInit(Params memory p) internal pure returns (bytes memory) {
+        return abi.encodePacked(type(StakingTiers).creationCode, abi.encode(p.stakingRewardPeriodSeconds));
+    }
+
+    /// GovernedParameters(governor, [marketplace fee], emergency): the fee bounds are the
+    /// generated constants (owner 06:45Z: start 1,000, range [0, 1,500], step 100).
+    function parametersInit(Params memory p, address governor_) internal pure returns (bytes memory) {
+        GovernedParameters.Init[] memory init = new GovernedParameters.Init[](1);
+        init[0] = GovernedParameters.Init({
+            id: keccak256("fees.marketplace_fee_bps"),
+            value: E.FEES_MARKETPLACE_FEE_BPS,
+            min: E.FEES_MARKETPLACE_FEE_MIN_BPS,
+            max: E.FEES_MARKETPLACE_FEE_MAX_BPS,
+            maxStep: E.FEES_MARKETPLACE_FEE_STEP_BPS
+        });
+        return abi.encodePacked(type(GovernedParameters).creationCode, abi.encode(governor_, init, p.emergency));
+    }
+
+    /// FeeRouter(ceremonyDeployer, burner, stakers, treasury, params); bindPause + seal.
+    function feeRouterInit(Params memory p, address burner_, address staking_, address treasury_, address params_)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(
+            type(FeeRouter).creationCode, abi.encode(p.ceremonyDeployer, burner_, staking_, treasury_, params_)
         );
     }
 
     function pauseInit(Params memory p, address sunset_, address[] memory targets) internal pure returns (bytes memory) {
         return abi.encodePacked(type(EmergencyPause).creationCode, abi.encode(p.emergency, sunset_, p.guardian, targets));
+    }
+
+    /// The named pause targets (IPausable, chain#564): Treasury.execute, FeeRouter.withdraw,
+    /// NodeGrantPool.grant, AttestorRegistry.commit.
+    function pauseTargets(Run memory r) internal pure returns (address[] memory named) {
+        named = new address[](4);
+        (named[0], named[1], named[2], named[3]) = (r.treasury, r.feeRouter, r.grantPool, r.attestors);
     }
 
     // ── the run ─────────────────────────────────────────────────────────────────────────
@@ -195,8 +278,18 @@ library Tok1bCeremony {
         if (!ok) r.failure = gap;
     }
 
-    /// Deploy, bind, seal (canonical TOK1B BIND/SEAL INTERFACE, codex LOG). Stops at the first
-    /// failing step and names it in `failure`.
+    function _bindPauseAndSeal(Run memory r, address target, string memory who) private {
+        _bind(
+            r,
+            target,
+            abi.encodeWithSignature("bindPause(address)", r.emergencyPause),
+            string.concat(who, ".bindPause(EmergencyPause) (amendment 1)")
+        );
+        _bind(r, target, abi.encodeWithSignature("seal()"), string.concat(who, ".seal() (amendment 1)"));
+    }
+
+    /// Deploy, bind, seal (canonical TOK1B BIND/SEAL INTERFACE + amendment 1, codex LOG). Stops
+    /// at the first failing step and names it in `failure`.
     function run(Params memory p) internal returns (Run memory r) {
         r.attestors = _deploy(
             r,
@@ -211,7 +304,7 @@ library Tok1bCeremony {
             r,
             "Genesis.ValidatorRegistryV2",
             registryInit(p, r.attestors),
-            "ValidatorRegistryV2(ceremonyDeployer, attestors), sbt/freshness and grant pool by bind (TOK-CONS #524)"
+            "ValidatorRegistryV2(ceremonyDeployer, attestors) (TOK-CONS #524/#548)"
         );
         r.memberSbt = _deploy(
             r,
@@ -226,43 +319,78 @@ library Tok1bCeremony {
             r,
             "Genesis.SbtGovernor",
             governorInit(p, r.memberSbt, r.sunset),
-            "SbtGovernor(electorate = MemberSBTv2, ..., sunset) (TOK-GOV-B #514/#519)"
+            "SbtGovernor(electorate = MemberSBTv2, generated periods, sunset) (TOK-GOV-B #514/#519/#567)"
         );
-        r.treasury =
-            _deploy(r, "Genesis.Treasury", treasuryInit(p, r.governor, r.sunset), "Treasury (TOK-ECON2 #543)");
+        r.treasury = _deploy(
+            r,
+            "Genesis.Treasury",
+            treasuryInit(p, r.governor, r.sunset),
+            "Treasury(ceremonyDeployer, governor, governor, guardian, sunset), no own delay (TOK-ECON2 #543, amendment 1)"
+        );
         r.burner = _deploy(r, "Genesis.Burner", type(Burner).creationCode, "Burner");
         r.grantPool = _deploy(
             r,
             "Genesis.NodeGrantPool",
             grantPoolInit(p, r.governor, r.validatorRegistry, r.treasury, r.memberSbt, r.burner),
-            "NodeGrantPool (TOK-ECON2 #528)"
+            "NodeGrantPool(ceremonyDeployer, governor, orchestrator, VR2, treasury, SBT, burner, generated grant/unbonding/evidence) (TOK-ECON2 #528, amendment 1)"
         );
+        r.stakingTiers =
+            _deploy(r, "Genesis.StakingTiers", stakingInit(p), "StakingTiers(rewardPeriodSeconds) (TOK-ECON2 #544)");
 
+        // The sunset first: GovernedParameters and EmergencyPause need it sealed.
         _bind(r, r.sunset, abi.encodeWithSignature("bindGovernor(address)", r.governor), "PrivilegedSunset.bindGovernor(governor) (TOK-GOV-B #519)");
         _bind(r, r.sunset, abi.encodeWithSignature("seal()"), "PrivilegedSunset.seal() (TOK-GOV-B #519)");
+
+        r.parameters = _deploy(
+            r,
+            "Genesis.GovernedParameters",
+            parametersInit(p, r.governor),
+            "GovernedParameters(governor, [marketplace fee from SaltEconomics], emergency) on the sealed sunset (TOK-GOV-B #517)"
+        );
+        r.feeRouter = _deploy(
+            r,
+            "Genesis.FeeRouter",
+            feeRouterInit(p, r.burner, r.stakingTiers, r.treasury, r.parameters),
+            "FeeRouter(ceremonyDeployer, burner, stakers, treasury, params) (TOK-ECON2 #542, amendment 1)"
+        );
+        if (bytes(r.failure).length == 0) {
+            r.emergencyPause = _deploy(
+                r,
+                "Genesis.EmergencyPause",
+                pauseInit(p, r.sunset, pauseTargets(r)),
+                "EmergencyPause(emergency, sealed sunset, guardian, named targets) (TOK-GOV-B #519)"
+            );
+        }
+
         _bind(r, r.attestors, abi.encodeWithSignature("bindGovernor(address)", r.governor), "AttestorRegistry.bindGovernor(governor) (TOK-ID2 #521)");
         _bind(r, r.attestors, abi.encodeWithSignature("bindSunset(address)", r.sunset), "AttestorRegistry.bindSunset(sunset) (TOK-ID2 #521)");
         _bind(r, r.attestors, abi.encodeWithSignature("bindMinter(address)", r.memberSbt), "AttestorRegistry.bindMinter(memberSbt) (TOK-ID2 #521)");
-        _bind(r, r.attestors, abi.encodeWithSignature("seal()"), "AttestorRegistry.seal() (TOK-ID2 #521)");
+        _bindPauseAndSeal(r, r.attestors, "AttestorRegistry (TOK-ID2 #521)");
         _bind(r, r.memberSbt, abi.encodeWithSignature("bindGovernor(address)", r.governor), "MemberSBTv2.bindGovernor(governor) (TOK-ID2 #530)");
         _bind(r, r.memberSbt, abi.encodeWithSignature("seal()"), "MemberSBTv2.seal() (TOK-ID2 #530)");
-        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindMemberSbt(address)", r.memberSbt), "ValidatorRegistryV2.bindMemberSbt(memberSbt), no block-number gate (TOK-CONS #524)");
-        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindGrantPool(address)", r.grantPool), "ValidatorRegistryV2.bindGrantPool(grantPool) (TOK-CONS #524)");
-        _bind(r, r.validatorRegistry, abi.encodeWithSignature("seal()"), "ValidatorRegistryV2.seal() (TOK-CONS #524)");
-
-        if (bytes(r.failure).length == 0) {
-            // Named pause targets (TOK-GOV-B 08:30Z); FeeRouter joins with the full keep list.
-            address[] memory named = new address[](3);
-            (named[0], named[1], named[2]) = (r.treasury, r.grantPool, r.attestors);
-            r.emergencyPause = _deploy(
-                r, "Genesis.EmergencyPause", pauseInit(p, r.sunset, named), "EmergencyPause on the sealed sunset (TOK-GOV-B #519)"
-            );
-        }
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindMemberSbt(address)", r.memberSbt), "ValidatorRegistryV2.bindMemberSbt(memberSbt), no block-number gate (TOK-CONS #524/#548)");
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("bindGrantPool(address)", r.grantPool), "ValidatorRegistryV2.bindGrantPool(grantPool) (TOK-CONS #524/#548)");
+        _bind(r, r.validatorRegistry, abi.encodeWithSignature("seal()"), "ValidatorRegistryV2.seal() (TOK-CONS #524/#548)");
+        _bindPauseAndSeal(r, r.treasury, "Treasury (TOK-ECON2 #543)");
+        _bindPauseAndSeal(r, r.grantPool, "NodeGrantPool (TOK-ECON2 #528)");
+        _bindPauseAndSeal(r, r.feeRouter, "FeeRouter (TOK-ECON2 #542)");
     }
 
-    /// The block-0 contracts this ceremony deploys, by book name (X22 shape is applied by the
-    /// book writer; an absent contract is never written as the zero address).
-    function names() internal pure returns (string[10] memory n) {
+    /// The last ceremony step: the deployer sends whatever is left of its gas money back to
+    /// `gasFunder`, so it ends at exactly 0 (the builder refuses SALT outside the buckets, and
+    /// GenesisCheck asserts the deployer holds none). The transfer's own gas is kept back at the
+    /// current gas price (zero on a zero-fee ceremony devnet).
+    function relinquish(Params memory p) internal {
+        uint256 bal = p.ceremonyDeployer.balance;
+        uint256 cost = TRANSFER_GAS * tx.gasprice;
+        if (bal <= cost) return;
+        (bool ok,) = payable(p.gasFunder).call{value: bal - cost}("");
+        require(ok, "relinquish: the gas funder refused the return");
+    }
+
+    /// The TOK1B phase's block-0 contracts, by book name. The SemaphoreVerifier is deployed by
+    /// the verifier step and joins the book from `Params.semaphoreVerifier`.
+    function names() internal pure returns (string[13] memory n) {
         n = [
             "AttestorRegistry",
             "CitrateMembershipVerifier",
@@ -273,11 +401,14 @@ library Tok1bCeremony {
             "Treasury",
             "Burner",
             "NodeGrantPool",
+            "StakingTiers",
+            "GovernedParameters",
+            "FeeRouter",
             "EmergencyPause"
         ];
     }
 
-    function addresses(Run memory r) internal pure returns (address[10] memory a) {
+    function addresses(Run memory r) internal pure returns (address[13] memory a) {
         a = [
             r.attestors,
             r.membershipVerifier,
@@ -288,6 +419,9 @@ library Tok1bCeremony {
             r.treasury,
             r.burner,
             r.grantPool,
+            r.stakingTiers,
+            r.parameters,
+            r.feeRouter,
             r.emergencyPause
         ];
     }
