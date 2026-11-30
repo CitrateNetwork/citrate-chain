@@ -127,8 +127,10 @@ def validate(cfg: dict) -> None:
         raise EconError("weight.institution_pool_cap_bps: institutions must stay below one third (H.3)")
 
     c = cfg["committee"]
-    if not 2 * c["quorum_den"] <= 3 * c["quorum_num"] or c["quorum_num"] >= c["quorum_den"]:
-        raise EconError("committee: quorum must be at least 2/3 and below 1 (INV-C2)")
+    if not 3 * _req_int(c, "quorum_bps", "committee", 1) > 2 * BPS or c["quorum_bps"] >= BPS:
+        raise EconError("committee: quorum_bps must be above 2/3 (>= 6,667) and below 10,000 (INV-C2)")
+    if c.get("full_set_rule") != "count_below_size":
+        raise EconError('committee.full_set_rule: only "count_below_size" is defined (INV-C1, Q6)')
 
     g = cfg["governance"]
     if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
@@ -300,8 +302,10 @@ def emit_rust(cfg: dict, src: str) -> str:
              f"pub const GRAINS_PER_SALT: u128 = {_rs_int(grain)};",
              f"pub const MAX_SUPPLY_GRAINS: u128 = {_rs_int(max_salt * grain)};", ""]
     for name, v in _flat(cfg):
-        if name == "COMMITTEE_QUORUM_NUM":
-            lines.append("/// INV-C2 is STRICT: quorum when signed * QUORUM_DEN > expected * QUORUM_NUM, never >=.")
+        if name == "COMMITTEE_QUORUM_BPS":
+            lines.append("/// INV-C2, the one committee quorum. STRICT: quorum when signed * 10_000 > expected * COMMITTEE_QUORUM_BPS, never >=.")
+        if name == "COMMITTEE_COMMITTEE_SIZE":
+            lines.append("/// INV-C1: expected committee weight per step; all eligible validators vote while their count is below it (Q6).")
         if isinstance(v, bool):
             lines.append(f"pub const {name}: bool = {'true' if v else 'false'};")
         else:
@@ -387,7 +391,6 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("TopupMaxBpsOfBase", e["topup_max_bps_of_base"], "INV-E5"),
         ("TopupMinVenues", e["topup_min_venues"], "INV-E8"),
         ("OracleMinVenues", cfg["oracle"]["min_venues"], "INV-O1"),
-        ("FullSetBelowMultiple", c["full_set_below_multiple"], "INV-C1"),
         ("LivenessMissedSteps", c["liveness_missed_steps"], "INV-C6"),
         ("StakeFactorMin", w["stake_factor_min"], "INV-W2"),
         ("FleetFullCountNodes", w["fleet_full_count_nodes"], "INV-W3"),
@@ -408,8 +411,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("StakeFactorMax", w["stake_factor_max"], "INV-W2"),
         ("InstitutionPoolCapBps", w["institution_pool_cap_bps"], "INV-W4"),
         ("CommitteeSize", c["committee_size"], "INV-C1"),
-        ("QuorumNum", c["quorum_num"], "INV-C2: STRICT, signed * Den > expected * Num"),
-        ("QuorumDen", c["quorum_den"], "INV-C2: STRICT, never >="),
+        ("CommitteeQuorumBps", c["quorum_bps"], "INV-C2: STRICT, signed * 10000 > expected * this"),
+        ("CheckpointStepSeconds", c["checkpoint_step_seconds"], "INV-C1, INV-C6"),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
         ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),

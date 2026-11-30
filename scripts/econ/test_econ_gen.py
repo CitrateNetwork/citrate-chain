@@ -74,7 +74,12 @@ class EconConfig(unittest.TestCase):
         self.bad(lambda c: c["weight"]["institution_cap"][2].update(cap_bps=200), "INV-W4")
 
     def test_quorum_at_least_two_thirds(self):
-        self.bad(lambda c: c["committee"].update(quorum_num=1, quorum_den=2), "INV-C2")
+        self.bad(lambda c: c["committee"].update(quorum_bps=6_666), "INV-C2")
+        self.bad(lambda c: c["committee"].update(full_set_rule="weight_below_10x"), "full_set_rule")
+        # One quorum only (TOK-REV-6 on #550): the 2/3 fraction and the weight multiple are gone.
+        rs = eg.render(ROOT)["core/economics/src/generated.rs"]
+        for gone in ("COMMITTEE_QUORUM_NUM", "COMMITTEE_QUORUM_DEN", "FULL_SET_BELOW_MULTIPLE"):
+            self.assertNotIn(gone, rs)
 
     def test_delegation_cap_is_max_of_floor_and_share(self):  # INV-V4 (owner 2026-11-30)
         g = self.cfg["governance"]
