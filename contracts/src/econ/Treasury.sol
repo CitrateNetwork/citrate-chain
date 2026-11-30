@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 import {ReentrancyGuard} from "../lib/ReentrancyGuard.sol";
 import {InitialAdmin} from "../lib/InitialAdmin.sol";
+import {IPausable} from "../governance/IPausable.sol";
 
 /// @notice PrivilegedSunset (TOK1B GOV-S1 G1-3, chain#519): the guardian's on-chain end.
 interface IPrivilegedSunset {
@@ -31,6 +32,12 @@ interface IPrivilegedSunset {
 ///         disabling and re-enabling a category, or retargeting it, cannot revive or redirect a
 ///         queued spend (A2C-20). Years are 365.25-day windows from deployment. The contract
 ///         names no category purpose and holds no strategy.
+///
+///         Ceremony (canonical TOK1B BIND/SEAL INTERFACE, codex LOG 08:41Z): EmergencyPause is
+///         deployed after this contract, so the immutable `ceremonyDeployer` binds it once with
+///         `bindPause`, then `seal()` (reverts BindMissing without it). Nothing works before seal
+///         (NotSealed) except deposits. `execute` is the named pause function (owner Q9: at most
+///         72 h, named contracts only); queueing and cancelling are never paused.
 ///
 ///         Native SALT only. Not upgradeable.
 contract Treasury is ReentrancyGuard {
@@ -69,6 +76,10 @@ contract Treasury is ReentrancyGuard {
     ///         constants carry `governance.timelock_seconds`.
     uint64 public immutable delay;
     uint64 public immutable deployedAt;
+    /// @notice The ceremony account that binds the pause and seals; powerless once sealed.
+    address public immutable ceremonyDeployer;
+    IPausable public pause;
+    bool public isSealed;
 
     mapping(bytes32 => Category) public categories;
     mapping(bytes32 => uint256) public spentIn;
@@ -83,6 +94,8 @@ contract Treasury is ReentrancyGuard {
     event SpendQueued(uint256 indexed id, bytes32 indexed category, address to, uint256 amount, uint64 eta);
     event SpendExecuted(uint256 indexed id, bytes32 indexed category, address to, uint256 amount);
     event SpendCancelled(uint256 indexed id, address indexed by);
+    event PauseBound(address indexed pause);
+    event CeremonySealed();
 
     error ZeroAddress();
     error ZeroAmount();
@@ -99,13 +112,31 @@ contract Treasury is ReentrancyGuard {
     error TooEarly(uint64 eta);
     error Insufficient(uint256 balance, uint256 amount);
     error PaymentFailed();
+    error NotCeremonyDeployer(address caller);
+    error AlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
+    error RoleOverlap(address account);
 
     modifier only(address who) {
         if (msg.sender != who) revert Unauthorized(msg.sender);
         _;
     }
 
-    constructor(address governance_, address controller_, address guardian_, IPrivilegedSunset sunset_, uint64 delay_) {
+    modifier whenSealed() {
+        if (!isSealed) revert NotSealed();
+        _;
+    }
+
+    constructor(
+        address governance_,
+        address controller_,
+        address guardian_,
+        IPrivilegedSunset sunset_,
+        uint64 delay_,
+        address ceremonyDeployer_
+    ) {
         if (
             governance_ == address(0) || controller_ == address(0) || guardian_ == address(0)
                 || address(sunset_) == address(0)
@@ -119,6 +150,29 @@ contract Treasury is ReentrancyGuard {
         sunset = sunset_;
         delay = delay_;
         deployedAt = uint64(block.timestamp);
+        // An explicit argument: under the CREATE2 factory msg.sender is the factory.
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
+        if (ceremonyDeployer_ == governance_ || ceremonyDeployer_ == guardian_) revert RoleOverlap(ceremonyDeployer_);
+    }
+
+    // ------------------------------------------------------------------ ceremony
+
+    /// @notice Bind EmergencyPause. Ceremony only, once, before seal.
+    function bindPause(IPausable pause_) external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) != address(0)) revert AlreadyBound();
+        pause = IPausable(InitialAdmin.check(address(pause_)));
+        emit PauseBound(address(pause_));
+    }
+
+    /// @notice End the ceremony; the deployer has no power afterwards.
+    function seal() external {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        if (address(pause) == address(0)) revert BindMissing();
+        isSealed = true;
+        emit CeremonySealed();
     }
 
     // ------------------------------------------------------------------ intake
@@ -138,6 +192,7 @@ contract Treasury is ReentrancyGuard {
     ///         needs a non-zero yearly cap. Every call starts a new generation.
     function setCategory(bytes32 id, address target, bytes4 selector, uint256 capPerYear, bool enabled)
         external
+        whenSealed
         only(governance)
     {
         if (id == bytes32(0)) revert ZeroCategory();
@@ -152,7 +207,12 @@ contract Treasury is ReentrancyGuard {
     // ------------------------------------------------------------------ spending
 
     /// @notice Queue a spend; only the controller, which is the governance timelock.
-    function propose(bytes32 category, address to, uint256 amount) external only(controller) returns (uint256 id) {
+    function propose(bytes32 category, address to, uint256 amount)
+        external
+        whenSealed
+        only(controller)
+        returns (uint256 id)
+    {
         Category memory c = categories[category];
         if (!c.enabled) revert CategoryDisabled(category);
         if (amount == 0) revert ZeroAmount();
@@ -173,7 +233,8 @@ contract Treasury is ReentrancyGuard {
     }
 
     /// @notice Execute a queued spend after its delay. Permissionless.
-    function execute(uint256 id) external nonReentrant {
+    function execute(uint256 id) external whenSealed nonReentrant {
+        if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
         Spend storage s = _spends[id];
         if (s.state != State.Queued) revert BadState(id, s.state);
         if (block.timestamp < s.eta) revert TooEarly(s.eta);
@@ -205,7 +266,7 @@ contract Treasury is ReentrancyGuard {
     }
 
     /// @notice Cancel a queued spend: governance, or the guardian until its sunset (INV-P5).
-    function cancel(uint256 id) external {
+    function cancel(uint256 id) external whenSealed {
         if (msg.sender != governance && !(msg.sender == guardian && sunset.privilegedActive())) {
             revert Unauthorized(msg.sender);
         }
