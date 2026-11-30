@@ -589,7 +589,7 @@ contract AttestorRegistryTest is PauseCheck {
         r.freezeAttestor(kycA);
     }
 
-    // ── A2C-07: guardian freeze until the sunset; revocation never blocked ──
+    // ── A2C-07: guardian freeze until the sunset; revocations then only through revokeFor ──
 
     function test_A2C07_guardianFreezesAttestorImmediately() public {
         _commit(kycA, KYC, 7, 99);
@@ -606,9 +606,11 @@ contract AttestorRegistryTest is PauseCheck {
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
         reg.consumeMint(KYC, kycA, 42);
-        // a frozen attestor can still revoke (revocation only ever removes)
+        // a frozen attestor's key cannot revoke; an Attestor-class proposal revokes for it
         vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
         reg.revoke(KYC, _one(7), 555);
+        _gov(abi.encodeCall(AttestorRegistry.revokeFor, (kycA, KYC, _one(7), 555)));
         assertEq(reg.lastRevocationAt(kycA, KYC), block.timestamp);
         // only an Attestor-class proposal lifts the freeze
         vm.prank(guardian);
