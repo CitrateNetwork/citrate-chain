@@ -224,7 +224,7 @@ contract SbtGovernor {
 
     function _settleLapsed(uint256 from) internal returns (bool) {
         uint256 n = _edges[from].length;
-        if (n == 0) return false;
+        if (n < 1) return false;
         Edge storage e = _edges[from][n - 1];
         if (e.settled || e.until > block.timestamp) return false;
         e.settled = true;
@@ -257,7 +257,7 @@ contract SbtGovernor {
 
     function _isOpen(uint256 from) internal view returns (bool) {
         uint256 n = _edges[from].length;
-        if (n == 0) return false;
+        if (n < 1) return false;
         Edge storage e = _edges[from][n - 1];
         return !e.settled && e.until > block.timestamp;
     }
