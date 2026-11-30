@@ -93,7 +93,7 @@ contract ValidatorRegistryV2 {
     address public immutable ceremonyDeployer;
     IAttestorScopes public immutable attestors;
     /// @notice Set by seal() once every bind is done; the deployer has no power afterwards.
-    bool public sealed;
+    bool public isSealed;
 
     /// @notice Exit (#547 exitEff rule): the token keeps weight and signs until exitEffectiveAt, the
     ///         end of the last epoch whose snapshot holds it; finalizeExit then releases the bond.
@@ -221,9 +221,9 @@ contract ValidatorRegistryV2 {
     ///         bound. Afterwards no bind can run and the deployer is never consulted again.
     function seal() external {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (sealed) revert AlreadySealed();
+        if (isSealed) revert AlreadySealed();
         if (address(sbt) == address(0) || address(grantPool) == address(0)) revert NotSealable();
-        sealed = true;
+        isSealed = true;
         emit Sealed();
     }
 
@@ -586,7 +586,7 @@ contract ValidatorRegistryV2 {
 
     function _onlyUnsealedDeployer() private view {
         if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer();
-        if (sealed) revert AlreadySealed();
+        if (isSealed) revert AlreadySealed();
     }
 
     function _activeInst(bytes32 instId) private view returns (Institution storage inst) {
