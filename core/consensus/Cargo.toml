@@ -37,6 +37,10 @@ rlp = "0.5"
 secp256k1 = { version = "0.27", features = ["recovery"] }
 # Audit M-05: zeroize secret material in consensus crypto paths.
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
+# TOK1B C2-3: BLS12-381 aggregation (min-pk, IETF PoP ciphersuite). blst is the
+# audited library already compiled into the node via revm-precompile -> c-kzg;
+# same version as Cargo.lock, default features (X11 line in codex/LOG.md).
+blst = "0.3.16"
 
 [dev-dependencies]
 proptest = { workspace = true }
