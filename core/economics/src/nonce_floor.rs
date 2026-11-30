@@ -12,12 +12,20 @@
 //   nonce_0(A) = max(alloc nonce of A, max over earlier geneses g of n_g(A) + margin)
 //
 // where n_g(A) is A's account nonce (the NEXT nonce, one above the highest it used) at
-// the final head of g, and margin = GENESIS_NONCE_FLOOR_MARGIN (1,000, for transactions
-// signed but never mined). Execution requires `tx.nonce == state nonce` and the mempool
+// the final head of g, raised to its pending nonce if A had transactions in that node's
+// pool at the cut, and margin = GENESIS_NONCE_FLOOR_MARGIN (1,000, for transactions
+// signed but never mined). Every code-less account of g is floored, n = 0 included: an
+// account that never mined may still hold a signed nonce-0 transaction.
+//
+// Residual: an address with no state and no pooled transaction on any earlier 40204
+// genesis that holds a never-broadcast signed transaction is not floored. Only a chain
+// id change removes it; the chain id stays 40204 (D-7). Execution requires `tx.nonce == state nonce` and the mempool
 // refuses `tx.nonce < state nonce`, so no admission rule beyond the floor is needed.
 //
 // Only code-less accounts get a floor: a contract never signs, and a non-zero nonce on
-// a contract address would block a later CREATE2 at that address (EIP-684).
+// a contract address would block a later CREATE2 at that address (EIP-684). An EIP-7702
+// delegation designator (code 0xef0100 || address) marks an account that still signs,
+// so it counts as code-less here (7702 is not enabled on any 40204 chain today).
 //
 // GenesisCheck (specs/tla/tok1b/GenesisCheck.tla, INV_S4) asks
 // NonceFloor[a] >= PriorNonce[a] + NonceMargin with PriorNonce the highest nonce seen.
@@ -80,7 +88,8 @@ pub struct PriorChainSnapshot {
     pub head_height: u64,
     /// `0x` + 64 lowercase hex.
     pub head_hash: String,
-    /// Every account with a non-zero nonce, strictly ascending by address.
+    /// Every account of the prior state (nonce 0 included) and every pooled sender,
+    /// strictly ascending by address.
     pub accounts: Vec<PriorAccount>,
 }
 
@@ -117,6 +126,8 @@ pub enum NonceFloorError {
     Overflow(String),
     #[error("address {0}: a genesis account with code would get a nonce floor")]
     FlooredContract(String),
+    #[error("address {0}: a pending sender is a contract in the snapshot")]
+    PendingFromContract(String),
     #[error("genesis config chain id {got}, but the floor is for chain {expected}")]
     ConfigChain { expected: u64, got: u64 },
 }
@@ -153,6 +164,14 @@ fn parse_hex<const N: usize>(
     <[u8; N]>::try_from(bytes.as_slice()).map_err(|_| bad())
 }
 
+/// Contract code, as opposed to none or an EIP-7702 delegation designator
+/// (`0xef0100` || 20-byte address), which sits on an account that still signs.
+fn is_contract_code(code_hex: &str) -> bool {
+    let c = code_hex.to_ascii_lowercase();
+    let body = c.strip_prefix("0x").unwrap_or(&c);
+    !(body.is_empty() || (body.starts_with("ef0100") && body.len() == 46))
+}
+
 fn hex20(a: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(a))
 }
@@ -161,8 +180,8 @@ fn hex20(a: &[u8; 20]) -> String {
 /// format `citrate-state-dump-v1`, run on a STOPPED node of the earlier genesis) plus
 /// the head it was taken at, which the operator reads from that node's RPC
 /// (`eth_getBlockByNumber(0)` for `genesis`, the head block for `head_*`). Keeps every
-/// account with a non-zero nonce, with whether it has code; balances and storage are
-/// not carried.
+/// account, nonce 0 included, with whether it has contract code; balances and storage
+/// are not carried. Pooled senders are added with [`with_pending_senders`].
 pub fn from_state_dump(
     dump_json: &str,
     chain_id: u64,
@@ -195,11 +214,10 @@ pub fn from_state_dump(
     let accounts = dump
         .accounts
         .into_iter()
-        .filter(|a| a.nonce > 0)
         .map(|a| PriorAccount {
             address: a.address,
             nonce: a.nonce,
-            has_code: a.code.is_some_and(|c| c != "0x"),
+            has_code: a.code.is_some_and(|c| is_contract_code(&c)),
         })
         .collect();
     Ok(PriorChainSnapshot {
@@ -210,6 +228,39 @@ pub fn from_state_dump(
         head_hash: head_hash.to_string(),
         accounts,
     })
+}
+
+/// Merge the senders in the prior node's transaction pool at the cut into `snapshot`
+/// (`txpool_content` / the pool's pending set, each sender with its PENDING next nonce).
+/// A sender may be absent from state (its first transaction never mined) or have a
+/// pending nonce above its state nonce; both raise its floor. The result keeps address
+/// order and the larger nonce per address. A pending sender that is a contract in the
+/// snapshot is refused (a contract does not sign; the input is wrong).
+pub fn with_pending_senders(
+    mut snapshot: PriorChainSnapshot,
+    pending: Vec<PriorAccount>,
+) -> Result<PriorChainSnapshot, NonceFloorError> {
+    let g = snapshot.genesis.clone();
+    let mut by_addr: BTreeMap<[u8; 20], PriorAccount> = BTreeMap::new();
+    for a in snapshot.accounts.drain(..) {
+        let addr: [u8; 20] = parse_hex(&g, "address", &a.address)?;
+        by_addr.insert(addr, a);
+    }
+    for p in pending {
+        let addr: [u8; 20] = parse_hex(&g, "address", &p.address)?;
+        match by_addr.get_mut(&addr) {
+            Some(existing) if existing.has_code || p.has_code => {
+                return Err(NonceFloorError::PendingFromContract(p.address));
+            }
+            Some(existing) => existing.nonce = existing.nonce.max(p.nonce),
+            None if p.has_code => return Err(NonceFloorError::PendingFromContract(p.address)),
+            None => {
+                by_addr.insert(addr, p);
+            }
+        }
+    }
+    snapshot.accounts = by_addr.into_values().collect();
+    Ok(snapshot)
 }
 
 /// The floor of every address that signed on an earlier genesis of `chain_id`.
@@ -260,7 +311,7 @@ pub fn compute_nonce_floors(
                 });
             }
             prev = Some(addr);
-            if a.has_code || a.nonce == 0 {
+            if a.has_code {
                 continue;
             }
             let floor = a
@@ -412,14 +463,44 @@ mod tests {
     }
 
     #[test]
-    fn contracts_and_unused_accounts_get_no_floor() {
+    fn contracts_get_no_floor_but_never_mined_accounts_do() {
+        // TOK-REV-2 P1 on #531: a code-less account at next nonce 0 may hold a signed
+        // but never mined nonce-0 transaction (a dropped first send, a pre-signed
+        // deploy), valid bytes on the new 40204 genesis. It is floored at 0 + margin,
+        // as GenesisCheckSmall's addr2 (PriorNonce 0 -> NonceFloor 1000).
         let f = compute_nonce_floors(
             CHAIN,
             &[snap(G1, vec![acct(0xA1, 0, false), acct(0xC1, 5, true)])],
             1_000,
         )
         .expect("floors");
-        assert!(f.is_empty(), "{f:?}");
+        assert_eq!(f, BTreeMap::from([([0xA1; 20], 1_000)]), "{f:?}");
+    }
+
+    #[test]
+    fn pending_senders_raise_the_floor() {
+        // Senders in the prior node's pool at the cut (txpool content), with their
+        // pending nonce: an address not in state at all, and one whose pending nonce is
+        // above its state nonce.
+        let s = snap(G1, vec![acct(0xA1, 3, false), acct(0xC1, 5, true)]);
+        let s = with_pending_senders(s, vec![acct(0xA1, 9, false), acct(0xB0, 2, false)])
+            .expect("merge");
+        assert_eq!(
+            s.accounts,
+            vec![
+                acct(0xA1, 9, false),
+                acct(0xB0, 2, false),
+                acct(0xC1, 5, true)
+            ],
+            "merged in address order, max nonce per address"
+        );
+        let f = compute_nonce_floors(CHAIN, std::slice::from_ref(&s), 1_000).expect("floors");
+        assert_eq!(f.get(&[0xA1; 20]), Some(&1_009));
+        assert_eq!(f.get(&[0xB0; 20]), Some(&1_002));
+        assert!(matches!(
+            with_pending_senders(s, vec![acct(0xC1, 1, true)]),
+            Err(NonceFloorError::PendingFromContract(_))
+        ));
     }
 
     #[test]
@@ -600,16 +681,35 @@ mod tests {
         let s = from_state_dump(dump, CHAIN, G1, 100, G2).expect("parses");
         assert_eq!(
             s.accounts,
-            vec![acct(0xA1, 8, false), acct(0xC3, 3, true)],
-            "nonce-0 accounts dropped, code kept as a flag"
+            vec![
+                acct(0xA1, 8, false),
+                acct(0xB2, 0, false),
+                acct(0xC3, 3, true)
+            ],
+            "every account kept (nonce 0 too), code as a flag"
         );
         let f = compute_nonce_floors(CHAIN, &[s], 1_000).expect("floors");
-        assert_eq!(f, BTreeMap::from([([0xA1; 20], 1_008)]));
+        assert_eq!(
+            f,
+            BTreeMap::from([([0xA1; 20], 1_008), ([0xB2; 20], 1_000)])
+        );
         assert!(matches!(
             from_state_dump(r#"{"format":"other","accounts":[]}"#, CHAIN, G1, 1, G2),
             Err(NonceFloorError::Schema { .. })
         ));
         assert!(from_state_dump("not json", CHAIN, G1, 1, G2).is_err());
+    }
+
+    #[test]
+    fn a_7702_delegated_eoa_is_a_signer_not_a_contract() {
+        // TOK-REV-2 P3: an EIP-7702 delegation designator (0xef0100 || address) is
+        // code on an account that still signs. Not enabled on any 40204 chain today
+        // (tx_auth knows types 0, 1, 2 only); if it ever is, such accounts are floored.
+        let dump = r#"{"format":"citrate-state-dump-v1","accounts":[
+            {"address":"0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","nonce":4,
+             "code":"0xef0100b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"}]}"#;
+        let s = from_state_dump(dump, CHAIN, G1, 1, G2).expect("parses");
+        assert_eq!(s.accounts, vec![acct(0xA1, 4, false)]);
     }
 
     #[test]
