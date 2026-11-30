@@ -55,6 +55,7 @@ contract BalanceWeightedGovernor {
 }
 
 // Review probes (TOK-REV-2 on #512), each refused by the allowlist rules.
+// ruleid: gov-dir-no-foreign-interface
 interface IWeight {
     function weightOf(address) external view returns (uint256);
 }
@@ -100,6 +101,7 @@ contract G is WeightBase {
 }
 
 // Review probe (h): an allowlisted method name on an arbitrary target.
+// ruleid: gov-dir-no-foreign-interface
 interface IOracle {
     function liveCountAt(address) external view returns (uint256);
 }
@@ -121,6 +123,7 @@ contract H {
     }
 }
 
+// ruleid: gov-dir-no-foreign-interface
 interface IStake {
     function stakeOf(address) external view returns (uint256);
 }
@@ -139,5 +142,31 @@ contract SbtWeighted {
     function electorateSize() external view returns (uint256) {
         // ok: gov-vote-fn-no-balance-or-stake, gov-dir-call-allowlist
         return electorate.liveCount();
+    }
+}
+
+// Review probe (re-check 2): a shadow interface behind allowlisted handle names.
+// ruleid: gov-dir-no-foreign-interface
+interface IShadow {
+    function liveCount(address) external view returns (uint256);
+    function activator(address) external view returns (uint256);
+}
+
+// ruleid: gov-dir-known-interface-home
+interface ISbtElectorate {
+    function isLive(uint256) external view returns (bool);
+}
+
+contract ShadowHandles {
+    // ruleid: gov-dir-handle-types
+    IShadow electorate;
+    // ruleid: gov-dir-handle-types
+    IShadow s;
+    // ok: gov-dir-handle-types
+    PrivilegedSunset public immutable sunset;
+
+    // ruleid: gov-dir-handle-types
+    function tally(IShadow governor, address voter) external view returns (uint256) {
+        return electorate.liveCount(voter) + s.activator(voter) + governor.liveCount(voter);
     }
 }

@@ -61,6 +61,64 @@ rules:
         - "**/src/governance/**"
         - "**/.semgrep/gov-no-balance-voting.sol"
 
+  # The call allowlist binds receivers by name; these rules make the names type-bound
+  # (TOK-REV-2 re-check 2 on #512): no other interface may be declared in governance code, the
+  # two known interfaces live in their own files, and the allowlisted handle names may only be
+  # declared with their governance types.
+  - id: gov-dir-no-foreign-interface
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: governance code declares no interface other than ISbtElectorate and
+      IClassGovernor, so no shadow type can hide behind an allowlisted handle.
+    pattern-regex: (?m)^[ \t]*interface[ \t]+(?!(ISbtElectorate|IClassGovernor)\b)[A-Za-z0-9_]+
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
+  - id: gov-dir-known-interface-home
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: ISbtElectorate is declared only in src/governance/ISbtElectorate.sol.
+    pattern-regex: (?m)^[ \t]*interface[ \t]+ISbtElectorate\b
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+      exclude:
+        - "**/src/governance/ISbtElectorate.sol"
+
+  - id: gov-dir-known-interface-home-2
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: IClassGovernor is declared only in src/governance/GovernedParameters.sol.
+    pattern-regex: (?m)^[ \t]*interface[ \t]+IClassGovernor\b
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+      exclude:
+        - "**/src/governance/GovernedParameters.sol"
+
+  - id: gov-dir-handle-types
+    languages: [generic]
+    severity: ERROR
+    message: >
+      TOK1B G1-4: the allowlisted handles (electorate, governor, sunset, sunset_, s) may only be
+      declared as ISbtElectorate, IClassGovernor or PrivilegedSunset.
+    patterns:
+      - pattern-not-regex: //[^\n]*
+      - pattern-either:
+          - pattern-regex: (?m)^[ \t]*(?!(ISbtElectorate|IClassGovernor|PrivilegedSunset|return|delete|emit|if|else|u?int[0-9]*|bool|bytes[0-9]*|address|string)\b)[A-Za-z_][A-Za-z0-9_]*(\[\])?([ \t]+(public|internal|private|immutable|constant|memory|storage|calldata))*[ \t]+(electorate|governor|sunset|sunset_|s)[ \t]*[;=]
+          - pattern-regex: '[(,][ \t\n]*(?!(ISbtElectorate|IClassGovernor|PrivilegedSunset|u?int[0-9]*|bool|bytes[0-9]*|address|string)\b)[A-Za-z_][A-Za-z0-9_]*([ \t]+(memory|calldata|storage))?[ \t]+(electorate|governor|sunset|sunset_|s)[ \t]*[,)]'
+    paths:
+      include:
+        - "**/src/governance/**"
+        - "**/.semgrep/gov-no-balance-voting.sol"
+
   - id: gov-dir-closed-imports
     languages: [generic]
     severity: ERROR
