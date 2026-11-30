@@ -26,15 +26,16 @@ import { generateProof, verifyProof } from "@semaphore-protocol/proof";
 import { AbiCoder, keccak256, toUtf8Bytes, getAddress } from "ethers";
 
 const DEPTH = 20;
-const PINS = {
-    "semaphore-20.wasm": "6f71e55586929e520e76027ebe067daac8b41e2f4b8057313a5fd0304e1e44ee",
-    "semaphore-20.zkey": "33f9a067a80c7daf90e085449073613a9559a1904dd40aeb6d603afb7988c2cc"
-};
-for (const [f, want] of Object.entries(PINS)) {
+// sha256 pins of the depth-20 circuit wasm and proving file (I3-1 doc section 3).
+const WASM_SHA256 = "6f71e55586929e520e76027ebe067daac8b41e2f4b8057313a5fd0304e1e44ee";
+const PROVING_SHA256 = "33f9a067a80c7daf90e085449073613a9559a1904dd40aeb6d603afb7988c2cc";
+const wasmFile = `semaphore-${DEPTH}.wasm`;
+const provingFile = `semaphore-${DEPTH}.zkey`;
+for (const [f, want] of [[wasmFile, WASM_SHA256], [provingFile, PROVING_SHA256]]) {
     const got = createHash("sha256").update(readFileSync(f)).digest("hex");
     if (got !== want) throw new Error(`${f}: sha256 ${got} != pinned ${want}`);
 }
-const artifacts = { wasm: "semaphore-20.wasm", zkey: "semaphore-20.zkey" };
+const artifacts = { wasm: wasmFile, zkey: provingFile };
 
 // Must match CitrateMembershipVerifier and the test (forge default chain id 31337).
 const CHAIN_ID = 31337n;
