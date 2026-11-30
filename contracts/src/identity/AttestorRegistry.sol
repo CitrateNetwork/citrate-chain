@@ -46,7 +46,13 @@ interface IGuardianSunset {
 ///         passed ATTESTOR-class SbtGovernor proposal (sealed ballot, timelock;
 ///         `governor.isExecuting(ATTESTOR_CLASS)`, as GovernedParameters does): a General
 ///         open-ballot proposal cannot reach them (internal audit A2C-06). The block-0 attestors
-///         and the KYC minter are seeded by the constructor, because no vote can pass at genesis.
+///         are seeded by the constructor, because no vote can pass at genesis.
+///
+///         Block-0 deploy method (lead decision 2026-11-30 ~09:00Z). SbtGovernor, PrivilegedSunset
+///         and MemberSBT v2 all depend (directly or not) on this contract, so none of them is a
+///         constructor argument. The immutable `ceremonyDeployer` binds each once (`bindGovernor`,
+///         `bindSunset`, `bindMinter`), then calls `seal()`, after which it has no power at all.
+///         Nothing governed (setters, freeze) works before the seal.
 ///
 ///         Guardian (A2C-07). Until the PrivilegedSunset expiry the guardian may FREEZE an
 ///         attestor at once: no commits, no mints, and its roots stop verifying (hasScope false).
@@ -81,10 +87,8 @@ contract AttestorRegistry is IAttestorRegistry {
     }
 
     /// @notice Construction inputs (genesis builder; owner 2026-11-30 06:45Z bounds).
-    struct Config {
-        address governor; // SbtGovernor (its precomputed CREATE2 address)
+    struct Bounds {
         address guardian; // the transitional guardian (G.7), freeze power only
-        address sunset; // PrivilegedSunset
         uint64 mintEpochSeconds; // owner 06:45Z: 3,600
         uint32 maxMintCap; // owner 06:45Z: 500
         uint16 maxGovCapBps; // owner 06:45Z: 3,300
@@ -125,11 +129,17 @@ contract AttestorRegistry is IAttestorRegistry {
     ///         live electorate. Owner 2026-11-30 06:45Z: 3,300 (the attestor-class quorum sits
     ///         below it).
     uint16 public immutable maxGovCapBps;
-    /// @notice The only caller of the setters, and only inside an Attestor-class execution.
-    IAttestorClassGovernor public immutable governor;
+    /// @notice The ceremony key: binds the cyclic peers once, then seals; no other power.
+    address public immutable ceremonyDeployer;
     /// @notice May freeze an attestor while `sunset.privilegedActive()`.
     address public immutable guardian;
-    IGuardianSunset public immutable sunset;
+    /// @notice The only caller of the setters, and only inside an Attestor-class execution.
+    ///         Bound once by the ceremonyDeployer.
+    IAttestorClassGovernor public governor;
+    /// @notice PrivilegedSunset, bound once by the ceremonyDeployer.
+    IGuardianSunset public sunset;
+    /// @notice True once every bind is done; nothing can be bound after.
+    bool public isSealed;
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
@@ -165,6 +175,11 @@ contract AttestorRegistry is IAttestorRegistry {
     error NotGuardian(address caller);
     error GuardianExpired();
     error AttestorFrozen(address attestor);
+    error NotCeremonyDeployer(address caller);
+    error AlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
 
     // ── events (public log; no identity data) ──────────────────────────
 
@@ -176,6 +191,9 @@ contract AttestorRegistry is IAttestorRegistry {
     event MinterSet(uint8 indexed scope, address indexed minter);
     event AttestorFrozenByGuardian(address indexed attestor);
     event AttestorUnfrozen(address indexed attestor);
+    event GovernorBound(address indexed governor);
+    event SunsetBound(address indexed sunset);
+    event RegistrySealed();
     event CommitmentsAdded(
         address indexed attestor,
         uint8 indexed scope,
@@ -194,31 +212,67 @@ contract AttestorRegistry is IAttestorRegistry {
     /// Bounds are constructor inputs until TOK-ECON-B's generated constants land (salt-economics
     /// keys attestor_mint_epoch_seconds, attestor_mint_cap_per_epoch, attestor gov share cap);
     /// the genesis builder passes the owner's 06:45Z values: 3600, 500, 3300.
-    /// @param cfg      governor, guardian, sunset and the bounds
-    /// @param kycMinter MemberSBT v2's precomputed address (0 = set later by an Attestor proposal)
-    /// @param initial  block-0 attestors, each within the bounds
-    constructor(Config memory cfg, address kycMinter, InitialAttestor[] memory initial) {
-        if (cfg.governor == address(0) || cfg.guardian == address(0) || cfg.sunset == address(0)) {
-            revert ZeroAddress();
-        }
-        governor = IAttestorClassGovernor(InitialAdmin.check(cfg.governor));
-        guardian = InitialAdmin.check(cfg.guardian);
-        sunset = IGuardianSunset(cfg.sunset);
-        if (cfg.mintEpochSeconds == 0) revert InvalidEpoch();
-        if (cfg.maxMintCap == 0) revert InvalidMintCap();
-        if (cfg.maxGovCapBps > BPS) revert InvalidGovCap();
-        mintEpochSeconds = cfg.mintEpochSeconds;
-        maxMintCap = cfg.maxMintCap;
-        maxGovCapBps = cfg.maxGovCapBps;
+    /// @param ceremonyDeployer_ the ceremony key (explicit: under CREATE2 msg.sender is the factory)
+    /// @param bnd               guardian and the bounds
+    /// @param initial           block-0 attestors, each within the bounds
+    constructor(address ceremonyDeployer_, Bounds memory bnd, InitialAttestor[] memory initial) {
+        if (ceremonyDeployer_ == address(0) || bnd.guardian == address(0)) revert ZeroAddress();
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
+        guardian = InitialAdmin.check(bnd.guardian);
+        if (bnd.mintEpochSeconds == 0) revert InvalidEpoch();
+        if (bnd.maxMintCap == 0) revert InvalidMintCap();
+        if (bnd.maxGovCapBps > BPS) revert InvalidGovCap();
+        mintEpochSeconds = bnd.mintEpochSeconds;
+        maxMintCap = bnd.maxMintCap;
+        maxGovCapBps = bnd.maxGovCapBps;
         for (uint256 i; i < initial.length; ++i) {
             InitialAttestor memory x = initial[i];
             _addAttestor(x.attestor, x.scopes, x.mintCap, x.govCapBps);
         }
-        if (kycMinter != address(0)) _setMinter(SCOPE_KYC_INDIVIDUAL, kycMinter);
+    }
+
+    // ── block-0 binds (ceremonyDeployer only, each once, then seal) ────
+
+    modifier onlyCeremonyUnsealed() {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        _;
+    }
+
+    function bindGovernor(address governor_) external onlyCeremonyUnsealed {
+        if (governor_ == address(0)) revert ZeroAddress();
+        if (address(governor) != address(0)) revert AlreadyBound();
+        governor = IAttestorClassGovernor(governor_);
+        emit GovernorBound(governor_);
+    }
+
+    function bindSunset(address sunset_) external onlyCeremonyUnsealed {
+        if (sunset_ == address(0)) revert ZeroAddress();
+        if (address(sunset) != address(0)) revert AlreadyBound();
+        sunset = IGuardianSunset(sunset_);
+        emit SunsetBound(sunset_);
+    }
+
+    /// @notice Binds MemberSBT v2 as the KYC-individual minter (later changes: Attestor class).
+    function bindMinter(address kycMinter) external onlyCeremonyUnsealed {
+        if (kycMinter == address(0)) revert ZeroAddress();
+        if (minterOf[SCOPE_KYC_INDIVIDUAL] != address(0)) revert AlreadyBound();
+        _setMinter(SCOPE_KYC_INDIVIDUAL, kycMinter);
+    }
+
+    /// @notice Ends the ceremony: every bind must be done; the deployer keeps no power.
+    function seal() external onlyCeremonyUnsealed {
+        if (
+            address(governor) == address(0) || address(sunset) == address(0)
+                || minterOf[SCOPE_KYC_INDIVIDUAL] == address(0)
+        ) revert BindMissing();
+        isSealed = true;
+        emit RegistrySealed();
     }
 
     /// @dev Only SbtGovernor, only while it executes a passed Attestor-class proposal (A2C-06).
     modifier onlyAttestorClass() {
+        if (!isSealed) revert NotSealed();
         if (msg.sender != address(governor) || !governor.isExecuting(ATTESTOR_CLASS)) {
             revert NotAttestorClass(msg.sender);
         }
@@ -299,6 +353,7 @@ contract AttestorRegistry is IAttestorRegistry {
     ///         only, and only until the PrivilegedSunset expiry. Revocation stays open.
     function freezeAttestor(address attestor) external {
         if (msg.sender != guardian) revert NotGuardian(msg.sender);
+        if (!isSealed) revert NotSealed();
         if (!sunset.privilegedActive()) revert GuardianExpired();
         _requireKnown(attestor).frozen = true;
         emit AttestorFrozenByGuardian(attestor);

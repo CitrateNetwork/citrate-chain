@@ -5,7 +5,7 @@ import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
-import {Governable} from "../lib/Governable.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 import {ISbtElectorate} from "../governance/ISbtElectorate.sol";
 import {MemberEmblem} from "../core_membership/MemberEmblem.sol";
 import {IAttestorRegistry} from "./IAttestorRegistry.sol";
@@ -49,7 +49,17 @@ import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 ///         attestedUntil becomes Lapsed (checkpointed out of the electorate), and a Lapsed token
 ///         with a fresh re-proof becomes Active again. Nothing loops over all tokens; keepers and
 ///         proposers sync the tokens they see lapse (`syncAttestations` takes a batch).
-contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof {
+///         KNOWN PROPERTY (TOK-REV-6): `liveCount` and `liveCountAt(t)` include a lapsed token
+///         until someone syncs it, so they can overstate the electorate; they never understate
+///         it. SbtGovernor's quorum must use `liveCountAt(snapshot)` (which counts only synced
+///         lapses), and a voter must be `liveAt(voter, snapshot)` (exact, never counts a lapsed
+///         token). Syncing before proposing keeps the denominator tight.
+///
+///         Block-0 deploy method (lead decision 2026-11-30 ~09:00Z). Governance is SbtGovernor,
+///         which depends on this contract, so it is not a constructor argument: the immutable
+///         `ceremonyDeployer` binds it once (`bindGovernor`) and calls `seal()`, after which it has
+///         no power. Nothing mints before the seal.
+contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     using Strings for uint256;
     using Checkpoints for Checkpoints.Trace208;
 
@@ -79,6 +89,12 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     IAttestorRegistry public immutable registry;
     /// @notice May suspend (the validator registry's slashing path). Immutable.
     address public immutable slasher;
+    /// @notice The ceremony key: binds governance once, then seals; no other power.
+    address public immutable ceremonyDeployer;
+    /// @notice SbtGovernor's executor (may lift a suspension). Bound once by the ceremonyDeployer.
+    address public governance;
+    /// @notice True once governance is bound; nothing can be bound after.
+    bool public isSealed;
 
     mapping(uint256 => Token) private _tokens;
     /// Status kept apart from the time fields (Slither incorrect-equality on a mixed struct).
@@ -102,6 +118,11 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     error NotSlasher(address caller);
     error NotStatusAuthority(address caller);
     error BadStatus(uint256 tokenId, uint8 status);
+    error NotCeremonyDeployer(address caller);
+    error GovernanceAlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
 
     /// @notice ERC-5192: the token is locked (soulbound) from mint.
     event Locked(uint256 tokenId);
@@ -109,6 +130,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     event Suspended(uint256 indexed tokenId);
     event Unsuspended(uint256 indexed tokenId);
     event Lapsed(uint256 indexed tokenId);
+    event GovernanceBound(address indexed governance);
+    event SbtSealed();
     event Rejoined(uint256 indexed tokenId);
 
     // ── construction ───────────────────────────────────────────────────
@@ -116,7 +139,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     /// @param registry_        AttestorRegistry; governance must name this contract as the
     ///                         SCOPE minter (`setMinter(1, this)`) before the first mint
     /// @param verifier_        CitrateMembershipVerifier (I3-1) reading `registry_` as root source
-    /// @param governance_      SbtGovernor's executor (two-step transfer via Governable)
+    /// @param ceremonyDeployer_ the ceremony key (explicit: under CREATE2 msg.sender is the factory)
     /// @param revocationLimit_ d: seconds one proof keeps a token attested
     ///                         (genesis: IDENTITY_REVOCATION_TIME_LIMIT_DAYS x 86400)
     /// @param slasher_         ValidatorRegistry v2's slashing path (its precomputed CREATE2
@@ -124,12 +147,11 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
     constructor(
         IAttestorRegistry registry_,
         CitrateMembershipVerifier verifier_,
-        address governance_,
+        address ceremonyDeployer_,
         uint64 revocationLimit_,
         address slasher_
     )
         ERC721("Citrate Member", "CIT-MEMBER")
-        Governable(governance_)
         NonRevocationReproof(verifier_, SCOPE, revocationLimit_)
     {
         if (address(registry_) == address(0) || address(verifier_) == address(0) || slasher_ == address(0)) {
@@ -137,6 +159,8 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         }
         registry = registry_;
         slasher = slasher_;
+        if (ceremonyDeployer_ == address(0)) revert ZeroAddress();
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
     }
 
     // ── mint ───────────────────────────────────────────────────────────
@@ -147,6 +171,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
         external
         returns (uint256 tokenId)
     {
+        if (!isSealed) revert NotSealed();
         if (to == address(0)) revert ZeroAddress();
         if (_tokenOfWallet[to] != 0) revert WalletHasToken(to);
         uint256 message = membershipVerifier.mintMessage(address(this), to);
@@ -234,7 +259,7 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
 
     /// @notice Lifts a suspension (the slasher, or governance).
     function unsuspend(uint256 tokenId) external {
-        if (msg.sender != governance() && msg.sender != slasher) {
+        if ((msg.sender != governance || governance == address(0)) && msg.sender != slasher) {
             revert NotStatusAuthority(msg.sender);
         }
         _requireStatus(tokenId, STATUS_SUSPENDED);
@@ -246,6 +271,28 @@ contract MemberSBTv2 is ERC721, Governable, ISbtElectorate, NonRevocationReproof
             _status[tokenId] = STATUS_LAPSED; // still out of the electorate until it re-proves
             emit Lapsed(tokenId);
         }
+    }
+
+    // ── block-0 binds (ceremonyDeployer only, once, then seal) ─────────
+
+    function bindGovernor(address governance_) external {
+        _onlyCeremonyUnsealed();
+        if (governance_ == address(0)) revert ZeroAddress();
+        if (governance != address(0)) revert GovernanceAlreadyBound();
+        governance = governance_;
+        emit GovernanceBound(governance_);
+    }
+
+    function seal() external {
+        _onlyCeremonyUnsealed();
+        if (governance == address(0)) revert BindMissing();
+        isSealed = true;
+        emit SbtSealed();
+    }
+
+    function _onlyCeremonyUnsealed() internal view {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
     }
 
     // ── ISbtElectorate ─────────────────────────────────────────────────
