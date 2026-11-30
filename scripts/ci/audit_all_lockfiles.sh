@@ -39,7 +39,7 @@
 #           (and a snow release off ^4.1.3), an owner-reviewed migration. Expiry
 #           2027-02-28. Guards: scripts/ci/check_dalek_avx512.py (build files and
 #           lockfiles, blocking in cargo-audit.yml and security-audit.yml) and
-#           scripts/ci/probe_dalek_backend.py (compiled rlib, dalek-0620.yml).
+#           scripts/ci/probe_dalek_backend.py (compiled rlib, dalek-0620.yml + dalek-0620-fuzz.yml).
 #
 # Usage: audit_all_lockfiles.sh              # audit every tracked Cargo.lock
 #        audit_all_lockfiles.sh --self-test  # prove the gate still flags a

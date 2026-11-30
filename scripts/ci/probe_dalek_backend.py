@@ -22,7 +22,7 @@ compile time (build.rs and RUSTFLAGS), which LTO does not touch, and LTO only re
 the link, never adds it, so the non-LTO rlib is a superset of what the shipped binary links.
 
 Ported from citrate-core #1045 (scripts/probe-dalek-backend.py). In citrate-chain
-.github/workflows/dalek-0620.yml runs it in two jobs, each after its --self-test:
+.github/workflows/dalek-0620.yml (root) and dalek-0620-fuzz.yml (fuzz) run it, each after its --self-test:
 
 - the root workspace (node, CLI, wallet-core) with the job's dtolnay `stable` install, which
   rust-toolchain.toml (1.96.0) overrides; that is the toolchain every shipped build uses;

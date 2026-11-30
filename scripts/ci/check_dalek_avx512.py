@@ -49,12 +49,15 @@ below are the same 4.1.3 registry copy):
   included. The workflows' dtolnay `toolchain: stable` only installs a default that file
   overrides, so `stable` is accepted in a workflow `toolchain:` input; nightly and beta are
   not, and the root rust-toolchain.toml must exist and name an exact 1.N.M.
-- The one nightly build is the fuzz harness (.github/workflows/fuzz.yml: scheduled and manual,
-  `cargo +nightly fuzz run`; it ships nothing). It is allowed only while every RUSTFLAGS it
-  sets forces `--cfg curve25519_dalek_backend="serial"`, and every job and step that builds on
-  nightly has such a RUSTFLAGS in its own, its job's or the workflow env (check_nightly_steps).
-  The serial backend compiles no vector code at all, so the AVX-512 code is not built even with
-  cfg(nightly). The probe checks that build.
+- The nightly builds are the fuzz harness (.github/workflows/fuzz.yml: scheduled and manual,
+  `cargo +nightly fuzz run`; it ships nothing) and its probe (dalek-0620-fuzz.yml). Each is
+  allowed only while its workflow-level env sets a RUSTFLAGS forcing
+  `--cfg curve25519_dalek_backend="serial"` (so it covers every job and step, however the
+  toolchain is chosen: a literal +nightly, a matrix value, a shell variable), every other
+  RUSTFLAGS it sets (YAML or shell) forces it too, nothing unsets it, and no step writes
+  RUSTFLAGS or RUSTUP_TOOLCHAIN into $GITHUB_ENV (check_fuzz). The serial backend compiles no
+  vector code at all, so the AVX-512 code is not built even with cfg(nightly). The probe
+  checks that build.
 - No compatible upgrade: 5.1.0 needs ed25519-dalek 3.0 (curve25519-dalek ^5.0.0, a
   semver-major API move) in the consensus, network and wallet signing code, which is an
   owner-reviewed change; the 4.1.3 entry leaves when chain and core move together.
@@ -84,9 +87,10 @@ SELF = "scripts/ci/check_dalek_avx512.py"
 PROBE = "scripts/ci/probe_dalek_backend.py"
 LOCKS = ("Cargo.lock", "core/federated/Cargo.lock", "fuzz/Cargo.lock")
 FUZZ = ".github/workflows/fuzz.yml"
-PROBE_WF = ".github/workflows/dalek-0620.yml"
+PROBE_WF = ".github/workflows/dalek-0620.yml"  # root probe, stable only
+PROBE_FUZZ_WF = ".github/workflows/dalek-0620-fuzz.yml"  # fuzz probe, nightly + serial
 # The workflows that may build on nightly, each only with the serial backend forced.
-NIGHTLY_OK = (FUZZ, PROBE_WF)
+NIGHTLY_OK = (FUZZ, PROBE_FUZZ_WF)
 SERIAL = re.compile(r"""--cfg[\s=]+["']?curve25519_dalek_backend=\\?["']?serial\\?["']?""")  # forces the backend on in its self-test, by design
 
 SEP = r"""[\s"',\[\]\\=-]*"""
@@ -113,7 +117,7 @@ ESCAPES = re.compile(r"\\(?:x1[fF]|037|u001[fF]|\^_|t|n)")
 NUMBERED = re.compile(r"^1\.\d+\.\d+$")
 WORKFLOW_TOOLCHAIN = re.compile(r"""^\s*(?:toolchain|RUSTUP_TOOLCHAIN)\s*:\s*["']?([^"'\s#]+)""")
 TOOLCHAIN_CHANNEL = re.compile(r"""^\s*channel\s*=\s*["']([^"']+)["']""")
-MUST_SEE = (*LOCKS, ".github/workflows/rust-ci.yml", ".github/workflows/cargo-audit.yml", "rust-toolchain.toml", *NIGHTLY_OK)
+MUST_SEE = (*LOCKS, ".github/workflows/rust-ci.yml", ".github/workflows/cargo-audit.yml", "rust-toolchain.toml", PROBE_WF, *NIGHTLY_OK)
 
 
 def vtuple(v: str) -> tuple[int, ...]:
@@ -193,71 +197,47 @@ def uncommented(text: str) -> str:
     return re.sub(r"(?m)(^|[ \t])#[^\n]*", r"\1", text)
 
 
-NIGHTLY_USE = re.compile(
-    r"""\+(?:[0-9.]+-)?nightly\b|RUSTUP_TOOLCHAIN\s*[:=]\s*["']?nightly"""
-    r"""|rustup\s+(?:default|override\s+set|run)\b[^\n#]*\bnightly\b""")
 FLAGS_LINE = re.compile(r"\s*(?:CARGO_ENCODED_)?RUSTFLAGS\s*:")
+SHELL_FLAGS = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?(?:CARGO_ENCODED_)?RUSTFLAGS=")
+UNSET_FLAGS = re.compile(r"\bunset\s+(?:[\w\s-]*\s)?(?:CARGO_ENCODED_)?RUSTFLAGS\b|\benv\s+(?:[^\n]*\s)?-u\s*(?:CARGO_ENCODED_)?RUSTFLAGS\b")
+GITHUB_ENV_SET = re.compile(r"(?:CARGO_ENCODED_)?RUSTFLAGS|RUSTUP_TOOLCHAIN")
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _serial_in(lines: list[str]) -> bool:
-    return any(FLAGS_LINE.match(l) and SERIAL.search(normalized(l)) for l in lines)
-
-
-def _blocks(lines: list[str], start: int, end: int, indent: int, item: bool) -> list[tuple[int, int]]:
-    """[start, end) split into blocks that open at exactly `indent` (a `- ` list item when item)."""
-    opens = [i for i in range(start, end) if lines[i].strip() and not lines[i].lstrip().startswith("#")
-             and _indent(lines[i]) == indent and (lines[i].lstrip().startswith("- ") == item)]
-    return [(a, b) for a, b in zip(opens, opens[1:] + [end])]
-
-
-def check_nightly_steps(text: str, path: str) -> list[str]:
-    """Per job and per step: every step that builds on nightly (`cargo +nightly`, a step
-    RUSTUP_TOOLCHAIN nightly, `rustup override set | run | default nightly`), and every job whose
-    env (or the workflow's) selects nightly, has a RUSTFLAGS forcing the serial backend in its own
-    env, its job's env or the workflow env. A file-wide count is not enough: a second job with no
-    RUSTFLAGS line at all would build the AVX-512 backend."""
-    lines = text.splitlines()
-    try:
-        j = next(i for i, l in enumerate(lines) if re.match(r"jobs:\s*(?:#.*)?$", l))
-    except StopIteration:
-        return []
-    top = lines[:j]
-    errors = []
-    body = [i for i in range(j + 1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith("#")]
-    if not body:
-        return []
-    for a, b in _blocks(lines, j + 1, len(lines), _indent(lines[body[0]]), False):
-        name = lines[a].strip().rstrip(":")
-        st = next((i for i in range(a, b) if re.match(r"\s*steps:\s*(?:#.*)?$", lines[i])), b)
-        job_env = top + lines[a:st]
-        job_serial = _serial_in(job_env)
-        if NIGHTLY_USE.search(normalized(uncommented("\n".join(job_env)))) and not job_serial:
-            errors.append(f"{path}: job {name} selects nightly without a job or workflow RUSTFLAGS forcing "
-                          f"--cfg curve25519_dalek_backend=\"serial\" ({ADVISORY})")
-        items = [i for i in range(st + 1, b) if lines[i].lstrip().startswith("- ")]
-        if not items:
+def workflow_env(text: str) -> list[str]:
+    """The lines of the top-level `env:` block (indented under a column-0 `env:`)."""
+    out, inside = [], False
+    for line in text.splitlines():
+        if re.match(r"env:\s*(?:#.*)?$", line):
+            inside = True
             continue
-        for sa, sb in _blocks(lines, st + 1, b, _indent(lines[items[0]]), True):
-            step = lines[sa:sb]
-            if NIGHTLY_USE.search(normalized(uncommented("\n".join(step)))) and not (job_serial or _serial_in(step)):
-                errors.append(f"{path}:{sa + 1}: job {name}: a nightly build step without a RUSTFLAGS forcing "
-                              f"--cfg curve25519_dalek_backend=\"serial\" in its env or the job's ({ADVISORY})")
-    return errors
+        if inside:
+            if line.strip() and not line.startswith((" ", "\t")) and not line.lstrip().startswith("#"):
+                break
+            out.append(line)
+    return out
 
 
 def check_fuzz(text: str, path: str = FUZZ) -> list[str]:
-    """A NIGHTLY_OK workflow may build on nightly only with the serial backend forced: every
-    RUSTFLAGS it sets forces it (and at least one exists), and so does the env of every job and
-    step that builds on nightly (check_nightly_steps)."""
-    flags = [l for l in text.splitlines() if FLAGS_LINE.match(l)]
-    if not flags:
-        return [f"{path}: nightly fuzz build sets no RUSTFLAGS forcing the serial curve25519-dalek backend ({ADVISORY})"]
-    return [f"{path}: RUSTFLAGS without --cfg curve25519_dalek_backend=\"serial\" on the nightly fuzz build ({ADVISORY})"
-            for l in flags if not SERIAL.search(normalized(l))] + check_nightly_steps(text, path)
+    """A NIGHTLY_OK workflow exists only for a nightly build, so the serial backend is forced for
+    the whole file, however a job or step picks its toolchain (a literal +nightly, a matrix
+    value, a shell variable, RUSTUP_TOOLCHAIN): the workflow-level env sets a RUSTFLAGS forcing
+    it; every RUSTFLAGS a job or step sets (YAML or shell) forces it too; nothing unsets it, and
+    no step writes RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS or RUSTUP_TOOLCHAIN into $GITHUB_ENV."""
+    errors = []
+    lines = uncommented(text).splitlines()
+    if not any(FLAGS_LINE.match(l) and SERIAL.search(normalized(l)) for l in workflow_env(uncommented(text))):
+        errors.append(f"{path}: no workflow-level env RUSTFLAGS forcing --cfg curve25519_dalek_backend=\"serial\" "
+                      f"on this nightly workflow ({ADVISORY})")
+    for n, l in enumerate(lines, 1):
+        flat = normalized(l)
+        if (FLAGS_LINE.match(l) or SHELL_FLAGS.search(flat)) and not SERIAL.search(flat):
+            errors.append(f"{path}:{n}: RUSTFLAGS without --cfg curve25519_dalek_backend=\"serial\" on the nightly "
+                          f"workflow ({ADVISORY})")
+        if UNSET_FLAGS.search(flat):
+            errors.append(f"{path}:{n}: unsets RUSTFLAGS on the nightly workflow ({ADVISORY})")
+        if "GITHUB_ENV" in flat and GITHUB_ENV_SET.search(flat):
+            errors.append(f"{path}:{n}: writes a build variable into $GITHUB_ENV on the nightly workflow ({ADVISORY})")
+    return errors
 
 
 FUZZ_ALLOWED = {"a nightly or beta toolchain"}
@@ -451,28 +431,32 @@ def self_test() -> None:
         ("build.rs emits cfg nightly", "crate/build.rs", 'fn main() { println!("cargo:rustc-cfg=nightly"); }\n', 2),
         ("build.rs names nightly", "crate/build.rs", 'fn main() { let c = "night"; println!("cargo:rustc-cfg={}ly", c); let _ = "nightly"; }\n', 1),
         ("build.rs without it", "crate/build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n', 0),
-        # citrate-chain: the nightly fuzz harness, allowed only with the serial backend forced.
-        ("fuzz nightly with serial", FUZZ, '          toolchain: nightly\n      run: cargo +nightly fuzz run x\n        env:\n          RUSTFLAGS: "-Cpasses=sancov-module --cfg curve25519_dalek_backend=\\"serial\\""\n', 0),
-        ("fuzz nightly with serial, = form", FUZZ, "          toolchain: nightly\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial -C codegen-units=1\n", 0),
-        ("fuzz nightly without the serial cfg", FUZZ, '          toolchain: nightly\n          RUSTFLAGS: "-Cpasses=sancov-module"\n', 1),
-        ("fuzz nightly with no RUSTFLAGS", FUZZ, "          toolchain: nightly\n      run: cargo +nightly fuzz run x\n", 1),
-        ("fuzz second RUSTFLAGS without serial", FUZZ, '          RUSTFLAGS: "--cfg curve25519_dalek_backend=\\"serial\\""\n          RUSTFLAGS: "-C opt-level=3"\n', 1),
-        ("fuzz: other refusals still apply", FUZZ, '          RUSTC_BOOTSTRAP: 1\n          RUSTFLAGS: "--cfg curve25519_dalek_backend=\\"serial\\""\n', 1),
-        ("fuzz: the simd backend is still refused", FUZZ, '          RUSTFLAGS: "--cfg curve25519_dalek_backend=\\"simd\\""\n', 2),
+        # citrate-chain: the nightly fuzz harness and its probe, allowed only with the serial
+        # backend forced for the whole workflow (review of #505 and #507).
+        ("fuzz: workflow env serial", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n", 0),
+        ("fuzz: workflow env serial, quoted form", FUZZ, 'env:\n  RUSTFLAGS: "--cfg curve25519_dalek_backend=\\"serial\\""\njobs:\n  f:\n    steps:\n      - run: cargo +nightly build\n', 0),
+        ("fuzz: step override keeps serial with sancov", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: \"--cfg curve25519_dalek_backend=\\\"serial\\\" -Cpasses=sancov-module\"\n", 0),
+        ("fuzz: serial only at step level is not enough", FUZZ, "jobs:\n  f:\n    steps:\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n", 1),
+        ("fuzz: no RUSTFLAGS at all", FUZZ, "jobs:\n  f:\n    steps:\n      - run: cargo +nightly fuzz run x\n", 1),
+        ("fuzz: a job RUSTFLAGS without serial", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n    env:\n      RUSTFLAGS: -Cpasses=sancov-module\n", 1),
+        ("fuzz: a shell RUSTFLAGS without serial", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: RUSTFLAGS=-Copt-level=3 cargo +nightly test\n", 1),
+        ("fuzz: export RUSTFLAGS without serial", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: export RUSTFLAGS='-C opt-level=3' && cargo test\n", 1),
+        ("fuzz: unset RUSTFLAGS", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: unset RUSTFLAGS; cargo +nightly test\n", 1),
+        ("fuzz: env -u RUSTFLAGS", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: env -u RUSTFLAGS cargo +nightly test\n", 1),
+        ("fuzz: GITHUB_ENV RUSTUP_TOOLCHAIN", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: echo RUSTUP_TOOLCHAIN=nightly >> $GITHUB_ENV\n", 1),
+        ("fuzz: GITHUB_ENV RUSTFLAGS quoted", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n      - run: echo 'RUSTFLAGS=--cfg=curve25519_dalek_backend=serial' >> \"$GITHUB_ENV\"\n", 1),
+        ("fuzz: matrix toolchain is covered by the workflow env", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n  m:\n    strategy:\n      matrix:\n        tc: [nightly]\n    steps:\n      - run: cd fuzz && cargo +${{ matrix.tc }} test\n", 0),
+        ("fuzz: matrix toolchain without the workflow env", FUZZ, "jobs:\n  m:\n    strategy:\n      matrix:\n        tc: [nightly]\n    steps:\n      - run: cd fuzz && cargo +${{ matrix.tc }} test\n", 1),
+        ("fuzz: shell variable toolchain without the workflow env", FUZZ, "jobs:\n  s:\n    steps:\n      - run: TC=nightly; cargo +$TC test\n", 1),
+        ("fuzz: a commented-out workflow env does not count", FUZZ, "# env:\n#   RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  f:\n    steps:\n      - run: cargo +nightly build\n", 1),
+        ("fuzz: other refusals still apply", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n          RUSTC_BOOTSTRAP: 1\n", 1),
+        ("fuzz: the simd backend is still refused", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: \"--cfg curve25519_dalek_backend=\\\"simd\\\"\"\n", 2),
         ("fuzz manifest command with serial", "fuzz/Cargo.toml", "# Run: `RUSTFLAGS='--cfg curve25519_dalek_backend=\"serial\"' cargo +nightly fuzz run x`\n", 0),
         ("fuzz manifest command without serial", "fuzz/Cargo.toml", "# Run: `cargo +nightly fuzz run x -- -runs=1`\n", 1),
-        ("probe workflow nightly with serial", PROBE_WF, '          toolchain: nightly\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n', 0),
-        ("probe workflow nightly without serial", PROBE_WF, '          toolchain: nightly\n          RUSTFLAGS: "-Cdebuginfo=0"\n', 1),
+        ("fuzz probe workflow with serial", PROBE_FUZZ_WF, "env:\n  RUSTUP_TOOLCHAIN: nightly\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  f:\n    steps:\n      - run: python3 probe.py --serial\n", 0),
+        ("fuzz probe workflow without serial", PROBE_FUZZ_WF, "env:\n  RUSTUP_TOOLCHAIN: nightly\njobs:\n  f:\n    steps:\n      - run: python3 probe.py\n", 1),
+        ("the root probe workflow may not use nightly", PROBE_WF, "          toolchain: nightly\n", 2),
         ("nightly outside the fuzz workflow", ".github/workflows/rust-ci.yml", "          toolchain: nightly\n", 2),
-        # Review of #505: the nightly allowance is per job and per step, not per file.
-        ("fuzz: serial step env", FUZZ, "jobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n", 0),
-        ("fuzz: second job, cargo +nightly, no RUSTFLAGS", FUZZ, "jobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n  extra:\n    runs-on: x\n    steps:\n      - run: cd fuzz && cargo +nightly test --release\n", 1),
-        ("fuzz: second step in the same job without serial", FUZZ, "jobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n      - run: cargo +nightly build\n", 1),
-        ("fuzz: job env serial covers its steps", FUZZ, "jobs:\n  f:\n    env:\n      RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n    steps:\n      - run: cargo +nightly build\n      - run: cargo +nightly test\n", 0),
-        ("fuzz: workflow env serial covers every job", FUZZ, "env:\n  RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\njobs:\n  f:\n    steps:\n      - run: cargo +nightly build\n", 0),
-        ("probe: job RUSTUP_TOOLCHAIN nightly without job serial", PROBE_WF, "jobs:\n  f:\n    env:\n      RUSTUP_TOOLCHAIN: nightly\n    steps:\n      - run: python3 probe.py\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n", 1),
-        ("fuzz: rustup override set nightly in a step", FUZZ, "jobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n  o:\n    steps:\n      - run: rustup override set nightly && cargo build\n", 1),
-        ("fuzz: a comment naming +nightly is not a build", FUZZ, "jobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - uses: a@b\n        with:\n          toolchain: nightly\n      - run: cargo +nightly fuzz run t\n        env:\n          RUSTFLAGS: --cfg=curve25519_dalek_backend=serial\n      - run: echo ok # not cargo +nightly\n", 0),
     ]
     scan_cases = [
         (".github/workflows/rust-ci.yml", True), ("scripts/build-release.sh", True),
