@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
+import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 
 /// @notice Test fixture: an in-memory electorate (test-only; MemberSBT v2 is ID-S3 I3-3).
 contract FixtureElectorate is ISbtElectorate {
@@ -339,25 +340,48 @@ contract SbtGovernorTest is Test {
 
     // ---------------------------------------------------------------- G1-5 (INV-V4, G.7)
 
-    // F5 "Delegation cannot be concentrated": 0.1% of live SBTs already delegate to K1.
-    function test_delegationCapReverts() public {
-        for (uint256 i = 10; i < 13; ++i) sbt.mint(i, address(uint160(i)));
-        sbt.setExtraLive(EXTRA_LIVE - 3); // still 3,000 live: cap 3
-        for (uint256 i = 10; i < 13; ++i) {
+    function _delegateMany(uint256 first, uint256 n, uint256 to) internal {
+        for (uint256 i = first; i < first + n; ++i) {
+            sbt.mint(i, address(uint160(i)));
+            vm.prank(address(uint160(i)));
+            gov.delegate(i, to);
+        }
+    }
+
+    // F5 "Delegation cannot be concentrated" (INV-V4): cap = max(floor 5, 0.1% of live SBTs).
+    // (a) with 10 live SBTs the 5th delegation to one token is accepted and the 6th refused.
+    function test_capFloorWithTenLiveSbts() public {
+        sbt.setExtraLive(0); // K1..K3 live
+        for (uint256 i = 10; i < 17; ++i) sbt.mint(i, address(uint160(i)));
+        assertEq(sbt.liveCount(), 10);
+        assertEq(gov.delegationCap(), 5, "floor applies");
+        for (uint256 i = 10; i < 15; ++i) {
             vm.prank(address(uint160(i)));
             gov.delegate(i, K1);
         }
-        assertEq(gov.delegatorCount(K1), 3);
-        vm.prank(carol);
-        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 3));
-        gov.delegate(K2, K1);
+        assertEq(gov.delegatorCount(K1), 5, "5th accepted");
+        vm.prank(address(uint160(15)));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 5));
+        gov.delegate(15, K1);
     }
 
-    function test_noDelegationBelowOneThousandLiveTokens() public {
-        sbt.setExtraLive(996); // 999 live: 0.1% rounds down to 0
-        vm.prank(carol);
-        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 0));
-        gov.delegate(K2, K1);
+    // (b) with 10,000 live SBTs the cap is 10.
+    function test_capIsTenWithTenThousandLiveSbts() public {
+        sbt.setExtraLive(10_000); // keep live >= 10,000 while the 10 delegations are made
+        _delegateMany(100, 10, K1);
+        sbt.mint(200, address(uint160(200)));
+        sbt.setExtraLive(10_000 - 3 - 11);
+        assertEq(sbt.liveCount(), 10_000);
+        assertEq(gov.delegationCap(), 10);
+        vm.prank(address(uint160(200)));
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.DelegationCapReached.selector, K1, 10));
+        gov.delegate(200, K1);
+    }
+
+    // (c) the floor comes from SaltEconomics.sol (salt-economics.toml), not a literal.
+    function test_capFloorFromSaltEconomics() public view {
+        assertEq(gov.DELEGATION_CAP_FLOOR(), E.GOVERNANCE_DELEGATION_CAP_FLOOR);
+        assertEq(E.GOVERNANCE_DELEGATION_CAP_FLOOR, 5);
     }
 
     function test_delegationLapsesAfterTwelveMonths() public {

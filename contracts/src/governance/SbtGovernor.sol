@@ -26,8 +26,9 @@ import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 ///
 ///         Limits (G1-5, INV-V4; white paper G.7). A token votes, proposes or counts as a
 ///         delegator only once it is 30 days old at the snapshot. A delegation lapses 12 months
-///         after it is made. No token receives delegations from more than 0.1% of live tokens
-///         (rounded down, so below 1,000 live tokens there is no delegation). Parameter and
+///         after it is made. No token receives more delegations than max(5, 0.1% of live
+///         tokens rounded down) (owner decision 2026-11-30; the floor is a named constant in
+///         salt-economics.toml). Parameter and
 ///         attestor proposals use commit-reveal ballots: commits during the voting period,
 ///         reveals (with delegators) during the reveal period. These values come from
 ///         SaltEconomics (generated from salt-economics.toml).
@@ -84,6 +85,7 @@ contract SbtGovernor {
     uint64 public constant DELEGATION_TTL =
         uint64(E.GOVERNANCE_DELEGATION_EXPIRY_MONTHS * E.UNITS_SECONDS_PER_MONTH);
     uint256 public constant DELEGATION_CAP_BPS = E.GOVERNANCE_DELEGATION_CAP_BPS_OF_LIVE_SBTS;
+    uint256 public constant DELEGATION_CAP_FLOOR = E.GOVERNANCE_DELEGATION_CAP_FLOOR;
 
     ISbtElectorate public immutable electorate;
     uint64 public immutable votingPeriod;
@@ -175,12 +177,19 @@ contract SbtGovernor {
         if (_isOpen(to)) revert DelegateIsDelegating(to);
         _settleLapsed(from);
         if (delegatorCount[from] != 0) revert HasDelegators(from);
-        uint256 cap = electorate.liveCount() * DELEGATION_CAP_BPS / BPS;
+        uint256 cap = delegationCap();
         if (delegatorCount[to] + 1 > cap) revert DelegationCapReached(to, cap);
         uint64 lapses = uint64(block.timestamp) + DELEGATION_TTL;
         _edges[from].push(Edge({to: to, since: uint64(block.timestamp), until: lapses, settled: false}));
         delegatorCount[to] += 1;
         emit Delegated(from, to, lapses);
+    }
+
+    /// @notice Most delegations any one token may receive now (INV-V4, owner decision
+    ///         2026-11-30, paper G.7 in citrate-compliance#13): max(floor, 0.1% of live tokens).
+    function delegationCap() public view returns (uint256) {
+        uint256 share = electorate.liveCount() * DELEGATION_CAP_BPS / BPS;
+        return share > DELEGATION_CAP_FLOOR ? share : DELEGATION_CAP_FLOOR;
     }
 
     /// @notice Close `from`'s open delegation.
