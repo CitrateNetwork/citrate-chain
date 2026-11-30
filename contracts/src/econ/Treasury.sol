@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {ReentrancyGuard} from "../lib/ReentrancyGuard.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @title Treasury: the timelocked treasury contract (TOK1B ECON-S2 E2-5)
 /// @notice White paper v0.4 G.5 and G.7 (privileged roles: "Treasury controller ... through a
@@ -82,6 +83,9 @@ contract Treasury is ReentrancyGuard {
     constructor(address governance_, address controller_, uint64 delay_) {
         if (governance_ == address(0) || controller_ == address(0)) revert ZeroAddress();
         if (delay_ == 0) revert ZeroDelay();
+        // Block 0 deploys through the CREATE2 ceremony: refuse the factory as either role.
+        InitialAdmin.check(governance_);
+        InitialAdmin.check(controller_);
         governance = governance_;
         controller = controller_;
         delay = delay_;
@@ -111,6 +115,7 @@ contract Treasury is ReentrancyGuard {
 
     function setController(address next) external only(governance) {
         if (next == address(0)) revert ZeroAddress();
+        InitialAdmin.check(next);
         emit ControllerSet(controller, next);
         controller = next;
     }

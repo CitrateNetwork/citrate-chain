@@ -5,11 +5,16 @@ import {Test} from "forge-std/Test.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
+import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {NodeGrantPool, IGrantEligibility} from "../../src/econ/NodeGrantPool.sol";
 
 contract AllEligible is IGrantEligibility {
     function isEligible(uint256) external pure returns (bool) {
         return true;
+    }
+
+    function identityOf(uint256 tokenId) external pure returns (bytes32) {
+        return keccak256(abi.encode(tokenId));
     }
 }
 
@@ -65,6 +70,18 @@ contract TreasuryTest is Test {
         new Treasury(governance, address(0), DELAY);
         vm.expectRevert(Treasury.ZeroDelay.selector);
         new Treasury(governance, controller, 0);
+    }
+
+    /// PBA-L2-002: neither role may be the CREATE2 factory.
+    function test_constructorRefusesFactory() public {
+        address f = InitialAdmin.CREATE2_FACTORY;
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new Treasury(f, controller, DELAY);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        new Treasury(governance, f, DELAY);
+        vm.prank(governance);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        t.setController(f);
     }
 
     function test_acceptsDepositsFromAnyone() public {
