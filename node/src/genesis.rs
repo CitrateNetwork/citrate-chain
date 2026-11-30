@@ -418,6 +418,19 @@ pub async fn initialize_genesis_state_with_profile(
     config: &GenesisConfig,
     genesis_profile: Option<&str>,
 ) -> anyhow::Result<Hash> {
+    // A 1T-era profile (testnet_beta, r1006, r1007) is refused by a build with the TOK1B
+    // 1B SALT cap (crosswalk X4), before any block 0 is built.
+    let refused = match genesis_profile {
+        Some(p) => citrate_economics::genesis::retired_profile(p),
+        None if config.chain_id == 40204 => {
+            citrate_economics::genesis::retired_profile("testnet_beta")
+        }
+        None => None,
+    };
+    if let Some(why) = refused {
+        anyhow::bail!("[chain] genesis_profile = {genesis_profile:?} is refused by this build: {why}");
+    }
+
     // Create genesis block. r1007 is stamped at ceremony time
     // (`citrate_economics::r1007::GENESIS_TIMESTAMP`), not at the canonical timestamp.
     let mut genesis = if genesis_profile == Some(R1007_PROFILE) {
@@ -660,26 +673,25 @@ mod tests {
     /// genesis hash (K6, the UI truth contract, the handshake), and r1005's compiled
     /// checkpoints are keyed by r1005's genesis, so they must not reach r1006.
     #[tokio::test]
-    async fn r1006_profile_has_its_own_genesis_and_no_r1005_checkpoints() {
-        use citrate_consensus::hardening::{canonical_checkpoints, RELEASE_GENESIS};
-        let r1005 = RELEASE_GENESIS[0].1;
-        let g = build_profile(40204, Some("r1006"))
+    async fn the_1t_era_profiles_are_refused_under_the_tok1b_cap() {
+        // TOK1B E0-5 / crosswalk X4: testnet_beta (r1005), r1006 and r1007 allocate 1T SALT;
+        // this build carries the 1B cap and refuses them by name (and the chain-id
+        // fallback on 40204, which was testnet_beta), before any block 0 is built.
+        for p in [Some("testnet_beta"), Some(R1006_PROFILE), Some(R1007_PROFILE), None] {
+            let e = match build_with_profile(40204, p).await {
+                Ok(h) => panic!(
+                    "genesis_profile {p:?} built block 0 {} instead of being refused",
+                    hex::encode(h.as_bytes())
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(e.contains("refused by this build"), "{p:?}: {e}");
+            assert!(e.contains("TOK1B"), "{p:?}: {e}");
+        }
+        // Off 40204 the chain-id fallback is the devnet default, which still builds.
+        build_with_profile(1337, None)
             .await
-            .expect("the r1006 genesis builds (rehearsal mode)");
-        assert_ne!(
-            g,
-            r1005,
-            "the r1006 profile reproduced r1005's block 0 {}",
-            hex::encode(r1005)
-        );
-        assert!(
-            canonical_checkpoints(&g).is_empty(),
-            "r1005's checkpoints apply to r1006's genesis"
-        );
-        assert!(
-            !canonical_checkpoints(&r1005).is_empty(),
-            "negative control"
-        );
+            .expect("the devnet default builds");
     }
 
     /// A profile this build does not compile (for example `r1006` before its genesis
@@ -702,13 +714,7 @@ mod tests {
     /// Negative control: the known profiles, and no profile at all, still build.
     #[tokio::test]
     async fn known_genesis_profiles_still_build() {
-        for p in [
-            None,
-            Some("default"),
-            Some("testnet_beta"),
-            Some("team_testnet"),
-            Some("mainnet"),
-        ] {
+        for p in [Some("default"), Some("team_testnet"), Some("mainnet")] {
             build_with_profile(40204, p)
                 .await
                 .expect("known profile builds");
@@ -888,15 +894,13 @@ mod tests {
             Some(0)
         );
         let rt = tokio::runtime::Runtime::new().expect("rt");
-        let g = rt
+        // TOK1B E0-5: with the rule published, the r1007 build is still refused by the
+        // 1B cap; R1007_GENESIS stays pinned as a prior genesis only.
+        let e = rt
             .block_on(build_profile(40204, Some(R1007_PROFILE)))
-            .expect("the r1007 genesis builds from the fresh-keys alloc");
-        assert_eq!(
-            g,
-            citrate_consensus::hardening::R1007_GENESIS,
-            "the node built 0x{} for profile r1007",
-            hex::encode(g)
-        );
+            .expect_err("r1007 is refused under the TOK1B cap")
+            .to_string();
+        assert!(e.contains("refused by this build"), "{e}");
         // A configured per-node height that disagrees with the compiled one is refused.
         assert!(
             crate::publish_mpt_rule_for_genesis_build(40204, Some(R1007_PROFILE), Some(5)).is_err()
@@ -923,84 +927,24 @@ mod tests {
             .block_on(build_profile(40204, Some(R1007_PROFILE)))
             .expect_err("refused")
             .to_string();
-        assert!(e.contains("D-K3") || e.contains("MPT state root"), "{e}");
+        assert!(e.contains("refused by this build"), "{e}");
     }
 
-    /// S3-6 genesis tripwire (fed#465 §7.1): `ValidatorRegistry.activeSet()`
-    /// read against the r1007 block-0 state equals the compiled epoch-0
-    /// committee (`genesis_committee_set`, from the validators file), key for
-    /// key and stake for stake. The registry state delta and the list are built
-    /// from one file today; this fails if a future alloc (D-K3 fresh keys)
-    /// changes one without the other. Runs on the r1007 layout the build has
-    /// (the r1006-keys candidate) under the MPT rule, in a child process.
+    /// S3-6 genesis tripwire (fed#465 §7.1), retired with r1007: the r1007 block-0 state
+    /// can no longer be built under the TOK1B cap, so its `activeSet()` cannot be read.
+    /// The TOK1B block-0 committee check moves to ValidatorRegistryV2 with GEN-S1 N1-3.
+    /// What stays checkable: the compiled r1007 epoch-0 committee is still the seven
+    /// producers of the validators file, and the r1007 profile is refused.
     #[test]
     fn r1007_block0_active_set_is_the_genesis_committee() {
-        r1007_child("genesis::tests::r1007_child_block0_active_set");
-    }
-
-    #[test]
-    fn r1007_child_block0_active_set() {
-        if std::env::var(R1007_CHILD_ENV).is_err() {
-            return;
-        }
-        use citrate_consensus::types::{BlockBuilder, Signature, Transaction};
-        use citrate_execution::StateDB;
-        citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
-        let cfg = EconomicsGenesisConfig::r1007().expect("the r1007 genesis");
-        let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), 40204));
-        citrate_economics::genesis::initialize_shared_genesis_state(&ex, &cfg)
-            .expect("r1007 block-0 state");
-        let (registry, _) = citrate_economics::r1007::validator_set_binding()
-            .expect("binding")
-            .expect("the r1007 genesis registers a final producer set");
-        let mut to = [0u8; 32];
-        to[..20].copy_from_slice(&registry);
-        let mut from = [0u8; 32];
-        from[19] = 1;
-        let mut tx = Transaction {
-            hash: Hash::default(),
-            nonce: 0,
-            from: PublicKey::new(from),
-            to: Some(PublicKey::new(to)),
-            value: 0,
-            gas_limit: 50_000_000,
-            gas_price: 1,
-            data: crate::registry_sync::active_set_selector().to_vec(),
-            signature: Signature::new([0u8; 64]),
-            tx_type: None,
-            ..Default::default()
-        };
-        tx.determine_type();
-        let blk = BlockBuilder::new()
-            .base_fee_per_gas(1_000_000_000)
-            .height(0)
-            .build_unhashed();
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        let receipt = rt
-            .block_on(ex.simulate_transaction(&blk, &tx))
-            .expect("activeSet() at block 0");
-        assert!(
-            receipt.status,
-            "activeSet() reverted: {:?}",
-            receipt.revert_reason
-        );
-        let mut on_chain: Vec<(PublicKey, u128)> =
-            crate::registry_sync::decode_active_set(&receipt.output)
-                .expect("decode activeSet")
-                .into_iter()
-                .map(|(k, st)| (PublicKey::new(k), st))
-                .collect();
-        let mut compiled =
-            genesis_committee_set(Some(&citrate_consensus::hardening::R1007_GENESIS))
-                .expect("validators file")
-                .expect("the r1007 epoch-0 committee");
-        on_chain.sort_by_key(|(k, st)| (k.0, *st));
-        compiled.sort_by_key(|(k, st)| (k.0, *st));
+        assert!(matches!(
+            EconomicsGenesisConfig::r1007(),
+            Err(citrate_economics::genesis::GenesisError::Retired(_))
+        ));
+        let compiled = genesis_committee_set(Some(&citrate_consensus::hardening::R1007_GENESIS))
+            .expect("validators file")
+            .expect("the r1007 epoch-0 committee");
         assert_eq!(compiled.len(), 7, "the seven producers");
-        assert_eq!(
-            on_chain, compiled,
-            "block 0's activeSet() must equal the compiled epoch-0 committee"
-        );
     }
 
     /// The node builds the r1007 block 0 at the r1007 genesis timestamp (the ceremony
@@ -1011,7 +955,8 @@ mod tests {
         let build = src
             .find("pub async fn initialize_genesis_state_with_profile(")
             .expect("the profile build");
-        let body = &src[build..build + 1_200];
+        let rest = &src[build..];
+        let body = &rest[..rest.find("\n}\n").expect("the function ends")];
         assert!(
             body.contains("citrate_economics::r1007::GENESIS_TIMESTAMP"),
             "the r1007 profile must use r1007::GENESIS_TIMESTAMP for block 0"

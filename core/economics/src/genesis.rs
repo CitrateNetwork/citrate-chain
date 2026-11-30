@@ -546,10 +546,17 @@ impl GenesisConfig {
             .try_fold(U256::zero(), |acc, b| acc.checked_add(b))
     }
 
-    /// Validate genesis configuration
+    /// Validate genesis configuration against the compiled cap ([`crate::TOTAL_SUPPLY`]).
     pub fn validate(&self) -> Result<(), GenesisError> {
+        self.validate_with_cap(crate::TOTAL_SUPPLY)
+    }
+
+    /// Validate against the supply cap `cap_salt` (whole SALT). Only the prior (1T-era)
+    /// layouts use another cap than the compiled one ([`R1T_SUPPLY_SALT`]); a node builds
+    /// block 0 only through [`initialize_shared_genesis_state`], which uses [`Self::validate`].
+    pub fn validate_with_cap(&self, cap_salt: u128) -> Result<(), GenesisError> {
         // Check total allocation doesn't exceed supply
-        let total_supply = U256::from(crate::TOTAL_SUPPLY)
+        let total_supply = U256::from(cap_salt)
             .checked_mul(crate::wei_per_salt())
             .ok_or(GenesisError::ExceedsSupply)?;
         // Overflow anywhere in the sum is, by definition, more than the supply cap.
@@ -583,6 +590,46 @@ pub enum GenesisError {
 
     #[error("Invalid configuration: {0}")]
     Invalid(String),
+
+    #[error("Retired genesis profile: {0}")]
+    Retired(&'static str),
+}
+
+/// The supply cap (whole SALT) the 1T-era 40204 profiles were laid out for: testnet_beta
+/// (r1005), r1006 and r1007 all allocate against it.
+pub const R1T_SUPPLY_SALT: u128 = 1_000_000_000_000;
+
+/// The 1T-era profiles a build with the TOK1B cap refuses, and why (crosswalk X4).
+pub const RETIRED_PROFILES: [(&str, &str); 3] = [
+    (
+        "testnet_beta",
+        "testnet_beta (r1005) allocates 1T SALT; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+    (
+        "r1006",
+        "r1006 allocates 1T SALT; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+    (
+        "r1007",
+        "r1007 is the 1T SALT rehearsal genesis; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+];
+
+/// Why this build refuses the genesis profile `name`, or `None` when it may build it. A
+/// 1T-era profile is refused whenever the compiled cap is not the 1T it was laid out for,
+/// so a node never runs r1007's state under the 1B cap (the cap is also `TokenConfig`'s
+/// runtime supply).
+pub fn retired_profile(name: &str) -> Option<&'static str> {
+    if crate::TOTAL_SUPPLY == R1T_SUPPLY_SALT {
+        return None;
+    }
+    RETIRED_PROFILES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, why)| *why)
 }
 
 // Helper function to create Address from hex string (test-only since PANIC-S1:
@@ -850,8 +897,12 @@ mod tests {
 
     #[test]
     fn test_testnet_beta_genesis_valid() {
+        // The r1005 layout is valid under the 1T cap it was laid out for, and refused
+        // under the TOK1B cap (E0-5).
         let config = GenesisConfig::testnet_beta();
-        assert!(config.validate().is_ok());
+        assert!(config.validate_with_cap(R1T_SUPPLY_SALT).is_ok());
+        assert!(matches!(config.validate(), Err(GenesisError::ExceedsSupply)));
+        assert!(retired_profile("testnet_beta").is_some());
         assert_eq!(config.chain_id, 40204);
         // 6 funded accounts (incl. the deterministic faucet signer) + 4 VALIDATOR-S1
         // stakers (WS-5) + the Arachnid deterministic CREATE2 deployer.
@@ -1315,14 +1366,41 @@ mod tests {
     fn test_p4_3_testnet_beta_declared_equals_initialized() {
         use citrate_execution::state::state_db::StateDB;
 
+        // Under the TOK1B cap (E0-5) the shared genesis function refuses testnet_beta
+        // outright and seeds nothing; the declared-equals-initialized property is checked
+        // on the r1005 layout by initializing it account by account below, and on the
+        // TOK1B profile in tok1b::tests.
         let config = GenesisConfig::testnet_beta();
         config
-            .validate()
-            .expect("testnet_beta config must validate");
+            .validate_with_cap(R1T_SUPPLY_SALT)
+            .expect("testnet_beta config must validate under its 1T cap");
 
         let state_db = Arc::new(StateDB::new());
         let executor = Arc::new(Executor::with_chain_id(state_db, config.chain_id));
-        let _root = initialize_shared_genesis_state(&executor, &config).expect("valid genesis");
+        assert!(matches!(
+            initialize_shared_genesis_state(&executor, &config),
+            Err(GenesisError::ExceedsSupply)
+        ));
+        for account in &config.accounts {
+            assert!(
+                executor.get_balance(&account.address).is_zero(),
+                "a refused genesis seeds no balance"
+            );
+        }
+        let probe = GenesisConfig {
+            mining_pool_max: U256::zero(),
+            accounts: config
+                .accounts
+                .iter()
+                .map(|a| GenesisAccount {
+                    balance: a.balance / U256::from(1000u32),
+                    ..a.clone()
+                })
+                .collect(),
+            ..config.clone()
+        };
+        let _root = initialize_shared_genesis_state(&executor, &probe).expect("valid genesis");
+        let config = probe;
 
         let mut total_observed = U256::zero();
         for account in &config.accounts {

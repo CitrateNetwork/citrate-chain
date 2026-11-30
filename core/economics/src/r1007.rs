@@ -280,18 +280,34 @@ impl GenesisConfig {
     /// ([`R1007_ALLOC_JSON`], the r1006 block-0 state with the D-K3 fresh role keys), the
     /// shared producer set, and the r1007 note in place of the r1006 note. Fail closed: it
     /// refuses if any rotated r1006 key is still named ([`rotated_key_locations`]).
+    ///
+    /// Refused by a build with the TOK1B cap ([`crate::genesis::retired_profile`]); the
+    /// layout itself stays readable through [`prior_layout`].
     pub fn r1007() -> Result<Self, GenesisError> {
-        let cfg = with_r1007_note(r1006::config_from_alloc(R1007_ALLOC_JSON, "r1007")?)?;
-        let found = rotated_key_locations(&cfg);
-        if !found.is_empty() {
-            let roles: Vec<&str> = found.iter().map(|l| l.role).collect();
-            return Err(GenesisError::Invalid(format!(
-                "r1007: the r1007 alloc still names rotated r1006 keys (D-K3): {}",
-                roles.join(", ")
-            )));
+        if let Some(why) = crate::genesis::retired_profile("r1007") {
+            return Err(GenesisError::Retired(why));
         }
-        Ok(cfg)
+        prior_layout()
     }
+}
+
+/// The r1007 block-0 layout as it was built for the 1T SALT cap
+/// ([`crate::genesis::R1T_SUPPLY_SALT`]): a record of the prior 40204 genesis, read by the
+/// TOK1B genesis builder for the carry-over snapshot and the nonce floor of every earlier
+/// signer (GEN-S1 N1-1, N1-7). Never a node genesis under the TOK1B cap: the node refuses
+/// the r1007 profile, and the shared genesis function refuses this layout (it exceeds the
+/// compiled cap). Fail closed: it refuses if any rotated r1006 key is still named.
+pub fn prior_layout() -> Result<GenesisConfig, GenesisError> {
+    let cfg = with_r1007_note(r1006::config_from_alloc(R1007_ALLOC_JSON, "r1007")?)?;
+    let found = rotated_key_locations(&cfg);
+    if !found.is_empty() {
+        let roles: Vec<&str> = found.iter().map(|l| l.role).collect();
+        return Err(GenesisError::Invalid(format!(
+            "r1007: the r1007 alloc still names rotated r1006 keys (D-K3): {}",
+            roles.join(", ")
+        )));
+    }
+    Ok(cfg)
 }
 
 /// The r1007 layout over r1006's role keys: the r1006 genesis configuration with the
@@ -302,7 +318,7 @@ impl GenesisConfig {
 /// `R1007_GENESIS` today, kept so the genesis-keyed tables stay testable and so the
 /// fresh-keys alloc can be diffed against it.
 pub fn candidate_layout_with_r1006_role_keys() -> Result<GenesisConfig, GenesisError> {
-    with_r1007_note(GenesisConfig::r1006()?)
+    with_r1007_note(r1006::prior_layout()?)
 }
 
 /// `base` with the r1006 note replaced by the r1007 note (balances, nonces, code and
@@ -326,7 +342,7 @@ fn with_r1007_note(base: GenesisConfig) -> Result<GenesisConfig, GenesisError> {
         storage: r1006::solidity_string_slots(GENESIS_NOTE),
     });
     let cfg = GenesisConfig { accounts, ..base };
-    cfg.validate()?;
+    cfg.validate_with_cap(crate::genesis::R1T_SUPPLY_SALT)?;
     Ok(cfg)
 }
 
