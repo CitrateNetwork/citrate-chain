@@ -188,4 +188,159 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(9)), 0));
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 1));
     }
+    // ───────────── institution key sets (owner 2026-11-30 07:05Z) ─────────────
+
+    address internal kyb = address(0xA77E);
+    address internal instAdmin = address(0xAD);
+    address internal carol = address(0xCA201);
+    bytes32 internal constant OWNER = keccak256("owner-group-1");
+    bytes32 internal constant OWNER2 = keccak256("owner-group-2");
+    bytes32 internal constant INST = keccak256("inst-1");
+    bytes32 internal constant INST2 = keccak256("inst-2");
+
+    /// Carol is staff of INST (owner group OWNER) with one node on its hardware and one of her own.
+    function _institutionSetup() internal returns (uint256 kc, bytes32 nodeI, bytes32 nodeC) {
+        att.set(kyb, 2);
+        vm.prank(kyb);
+        reg.registerInstitution(INST, OWNER, instAdmin);
+        kc = sbt.mint(carol);
+        vm.prank(instAdmin);
+        reg.offerStaff(INST, kc);
+        vm.prank(carol);
+        reg.acceptStaff(INST, kc);
+        vm.prank(instAdmin);
+        nodeI = reg.registerNode(keccak256("node-i"), new bytes(64), kc, INST, 2);
+        vm.prank(carol);
+        nodeC = reg.registerNode(keccak256("node-c"), new bytes(64), kc, bytes32(0), 0);
+    }
+
+    function _bindInst(bytes32 group, bytes32 node, bytes32 ed, uint256 vrfX, bytes32 bls) internal {
+        vm.prank(instAdmin);
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), _vrf(vrfX), _bls(bls), new bytes(96));
+    }
+
+    function test_institutionKeySetBindsToTheOwnerGroupNotAPerson() public {
+        (uint256 kc, bytes32 nodeI,) = _institutionSetup();
+        _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
+        ValidatorRegistryV2.KeySet memory ks = reg.institutionKeySetOf(OWNER);
+        assertTrue(ks.live);
+        assertEq(ks.nodeId, nodeI);
+        ValidatorRegistryV2.KeyHolder memory h = reg.keyHolderOf(keccak256("ed-i"));
+        assertEq(h.kind, reg.KEY_INSTITUTION());
+        assertEq(h.ownerGroup, OWNER);
+        assertEq(h.tokenId, 0, "bound to no person");
+        assertFalse(reg.keySetOf(kc).live, "the staff operator's own key slot is untouched");
+        assertEq(reg.institutionBindNonce(OWNER), 1);
+    }
+
+    /// TRIPWIRE: a staff member's key carries only her own weight; it can never be bound as the
+    /// institution's key, for any key kind.
+    function test_staffKeyCannotCastInstitutionWeight() public {
+        (uint256 kc, bytes32 nodeI, bytes32 nodeC) = _institutionSetup();
+        vm.prank(carol);
+        reg.bindKeys(kc, nodeC, keccak256("ed-c"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+        bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-c")));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-c"), new bytes(64), _vrf(900), _bls(keccak256("bls-i")), new bytes(96));
+        h = keccak256(abi.encode("vrf-p256", keccak256(abi.encode(uint256(700), uint256(701)))));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(700), _bls(keccak256("bls-i")), new bytes(96));
+        h = keccak256(abi.encode("bls12-381", keccak256(_bls(keccak256("bls-c")))));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(900), _bls(keccak256("bls-c")), new bytes(96));
+        ValidatorRegistryV2.KeyHolder memory k = reg.keyHolderOf(keccak256("ed-c"));
+        assertEq(k.kind, reg.KEY_TOKEN());
+        assertEq(k.tokenId, kc);
+        assertEq(k.ownerGroup, bytes32(0), "a staff key names no owner group");
+    }
+
+    /// TRIPWIRE: an institution key never carries individual weight: it cannot be bound to a token.
+    function test_institutionKeyCannotCarryIndividualWeight() public {
+        (uint256 kc, bytes32 nodeI, bytes32 nodeC) = _institutionSetup();
+        _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
+        bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindKeys(kc, nodeC, keccak256("ed-i"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+        h = keccak256(abi.encode("bls12-381", keccak256(_bls(keccak256("bls-i")))));
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindKeys(kc, nodeC, keccak256("ed-c"), new bytes(64), _vrf(700), _bls(keccak256("bls-i")), new bytes(96));
+        // Nor can a staff member bind personal keys on the institution's node.
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
+        reg.bindKeys(kc, nodeI, keccak256("ed-c"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+    }
+
+    function test_institutionKeyRefusals() public {
+        (, bytes32 nodeI, bytes32 nodeC) = _institutionSetup();
+        // not the admin (the staff operator included)
+        vm.prank(carol);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotOwnerGroupAdmin.selector, OWNER));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        // a node on own hardware
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeC));
+        reg.bindInstitutionKeys(OWNER, nodeC, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        // a node of another owner group
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
+        reg.bindInstitutionKeys(OWNER2, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        // same PoP rules: lengths
+        vm.prank(instAdmin);
+        vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(95));
+        // bad signatures
+        _verifiers(false, true);
+        vm.prank(instAdmin);
+        vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        _verifiers(true, false);
+        vm.prank(instAdmin);
+        vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        _verifiers(true, true);
+        // one live set per group
+        _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.InstitutionKeysAlreadyBound.selector, OWNER));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e2"), new bytes(64), _vrf(2), _bls(keccak256("b2")), new bytes(96));
+        // a retired institution's node cannot sign
+        vm.prank(instAdmin);
+        reg.unbindInstitutionKeys(OWNER, INST);
+        vm.prank(kyb);
+        reg.retireInstitution(INST);
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e3"), new bytes(64), _vrf(3), _bls(keccak256("b3")), new bytes(96));
+    }
+
+    function test_institutionKeyRotationAndSigningNodeRemoval() public {
+        (uint256 kc, bytes32 nodeI,) = _institutionSetup();
+        _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
+        vm.prank(instAdmin);
+        reg.unbindInstitutionKeys(OWNER, INST);
+        assertFalse(reg.institutionKeySetOf(OWNER).live);
+        bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
+        vm.prank(instAdmin);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(901), _bls(keccak256("bls-j")), new bytes(96));
+        _bindInst(OWNER, nodeI, keccak256("ed-j"), 901, keccak256("bls-j"));
+        assertEq(reg.institutionBindNonce(OWNER), 2);
+        vm.prank(instAdmin);
+        reg.removeNode(nodeI);
+        assertFalse(reg.institutionKeySetOf(OWNER).live, "keys live only on a live institution node");
+        assertEq(reg.instNodesOf(kc), 0);
+    }
+
+    function test_bindInstitutionKeysDigestDiffersFromTokenDigest() public view {
+        bytes32 g = bytes32(uint256(1));
+        bytes32 d = reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0);
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0), "domain separated");
+        assertTrue(d != reg.bindInstitutionKeysDigest(bytes32(uint256(9)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0));
+        assertTrue(d != reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 1));
+    }
 }

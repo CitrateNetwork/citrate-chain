@@ -62,6 +62,9 @@ contract ValidatorRegistryV2 {
     bytes32 public constant BIND_KEYS_TYPEHASH = keccak256(
         "BindKeys(uint256 chainId,address registry,uint256 tokenId,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 blsKeyHash,uint256 nonce)"
     );
+    bytes32 public constant BIND_INSTITUTION_KEYS_TYPEHASH = keccak256(
+        "BindInstitutionKeys(uint256 chainId,address registry,bytes32 ownerGroup,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 blsKeyHash,uint256 nonce)"
+    );
     uint256 public constant BLS_PUBKEY_LEN = 48; // BLS12-381 min-pk, G1 compressed
     uint256 public constant BLS_POP_LEN = 96; // G2 compressed, IETF BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
 
@@ -116,6 +119,24 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => bool) public consensusKeyUsed; // keccak256(kind, key): a key binds once, ever (INV-C5)
     mapping(uint256 => uint256) public bindNonce;
 
+    /// @notice Institution weight is cast by ONE key set per beneficial-owner group, bound to the
+    ///         group and never to a person (owner 2026-11-30 07:05Z); staff keys carry only their
+    ///         own individual weight.
+    mapping(bytes32 => KeySet) private _instKeys;
+    mapping(bytes32 => uint256) public institutionBindNonce;
+
+    /// @notice Who a validator key casts for: KEY_NONE, KEY_TOKEN (individual weight of tokenId) or
+    ///         KEY_INSTITUTION (institution weight of ownerGroup). Set once, at binding.
+    uint8 public constant KEY_NONE = 0;
+    uint8 public constant KEY_TOKEN = 1;
+    uint8 public constant KEY_INSTITUTION = 2;
+    struct KeyHolder {
+        uint8 kind;
+        uint256 tokenId;
+        bytes32 ownerGroup;
+    }
+    mapping(bytes32 => KeyHolder) private _keyHolder; // by validator ed25519 key
+
     mapping(bytes32 => Institution) public institutions;
     mapping(bytes32 => mapping(uint256 => bool)) public staffOffered;
     mapping(uint256 => bytes32) public staffOf;          // INV-W6: at most one institution per token
@@ -149,6 +170,10 @@ contract ValidatorRegistryV2 {
         uint256 indexed tokenId, bytes32 indexed nodeId, bytes32 edKey, bytes32 vrfKeyHash, bytes32 blsKeyHash
     );
     event KeysUnbound(uint256 indexed tokenId, bytes32 indexed nodeId);
+    event InstitutionKeysBound(
+        bytes32 indexed ownerGroup, bytes32 indexed nodeId, bytes32 edKey, bytes32 vrfKeyHash, bytes32 blsKeyHash
+    );
+    event InstitutionKeysUnbound(bytes32 indexed ownerGroup, bytes32 indexed nodeId);
     event NodeRemoved(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId);
 
     error ZeroAddress();
@@ -179,6 +204,9 @@ contract ValidatorRegistryV2 {
     error KeyUsed(bytes32 keyHash);
     error BadKeyLength();
     error BadKeySignature();
+    error InstitutionKeysAlreadyBound(bytes32 ownerGroup);
+    error InstitutionKeysNotBound(bytes32 ownerGroup);
+    error NotOwnerGroupAdmin(bytes32 ownerGroup);
 
     constructor(
         address ceremonyDeployer_,
@@ -377,6 +405,11 @@ contract ValidatorRegistryV2 {
         } else {
             Institution storage inst = institutions[instId];
             if (msg.sender != inst.admin && !_isHolder(tokenId)) revert NotNodeController(nodeId);
+            KeySet storage iks = _instKeys[inst.beneficialOwner];
+            if (iks.live && iks.nodeId == nodeId) {
+                iks.live = false;
+                emit InstitutionKeysUnbound(inst.beneficialOwner, nodeId);
+            }
             inst.nodes -= 1;
             if (inst.active) {
                 ownerNodes[inst.beneficialOwner] -= 1;
@@ -396,8 +429,8 @@ contract ValidatorRegistryV2 {
     ///         0x0120 and the P-256 verifier); the BLS proof of possession is stored and checked
     ///         by every node in registry_sync, because the Citrate EVM has no BLS12-381
     ///         precompile (a key set whose PoP fails carries no consensus weight, INV-C4).
-    ///         Every key binds once, ever, to one token (INV-C5). Institution key sets wait on
-    ///         the C1-3 decision on who casts institution weight.
+    ///         Every key binds once, ever, to one holder (INV-C5); institution key sets bind
+    ///         through bindInstitutionKeys.
     function bindKeys(
         uint256 tokenId,
         bytes32 nodeId,
@@ -408,28 +441,17 @@ contract ValidatorRegistryV2 {
         bytes calldata blsPop
     ) external {
         _onlyHolder(tokenId);
-        if (!sbt.isLive(tokenId)) revert TokenNotLive(tokenId);
+        if (!_sbt().isLive(tokenId)) revert TokenNotLive(tokenId);
         Node storage n = nodes[nodeId];
         if (!n.live || n.tokenId != tokenId || n.instId != bytes32(0)) revert NotSigningNode(nodeId);
         KeySet storage ks = _keys[tokenId];
         if (ks.live) revert KeysAlreadyBound(tokenId);
-        if (blsKey.length != BLS_PUBKEY_LEN || blsPop.length != BLS_POP_LEN) revert BadKeyLength();
-        bytes32 vrfHash = keccak256(abi.encode(vrf[0], vrf[1]));
-        bytes32 blsHash = keccak256(blsKey);
-        _useKey(keccak256(abi.encode("ed25519", edKey)));
-        _useKey(keccak256(abi.encode("vrf-p256", vrfHash)));
-        _useKey(keccak256(abi.encode("bls12-381", blsHash)));
+        (bytes32 vrfHash, bytes32 blsHash) = _keyHashes(vrf, blsKey, blsPop);
         bytes32 digest = bindKeysDigest(tokenId, nodeId, edKey, vrfHash, blsHash, bindNonce[tokenId]);
-        if (!_ed25519Verify(edKey, edSig, abi.encodePacked(digest))) revert BadKeySignature();
-        if (!P256.verifySignature(digest, vrf[2], vrf[3], vrf[0], vrf[1])) revert BadKeySignature();
+        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash, blsHash);
         bindNonce[tokenId] += 1;
-        ks.nodeId = nodeId;
-        ks.edKey = edKey;
-        ks.vrfX = vrf[0];
-        ks.vrfY = vrf[1];
-        ks.blsKey = blsKey;
-        ks.blsPop = blsPop;
-        ks.live = true;
+        _keyHolder[edKey] = KeyHolder(KEY_TOKEN, tokenId, bytes32(0));
+        _store(ks, nodeId, edKey, vrf, blsKey, blsPop);
         emit KeysBound(tokenId, nodeId, edKey, vrfHash, blsHash);
     }
 
@@ -460,6 +482,84 @@ contract ValidatorRegistryV2 {
 
     function keySetOf(uint256 tokenId) external view returns (KeySet memory) {
         return _keys[tokenId];
+    }
+
+    /// @notice The admin of an active institution in ownerGroup binds the group's one institution
+    ///         key set to a live node on that institution's hardware. Same rules as bindKeys: the
+    ///         ed25519 and VRF keys sign the digest, the BLS PoP is checked by every node (INV-C4),
+    ///         every key binds once, ever, across token and institution key sets (INV-C5), so a staff
+    ///         key can never cast institution weight and an institution key never individual weight.
+    function bindInstitutionKeys(
+        bytes32 ownerGroup,
+        bytes32 nodeId,
+        bytes32 edKey,
+        bytes calldata edSig,
+        uint256[4] calldata vrf, // x, y, r, s
+        bytes calldata blsKey,
+        bytes calldata blsPop
+    ) external {
+        Node storage n = nodes[nodeId];
+        if (!n.live || n.instId == bytes32(0)) revert NotSigningNode(nodeId);
+        Institution storage inst = institutions[n.instId];
+        if (!inst.active || inst.beneficialOwner != ownerGroup) revert NotSigningNode(nodeId);
+        if (msg.sender != inst.admin) revert NotOwnerGroupAdmin(ownerGroup);
+        KeySet storage ks = _instKeys[ownerGroup];
+        if (ks.live) revert InstitutionKeysAlreadyBound(ownerGroup);
+        (bytes32 vrfHash, bytes32 blsHash) = _keyHashes(vrf, blsKey, blsPop);
+        bytes32 digest =
+            bindInstitutionKeysDigest(ownerGroup, nodeId, edKey, vrfHash, blsHash, institutionBindNonce[ownerGroup]);
+        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash, blsHash);
+        institutionBindNonce[ownerGroup] += 1;
+        _keyHolder[edKey] = KeyHolder(KEY_INSTITUTION, 0, ownerGroup);
+        _store(ks, nodeId, edKey, vrf, blsKey, blsPop);
+        emit InstitutionKeysBound(ownerGroup, nodeId, edKey, vrfHash, blsHash);
+    }
+
+    /// @notice Rotation by the admin of an active institution in the group (old keys stay burned).
+    function unbindInstitutionKeys(bytes32 ownerGroup, bytes32 viaInstId) external {
+        Institution storage inst = institutions[viaInstId];
+        if (!inst.active || inst.beneficialOwner != ownerGroup || msg.sender != inst.admin) {
+            revert NotOwnerGroupAdmin(ownerGroup);
+        }
+        KeySet storage ks = _instKeys[ownerGroup];
+        if (!ks.live) revert InstitutionKeysNotBound(ownerGroup);
+        ks.live = false;
+        emit InstitutionKeysUnbound(ownerGroup, ks.nodeId);
+    }
+
+    function bindInstitutionKeysDigest(
+        bytes32 ownerGroup,
+        bytes32 nodeId,
+        bytes32 edKey,
+        bytes32 vrfKeyHash,
+        bytes32 blsKeyHash,
+        uint256 nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                BIND_INSTITUTION_KEYS_TYPEHASH,
+                block.chainid,
+                address(this),
+                ownerGroup,
+                nodeId,
+                edKey,
+                vrfKeyHash,
+                blsKeyHash,
+                nonce
+            )
+        );
+    }
+
+    function institutionKeySetOf(bytes32 ownerGroup) external view returns (KeySet memory) {
+        return _instKeys[ownerGroup];
+    }
+
+    /// @notice What a validator key may cast: a token's individual weight or an owner group's
+    ///         institution weight, never both (KEY_NONE for an unknown key). The node weighs a
+    ///         vote by this: individualWeight(tokenId), or the group's ownerWeightQ from
+    ///         computeWeights, and only while the key set is live.
+    function keyHolderOf(bytes32 edKey) external view returns (KeyHolder memory) {
+        return _keyHolder[edKey];
     }
 
     // ───────────────────────────────── views ─────────────────────────────────
@@ -616,6 +716,49 @@ contract ValidatorRegistryV2 {
 
     function _onlyHolder(uint256 tokenId) private view {
         if (!_isHolder(tokenId)) revert NotTokenHolder(tokenId);
+    }
+
+    function _keyHashes(uint256[4] calldata vrf, bytes calldata blsKey, bytes calldata blsPop)
+        private
+        pure
+        returns (bytes32 vrfHash, bytes32 blsHash)
+    {
+        if (blsKey.length != BLS_PUBKEY_LEN || blsPop.length != BLS_POP_LEN) revert BadKeyLength();
+        vrfHash = keccak256(abi.encode(vrf[0], vrf[1]));
+        blsHash = keccak256(blsKey);
+    }
+
+    /// One namespace for token and institution key sets: a key binds once, ever, to one holder.
+    function _burnAndVerify(
+        bytes32 digest,
+        bytes32 edKey,
+        bytes calldata edSig,
+        uint256[4] calldata vrf,
+        bytes32 vrfHash,
+        bytes32 blsHash
+    ) private {
+        _useKey(keccak256(abi.encode("ed25519", edKey)));
+        _useKey(keccak256(abi.encode("vrf-p256", vrfHash)));
+        _useKey(keccak256(abi.encode("bls12-381", blsHash)));
+        if (!_ed25519Verify(edKey, edSig, abi.encodePacked(digest))) revert BadKeySignature();
+        if (!P256.verifySignature(digest, vrf[2], vrf[3], vrf[0], vrf[1])) revert BadKeySignature();
+    }
+
+    function _store(
+        KeySet storage ks,
+        bytes32 nodeId,
+        bytes32 edKey,
+        uint256[4] calldata vrf,
+        bytes calldata blsKey,
+        bytes calldata blsPop
+    ) private {
+        ks.nodeId = nodeId;
+        ks.edKey = edKey;
+        ks.vrfX = vrf[0];
+        ks.vrfY = vrf[1];
+        ks.blsKey = blsKey;
+        ks.blsPop = blsPop;
+        ks.live = true;
     }
 
     function _useKey(bytes32 h) private {
