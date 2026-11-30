@@ -99,14 +99,28 @@ contract A2CGovernorTest is Test {
         assertEq(gov.attestorCounted(id, ATT_B), 3);
     }
 
-    /// The SBT's own counted share (countedForAttestorVote) binds when it is lower.
+    /// The SBT's own counted share at the snapshot (countedForAttestorVoteAt) binds when it is lower.
     function test_attestorClassUsesSbtCountedShareWhenLower() public {
         sbt.setCountedForAttestor(ATT_A, 2);
         uint256 id = _proposeClass(SbtGovernor.ProposalClass.Attestor);
         for (uint256 k = 1; k <= 6; ++k) _sealedVote(id, k, FOR, _none());
         _revealAll(id);
         (uint256 f,,) = gov.tally(id);
-        assertEq(f, 2, "countedForAttestorVote(A) = 2");
+        assertEq(f, 2, "countedForAttestorVoteAt(A, snapshot) = 2");
+    }
+
+    /// TOK-REV-9 on #567: the cap is taken at the snapshot. Lapses synced mid-vote (or a changed
+    /// attestor cap) lower the SBT's CURRENT counted share, but not A's counted total here.
+    function test_attestorCapFixedAtSnapshot() public {
+        sbt.setCountedForAttestor(ATT_A, 3);
+        _skip(1);
+        uint256 id = _proposeClass(SbtGovernor.ProposalClass.Attestor);
+        _skip(1);
+        sbt.setCountedForAttestor(ATT_A, 1); // e.g. permissionless syncAttestation of lapsed A tokens
+        for (uint256 k = 1; k <= 6; ++k) _sealedVote(id, k, FOR, _none());
+        _revealAll(id);
+        (uint256 f,,) = gov.tally(id);
+        assertEq(f, 3, "A's cap is min(3 at the snapshot, floor(33% x 10)) = 3, not the moved 1");
     }
 
     /// Delegators count against their OWN mint attestor's cap, not the voter's.

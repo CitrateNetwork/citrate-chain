@@ -74,22 +74,22 @@ contract FixtureElectorate is ISbtElectorate {
     // INV-I8 (A2C-05): the mint attestor of each token and its counted share (MemberSBTv2 #530
     // computes min(live tokens it backed, its cap share of the live electorate)); unset = no bound.
     mapping(uint256 => address) internal _attestor;
-    mapping(address => uint256) internal _countedFor;
-    mapping(address => bool) internal _countedSet;
+    mapping(address => Point[]) internal _countedFor; // v = counted share + 1 (0 = unset: no bound)
 
     function setAttestor(uint256 id, address a) external {
         _attestor[id] = a;
     }
 
     function setCountedForAttestor(address a, uint256 n) external {
-        _countedFor[a] = n;
-        _countedSet[a] = true;
+        _push(_countedFor[a], n + 1);
     }
 
     function mintAttestorOf(uint256 id) external view returns (address) { return _attestor[id]; }
 
-    function countedForAttestorVote(address a) external view returns (uint256) {
-        return _countedSet[a] ? _countedFor[a] : type(uint256).max;
+    /// @dev As MemberSBTv2 must answer it: the counted share once every change with time <= t applied.
+    function countedForAttestorVoteAt(address a, uint64 t) external view returns (uint256) {
+        uint256 v = _at(_countedFor[a], t);
+        return v == 0 ? type(uint256).max : v - 1;
     }
 }
 
