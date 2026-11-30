@@ -153,7 +153,8 @@ contract MemberMigrationTest is Test {
         v1.revoke(1);
         assertFalse(v1.isActive(1));
         vm.warp(block.timestamp + 30 days);
-        assertTrue(v2.isActive(2));
+        // owner 2026-11-30 05:20Z: a lapsed token does not vote until it re-proves
+        assertFalse(v2.isActive(2));
         assertFalse(v2.isAttested(2));
         assertFalse(v2.isPayoutEligible(2));
     }

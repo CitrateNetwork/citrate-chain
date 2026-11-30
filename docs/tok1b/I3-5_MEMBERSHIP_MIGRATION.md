@@ -43,7 +43,7 @@ new chain. The genesis builder (GEN-S1) therefore imports no legacy membership s
 | `isKycVerified(tokenId)` | no flag: a v2 token exists only behind a KYC-individual attestation; money out additionally needs a fresh re-proof (`attestedUntil`, I3-8) |
 | term (`termStart`, `termEnd`, `renewTerm`) | no term on the token: the attestor revokes a lapsed credential (zeroes its leaf and posts a new root); `attestedUntil` = proof time + 30 days, refreshed by the I3-8 re-proof (TOK-ZK) |
 | quarantine by the owner key | `suspend` by the slasher only (consensus misconduct; bound once); `unsuspend` by the slasher or governance |
-| revoke (burn) by the owner key | no equivalent: governance holds no power over a token and nothing burns one (paper G.7). The attestor revokes the credential; the token lapses after d (`isAttested` false: no weight, no payouts) |
+| revoke (burn) by the owner key | no equivalent: governance holds no power over a token and nothing burns one (paper G.7). The attestor revokes the credential; the token lapses after d (`isAttested` false: no weight, no payouts, and no vote until it re-proves, owner 2026-11-30 05:20Z; `syncAttestation` moves it out of the live count) |
 | revoked sub can never re-mint (v1 Q1) | the nullifier stays used for ever, so the same secret never mints a second token; the attestor's one-person gate (identity I1-2) refuses a fresh credential for the same person |
 | token ids from 0 | token ids from 1 (0 means none in `memberOf`) |
 | `tokenURI` with wallet and subHash attributes | `tokenURI` with the wallet emblem, token id and status only |
