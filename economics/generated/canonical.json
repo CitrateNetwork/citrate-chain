@@ -1,0 +1,209 @@
+{
+  "_generated": "scripts/econ/econ_gen.py from citrate-chain economics/salt-economics.toml; do not edit",
+  "source_sha256": "4ba1b109eaf789b8e1656fd7fb44b36a6552be2c692e55447654bd48b158529e",
+  "config": {
+    "schema_version": 1,
+    "units": {
+      "decimals": 18,
+      "seconds_per_day": 86400,
+      "seconds_per_year": 31557600,
+      "seconds_per_month": 2629800
+    },
+    "supply": {
+      "max_supply_salt": 1000000000
+    },
+    "allocation": {
+      "EMISSION_POOL": 5000,
+      "NODE_GRANT_POOL": 300,
+      "TEAM_VESTING": 500,
+      "TREASURY": 1900,
+      "RESERVE_A": 1700,
+      "RESERVE_B": 400,
+      "RESERVE_C": 200
+    },
+    "vesting": {
+      "TEAM_VESTING": {
+        "vest_months": 48,
+        "cliff_months": 12
+      }
+    },
+    "emission": {
+      "first_epoch_salt": 20000000,
+      "halving_period_months": 24,
+      "floor_salt_per_year": 2500000,
+      "consensus_share_bps": 6000,
+      "participation_share_bps": 4000,
+      "topup_max_bps_of_base": 10000,
+      "topup_twap_days": 90,
+      "topup_min_venues": 3
+    },
+    "beta": {
+      "release_salt_per_month": 1000000,
+      "duration_min_months": 4,
+      "duration_max_months": 6,
+      "per_identity_cap_bps": 50
+    },
+    "grant_pool": {
+      "treasury_topup_cap_bps_per_year": 100
+    },
+    "weight": {
+      "stake_factor_min": 1,
+      "stake_factor_max": 2,
+      "stake_factor_max_at_multiple": 4,
+      "fleet_full_count_nodes": 100,
+      "fleet_sqrt_coefficient": 10,
+      "fleet_staff_multiplier": 2,
+      "fleet_q_frac_bits": 16,
+      "institution_pool_cap_bps": 2500,
+      "base_stake_max_move_bps_per_month": 2500,
+      "base_tier_stake_cap_bps_of_circulating": 2500,
+      "institution_cap": [
+        {
+          "min_institutions": 0,
+          "cap_bps": 100
+        },
+        {
+          "min_institutions": 200,
+          "cap_bps": 50
+        },
+        {
+          "min_institutions": 1000,
+          "cap_bps": 25
+        }
+      ]
+    },
+    "identity": {
+      "revocation_time_limit_days": 30,
+      "reproof_interval_days": 30
+    },
+    "committee": {
+      "epoch_seconds": 3600,
+      "committee_size": 10000,
+      "full_set_below_multiple": 10,
+      "quorum_num": 2,
+      "quorum_den": 3,
+      "liveness_missed_steps": 24
+    },
+    "fees": {
+      "marketplace_fee_bps": 1000,
+      "marketplace_fee_max_bps": 1500,
+      "burn_share_bps": 5000,
+      "stakers_share_bps": 2500,
+      "treasury_share_bps": 2500,
+      "base_fee_burned": true
+    },
+    "staking": {
+      "tier": [
+        {
+          "lock_months": 0,
+          "multiplier_bps": 10000
+        },
+        {
+          "lock_months": 3,
+          "multiplier_bps": 11000
+        },
+        {
+          "lock_months": 6,
+          "multiplier_bps": 12500
+        },
+        {
+          "lock_months": 12,
+          "multiplier_bps": 15000
+        }
+      ]
+    },
+    "governance": {
+      "voter_min_sbt_age_days": 30,
+      "delegation_expiry_months": 12,
+      "delegation_cap_bps_of_live_sbts": 10,
+      "delegation_max_hops": 1,
+      "emergency_multisig_threshold": 3,
+      "emergency_multisig_signers": 5,
+      "guardian_threshold": 2,
+      "guardian_signers": 3,
+      "privileged_expiry_months_after_gm": 12,
+      "immutable": [
+        "supply.max_supply_salt",
+        "emission.halving_period_months",
+        "allocation"
+      ]
+    },
+    "oracle": {
+      "min_venues": 3
+    },
+    "genesis": {
+      "chain_id": 40204,
+      "nonce_floor_margin": 1000
+    },
+    "tla": {
+      "supply_unit_salt": 100000
+    }
+  },
+  "open": [
+    "units.calendar (Julian year assumed)",
+    "governance.timelock_seconds (INV-P2)",
+    "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
+    "governance.quorum_and_thresholds_per_class",
+    "oracle.staleness_seconds (INV-O2, INV-E8)",
+    "oracle.max_move_bps_per_update (INV-O3)",
+    "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
+    "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
+    "staking.loyalty_multiplier"
+  ],
+  "derived": {
+    "max_supply_grains": "1000000000000000000000000000",
+    "allocation_salt": {
+      "allocation.EMISSION_POOL": 500000000,
+      "allocation.NODE_GRANT_POOL": 30000000,
+      "allocation.TEAM_VESTING": 50000000,
+      "allocation.TREASURY": 190000000,
+      "allocation.RESERVE_A": 170000000,
+      "allocation.RESERVE_B": 40000000,
+      "allocation.RESERVE_C": 20000000
+    },
+    "emission_schedule": [
+      {
+        "epoch": 0,
+        "ends_after_years": 2,
+        "base_salt": 20000000,
+        "cumulative_base_salt": 20000000,
+        "cumulative_max_with_topup_salt": 40000000
+      },
+      {
+        "epoch": 1,
+        "ends_after_years": 4,
+        "base_salt": 10000000,
+        "cumulative_base_salt": 30000000,
+        "cumulative_max_with_topup_salt": 60000000
+      },
+      {
+        "epoch": 2,
+        "ends_after_years": 6,
+        "base_salt": 5000000,
+        "cumulative_base_salt": 35000000,
+        "cumulative_max_with_topup_salt": 70000000
+      },
+      {
+        "epoch": 3,
+        "ends_after_years": 8,
+        "base_salt": 5000000,
+        "cumulative_base_salt": 40000000,
+        "cumulative_max_with_topup_salt": 80000000
+      },
+      {
+        "epoch": 4,
+        "ends_after_years": 10,
+        "base_salt": 5000000,
+        "cumulative_base_salt": 45000000,
+        "cumulative_max_with_topup_salt": 90000000
+      },
+      {
+        "epoch": 5,
+        "ends_after_years": 12,
+        "base_salt": 5000000,
+        "cumulative_base_salt": 50000000,
+        "cumulative_max_with_topup_salt": 100000000
+      }
+    ]
+  }
+}

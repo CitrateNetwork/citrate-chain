@@ -1,0 +1,167 @@
+# salt-economics.toml: the one home of the TOK1B (1B SALT genesis) economic constants.
+#
+# created: 2026-11-30
+# branch: feat/tok1b-e0-econ-toml
+# author: Larry Klosowski
+# status: draft (TOK1B ECON-S0 E0-1; values pending gate G1)
+#
+# Every consumer is GENERATED from this file by scripts/econ/econ_gen.py:
+#   core/economics/src/generated.rs                 (Rust constants)
+#   contracts/src/lib/SaltEconomics.sol             (Solidity constants; emitter owned by E0-2-sol)
+#   specs/tla/tok1b/generated/constants.tla         (TLA+ constants module, model units)
+#   economics/generated/constants.md                (white-paper constant tables)
+#   economics/generated/canonical.json              (citrate-simulation salt_1b/canonical.json)
+# scripts/ci/econ_parity_tripwire.sh regenerates every consumer and fails on any diff.
+# Do not hand-edit a generated file; change this file and run `python3 scripts/econ/econ_gen.py`.
+#
+# Sources (Rule 0): white paper v0.4 Parts D.5, E.9, G, H and Internal annex 1; the TOK1B
+# planset 03_TLA_SPECS register and 04_FEATURES_BDD. Each value names its invariant.
+# Representation rules: integers only; shares in basis points (1 bp = 0.01%); amounts in whole
+# SALT (the generator derives grains = SALT x 10^decimals); durations in seconds, days or months
+# as the key name says. A value the sources do not fix is listed under [open] with no value,
+# and no consumer may invent one.
+
+schema_version = 1
+
+[units]
+decimals = 18                      # 1 SALT = 10^18 grains
+# Calendar used to turn months and years into seconds. The paper states emission per unit of
+# time (H.5) but fixes no calendar; the Julian year (365.25 days) is used so that 12 months are
+# exactly one year. Listed under [open] until confirmed.
+seconds_per_day = 86_400
+seconds_per_year = 31_557_600      # 365.25 x 86,400
+seconds_per_month = 2_629_800      # seconds_per_year / 12
+
+[supply]
+max_supply_salt = 1_000_000_000    # INV-S1, INV-S2 (G.2 total)
+
+# Genesis allocation, basis points of max supply; must sum to 10,000 (INV-S2).
+# Neutral identifiers (owner-approved 2026-11-30). Amounts only.
+[allocation]
+EMISSION_POOL = 5_000              # 500,000,000 SALT; released only by beta releases and emission (INV-E1..E7)
+NODE_GRANT_POOL = 300              # 30,000,000 SALT; granted node stake (INV-G1..G5)
+TEAM_VESTING = 500                 # 50,000,000 SALT; vesting below (INV-V1)
+TREASURY = 1_900                   # 190,000,000 SALT; held by a timelocked contract (INV-T2)
+RESERVE_A = 1_700                  # 170,000,000 SALT
+RESERVE_B = 400                    # 40,000,000 SALT
+RESERVE_C = 200                    # 20,000,000 SALT
+
+[vesting.TEAM_VESTING]
+vest_months = 48                   # INV-V1: 4-year vest
+cliff_months = 12                  # INV-V1: 1-year cliff
+
+[emission]
+first_epoch_salt = 20_000_000      # INV-E1: released over the first halving epoch after T0 (H.5)
+halving_period_months = 24         # INV-E1, INV-P4 (not governable)
+floor_salt_per_year = 2_500_000    # INV-E3
+consensus_share_bps = 6_000        # INV-E6: block production and finality committees
+participation_share_bps = 4_000    # INV-E6: verification and availability
+topup_max_bps_of_base = 10_000     # INV-E5: top-up per period <= base emission (total <= 2 x base)
+topup_twap_days = 90               # INV-E8: trigger reads a 90-day TWAP
+topup_min_venues = 3               # INV-E8: from >= 3 independent venues
+
+[beta]
+release_salt_per_month = 1_000_000 # INV-E7: flat, from the emission pool, off the halving clock
+duration_min_months = 4            # E.9
+duration_max_months = 6            # E.9
+per_identity_cap_bps = 50          # INV-E9: per identity <= 0.5% of the beta pool
+
+[grant_pool]
+treasury_topup_cap_bps_per_year = 100   # INV-G4: replenishment <= 1% of max supply per year
+
+[weight]
+stake_factor_min = 1               # INV-W2: the granted stake gives weight 1
+stake_factor_max = 2               # INV-W2, INV-W5: W_MAX
+stake_factor_max_at_multiple = 4   # 04 F3: stake 4 x s_min reaches the maximum factor
+fleet_full_count_nodes = 100       # INV-W3: fleet(N) = N for N <= 100
+fleet_sqrt_coefficient = 10        # INV-W3: else 100 + 10 x isqrt(N - 100)
+fleet_staff_multiplier = 2         # INV-W3: <= 2 x distinct verified staff operators
+fleet_q_frac_bits = 16             # INV-W3: Q16.16 fixed point
+institution_pool_cap_bps = 2_500   # INV-W4: all institutions <= 25% of total weight
+base_stake_max_move_bps_per_month = 2_500        # R4: base stake moves at most 25% a month
+base_tier_stake_cap_bps_of_circulating = 2_500   # R4
+
+# INV-W4: per beneficial owner cap, by number of registered institutions (H.3).
+[[weight.institution_cap]]
+min_institutions = 0
+cap_bps = 100                      # 1% at launch
+[[weight.institution_cap]]
+min_institutions = 200
+cap_bps = 50                       # 0.5%
+[[weight.institution_cap]]
+min_institutions = 1_000
+cap_bps = 25                       # 0.25%
+
+[identity]
+revocation_time_limit_days = 30    # INV-W1, INV-I7: d
+reproof_interval_days = 30         # H.4: non-revocation re-proof every 30 days
+
+[committee]
+epoch_seconds = 3_600              # H.3: one-hour epochs
+committee_size = 10_000            # INV-C1: C
+full_set_below_multiple = 10       # INV-C1: full-set voting while eligible weight < 10 x C
+quorum_num = 2                     # INV-C2: quorum > 2/3 of expected committee weight
+quorum_den = 3
+liveness_missed_steps = 24         # INV-C6
+
+[fees]
+marketplace_fee_bps = 1_000        # INV-F1: 10% of job value
+marketplace_fee_max_bps = 1_500    # INV-P1 bound (04 F5: 30% reverts, bound 15%)
+burn_share_bps = 5_000             # INV-F1, INV-F4: buys and burns SALT
+stakers_share_bps = 2_500          # INV-F1
+treasury_share_bps = 2_500         # INV-F1
+base_fee_burned = true             # INV-F3
+
+# INV-F5: staking tiers (G.4); multipliers fixed by tier, principal never reduced.
+[[staking.tier]]
+lock_months = 0
+multiplier_bps = 10_000
+[[staking.tier]]
+lock_months = 3
+multiplier_bps = 11_000
+[[staking.tier]]
+lock_months = 6
+multiplier_bps = 12_500
+[[staking.tier]]
+lock_months = 12
+multiplier_bps = 15_000
+
+[governance]
+voter_min_sbt_age_days = 30        # INV-V4
+delegation_expiry_months = 12      # INV-V4
+delegation_cap_bps_of_live_sbts = 10   # INV-V4: 0.1%
+delegation_max_hops = 1            # INV-V3 (02 s5: one hop)
+emergency_multisig_threshold = 3   # G.7: 3 of 5
+emergency_multisig_signers = 5
+guardian_threshold = 2             # G.7: 2 of 3
+guardian_signers = 3
+privileged_expiry_months_after_gm = 12   # INV-P5
+# INV-P4: never governable.
+immutable = ["supply.max_supply_salt", "emission.halving_period_months", "allocation"]
+
+[oracle]
+min_venues = 3                     # INV-O1
+
+[genesis]
+chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
+nonce_floor_margin = 1_000         # INV-S4 (02 s6)
+
+# TLA+ model units. TLC integers are 32-bit, so the specs count SALT in units of
+# supply_unit_salt; every amount above must be an exact multiple (the generator checks).
+[tla]
+supply_unit_salt = 100_000
+
+# Constants the register needs but the sources do not fix. The generator emits them as
+# absent (not zero); a consumer that needs one must fail closed until the owner sets it.
+[open]
+names = [
+  "units.calendar (Julian year assumed)",
+  "governance.timelock_seconds (INV-P2)",
+  "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
+  "governance.quorum_and_thresholds_per_class",
+  "oracle.staleness_seconds (INV-O2, INV-E8)",
+  "oracle.max_move_bps_per_update (INV-O3)",
+  "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
+  "attestor.mint_cap_per_epoch (INV-I5) and governance share cap (INV-I8)",
+  "staking.loyalty_multiplier",
+]
