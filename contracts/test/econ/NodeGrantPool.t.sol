@@ -395,6 +395,41 @@ contract NodeGrantPoolTest is PoolFixture {
         assertEq(pool.topUpCapFor(s * 1000), pool.topUpCapFor(s) * 1000, "1T testnet scale is exact");
         assertGt(pool.topUpCapFor(s / 1000), 0, "no rounding to zero");
     }
+
+    /// @notice X8: the views core reads (grant_status.rs) equal the generated constants.
+    function test_viewsEqualGeneratedConstants() public view {
+        assertEq(pool.grantPoolAllocation(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
+        assertEq(pool.grantPoolAllocation(), E.MAX_SUPPLY_GRAINS * E.ALLOCATION_NODE_GRANT_POOL_BPS / 10_000);
+        assertEq(pool.bondRequirement(), GRANT);
+        assertEq(pool.remainingGrantBudget(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
+        assertEq(pool.grantsRemaining(), NODES_PER_POOL);
+    }
+
+    function test_viewsTrackGrants() public {
+        _grant(1, alice);
+        assertEq(pool.remainingGrantBudget(), E.ALLOCATION_NODE_GRANT_POOL_GRAINS - GRANT);
+        assertEq(pool.grantsRemaining(), NODES_PER_POOL - 1);
+    }
+
+    /// @notice SALT SUPPLY SCALE: a pool at 1/1000 of the scale (bucket and grant both divided)
+    ///         reports every amount divided by exactly 1,000, none rounded to zero, and the same
+    ///         number of grants.
+    function test_viewsAtOneThousandthScale() public {
+        uint256 bucket = E.ALLOCATION_NODE_GRANT_POOL_GRAINS / 1000;
+        NodeGrantPool small =
+            new NodeGrantPool(governance, orchestrator, registry, treasury, elig, burner, GRANT / 1000, UNBONDING);
+        vm.deal(address(small), bucket);
+        assertEq(bucket * 1000, E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "bucket divides exactly");
+        assertEq(small.bondRequirement() * 1000, pool.bondRequirement(), "bond divides exactly");
+        assertEq(small.remainingGrantBudget() * 1000, pool.remainingGrantBudget());
+        assertEq(small.grantsRemaining(), pool.grantsRemaining(), "same grant count");
+        assertGt(small.bondRequirement(), 0, "smallest live amount not zero");
+        assertGt(small.topUpCapFor(E.MAX_SUPPLY_GRAINS / 1000), 0);
+        vm.prank(orchestrator);
+        small.grant(1, alice);
+        (,, uint256 granted,,) = small.bondOf(1);
+        assertEq(granted * 1000, GRANT);
+    }
 }
 
 /// @dev Handler for the invariant suite: random walks of the GrantPool actions.

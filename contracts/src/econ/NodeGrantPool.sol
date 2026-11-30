@@ -254,6 +254,29 @@ contract NodeGrantPool is ReentrancyGuard {
         return address(this).balance - totalGranted - totalSelfStake;
     }
 
+    /// @notice The NODE_GRANT_POOL genesis bucket in grains (generated SaltEconomics), for
+    ///         readers that must not copy the constant (core grant_status.rs, X8).
+    function grantPoolAllocation() external pure returns (uint256) {
+        return E.ALLOCATION_NODE_GRANT_POOL_GRAINS;
+    }
+
+    /// @notice The granted bond per node in grains: the stake a grant places, s_min for the
+    ///         registry's stake factor. Successor of MembershipStakeVault's
+    ///         VALIDATOR_STAKE_REQUIREMENT for the 1B genesis.
+    function bondRequirement() external view returns (uint256) {
+        return grantGrains;
+    }
+
+    /// @notice Grain budget left for new grants (same as `available`).
+    function remainingGrantBudget() external view returns (uint256) {
+        return available();
+    }
+
+    /// @notice How many more grants the remaining budget covers.
+    function grantsRemaining() external view returns (uint256) {
+        return available() / grantGrains;
+    }
+
     function bondOf(uint256 tokenId)
         external
         view
