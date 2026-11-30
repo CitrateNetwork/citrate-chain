@@ -13,7 +13,7 @@
 EXTENDS Naturals, FiniteSets, EconConstants
 
 CONSTANTS Members, GrantSize, SelfStakeSet, TopupSet, TreasuryStart, MaxYears, MaxSteps, Mutation
-ASSUME Mutation \in {"none", "exit_to_wallet", "slash_pays_out", "regrant", "topup_uncapped"}
+ASSUME Mutation \in {"none", "exit_to_wallet", "slash_pays_out", "regrant", "topup_uncapped", "exit_burns"}
 
 VARIABLES pool, granted, selfStake, status, everSlashed, wallet, burned, treasury,
           yearTopups, year, steps
@@ -67,7 +67,7 @@ Exit(m) ==
          THEN /\ wallet' = [wallet EXCEPT ![m] = @ + selfStake[m] + granted[m]]
               /\ pool' = pool
          ELSE /\ wallet' = [wallet EXCEPT ![m] = @ + selfStake[m]]
-              /\ pool' = pool + granted[m]
+              /\ pool' = IF Mutation = "exit_burns" THEN pool ELSE pool + granted[m]
     /\ granted' = [granted EXCEPT ![m] = 0]
     /\ selfStake' = [selfStake EXCEPT ![m] = 0]
     /\ status' = [status EXCEPT ![m] = "exited"]

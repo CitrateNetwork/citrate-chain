@@ -16,7 +16,7 @@
 EXTENDS Naturals, Sequences, EconConstants
 
 CONSTANTS InitialPool, Identities, ClaimSet, MaxYears, Mutation
-ASSUME Mutation \in {"none", "early_clock", "topup_above_base", "topup_stale", "beta_no_cap"}
+ASSUME Mutation \in {"none", "early_clock", "topup_above_base", "topup_stale", "beta_no_cap", "split_floor"}
 
 VARIABLES phase, betaMonths, betaOut, claims, year, pool, cumBase, cumTopup,
           lastBase, lastTopup, lastPay, lastCons, lastPart, lastFresh, lastVenues, preT0Halving
@@ -103,7 +103,8 @@ YearEnd ==
             /\ cumBase' = cumBase + base
             /\ cumTopup' = cumTopup + top
             /\ lastBase' = base /\ lastTopup' = top /\ lastPay' = pay
-            /\ lastCons' = cons /\ lastPart' = pay - cons
+            /\ lastCons' = cons
+            /\ lastPart' = IF Mutation = "split_floor" THEN (pay * ParticipationShareBps) \div 10000 ELSE pay - cons
             /\ lastFresh' = fresh /\ lastVenues' = venues
     /\ year' = year + 1
     /\ UNCHANGED <<phase, betaMonths, betaOut, claims, preT0Halving>>
