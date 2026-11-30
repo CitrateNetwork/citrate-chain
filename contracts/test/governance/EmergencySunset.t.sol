@@ -9,23 +9,20 @@ import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedP
 import {FixtureElectorate, Box} from "./SbtGovernor.t.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
+import {GovernanceCeremony} from "./CeremonyBind.t.sol";
 
 /// @title EmergencySunsetTest: TOK1B GOV-S1 G1-3, INV-P5, white paper G.7 privileged roles
-contract EmergencySunsetTest is Test {
+contract EmergencySunsetTest is GovernanceCeremony {
     FixtureElectorate sbt;
     PrivilegedSunset sunset;
     SbtGovernor gov;
     GovernedParameters params;
     Box box;
 
-    uint64 constant VOTING = 3 days;
-    uint64 constant REVEAL = 2 days;
-    uint64 constant TIMELOCK = 2 days;
-    uint64 constant WINDOW = 7 days;
     address bob = address(0xB0B);
     address guardian = address(0x6A12D);
     address emergency = address(0xE3E3);
-    address activator = address(0xAC7);
+    address activator; // the governor, bound on the sunset by the ceremony
     uint256 constant K1 = 1;
     uint256 constant BACKSTOP = 365 days; // test value; the real latest GM is an owner value
     bytes32 FEE;
@@ -56,10 +53,13 @@ contract EmergencySunsetTest is Test {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
         sbt.mint(K1, bob);
-        // Owner Q8: the activator is the governor (deployed next, address precomputed).
-        activator = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        sunset = new PrivilegedSunset(activator, uint64(block.timestamp + BACKSTOP));
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian, sunset);
+        // Block-0 ceremony path (owner Q8: the activator is the governor): CREATE2 factory,
+        // real initcodes, bind, seal. This test contract is the ceremonyDeployer.
+        sunset = PrivilegedSunset(_create2("PrivilegedSunset", _sunsetInit(address(this), uint64(block.timestamp + BACKSTOP))));
+        gov = SbtGovernor(_create2("SbtGovernor", _govInit(ISbtElectorate(address(sbt)), guardian, sunset)));
+        sunset.bindGovernor(address(gov));
+        sunset.seal();
+        activator = address(gov);
         FEE = keccak256("fees.marketplace_fee_bps");
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
@@ -184,7 +184,7 @@ contract EmergencySunsetTest is Test {
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
         this.deploySunset(InitialAdmin.CREATE2_FACTORY, uint64(block.timestamp + 1));
         vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, uint64(block.timestamp)));
-        this.deploySunset(activator, uint64(block.timestamp));
+        this.deploySunset(address(this), uint64(block.timestamp));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
         this.deployGov(guardian,
             PrivilegedSunset(address(0)));
@@ -199,10 +199,11 @@ contract EmergencySunsetTest is Test {
         this.deployParams(address(gov), a, InitialAdmin.CREATE2_FACTORY);
     }
 
-    // Review #519 finding 2: no role may be the account that records GM, and the two multisigs differ.
+    // Review #519 finding 2: no role may be the account that records GM or the ceremony deployer,
+    // and the two multisigs differ.
     function test_roleOverlapRefused() public {
-        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.RoleOverlap.selector, activator));
-        this.deployGov(activator, sunset);
+        vm.expectRevert(abi.encodeWithSelector(SbtGovernor.RoleOverlap.selector, address(this)));
+        this.deployGov(address(this), sunset);
         GovernedParameters.Init[] memory a = new GovernedParameters.Init[](1);
         a[0] = GovernedParameters.Init({id: FEE, value: 1_000, min: 0, max: 1_500, maxStep: 100});
         vm.expectRevert(abi.encodeWithSelector(GovernedParameters.RoleOverlap.selector, activator));
@@ -258,7 +259,7 @@ contract EmergencySunsetTest is Test {
 
     function test_ownerBackstopAcceptedAtGenesis() public {
         vm.warp(1_795_996_800); // 2026-11-30T00:00:00Z
-        PrivilegedSunset s = this.deploySunset(activator, OWNER_LATEST_GM);
+        PrivilegedSunset s = this.deploySunset(address(this), OWNER_LATEST_GM);
         assertEq(s.latestGm(), OWNER_LATEST_GM);
         assertEq(uint256(s.expiresAt()), uint256(OWNER_LATEST_GM) + s.TERM());
     }
@@ -267,28 +268,29 @@ contract EmergencySunsetTest is Test {
     function test_backstopHundredYearsRefused() public {
         uint64 far = uint64(vm.getBlockTimestamp() + 100 * 365 days);
         vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, far));
-        this.deploySunset(activator, far);
+        this.deploySunset(address(this), far);
     }
 
     function test_backstopUint64MaxRefused() public {
         vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, type(uint64).max));
-        this.deploySunset(activator, type(uint64).max);
+        this.deploySunset(address(this), type(uint64).max);
     }
 
     function test_backstopAtFiveYearsAcceptedAndOneSecondMoreRefused() public {
         uint64 limit = uint64(vm.getBlockTimestamp()) + sunset.MAX_BACKSTOP_DELAY();
-        PrivilegedSunset s = this.deploySunset(activator, limit);
+        PrivilegedSunset s = this.deploySunset(address(this), limit);
         assertGt(s.expiresAt(), limit);
         vm.expectRevert(abi.encodeWithSelector(PrivilegedSunset.BadBackstop.selector, limit + 1));
-        this.deploySunset(activator, limit + 1);
+        this.deploySunset(address(this), limit + 1);
     }
 
     // Q8: mainnet is recorded by a timelocked governance proposal (activator = the governor).
     function test_mainnetRecordedByGovernanceProposal() public {
-        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        PrivilegedSunset s = new PrivilegedSunset(predicted, uint64(vm.getBlockTimestamp() + BACKSTOP));
-        SbtGovernor g = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, guardian, s);
-        assertEq(address(g), predicted);
+        PrivilegedSunset s = PrivilegedSunset(_create2("Sunset2", _sunsetInit(address(this), uint64(vm.getBlockTimestamp() + BACKSTOP))));
+        SbtGovernor g = SbtGovernor(_create2("Governor2", _govInit(ISbtElectorate(address(sbt)), guardian, s)));
+        s.bindGovernor(address(g));
+        s.seal();
+        assertEq(s.activator(), address(g));
         vm.prank(bob);
         uint256 id = g.propose(K1, uint8(SbtGovernor.ProposalClass.General), address(s), 0,
             abi.encodeCall(PrivilegedSunset.recordMainnet, ()));
@@ -434,11 +436,12 @@ contract EmergencySunsetTest is Test {
         assertFalse(p.isPaused(address(box)));
     }
 
-    // Finding 2: the sunset's activator must be the governor.
+    // Finding 2: the sunset's activator must be the governor (bound only to a governor that
+    // names this sunset; CeremonyBind.t.sol covers the rest of the bind).
     function test_activatorMustBeGovernor() public {
-        PrivilegedSunset other = new PrivilegedSunset(address(0xAC7), uint64(vm.getBlockTimestamp() + BACKSTOP));
-        vm.expectRevert(SbtGovernor.ActivatorNotGovernor.selector);
-        this.deployGov(guardian, other);
+        PrivilegedSunset other = PrivilegedSunset(_create2("Other", _sunsetInit(address(this), uint64(vm.getBlockTimestamp() + BACKSTOP))));
+        vm.expectRevert(PrivilegedSunset.GovernorMismatch.selector);
+        other.bindGovernor(address(gov));
         assertEq(sunset.activator(), address(gov));
     }
 
