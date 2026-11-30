@@ -91,7 +91,7 @@ jobs:
           BASE_FP: ${{ runner.temp }}/base-fp
         run: |
           set -euo pipefail
-          rm -rf "$COMPONENTS" "$TRUSTED" "$BASE_FP"
+          rm -rf "${COMPONENTS:?}" "${TRUSTED:?}" "${BASE_FP:?}"
           test_rs=core/economics/tests/consensus_fingerprint.rs
           if [ -n "${BASE:-}" ] && git cat-file -e "$BASE:scripts/ci/consensus_fingerprint.py" 2>/dev/null; then
             mkdir -p "$BASE_FP"
