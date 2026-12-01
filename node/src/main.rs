@@ -650,6 +650,8 @@ async fn node_main() -> Result<()> {
                     .and_then(|c| c.chain.vrf_canonical_encoding_height),
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
+            // TOK1B consensus hardening: on only for a listed TOK1B genesis.
+            citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::storage_root_hardening::init_for_genesis(
@@ -1896,6 +1898,16 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             "Canonical ECVRF proof encoding not scheduled (source: {}); proof decoding unchanged",
             vrf_encoding_source
         ),
+    }
+    // TOK1B consensus hardening (strict ed25519 for block signatures and 0x0120, and the
+    // registry-bound RFC 9381 block VRF), published before the DAG store and the executor
+    // are built. On only for a genesis listed in `tok1b_hardening::TOK1B_HARDENED_GENESES`;
+    // every other genesis keeps its rules.
+    if citrate_consensus::tok1b_hardening::init_for_genesis(
+        config.chain.chain_id,
+        running_genesis.as_ref(),
+    ) {
+        info!("TOK1B consensus hardening active for this genesis");
     }
     // Supply-accounting hardening fork height, published before any execution
     // component is built. Not scheduled on 40204 until a release pins it; on a
