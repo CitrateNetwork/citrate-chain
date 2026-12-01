@@ -1,7 +1,8 @@
 # FWA-C3 remediation tripwires (Agentile-Audit v0.2, mandatory for the
 # Class-A signature-trust and access-control classes).
 #
-# Run:  semgrep --config contracts/.semgrep/fwa-c3-tripwires.yml contracts/src
+# Run (from contracts/):  semgrep --config .semgrep/fwa-c3-tripwires.yml .
+# The includes are anchored to the scan root, so vendored lib/**/src/ trees are not scanned.
 #
 # These permanently guard against silent re-introduction of the fixed bug
 # classes. CI should fail on any match. Audit ref:
@@ -20,7 +21,7 @@ rules:
       - pattern: ecrecover(...)
     paths:
       include:
-        - "src/**/*.sol"
+        - "/src/**/*.sol"
 
   - id: fwa-c3-03-forwarder-call-without-2771-sender
     languages: [solidity]
@@ -34,7 +35,7 @@ rules:
     patterns:
       - pattern: $T.call($DATA)
       - pattern-not: $T.call(abi.encodePacked(...))
-      - pattern-not: $T.call{value: $V}(abi.encodePacked(...))
+      - pattern-not: '$T.call{value: $V}(abi.encodePacked(...))'
     paths:
       include:
-        - "src/edu/Forwarder.sol"
+        - "/src/edu/Forwarder.sol"

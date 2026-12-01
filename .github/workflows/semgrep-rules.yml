@@ -1,0 +1,89 @@
+name: semgrep-rules
+
+# TOK1B-SGP: a semgrep rule file that does not load never runs, silently (contracts/.semgrep/
+# fwa-c3-tripwires.yml was invalid YAML, so the FWA-C3 tripwire never ran). `parse` fails when any
+# rule file under contracts/.semgrep or tools/semgrep/rules does not load, except the pre-existing
+# ones listed with a reason in tools/semgrep/PARSE_KNOWN_BROKEN.txt; that list only shrinks. On a
+# PR the BASE revision's checker judges it, so a PR cannot weaken the gate. `fwa-c3` runs the
+# repaired FWA-C3 tripwire over contracts/src, blocking. Required-check status is the owner's call.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/.semgrep/**'
+      - 'contracts/src/**'
+      - 'tools/semgrep/**'
+      - 'scripts/ci/semgrep_rules_parse.py'
+      - '.github/workflows/semgrep-rules.yml'
+  pull_request:
+    paths:
+      - 'contracts/.semgrep/**'
+      - 'contracts/src/**'
+      - 'tools/semgrep/**'
+      - 'scripts/ci/semgrep_rules_parse.py'
+      - '.github/workflows/semgrep-rules.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semgrep-rules-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  SEMGREP_VERSION: 1.167.0
+
+jobs:
+  parse:
+    name: semgrep-rules / parse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install semgrep (pinned, as solidity-ci)
+        run: pipx install "semgrep==${SEMGREP_VERSION}"
+      - name: Self-test, then every rule file loads
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          checker=scripts/ci/semgrep_rules_parse.py
+          args=()
+          if [ -n "${BASE:-}" ]; then
+            if git show "$BASE:$checker" > "$RUNNER_TEMP/base-semgrep_rules_parse.py" 2>/dev/null; then
+              checker="$RUNNER_TEMP/base-semgrep_rules_parse.py"
+            fi
+            if git show "$BASE:tools/semgrep/PARSE_KNOWN_BROKEN.txt" > "$RUNNER_TEMP/base-known.txt" 2>/dev/null; then
+              args+=(--base-known "$RUNNER_TEMP/base-known.txt")
+            fi
+          fi
+          python3 -I "$checker" --self-test
+          python3 -I "$checker" "${args[@]}"
+
+  fwa-c3:
+    name: semgrep-rules / fwa-c3 tripwire
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install semgrep (pinned, as solidity-ci)
+        run: pipx install "semgrep==${SEMGREP_VERSION}"
+      - name: FWA-C3 rules fire on their fixture (a rule that matches nothing fails)
+        working-directory: contracts
+        run: semgrep --metrics=off --test --config .semgrep/fwa-c3-tripwires.yml .semgrep/fwa-c3-tripwires.sol
+      - name: FWA-C3 tripwire over contracts/src (blocking)
+        working-directory: contracts
+        # Target `.`: the rules' paths.include (src/**/*.sol, src/edu/Forwarder.sol) are relative to the
+        # scan target, so a target of `src` scans nothing (measured with 1.167.0).
+        run: semgrep --metrics=off --error --config .semgrep/fwa-c3-tripwires.yml .

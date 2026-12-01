@@ -36,9 +36,9 @@ rules:
     patterns:
       - pattern-either:
           - pattern: |
-              .unwrap_or(Address([0x11; 20]))
+              $X.unwrap_or(Address([0x11; 20]))
           - pattern: |
-              .unwrap_or_else(|| Address([0x11; 20]))
+              $X.unwrap_or_else(|| Address([0x11; 20]))
           - pattern: |
               Address([0x11; 20])
       - pattern-not-inside: |
