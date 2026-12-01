@@ -10,7 +10,11 @@
       "TEAM_VESTING": 500,
       "TREASURY": 1900
     },
-    "attestor": {},
+    "attestor": {
+      "governance_share_cap_bps": 3300,
+      "mint_cap_per_epoch": 500,
+      "mint_epoch_seconds": 3600
+    },
     "beta": {
       "duration_max_months": 6,
       "duration_min_months": 4,
@@ -18,14 +22,16 @@
       "release_salt_per_month": 1000000
     },
     "committee": {
-      "committee_size": 10000,
+      "checkpoint_step_seconds": 12,
+      "committee_size": 51000,
       "epoch_seconds": 3600,
-      "full_set_below_multiple": 10,
+      "evidence_window_seconds": 1209600,
+      "full_set_rule": "count_below_size",
       "liveness_missed_steps": 24,
-      "quorum_den": 3,
-      "quorum_num": 2
+      "quorum_bps": 6730
     },
     "emission": {
+      "clock_median_window": 11,
       "consensus_share_bps": 6000,
       "first_epoch_salt": 20000000,
       "floor_salt_per_year": 2500000,
@@ -38,8 +44,12 @@
     "fees": {
       "base_fee_burned": true,
       "burn_share_bps": 5000,
+      "buy_and_burn_band_bps": 200,
+      "buy_and_burn_max_delay_seconds": 86400,
       "marketplace_fee_bps": 1000,
       "marketplace_fee_max_bps": 1500,
+      "marketplace_fee_min_bps": 0,
+      "marketplace_fee_step_bps": 100,
       "stakers_share_bps": 2500,
       "treasury_share_bps": 2500
     },
@@ -54,6 +64,8 @@
       "delegation_max_hops": 1,
       "emergency_multisig_signers": 5,
       "emergency_multisig_threshold": 3,
+      "emergency_pause_max_seconds": 259200,
+      "execution_window_seconds": 1209600,
       "guardian_signers": 3,
       "guardian_threshold": 2,
       "immutable": [
@@ -62,20 +74,29 @@
         "allocation"
       ],
       "privileged_expiry_months_after_gm": 12,
-      "voter_min_sbt_age_days": 30
+      "quorum_bps": 2000,
+      "reveal_period_seconds": 172800,
+      "timelock_seconds": 1209600,
+      "voter_min_sbt_age_days": 30,
+      "voting_period_seconds": 604800
     },
     "grant_pool": {
-      "treasury_topup_cap_bps_per_year": 100
+      "grant_salt": 200,
+      "treasury_topup_cap_bps_per_year": 100,
+      "unbonding_seconds": 1814400
     },
     "identity": {
       "reproof_interval_days": 30,
       "revocation_time_limit_days": 30
     },
     "oracle": {
-      "min_venues": 3
+      "max_move_bps_per_update": 500,
+      "min_venues": 3,
+      "staleness_seconds": 900
     },
     "schema_version": 1,
     "staking": {
+      "loyalty_multiplier_bps": 10000,
       "tier": [
         {
           "lock_months": 0,
@@ -103,6 +124,7 @@
     },
     "treasury": {},
     "units": {
+      "calendar": "julian",
       "decimals": 18,
       "seconds_per_day": 86400,
       "seconds_per_month": 2629800,
@@ -134,9 +156,12 @@
         }
       ],
       "institution_pool_cap_bps": 2500,
+      "institution_pool_clamp": "pro_rata",
+      "stake_factor_curve": "sqrt_q16_16",
       "stake_factor_max": 2,
       "stake_factor_max_at_multiple": 4,
-      "stake_factor_min": 1
+      "stake_factor_min": 1,
+      "total_weight_basis": "previous_epoch"
     }
   },
   "derived": {
@@ -196,83 +221,67 @@
     "max_supply_grains": "1000000000000000000000000000"
   },
   "open": [
-    "units.calendar (Julian year assumed)",
-    "governance.timelock_seconds (INV-P2)",
-    "governance.parameter_bounds_and_steps (INV-P1, INV-P3; only marketplace_fee_max_bps is fixed)",
-    "governance.quorum_and_thresholds_per_class",
-    "fees.buy_and_burn_max_delay_seconds and price band (INV-F4)",
-    "staking.loyalty_multiplier",
-    "committee.checkpoint_step_seconds (INV-C1, INV-C6: liveness_missed_steps counts steps)",
-    "weight.base_stake index: max move per month and base-tier cap (no paper or planset 03 source yet)",
-    "weight.stake_factor_curve between its anchors (factor 1 at s_min, max at 4 x s_min)",
-    "weight.institution_pool_clamp_sharing (how a pool above 25% is shared; pro rata in the simulation)",
-    "weight.total_weight_basis (which W_total the caps use on chain, e.g. the previous epoch's)"
+    "governance.parameter_bounds_and_steps for every governable parameter other than the marketplace fee (INV-P1, INV-P3)"
   ],
   "open_keys": {
-    "attestor_governance_share_cap_bps": {
-      "consumers": "I2-2 AttestorRegistry, SbtGovernor",
-      "invariants": "INV-I8",
-      "meaning": "largest share of the live electorate one attestor's mints may hold for attestor-governance votes",
-      "unit": "bps of the live electorate"
-    },
-    "attestor_mint_cap_per_epoch": {
-      "consumers": "I2-2 AttestorRegistry",
-      "invariants": "INV-I5",
-      "meaning": "most SBT mints one attestor may make in one mint epoch",
-      "unit": "mints per attestor per epoch"
-    },
-    "attestor_mint_epoch_seconds": {
-      "consumers": "I2-2 AttestorRegistry constructor (mintEpochSeconds), genesis builder",
-      "invariants": "INV-I5",
-      "meaning": "length of the epoch over which an attestor's mints are counted against its mint cap",
-      "unit": "seconds"
-    },
-    "committee_evidence_window_seconds": {
-      "consumers": "C2-4 equivocation evidence, E2-1 NodeGrantPool",
-      "invariants": "INV-C3, INV-G3",
-      "meaning": "how long equivocation evidence is accepted after the offence",
-      "unit": "seconds"
-    },
-    "emission_clock_median_window": {
-      "consumers": "E1-1 emission clock (TOK1B_EMISSION_PROFILES clock window)",
-      "invariants": "INV-E1, INV-E2",
-      "meaning": "emission clock = max(previous clock, median of the last N selected-chain timestamps); the E1-1 author proposed N = 11 (a proposal, not a value)",
-      "unit": "count of producer timestamps (odd, >= 1)"
-    },
     "emission_topup_trigger_floor_max": {
-      "consumers": "E1-3 top-up trigger, governance parameter bounds",
+      "consumers": "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)",
       "invariants": "INV-E5, INV-E8, INV-P1 (D-4)",
       "meaning": "upper governance bound of the same floor",
-      "unit": "fixed by the owner with the value"
+      "unit": "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
     },
     "emission_topup_trigger_floor_min": {
-      "consumers": "E1-3 top-up trigger, governance parameter bounds",
+      "consumers": "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)",
       "invariants": "INV-E5, INV-E8, INV-P1 (D-4)",
       "meaning": "lower governance bound of the E4 validation-reward floor that triggers the security top-up",
-      "unit": "fixed by the owner with the value"
+      "unit": "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
     },
-    "grant_pool_grant_salt": {
-      "consumers": "E2-1 NodeGrantPool constructor, genesis builder",
-      "invariants": "INV-G1, INV-W2",
-      "meaning": "granted node stake per eligible SBT holder (s_min)",
-      "unit": "whole SALT"
-    },
-    "grant_pool_unbonding_seconds": {
-      "consumers": "E2-1 NodeGrantPool constructor",
-      "invariants": "INV-G2, INV-G3, INV-C3",
-      "meaning": "bond unlock delay after exit; must be strictly greater than committee_evidence_window_seconds",
+    "oracle_committee_max_term_seconds": {
+      "consumers": "E2-4 oracle v2, SbtGovernor",
+      "invariants": "INV-P1, INV-P2",
+      "meaning": "seat lifetime before governance must renew it",
       "unit": "seconds"
     },
-    "oracle_max_move_bps_per_update": {
-      "consumers": "E2-4 oracle consumer",
-      "invariants": "INV-O3",
-      "meaning": "largest price change one oracle update may make; a larger move is refused",
+    "oracle_committee_min_members": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "fewest committee seats with which a round can finalise; must be >= 3; below it every feed goes stale",
+      "unit": "count"
+    },
+    "oracle_committee_min_quorum_count": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "fewest submissions that finalise a round, whatever the fraction gives; must be >= 2 and more than half of oracle_committee_min_members",
+      "unit": "count"
+    },
+    "oracle_committee_quorum_bps": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O1",
+      "meaning": "share of current members (rounded up) whose submissions finalise a round at their median; must be > 5000",
+      "unit": "bps of current members"
+    },
+    "oracle_max_report_lag_seconds": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O2",
+      "meaning": "oldest observation (TWAP window end) an update may carry; must be below oracle_staleness_seconds",
+      "unit": "seconds"
+    },
+    "oracle_max_venue_dispersion_bps": {
+      "consumers": "oracle committee procedure, E2-4 update event",
+      "invariants": "INV-O1",
+      "meaning": "largest distance of any venue TWAP from the venue median; beyond it the committee does not post",
       "unit": "bps"
     },
-    "oracle_staleness_seconds": {
-      "consumers": "E1-3 top-up trigger, E2-4 oracle consumer, FeeRouter quotes",
-      "invariants": "INV-O2, INV-E8",
-      "meaning": "oldest oracle reading any consumer accepts; older readings are stale (no top-up, no quote)",
+    "oracle_min_update_interval_seconds": {
+      "consumers": "E2-4 oracle v2",
+      "invariants": "INV-O3",
+      "meaning": "least time between two finalised updates of one feed, so bounded moves cannot compound in one block",
+      "unit": "seconds"
+    },
+    "oracle_quote_twap_window_seconds": {
+      "consumers": "E2-4 oracle v2, E2-2 FeeRouter, ComputeMarketplace, BulkComputeGateway",
+      "invariants": "INV-O1, INV-F4",
+      "meaning": "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)",
       "unit": "seconds"
     },
     "treasury_timelock_seconds": {
@@ -282,5 +291,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "1c5db12bec1cf9917143ec5bd1263018293eb0e42153b99210a8b3067c3b7742"
+  "source_sha256": "2fe5dee57868404332e023f7aab64af346d12df34b27c4f6e32fcef85dfa6c2a"
 }
