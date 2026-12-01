@@ -127,8 +127,10 @@ def validate(cfg: dict) -> None:
         raise EconError("weight.institution_pool_cap_bps: institutions must stay below one third (H.3)")
 
     c = cfg["committee"]
-    if not 2 * c["quorum_den"] <= 3 * c["quorum_num"] or c["quorum_num"] >= c["quorum_den"]:
-        raise EconError("committee: quorum must be at least 2/3 and below 1 (INV-C2)")
+    if not 3 * _req_int(c, "quorum_bps", "committee", 1) > 2 * BPS or c["quorum_bps"] >= BPS:
+        raise EconError("committee: quorum_bps must be above 2/3 (>= 6,667) and below 10,000 (INV-C2)")
+    if c.get("full_set_rule") != "count_below_size":
+        raise EconError('committee.full_set_rule: only "count_below_size" is defined (INV-C1, Q6)')
 
     g = cfg["governance"]
     if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
@@ -148,6 +150,83 @@ def validate(cfg: dict) -> None:
     sched = emission_schedule(cfg)
     if sched[-1]["cumulative_base_salt"] > max_salt * alloc["EMISSION_POOL"] // BPS:
         raise EconError("emission: schedule table exceeds the emission pool (INV-E4)")
+
+    validate_owner_values(cfg)
+    validate_open(cfg)
+
+
+def validate_owner_values(cfg: dict) -> None:
+    """Relations between the owner's 2026-11-30 06:45Z values; each check names its invariant."""
+    gp, c, g, f, a = cfg["grant_pool"], cfg["committee"], cfg["governance"], cfg["fees"], cfg["attestor"]
+    if _req_int(gp, "unbonding_seconds", "grant_pool", 1) <= _req_int(c, "evidence_window_seconds", "committee", 1):
+        raise EconError("grant_pool.unbonding_seconds must exceed committee.evidence_window_seconds (INV-G3, INV-C3)")
+    _req_int(gp, "grant_salt", "grant_pool", 1)
+    if 3 * _req_int(c, "quorum_bps", "committee", 1) <= 2 * BPS or c["quorum_bps"] > BPS:
+        raise EconError("committee.quorum_bps must be above 2/3 and at most 10,000 (INV-C2)")
+    _req_int(c, "checkpoint_step_seconds", "committee", 1)
+    if _req_int(cfg["emission"], "clock_median_window", "emission", 1) % 2 == 0:
+        raise EconError("emission.clock_median_window must be odd (a median needs one) (INV-E1)")
+    for k in ("timelock_seconds", "voting_period_seconds", "reveal_period_seconds",
+              "execution_window_seconds", "emergency_pause_max_seconds"):
+        _req_int(g, k, "governance", 1)
+    if not 0 < _req_int(g, "quorum_bps", "governance", 1) < _req_int(a, "governance_share_cap_bps", "attestor", 1) <= BPS:
+        raise EconError("governance.quorum_bps must sit below attestor.governance_share_cap_bps (INV-I8)")
+    if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
+            or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
+        raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    o = cfg["oracle"]
+    for k in ("staleness_seconds", "max_move_bps_per_update"):
+        _req_int(o, k, "oracle", 1)
+    # Oracle v2 constraints (ADR fed#745 s4, s9), checked once the owner sets the values.
+    if "max_report_lag_seconds" in o and not 0 < o["max_report_lag_seconds"] < o["staleness_seconds"]:
+        raise EconError("oracle.max_report_lag_seconds must be below oracle.staleness_seconds (INV-O2)")
+    if "committee_min_members" in o and o["committee_min_members"] < 3:
+        raise EconError("oracle.committee_min_members must be >= 3 (INV-O1)")
+    if "committee_quorum_bps" in o and not 5_000 < o["committee_quorum_bps"] <= BPS:
+        raise EconError("oracle.committee_quorum_bps must be a strict majority (INV-O1)")
+    if "committee_min_quorum_count" in o and (
+            o["committee_min_quorum_count"] < 2
+            or 2 * o["committee_min_quorum_count"] <= o.get("committee_min_members", 0)):
+        raise EconError("oracle.committee_min_quorum_count must be >= 2 and over half the minimum members (INV-O1)")
+    for k in ("mint_epoch_seconds", "mint_cap_per_epoch"):
+        _req_int(a, k, "attestor", 1)
+    if cfg["units"].get("calendar") != "julian":
+        raise EconError("units.calendar: only the Julian year is defined (seconds_per_year = 365.25 days)")
+
+
+OPEN_KEY_FIELDS = ("unit", "invariants", "meaning", "consumers")
+
+
+def open_keys(cfg: dict) -> dict[str, dict]:
+    """Named [open.key.<section>_<name>] entries: metadata only, never a value."""
+    return cfg.get("open", {}).get("key", {})
+
+
+def validate_open(cfg: dict) -> None:
+    """A named open key carries no value: values come only from the owner. It names a real
+    section, does not shadow a constant that section already sets, and documents itself."""
+    if not isinstance(cfg.get("open", {}).get("names"), list):
+        raise EconError("open.names: missing free-text list")
+    flat = {name for name, _ in _flat(cfg)}
+    sections = sorted((k for k, v in cfg.items() if isinstance(v, dict) and k != "open"),
+                      key=len, reverse=True)
+    for key, meta in open_keys(cfg).items():
+        where = f"open.key.{key}"
+        if not isinstance(meta, dict):
+            raise EconError(f"{where}: must be a table")
+        if "value" in meta or any(isinstance(v, (bool, int, float)) for v in meta.values()):
+            raise EconError(f"{where}: carries a value; values come only from the owner "
+                            "(the owner-decision PR moves the key to its section)")
+        if sorted(meta) != sorted(OPEN_KEY_FIELDS) or not all(
+                isinstance(meta[f], str) and meta[f].strip() for f in OPEN_KEY_FIELDS):
+            raise EconError(f"{where}: needs exactly the text fields {list(OPEN_KEY_FIELDS)}")
+        if not key.isidentifier() or key != key.lower():
+            raise EconError(f"{where}: name must be lower_snake_case")
+        sec = next((x for x in sections if key.startswith(x + "_")), None)
+        if sec is None:
+            raise EconError(f"{where}: name must start with a section name and '_'")
+        if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
+            raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
 
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
@@ -186,8 +265,9 @@ def _flat(cfg: dict) -> list[tuple[str, object]]:
     """(SECTION_KEY, value) for every scalar, in file order, skipping tables handled elsewhere."""
     out = []
     for sec in ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
-                "committee", "fees", "governance", "oracle", "genesis", "tla"):
-        for k, v in cfg[sec].items():
+                "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
+                "genesis", "tla"):
+        for k, v in cfg.get(sec, {}).items():
             if isinstance(v, (bool, int)):
                 out.append((f"{sec}_{k}".upper(), v))
     return out
@@ -222,8 +302,10 @@ def emit_rust(cfg: dict, src: str) -> str:
              f"pub const GRAINS_PER_SALT: u128 = {_rs_int(grain)};",
              f"pub const MAX_SUPPLY_GRAINS: u128 = {_rs_int(max_salt * grain)};", ""]
     for name, v in _flat(cfg):
-        if name == "COMMITTEE_QUORUM_NUM":
-            lines.append("/// INV-C2 is STRICT: quorum when signed * QUORUM_DEN > expected * QUORUM_NUM, never >=.")
+        if name == "COMMITTEE_QUORUM_BPS":
+            lines.append("/// INV-C2, the one committee quorum. STRICT: quorum when signed * 10_000 > expected * COMMITTEE_QUORUM_BPS, never >=.")
+        if name == "COMMITTEE_COMMITTEE_SIZE":
+            lines.append("/// INV-C1: expected committee weight per step; all eligible validators vote while their count is below it (Q6).")
         if isinstance(v, bool):
             lines.append(f"pub const {name}: bool = {'true' if v else 'false'};")
         else:
@@ -253,6 +335,39 @@ def emit_rust(cfg: dict, src: str) -> str:
               f"pub const EMISSION_SCHEDULE_SALT: [u128; {len(sched)}] = ["]
     lines += [f"    {_rs_int(r['base_salt'])}," for r in sched]
     lines += ["];", ""]
+    lines += ["/// A constant listed under [open] in salt-economics.toml: the owner has not set it.",
+              "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+              "pub struct OpenConstant(pub &'static str);",
+              "",
+              "impl core::fmt::Display for OpenConstant {",
+              "    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {",
+              "        write!(",
+              "            f,",
+              "            \"economics constant {} is [open]: no owner value yet\",",
+              "            self.0",
+              "        )",
+              "    }",
+              "}",
+              "",
+              "impl std::error::Error for OpenConstant {}",
+              "",
+              "/// Fail closed on an [open] constant: Err until the owner sets the value.",
+              "pub const fn require(value: Option<u128>, name: &'static str) -> Result<u128, OpenConstant> {",
+              "    match value {",
+              "        Some(v) => Ok(v),",
+              "        None => Err(OpenConstant(name)),",
+              "    }",
+              "}",
+              ""]
+    for key, meta in open_keys(cfg).items():
+        lines.append(f"/// [open] {meta['invariants']}, {meta['unit']}: {meta['meaning']}.")
+        lines.append(f"pub const {key.upper()}: Option<u128> = None;")
+    keys = list(open_keys(cfg))
+    lines += ["", "/// Every named [open] constant: (generated name, value). All None until the owner sets them.",
+              "#[rustfmt::skip]",
+              f"pub const OPEN_CONSTANTS: [(&str, Option<u128>); {len(keys)}] = ["]
+    lines += [f"    (\"{k.upper()}\", {k.upper()})," for k in keys]
+    lines += ["];", ""]
     return "\n".join(lines)
 
 
@@ -276,7 +391,6 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("TopupMaxBpsOfBase", e["topup_max_bps_of_base"], "INV-E5"),
         ("TopupMinVenues", e["topup_min_venues"], "INV-E8"),
         ("OracleMinVenues", cfg["oracle"]["min_venues"], "INV-O1"),
-        ("FullSetBelowMultiple", c["full_set_below_multiple"], "INV-C1"),
         ("LivenessMissedSteps", c["liveness_missed_steps"], "INV-C6"),
         ("StakeFactorMin", w["stake_factor_min"], "INV-W2"),
         ("FleetFullCountNodes", w["fleet_full_count_nodes"], "INV-W3"),
@@ -297,8 +411,8 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("StakeFactorMax", w["stake_factor_max"], "INV-W2"),
         ("InstitutionPoolCapBps", w["institution_pool_cap_bps"], "INV-W4"),
         ("CommitteeSize", c["committee_size"], "INV-C1"),
-        ("QuorumNum", c["quorum_num"], "INV-C2: STRICT, signed * Den > expected * Num"),
-        ("QuorumDen", c["quorum_den"], "INV-C2: STRICT, never >="),
+        ("CommitteeQuorumBps", c["quorum_bps"], "INV-C2: STRICT, signed * 10000 > expected * this"),
+        ("CheckpointStepSeconds", c["checkpoint_step_seconds"], "INV-C1, INV-C6"),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
         ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),
@@ -356,7 +470,10 @@ def emit_md(cfg: dict, src: str) -> str:
                 for t in cfg["staking"]["tier"]) + " |",
             f"| Team vesting | {cfg['vesting']['TEAM_VESTING']['vest_months']} months, {cfg['vesting']['TEAM_VESTING']['cliff_months']}-month cliff |",
             f"| Voting | SBT age >= {g['voter_min_sbt_age_days']} days; delegations expire after {g['delegation_expiry_months']} months; a delegate receives at most max({g['delegation_cap_floor']}, {g['delegation_cap_bps_of_live_sbts'] / 100:g}% of live SBTs) |",
-            ""]
+            "", "## Open constants (no value until the owner sets one; consumers fail closed)", "",
+            "| Constant | Unit | Invariants | Meaning |", "|---|---|---|---|"]
+    out += [f"| `{k}` | {m['unit']} | {m['invariants']} | {m['meaning']} |" for k, m in open_keys(cfg).items()]
+    out.append("")
     return "\n".join(out)
 
 
@@ -367,6 +484,7 @@ def emit_json(cfg: dict, src: str) -> str:
         "source_sha256": hashlib.sha256(src.encode()).hexdigest(),
         "config": {k: v for k, v in cfg.items() if k != "open"},
         "open": cfg["open"]["names"],
+        "open_keys": open_keys(cfg),
         "derived": {
             "max_supply_grains": str(cfg["supply"]["max_supply_salt"] * grain),
             "allocation_salt": {k: v for k, v in salt_amounts(cfg).items() if k.startswith("allocation.")},
