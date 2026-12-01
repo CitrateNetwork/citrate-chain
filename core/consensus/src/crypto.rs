@@ -429,14 +429,59 @@ pub fn sign_equivocation_vote(
 /// the fleet. The on-chain 0x0120 precompile uses `verify_strict`; a canonical dalek
 /// signature (which the node always produces) satisfies both, so the registry proofs
 /// signed above verify on-chain.
+///
+/// On a TOK1B genesis ([`crate::tok1b_hardening::active`]) the strict rule
+/// [`verify_ed25519_strict`] applies instead; every other genesis keeps the rule above.
 pub fn verify_block_signature(block: &Block) -> Result<bool, CryptoError> {
+    verify_block_signature_with_rule(block, crate::tok1b_hardening::active())
+}
+
+/// [`verify_block_signature`] with the rule chosen by the caller: `strict` is the TOK1B
+/// rule, otherwise the legacy one. A key that does not decode is `Err` under both.
+pub fn verify_block_signature_with_rule(block: &Block, strict: bool) -> Result<bool, CryptoError> {
     let pubkey = VerifyingKey::from_bytes(block.header.proposer_pubkey.as_bytes())
         .map_err(|_| CryptoError::InvalidPublicKey)?;
+    if strict {
+        return Ok(verify_ed25519_strict(
+            block.header.proposer_pubkey.as_bytes(),
+            block.header.block_hash.as_bytes(),
+            block.signature.as_bytes(),
+        ));
+    }
     let sig = DalekSignature::from_bytes(block.signature.as_bytes());
     match pubkey.verify(block.header.block_hash.as_bytes(), &sig) {
         Ok(_) => Ok(true),
         Err(_) => Ok(false),
     }
+}
+
+/// The TOK1B strict ed25519 rule (block signatures and the 0x0120 precompile on a TOK1B
+/// genesis). `true` iff the signature is valid under ALL of:
+///   * the key is the canonical encoding of a curve point, of prime order (not small
+///     order, and no small-order component: a mixed-order key lets a signature verify
+///     for a key whose discrete log the signer does not fully control);
+///   * R is canonical and not of small order, S is canonical (S < L);
+///   * the cofactorless equation holds (`verify_strict`).
+///
+/// One acceptance predicate for one (key, message, signature): no malleability.
+/// Never panics.
+pub fn verify_ed25519_strict(pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Ok(key) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    let point = key.to_edwards();
+    // The key bytes are hashed into the challenge as given, so only the canonical
+    // encoding of the point is accepted (one key, one byte string).
+    if point.compress().to_bytes() != *pubkey {
+        return false;
+    }
+    // Prime order only: not small order, and no small-order component.
+    if key.is_weak() || !point.is_torsion_free() {
+        return false;
+    }
+    // Canonical S (< L), canonical R that is not of small order, cofactorless equation.
+    key.verify_strict(message, &DalekSignature::from_bytes(signature))
+        .is_ok()
 }
 
 #[cfg(test)]

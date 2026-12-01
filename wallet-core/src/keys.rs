@@ -22,6 +22,7 @@
 //! comment must be updated in lock-step.
 
 use crate::error::WalletError;
+use crate::secp::Secp256k1Key;
 use crate::types::KeyType;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use sha3::{Digest, Keccak256};
@@ -112,7 +113,9 @@ pub(crate) fn argon2_for_version(version: u32) -> Result<argon2::Argon2<'static>
 #[derive(Clone)]
 pub enum UnifiedKey {
     Ed25519(Ed25519SigningKey),
-    Secp256k1(k256::ecdsa::SigningKey),
+    /// secp256k1 key; every secret-key operation runs on libsecp256k1
+    /// (see [`crate::secp`]).
+    Secp256k1(Secp256k1Key),
 }
 
 impl UnifiedKey {
@@ -123,7 +126,7 @@ impl UnifiedKey {
     pub fn secret_bytes(&self) -> Zeroizing<[u8; 32]> {
         match self {
             UnifiedKey::Ed25519(key) => Zeroizing::new(key.to_bytes()),
-            UnifiedKey::Secp256k1(key) => Zeroizing::new(key.to_bytes().into()),
+            UnifiedKey::Secp256k1(key) => key.secret_bytes(),
         }
     }
 
@@ -131,11 +134,8 @@ impl UnifiedKey {
     pub fn public_key_bytes(&self) -> Vec<u8> {
         match self {
             UnifiedKey::Ed25519(key) => key.verifying_key().to_bytes().to_vec(),
-            UnifiedKey::Secp256k1(key) => {
-                let vk = key.verifying_key();
-                // Uncompressed public key (65 bytes: 0x04 || x || y)
-                vk.to_encoded_point(false).as_bytes().to_vec()
-            }
+            // Uncompressed public key (65 bytes: 0x04 || x || y)
+            UnifiedKey::Secp256k1(key) => key.public_key_uncompressed().to_vec(),
         }
     }
 
@@ -159,17 +159,16 @@ impl UnifiedKey {
     }
 
     /// Sign arbitrary data.
+    ///
+    /// secp256k1: ECDSA over `SHA-256(data)`, compact `r ‖ s` (64 bytes),
+    /// the same bytes the k256 `Signer` produced.
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {
         match self {
             UnifiedKey::Ed25519(key) => {
                 use ed25519_dalek::Signer;
                 key.sign(data).to_bytes().to_vec()
             }
-            UnifiedKey::Secp256k1(key) => {
-                use k256::ecdsa::{signature::Signer, Signature};
-                let sig: Signature = key.sign(data);
-                sig.to_bytes().to_vec()
-            }
+            UnifiedKey::Secp256k1(key) => key.sign_sha256(data).to_vec(),
         }
     }
 }
@@ -431,15 +430,12 @@ impl KeyManager {
             return Err(WalletError::InvalidPassword);
         }
 
-        let signing_key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let signing_key = Secp256k1Key::random();
         let address = derive_address_from_secp256k1(&signing_key);
-        let public_key_hex =
-            hex::encode(UnifiedKey::Secp256k1(signing_key.clone()).public_key_bytes());
-        // WAL-04: zeroize the secp256k1 secret bytes on drop. The k256
-        // SigningKey itself zeroizes via the k256 crate's Drop impl, but
-        // the intermediate `[u8; 32]` here is a fresh copy that needs
-        // explicit erasure.
-        let secret_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes().into());
+        let public_key_hex = hex::encode(signing_key.public_key_uncompressed());
+        // WAL-04: the secret copy is `Zeroizing` and the key wrapper
+        // erases its scalar on drop.
+        let secret_bytes: Zeroizing<[u8; 32]> = signing_key.secret_bytes();
 
         let entry = encrypt_key_raw(
             &secret_bytes,
@@ -475,9 +471,8 @@ impl KeyManager {
                             UnifiedKey::Ed25519(Ed25519SigningKey::from_bytes(&secret_bytes))
                         }
                         KeyType::Secp256k1 => {
-                            let sk = k256::ecdsa::SigningKey::from_bytes((&*secret_bytes).into())
-                                .map_err(|e| {
-                                WalletError::Decryption(format!("Invalid secp256k1 key: {}", e))
+                            let sk = Secp256k1Key::from_slice(&secret_bytes[..]).map_err(|_| {
+                                WalletError::Decryption("Invalid secp256k1 key".into())
                             })?;
                             UnifiedKey::Secp256k1(sk)
                         }
@@ -667,13 +662,8 @@ pub fn derive_address_from_ed25519(pubkey_bytes: &[u8; 32]) -> String {
 
 /// Derive an EVM-compatible address from a secp256k1 signing key.
 /// Address = Keccak-256(uncompressed_pubkey_without_prefix)[12..32]
-pub fn derive_address_from_secp256k1(signing_key: &k256::ecdsa::SigningKey) -> String {
-    let vk = signing_key.verifying_key();
-    let uncompressed = vk.to_encoded_point(false);
-    let pubkey_bytes = uncompressed.as_bytes().get(1..).unwrap_or_default(); // skip the 0x04 prefix
-    let hash: [u8; 32] = Keccak256::digest(pubkey_bytes).into();
-    let [_, _, _, _, _, _, _, _, _, _, _, _, address_bytes @ ..] = hash;
-    format!("0x{}", hex::encode(address_bytes))
+pub fn derive_address_from_secp256k1(signing_key: &Secp256k1Key) -> String {
+    signing_key.address()
 }
 
 /// Legacy alias for Ed25519 address derivation.
@@ -697,14 +687,14 @@ pub fn derive_address(pubkey_bytes: &[u8; 32]) -> String {
 // The re-add below is the "proper" one the comment prescribed: full
 // BIP32 → BIP44 HD derivation (a seed maps to many indexed keys, not
 // one), delegated to the vetted iqlusion `bip32` crate on its
-// pure-Rust k256 backend (no bespoke HMAC-SHA512 crypto). See
+// libsecp256k1 backend (no bespoke HMAC-SHA512 crypto). See
 // `secp256k1_from_mnemonic` / `secp256k1_from_seed`.
 
 // =========================================================================
 // BIP44 secp256k1 HD derivation (B1.1.0 / feat/wal-bip44-secp256k1-hd).
 //
 // Standard flow: BIP39 mnemonic → 64-byte seed (empty passphrase) →
-// BIP32 master → BIP44 path `m/44'/60'/0'/0/{index}` → k256 SigningKey.
+// BIP32 master → BIP44 path `m/44'/60'/0'/0/{index}` → `Secp256k1Key`.
 //
 // Coin type 60' is Ethereum/EVM (SLIP-44). Chain 40204 is EVM-compatible
 // (`UnifiedKey::derive_address` = Keccak-256(uncompressed_pubkey[1..])
@@ -715,9 +705,12 @@ pub fn derive_address(pubkey_bytes: &[u8; 32]) -> String {
 // the keystore, `save`, disk, or a session. citrate-core B1.1 (Option A)
 // seals the seed in the A2 vault and needs only this primitive.
 //
-// Crypto is delegated to the iqlusion `bip32` crate (pure-Rust k256
-// backend, no C-FFI / no native `secp256k1-sys`; WASM-compatible). We do
-// NOT hand-roll the BIP32 HMAC-SHA512 child-key ladder. The named vector
+// Crypto is delegated to the iqlusion `bip32` crate on its libsecp256k1
+// backend (`secp256k1-ffi`): HMAC-SHA512 in bip32, the child-key scalar
+// addition (`add_tweak`) and public-key derivation in libsecp256k1. We do
+// NOT hand-roll the BIP32 HMAC-SHA512 child-key ladder; we only step
+// bip32's own `derive_child` one level at a time so each intermediate
+// extended key can be wiped (see `wipe_xprv`). The named vector
 // `abandon abandon ... about` → `m/44'/60'/0'/0/0` →
 // `0x9858EfFD232B4033E47d90003D41EC34EcaEda94` is pinned in the tests.
 // =========================================================================
@@ -737,12 +730,12 @@ const BIP44_EVM_PATH_PREFIX: &str = "m/44'/60'/0'/0";
 /// `secp256k1_from_mnemonic` is the mnemonic→seed→key convenience wrapper.
 ///
 /// WAL-04: the caller owns the seed's lifetime; this function does not
-/// copy it into any longer-lived buffer. The two SECRETS are erased: the
-/// 64-byte seed is held in `Zeroizing` by the mnemonic wrapper, and the
-/// returned leaf `SigningKey` zeroizes on drop via k256. NOTE: bip32 0.5.3
-/// does NOT implement Zeroize/Drop on `ExtendedKeyAttrs`, so the XPrv's
-/// chain code is left as stack residue (not zeroized) — low impact, since
-/// the chain code is not the private scalar and the leaf key IS zeroized.
+/// copy it into any longer-lived buffer. The 64-byte seed is held in
+/// `Zeroizing` by the mnemonic wrapper; each extended key on the ladder
+/// (master and every intermediate level, scalar and chain code) is wiped
+/// as soon as its child exists; the returned leaf `Secp256k1Key` erases
+/// its scalar on drop. Best effort, as with any Rust zeroization: a move
+/// can leave a stack copy the wipe does not reach.
 pub fn secp256k1_from_seed(seed: &[u8], account_index: u32) -> Result<UnifiedKey, WalletError> {
     use core::str::FromStr;
 
@@ -754,23 +747,66 @@ pub fn secp256k1_from_seed(seed: &[u8], account_index: u32) -> Result<UnifiedKey
         ))
     })?;
 
-    // XPrv::derive_from_path runs the BIP32 HMAC-SHA512 child-key ladder
-    // over the seed. Fails closed on a bad seed length or an out-of-range
-    // scalar (the crate re-derives on the astronomically-unlikely invalid
-    // child; we surface any residual error rather than panic).
-    let xprv = bip32::XPrv::derive_from_path(seed, &path).map_err(|e| {
+    // The BIP32 ladder, one level at a time: exactly what
+    // `ExtendedPrivateKey::derive_from_path` folds over, so the derived
+    // keys are identical (pinned by the BIP32 TV1-TV5 and BIP44 vectors).
+    // Fails closed on a bad seed length or an out-of-range scalar; any
+    // error is surfaced rather than a panic.
+    let key = derive_secp256k1_path(seed, &path).map_err(|e| {
         WalletError::KeyGeneration(format!(
             "BIP44: HD derivation failed for {}: {}",
             path_str, e
         ))
     })?;
+    Ok(UnifiedKey::Secp256k1(key))
+}
 
-    // For the k256 backend, `bip32::PrivateKey` IS `k256::ecdsa::SigningKey`.
-    // Clone the leaf out of the extended key; the leaf `SigningKey` zeroizes
-    // via k256. The XPrv chain code is dropped here but NOT zeroized (bip32
-    // 0.5.3 lacks Zeroize on ExtendedKeyAttrs) — stack residue, low impact.
-    let signing_key: k256::ecdsa::SigningKey = xprv.private_key().clone();
-    Ok(UnifiedKey::Secp256k1(signing_key))
+/// Run the BIP32 private-key ladder for `path` over `seed`, wiping each
+/// extended key once its child exists. Returns only the leaf key.
+fn derive_secp256k1_path(
+    seed: &[u8],
+    path: &bip32::DerivationPath,
+) -> Result<Secp256k1Key, bip32::Error> {
+    let mut xprv = XPrvSecp::new(seed)?;
+    for child in path.iter() {
+        let next = xprv.derive_child(child);
+        wipe_xprv(&mut xprv);
+        xprv = next?;
+    }
+    let mut leaf = *xprv.private_key();
+    wipe_xprv(&mut xprv);
+    Ok(Secp256k1Key::from_secret_key(&mut leaf))
+}
+
+/// bip32's extended private key on its libsecp256k1 backend.
+type XPrvSecp = bip32::ExtendedPrivateKey<secp256k1::SecretKey>;
+
+// `wipe_xprv` overwrites the whole value with zero bytes. That is sound only
+// while the type owns no heap memory or other resource (no drop glue) and
+// every field accepts all-zero bytes: today it is a `[u8; 32]` scalar plus
+// `ExtendedKeyAttrs` (depth u8, fingerprint [u8; 4], child number u32,
+// chain code [u8; 32]). This assertion fails the build if bip32 ever adds
+// drop glue, so the wipe cannot silently become unsound.
+const _: () = assert!(!core::mem::needs_drop::<XPrvSecp>());
+
+/// Volatile-zero an extended private key (scalar and chain code). bip32
+/// 0.5.3 has no `Zeroize`/`Drop` for it on the libsecp256k1 backend
+/// (`secp256k1::SecretKey` is `Copy`), so without this every level of the
+/// ladder would be left behind on the stack.
+fn wipe_xprv(xprv: &mut XPrvSecp) {
+    use zeroize::Zeroize;
+    // SAFETY: `XPrvSecp` has no drop glue (asserted above) and consists
+    // only of byte arrays and integers, for which all-zero bytes are a valid
+    // value. The slice covers exactly this one value, which the caller owns
+    // mutably, and the value is never used as a key after the wipe (it is
+    // either reassigned or dropped).
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (xprv as *mut XPrvSecp).cast::<u8>(),
+            core::mem::size_of::<XPrvSecp>(),
+        )
+    };
+    bytes.zeroize();
 }
 
 /// Derive a BIP44 secp256k1 signing key from a BIP39 mnemonic phrase.
@@ -1561,7 +1597,7 @@ mod tests {
 
     #[test]
     fn test_unified_key_secp256k1_sign() {
-        let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let key = Secp256k1Key::random();
         let unified = UnifiedKey::Secp256k1(key);
         let sig = unified.sign(b"test data");
         assert_eq!(sig.len(), 64);
@@ -1576,7 +1612,7 @@ mod tests {
         assert!(ed_addr.starts_with("0x"));
         assert_eq!(ed_addr.len(), 42);
 
-        let secp_key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let secp_key = Secp256k1Key::random();
         let unified_secp = UnifiedKey::Secp256k1(secp_key);
         let secp_addr = unified_secp.derive_address();
         assert!(secp_addr.starts_with("0x"));
@@ -1681,7 +1717,8 @@ mod tests {
         // Round-trip: derive → sign a prehash → ecrecover to the derived
         // address. Proves the HD key is a real EVM signer, not just a
         // string that happens to match a vector.
-        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        // k256 is the independent public-input oracle here (dev-dependency):
+        // recover with it what libsecp256k1 signed.
         use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 
         let key = secp256k1_from_mnemonic(ABANDON_MNEMONIC, 0).expect("derive");
@@ -1694,8 +1731,15 @@ mod tests {
         // 32-byte message digest (stand-in for an EIP-155 signing hash).
         let msg_hash = Keccak256::digest(b"citrate B1.1.0 ecrecover round-trip");
 
-        let (signature, recovery_id): (Signature, RecoveryId) =
-            signing_key.sign_prehash(&msg_hash).expect("prehash sign");
+        let prehash: [u8; 32] = msg_hash.into();
+        let (r, s, v) = signing_key
+            .sign_prehash_recoverable(&prehash)
+            .expect("prehash sign");
+        let mut rs = [0u8; 64];
+        rs[..32].copy_from_slice(&r);
+        rs[32..].copy_from_slice(&s);
+        let signature = Signature::from_slice(&rs).expect("sig bytes");
+        let recovery_id = RecoveryId::from_byte(v).expect("recovery id");
 
         // ecrecover the verifying key from (hash, sig, recovery_id).
         let recovered_vk = VerifyingKey::recover_from_prehash(&msg_hash, &signature, recovery_id)
@@ -1930,3 +1974,7 @@ mod crypto_only_smoke {
         assert_eq!(reparsed.to_string(), m.to_string());
     }
 }
+
+#[cfg(test)]
+#[path = "keys_bip32_vectors.rs"]
+mod bip32_vectors;
