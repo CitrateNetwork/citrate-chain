@@ -386,6 +386,14 @@ impl GenesisConfig {
         }
     }
 
+    /// Return the historical mainnet layout for fingerprint reproduction.
+    ///
+    /// This is an alias while `mainnet()` remains infallible. A later TOK1B profile
+    /// retires that runtime constructor while retaining these pinned bytes.
+    pub fn mainnet_layout() -> Self {
+        Self::mainnet()
+    }
+
     /// Create testnet beta genesis configuration (chain_id = 40204).
     /// Used for the closed beta testnet with peer whitelist + API key gating.
     pub fn testnet_beta() -> Self {
