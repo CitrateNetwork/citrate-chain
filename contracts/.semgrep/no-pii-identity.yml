@@ -1,0 +1,75 @@
+# TOK1B I3-7 (INV-I1), strict rules for the TOK1B identity contracts (AttestorRegistry,
+# MemberSBT v2 and anything added under contracts/src/identity/). Name-independent: commitments,
+# roots and nullifiers arrive as uint256 field elements computed off chain, so these contracts
+# never need a string, never hash caller-supplied text or bytes and never key storage by a hash
+# they compute. Scoped by the CLI target, not by a path filter, so the fixture can test it:
+#   cd contracts && semgrep --metrics=off --test --config .semgrep/no-pii-identity.yml .semgrep/no-pii-identity.sol
+#   cd contracts && semgrep --metrics=off --error --config .semgrep/no-pii-identity.yml src/identity
+# Wired into .github/workflows/solidity-ci.yml (blocking) with no-pii-storage.yml.
+rules:
+  - id: tok1b-i3-7-identity-no-string-storage
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1 (identity contracts): `string` state variables, struct fields and event
+      parameters are not allowed under src/identity/. Use uint256 field elements computed off chain.
+    patterns:
+      - pattern-not-inside: |
+          function $F(...) { ... }
+      - pattern-either:
+          - pattern: string $X;
+          - pattern: string $X = $Y;
+          - pattern: event $E(..., string $X, ...);
+          - pattern: event $E(..., string indexed $X, ...);
+          - pattern: mapping($K => string) $X;
+          - pattern: mapping(string => $T) $X;
+
+  - id: tok1b-i3-7-identity-no-hash-of-input
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1 (identity contracts): a caller-supplied string or bytes value reaches
+      keccak256/sha256 (directly or through local variables). A hash of an input under
+      src/identity/ can be a hash of an identifier; commit off chain with holder randomness.
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  function $F(..., string $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., string calldata $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., string memory $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes calldata $P, ...) { ... }
+              - pattern-inside: |
+                  function $F(..., bytes memory $P, ...) { ... }
+          - pattern: $P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: keccak256($X)
+              - pattern: sha256($X)
+          - focus-metavariable: $X
+
+  - id: tok1b-i3-7-identity-no-hash-keyed-storage
+    languages: [solidity]
+    severity: ERROR
+    message: >
+      TOK1B INV-I1 (identity contracts): storage keyed by a hash computed here (directly or
+      through a local variable). Key identity storage by token ids, nullifiers, roots or
+      commitments supplied as field elements.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: keccak256(...)
+          - pattern: sha256(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $M[$K] = $V;
+              - pattern: $M[$K][$J] = $V;
+          - focus-metavariable: $K
