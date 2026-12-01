@@ -9,6 +9,8 @@ name: claims-truth
 #    dead hosts, or curl|bash from mutable main.
 #  - verification/check_address_code.py --offline: claims.json deployed_contracts
 #    matches the committed eth_getCode snapshot and the current address book.
+#  - verification/check_audit_freeze.py check: the audit-freeze tag, the remediation register
+#    and the genesis-hash pins agree (TOK1B A1-4, ADR CV-13).
 # The live sweep (check_address_code.py --check, read-only RPC) runs weekly.
 
 on:
@@ -27,8 +29,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history and tags: the audit-freeze check reads the signed freeze tag and every
+          # commit after it that touches frozen scope (TOK1B A1-4, ADR CV-13).
+          fetch-depth: 0
       - name: Claims vs code (offline)
         run: python3 verification/check_claims.py
+      - name: Audit freeze, remediation register and genesis pins (TOK1B A1-4, CV-13)
+        # audits/AUDIT_FREEZE.json + audits/REMEDIATION_REGISTER.json. `check` on every PR;
+        # `gate` (no open critical/high, freeze tagged) is run for G6 g6-freeze and before the
+        # genesis build. Unit tests: verification/tests/test_audit_freeze.py (step below).
+        env:
+          # On a PR, check the PR's own commits, not GitHub's synthetic merge (which would list
+          # main's frozen-scope merges as untrailed commits). On push, HEAD.
+          AUDIT_FREEZE_HEAD: ${{ github.event.pull_request.head.sha || 'HEAD' }}
+        run: python3 verification/check_audit_freeze.py check
       - name: Claims tripwire (unit tests)
         run: python3 -m unittest discover -s verification/tests -v
       - name: Deployed-contract count vs getCode snapshot (offline)
