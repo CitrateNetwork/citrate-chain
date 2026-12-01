@@ -1,0 +1,28 @@
+{
+  "name": "@citratelabs/supply-dashboard",
+  "version": "0.1.0",
+  "description": "Circulating-supply and release-calendar computation, read-only chain adapter and framework-free dashboard renderer for the TOK1B (1B SALT) genesis. Every amount comes from economics/generated/canonical.json.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./canonical.json": "./src/canonical.json"
+  },
+  "files": ["dist", "src"],
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.ts",
+    "sync-canonical": "node scripts/sync-canonical.mjs",
+    "sync-canonical:check": "node scripts/sync-canonical.mjs --check"
+  },
+  "devDependencies": {
+    "@noble/hashes": "1.8.0",
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  },
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "https://github.com/CitrateNetwork/citrate-chain", "directory": "packages/supply-dashboard" }
+}
