@@ -51,6 +51,23 @@ def _req_int(d: dict, key: str, where: str, minimum: int = 0) -> int:
     return v
 
 
+# Replaced by committee.quorum_bps and committee.full_set_rule (TOK-REV-6). Refused outright:
+# the Rust and JSON emitters would publish them while TLA+ would not.
+RETIRED_COMMITTEE_KEYS = ("quorum_num", "quorum_den", "full_set_below_multiple")
+
+# Oracle v2 keys (ADR fed#745): (key, minimum, maximum or None). Checked as integers once set.
+ORACLE_V2_INT_KEYS = (
+    ("min_update_interval_seconds", 1, None),
+    ("max_report_lag_seconds", 1, None),
+    ("quote_twap_window_seconds", 1, None),
+    ("max_venue_dispersion_bps", 1, BPS),
+    ("committee_min_members", 1, None),
+    ("committee_quorum_bps", 1, BPS),
+    ("committee_min_quorum_count", 1, None),
+    ("committee_max_term_seconds", 1, None),
+)
+
+
 def validate(cfg: dict) -> None:
     """Fail on anything that would make a consumer wrong. Each check names its invariant."""
     if cfg.get("schema_version") != 1:
@@ -131,6 +148,10 @@ def validate(cfg: dict) -> None:
         raise EconError("committee: quorum_bps must be above 2/3 (>= 6,667) and below 10,000 (INV-C2)")
     if c.get("full_set_rule") != "count_below_size":
         raise EconError('committee.full_set_rule: only "count_below_size" is defined (INV-C1, Q6)')
+    retired = sorted(set(c) & set(RETIRED_COMMITTEE_KEYS))
+    if retired:
+        raise EconError(f"committee.{retired[0]}: retired key (one quorum_bps, one full_set_rule); "
+                        "remove it so every consumer reads the same rule (INV-C1, INV-C2)")
 
     g = cfg["governance"]
     if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
@@ -171,6 +192,8 @@ def validate_owner_values(cfg: dict) -> None:
         _req_int(g, k, "governance", 1)
     if not 0 < _req_int(g, "quorum_bps", "governance", 1) < _req_int(a, "governance_share_cap_bps", "attestor", 1) <= BPS:
         raise EconError("governance.quorum_bps must sit below attestor.governance_share_cap_bps (INV-I8)")
+    if 3 * a["governance_share_cap_bps"] >= BPS:
+        raise EconError("attestor.governance_share_cap_bps must stay below one third (<= 3,333 bps) (INV-I8)")
     if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
             or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
         raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
@@ -178,6 +201,14 @@ def validate_owner_values(cfg: dict) -> None:
     for k in ("staleness_seconds", "max_move_bps_per_update"):
         _req_int(o, k, "oracle", 1)
     # Oracle v2 constraints (ADR fed#745 s4, s9), checked once the owner sets the values.
+    # Each set value must be an integer in range first: _flat emits only ints, so a float
+    # would vanish from Rust while canonical.json still carried it.
+    for k, lo, hi in ORACLE_V2_INT_KEYS:
+        if k not in o:
+            continue
+        v = _req_int(o, k, "oracle", lo)
+        if hi is not None and v > hi:
+            raise EconError(f"oracle.{k}: must be <= {hi}, got {v}")
     if "max_report_lag_seconds" in o and not 0 < o["max_report_lag_seconds"] < o["staleness_seconds"]:
         raise EconError("oracle.max_report_lag_seconds must be below oracle.staleness_seconds (INV-O2)")
     if "committee_min_members" in o and o["committee_min_members"] < 3:

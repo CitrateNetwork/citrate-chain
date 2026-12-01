@@ -3,6 +3,7 @@
 Run: python3 -m unittest scripts/econ/test_econ_gen.py
 """
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -173,6 +174,41 @@ class EconConfig(unittest.TestCase):
         for mutate, needle in cases:
             with self.subTest(needle=needle):
                 self.bad(mutate, needle)
+
+    # Codex static review @41f91103 P2: retired committee keys are refused, not emitted.
+    def test_retired_committee_keys_refused(self):
+        for key, value in (("quorum_num", 2), ("quorum_den", 3), ("full_set_below_multiple", 10)):
+            with self.subTest(key=key):
+                self.bad(lambda c: c["committee"].update({key: value}), f"committee.{key}: retired key")
+
+    # Codex static review @41f91103 P2: INV-I8 keeps the attestor share strictly below 1/3.
+    def test_attestor_share_cap_below_one_third(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["attestor"]["governance_share_cap_bps"] = 3_333
+        eg.validate(cfg)
+        self.bad(lambda c: c["attestor"].update(governance_share_cap_bps=3_334), "below one third")
+        self.bad(lambda c: c["attestor"].update(governance_share_cap_bps=5_000), "below one third")
+
+    # Codex static review @41f91103 P2: an oracle v2 key that graduates from [open] must be an
+    # integer in range, and the value must reach Rust and canonical JSON (not vanish).
+    def test_oracle_v2_graduation_integers_only(self):
+        def graduate(c, value):
+            c["open"]["key"].pop("oracle_max_report_lag_seconds")
+            c["oracle"]["max_report_lag_seconds"] = value
+
+        self.bad(lambda c: graduate(c, 60.5), "oracle.max_report_lag_seconds: must be an integer")
+        self.bad(lambda c: graduate(c, True), "must be an integer")
+        self.bad(lambda c: graduate(c, 0), "must be >= 1")
+        self.bad(lambda c: c["oracle"].update(max_venue_dispersion_bps=10_001), "must be <= 10000")
+        self.bad(lambda c: c["oracle"].update(committee_quorum_bps=5_000.5), "must be an integer")
+
+        cfg = copy.deepcopy(self.cfg)
+        graduate(cfg, 60)
+        eg.validate(cfg)
+        rust = eg.emit_rust(cfg, self.src)
+        self.assertIn("pub const ORACLE_MAX_REPORT_LAG_SECONDS: u128 = 60;", rust)
+        self.assertNotIn("ORACLE_MAX_REPORT_LAG_SECONDS: Option<u128> = None", rust)
+        self.assertEqual(json.loads(eg.emit_json(cfg, self.src))["config"]["oracle"]["max_report_lag_seconds"], 60)
 
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
