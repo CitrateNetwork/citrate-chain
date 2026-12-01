@@ -4,54 +4,80 @@ pragma solidity ^0.8.20;
 import {Script, console} from "forge-std/Script.sol";
 import {IModelRegistry} from "../src/interfaces/IModelRegistry.sol";
 
+/// @notice The ModelRegistry reads this script needs beyond IModelRegistry: the fee it charges
+///         and the models a registrar already holds (so a re-run registers nothing twice).
+interface IModelRegistryStarterReads {
+    function REGISTRATION_FEE() external view returns (uint256);
+    function getModelsByOwner(address owner) external view returns (bytes32[] memory);
+}
+
 /**
  * @title RegisterStarterModels
- * @notice Batch-registers the curated set of "starter" models + LoRAs on
- *         testnet so a fresh wallet sees real options in
- *         Settings → AI Configuration → Download.
+ * @notice Batch-registers the curated set of "starter" models + LoRAs so a fresh
+ *         wallet sees real options. On the reroll day (0.6.0, owner decision
+ *         2026-11-30, crosswalk X20) it registers the two base models Citrate Core
+ *         downloads at onboarding: Gemma 4 E4B and E2B, Q4_0, at the Hugging Face
+ *         commits and SHA-256 pins in citrate-core `src-tauri/src/model.rs`
+ *         (`DEFAULT_PIN`, `SMALL_PIN`).
+ *
+ * Data sources (Rule 7):
+ *  - registry address: the address book `addresses/40204.json`
+ *    `.contracts.ModelRegistry` (follows the reroll without an edit);
+ *  - fee: `ModelRegistry.REGISTRATION_FEE()` read from the deployed contract
+ *    before each call (never a literal here: the fee follows the supply scale);
+ *  - already registered: `ModelRegistry.getModelsByOwner(registrar)` +
+ *    `getModel(hash).ipfsCID`;
+ *  - CIDs: `ipfs add --only-hash --cid-version=0` (kubo 0.40.1 defaults:
+ *    chunker size-262144, balanced DAG, sha2-256) over the exact bytes whose
+ *    SHA-256 equals the app's pin. A pinning node MUST add the file with the
+ *    same defaults (`ipfs add --cid-version=0 <file>`) and get the same CID.
  *
  * Run order:
  *
- *  1. Pin each artifact (full models and LoRAs) to the team's IPFS node
- *     and capture the resulting CIDs.
- *  2. Fill the CID strings into the MODELS / LORAS arrays below.
- *  3. The registry address is read from the address book
- *     (`addresses/40204.json` → `.contracts.ModelRegistry`), so the script
- *     follows rerolls without an edit.
- *  4. Fund the deployer with at least 0.1 tCTR per artifact (registration
- *     fee is 0.1 ether per registerModel call).
- *  5. Run:
+ *  1. Pin each artifact with a CID to the team's IPFS node and check the CID
+ *     printed equals the one below.
+ *  2. Fund the registrar with `REGISTRATION_FEE()` per artifact with a CID.
+ *  3. Dry run (no broadcast; prints the fee read from the chain and what
+ *     would be registered):
  *
  *       forge script script/RegisterStarterModels.s.sol:RegisterStarterModels \
- *         --rpc-url https://rpc.citrate.ai \
- *         --broadcast --private-key $REGISTRAR_PRIVATE_KEY
+ *         --rpc-url https://rpc.citrate.ai --sender <registrar address>
  *
- * Re-running is safe — the contract emits "Model already exists" if a
- * duplicate (msg.sender, name, totalModels) collision is detected; we
- * surface that as a console log rather than a revert via try/catch.
+ *  4. Broadcast only with the owner's go on the reroll-day checklist.
  *
- * The wallet's Settings → AI Configuration → Download surfaces every
- * registered model + its IPFS CID; users can then download via IPFS.
+ * Re-running is safe: an artifact whose CID the registrar already registered is
+ * skipped (ModelRegistry's hash includes the block time, so it would otherwise
+ * register a second copy and charge a second fee). An entry with an empty CID
+ * is skipped with a console log.
  */
-
-interface ModelRegistryFee {
-    function REGISTRATION_FEE() external view returns (uint256);
-}
-
 contract RegisterStarterModels is Script {
     /// @notice ModelRegistry on chain id 40204, read from the canonical
     ///         address book so the script never pins a pre-reroll address.
     ///   jq -r '.contracts.ModelRegistry' contracts/addresses/40204.json
-    /// @notice ModelRegistry.REGISTRATION_FEE() of the target registry.
-    function _fee(address registry) internal view returns (uint256) {
-        return ModelRegistryFee(registry).REGISTRATION_FEE();
-    }
-
     function registryAddr() public view returns (address) {
         string memory book = vm.readFile(string.concat(vm.projectRoot(), "/addresses/40204.json"));
         return vm.parseJsonAddress(book, ".contracts.ModelRegistry");
     }
 
+    /// @notice The fee the deployed registry charges per registerModel call, read
+    ///         from the contract. Reverts when the registry does not answer.
+    function registrationFee(address registry) public view returns (uint256) {
+        return IModelRegistryStarterReads(registry).REGISTRATION_FEE();
+    }
+
+    /// @notice Whether `registrar` already holds a model with `ipfsCID` in `registry`.
+    function alreadyRegistered(address registry, address registrar, string memory ipfsCID)
+        public
+        view
+        returns (bool)
+    {
+        bytes32[] memory owned = IModelRegistryStarterReads(registry).getModelsByOwner(registrar);
+        for (uint256 i = 0; i < owned.length; i++) {
+            (,,,, string memory cid,,,) = IModelRegistry(registry).getModel(owned[i]);
+            if (keccak256(bytes(cid)) == keccak256(bytes(ipfsCID))) return true;
+        }
+        return false;
+    }
 
     /// @notice Compact description of one artifact to register. We use this
     ///         shape (rather than the full ModelMetadata struct) because the
@@ -69,6 +95,14 @@ contract RegisterStarterModels is Script {
         string[] tags;           // ["chat","code","multimodal",…]
     }
 
+    // The Gemma pins. Sizes equal core model.rs; CIDs were computed over the
+    // bytes whose SHA-256 equals the core pin (E4B from a verified local copy,
+    // E2B streamed from the pinned Hugging Face commit), 2026-11-30.
+    string  public constant GEMMA_E4B_CID   = "QmPDPu1PiGGToVcJEviGg8XMLT6EffPPFaLri6mnev6yRB";
+    uint256 public constant GEMMA_E4B_BYTES = 4_590_807_392;
+    string  public constant GEMMA_E2B_CID   = "QmRDDnx3QArkchKyiNZxMeFfcRhotSKnnGCAed8CmTzuxL";
+    uint256 public constant GEMMA_E2B_BYTES = 2_841_481_184;
+
     // ──────────────────────────────────────────────────────────────────
     // Curated starter set
     //
@@ -78,27 +112,43 @@ contract RegisterStarterModels is Script {
     // ──────────────────────────────────────────────────────────────────
 
     function _models() internal pure returns (StarterModel[] memory list) {
-        list = new StarterModel[](5);
+        list = new StarterModel[](6);
 
-        // 1. Default: ships bundled in the wallet installer.
+        // 1. Default: the model Citrate Core downloads at onboarding (core
+        //    model.rs DEFAULT_PIN): ggml-org/gemma-4-E4B-it-GGUF at commit
+        //    8903cb408c7df39cde2ed15fac397e6d7be92951.
         list[0] = StarterModel({
-            name:           "gemma-4-E4B-it-Q4_K_M",
+            name:           "gemma-4-E4B-it-Q4_0",
             framework:      "llama.cpp",
-            version:        "1.0.0",
-            ipfsCID:        "QmS6EeHFQbUudT9HEBYAt5JMwjk5ugGSCvvPFLkxk7rhJ3", // CIDv0 — verified against the droplet's `ipfs add` output 2026-05-31
-            sizeBytes:      5335289824,                       // 4.96 GB (5,335,289,824 bytes; sha256 90ce98…0313e9f)
+            version:        "8903cb408c7df39cde2ed15fac397e6d7be92951",
+            ipfsCID:        GEMMA_E4B_CID,
+            sizeBytes:      GEMMA_E4B_BYTES,
             inferencePrice: 0,
-            description:    "Google Gemma 4 E4B-it (4-bit Q4_K_M). Multimodal, 128K ctx, native function-calling. Default chat model bundled with the wallet.",
-            license:        "Gemma-Terms-of-Use-2025",
+            description:    "Google Gemma 4 E4B-it, Q4_0 GGUF (ggml-org/gemma-4-E4B-it-GGUF@8903cb40). sha256 a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2. Default local model in Citrate Core.",
+            license:        "Apache-2.0",
             tags:           _tags3("chat", "multimodal", "default")
         });
 
-        // 2. Smaller, faster fallback for low-spec machines.
+        // 2. The smaller option (core model.rs SMALL_PIN):
+        //    ggml-org/gemma-4-E2B-it-GGUF at commit 2a8538c2e2d4687953a86c422c7c623cfd022880.
         list[1] = StarterModel({
+            name:           "gemma-4-E2B-it-Q4_0",
+            framework:      "llama.cpp",
+            version:        "2a8538c2e2d4687953a86c422c7c623cfd022880",
+            ipfsCID:        GEMMA_E2B_CID,
+            sizeBytes:      GEMMA_E2B_BYTES,
+            inferencePrice: 0,
+            description:    "Google Gemma 4 E2B-it, Q4_0 GGUF (ggml-org/gemma-4-E2B-it-GGUF@2a8538c2). sha256 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52. Smaller local model in Citrate Core.",
+            license:        "Apache-2.0",
+            tags:           _tags3("chat", "multimodal", "small")
+        });
+
+        // 3. Smaller, faster fallback for low-spec machines.
+        list[2] = StarterModel({
             name:           "qwen2.5-1.5b-instruct-q4_0",
             framework:      "llama.cpp",
             version:        "2.5",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      1075000000,                       // ~1.0 GB
             inferencePrice: 0,
             description:    "Qwen 2.5 1.5B Instruct (4-bit Q4_0). Apache 2.0, multilingual, small footprint.",
@@ -106,12 +156,12 @@ contract RegisterStarterModels is Script {
             tags:           _tags2("chat", "small")
         });
 
-        // 3. Strongest small coder.
-        list[2] = StarterModel({
+        // 4. Strongest small coder.
+        list[3] = StarterModel({
             name:           "phi-3-mini-4k-instruct-q4_k_m",
             framework:      "llama.cpp",
             version:        "3.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      2400000000,                       // ~2.2 GB
             inferencePrice: 0,
             description:    "Microsoft Phi-3 Mini 4K Instruct (4-bit Q4_K_M). MIT, strong reasoning + code.",
@@ -119,12 +169,12 @@ contract RegisterStarterModels is Script {
             tags:           _tags2("chat", "code")
         });
 
-        // 4. Tiny baseline.
-        list[3] = StarterModel({
+        // 5. Tiny baseline.
+        list[4] = StarterModel({
             name:           "llama-3.2-1b-instruct-q4",
             framework:      "llama.cpp",
             version:        "3.2",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      750000000,                        // ~0.7 GB
             inferencePrice: 0,
             description:    "Meta Llama 3.2 1B Instruct (4-bit). Llama 3.2 Community License, smallest credible chat.",
@@ -132,12 +182,12 @@ contract RegisterStarterModels is Script {
             tags:           _tags2("chat", "small")
         });
 
-        // 5. Truly permissive tiny.
-        list[4] = StarterModel({
+        // 6. Truly permissive tiny.
+        list[5] = StarterModel({
             name:           "tinyllama-1.1b-chat-q4_k_m",
             framework:      "llama.cpp",
             version:        "1.1",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      700000000,                        // ~0.7 GB
             inferencePrice: 0,
             description:    "TinyLlama 1.1B Chat (4-bit Q4_K_M). Apache 2.0.",
@@ -150,12 +200,12 @@ contract RegisterStarterModels is Script {
         list = new StarterModel[](5);
 
         // Coding-focused LoRAs. All sizes nominal — replace with actual file
-        // sizes after pinning. ipfsCID empty pending team-IPFS pinning.
+        // sizes after pinning. ipfsCID empty until pinned (skipped at registration).
         list[0] = StarterModel({
             name:           "wizardcoder-1b-lora",
             framework:      "peft",
             version:        "1.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      50000000,
             inferencePrice: 0,
             description:    "WizardCoder LoRA adapter targeting general code completion.",
@@ -167,7 +217,7 @@ contract RegisterStarterModels is Script {
             name:           "magicoder-s-ds-lora",
             framework:      "peft",
             version:        "1.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      60000000,
             inferencePrice: 0,
             description:    "Magicoder-S-DS LoRA - instruction-tuned coding adapter.",
@@ -179,7 +229,7 @@ contract RegisterStarterModels is Script {
             name:           "codealpaca-lora",
             framework:      "peft",
             version:        "1.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      40000000,
             inferencePrice: 0,
             description:    "CodeAlpaca-style instruction-following LoRA.",
@@ -191,7 +241,7 @@ contract RegisterStarterModels is Script {
             name:           "deepseek-coder-1.3b-lora",
             framework:      "peft",
             version:        "1.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      55000000,
             inferencePrice: 0,
             description:    "DeepSeek-Coder 1.3B LoRA - compact, code-completion focused.",
@@ -203,7 +253,7 @@ contract RegisterStarterModels is Script {
             name:           "functionary-agent-lora",
             framework:      "peft",
             version:        "1.0",
-            ipfsCID:        "", // TODO
+            ipfsCID:        "", // not pinned yet: skipped at registration
             sizeBytes:      45000000,
             inferencePrice: 0,
             description:    "Functionary/Glaive-style tool-calling agent LoRA.",
@@ -218,20 +268,29 @@ contract RegisterStarterModels is Script {
 
     function run() external {
         vm.startBroadcast();
-
-        IModelRegistry registry = IModelRegistry(registryAddr());
-
-        StarterModel[] memory models = _models();
-        StarterModel[] memory loras  = _loras();
-
-        _registerBatch(registry, models, "model");
-        _registerBatch(registry, loras,  "lora");
-
+        (, address registrar,) = vm.readCallers();
+        registerAll(IModelRegistry(registryAddr()), registrar);
         vm.stopBroadcast();
+    }
+
+    /// @notice Register every starter model and LoRA with a CID that `registrar`
+    ///         has not registered yet, paying the fee the registry reports.
+    function registerAll(IModelRegistry registry, address registrar) public {
+        uint256 fee = registrationFee(address(registry));
+        console.log("ModelRegistry %s fee per model (wei): %s", address(registry), fee);
+        _registerBatch(registry, registrar, fee, _models(), "model");
+        _registerBatch(registry, registrar, fee, _loras(), "lora");
+    }
+
+    /// @notice The starter models, for tests and the reroll-day check.
+    function models() external pure returns (StarterModel[] memory) {
+        return _models();
     }
 
     function _registerBatch(
         IModelRegistry registry,
+        address registrar,
+        uint256 fee,
         StarterModel[] memory items,
         string memory label
     ) internal {
@@ -242,10 +301,12 @@ contract RegisterStarterModels is Script {
                 console.log("skip %s [%s]: empty CID - pin to IPFS and edit the script", label, m.name);
                 continue;
             }
+            if (alreadyRegistered(address(registry), registrar, m.ipfsCID)) {
+                console.log("skip %s [%s]: this registrar already registered its CID", label, m.name);
+                continue;
+            }
 
-            // Inline construction of the ModelMetadata struct expected by the
-            // registry. inputShape/outputShape stay empty here — they're
-            // free-form text fields the wallet UI doesn't depend on yet.
+            // inputShape/outputShape stay empty: free-form fields the wallet UI does not read.
             IModelRegistry.ModelMetadata memory meta = IModelRegistry.ModelMetadata({
                 description: m.description,
                 inputShape:  new string[](0),
@@ -255,9 +316,7 @@ contract RegisterStarterModels is Script {
                 tags:        m.tags
             });
 
-            // The fee is read from the registry itself (0.1 SALT on r1007, 0.0001 SALT on the
-            // TOK1B genesis), never copied here (SALT SUPPLY SCALE).
-            try registry.registerModel{value: _fee(address(registry))}(
+            try registry.registerModel{value: fee}(
                 m.name,
                 m.framework,
                 m.version,
