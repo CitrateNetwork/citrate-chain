@@ -116,7 +116,17 @@ pub fn execute(input: &[u8], gas_limit: u64) -> Result<PrecompileResult> {
 
 /// Pure verification predicate. Returns `true` iff the signature is valid;
 /// `false` for any malformed input or failed check. Never panics.
+///
+/// On a TOK1B genesis ([`citrate_consensus::tok1b_hardening::active`]) the rule is
+/// [`citrate_consensus::crypto::verify_ed25519_strict`] (canonical, prime-order keys);
+/// every other genesis keeps the rule below.
 fn verify(input: &[u8]) -> bool {
+    verify_with_rule(input, citrate_consensus::tok1b_hardening::active())
+}
+
+/// [`verify`] with the rule chosen by the caller: `tok1b` selects the TOK1B strict rule.
+/// Input parsing and the message bound are the same under both rules.
+fn verify_with_rule(input: &[u8], tok1b: bool) -> bool {
     if input.len() < MIN_INPUT_LEN {
         return false;
     }
@@ -130,6 +140,9 @@ fn verify(input: &[u8]) -> bool {
     // Bound the O(len) hashing cost covered by the flat gas charge.
     if message.len() > MAX_MESSAGE_LEN {
         return false;
+    }
+    if tok1b {
+        return citrate_consensus::crypto::verify_ed25519_strict(pubkey_bytes, message, sig_bytes);
     }
 
     // Parse the verifying key; reject non-decompressable encodings.
@@ -305,5 +318,75 @@ mod tests {
         // One below the flat cost must error (mirrors ECRECOVER / x402).
         assert!(execute(&input, ED25519_VERIFY_GAS - 1).is_err());
         assert!(execute(&input, ED25519_VERIFY_GAS).is_ok());
+    }
+
+    // ── TOK1B profile rule ──────────────────────────────────────────────────
+
+    const WYCHEPROOF: &str =
+        include_str!("../../../consensus/tests/data/ed25519/wycheproof_ed25519_test.json");
+    const SPECCHECK: &str =
+        include_str!("../../../consensus/tests/data/ed25519/speccheck_cases.json");
+
+    fn unhex(s: &serde_json::Value) -> Vec<u8> {
+        hex::decode(s.as_str().expect("hex string")).expect("hex")
+    }
+
+    /// (precompile input, the vector's expected TOK1B verdict, flags) for every Wycheproof
+    /// vector whose key and signature have the precompile's fixed lengths.
+    fn wycheproof_inputs() -> Vec<(Vec<u8>, bool, String)> {
+        let doc: serde_json::Value = serde_json::from_str(WYCHEPROOF).expect("json");
+        let mut out = Vec::new();
+        for g in doc["testGroups"].as_array().expect("groups") {
+            let pk = unhex(&g["publicKey"]["pk"]);
+            for t in g["tests"].as_array().expect("tests") {
+                let sig = unhex(&t["sig"]);
+                if pk.len() != 32 || sig.len() != 64 {
+                    continue;
+                }
+                let mut input = pk.clone();
+                input.extend_from_slice(&sig);
+                input.extend_from_slice(&unhex(&t["msg"]));
+                out.push((input, t["result"] == "valid", t["flags"].to_string()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tok1b_rule_matches_wycheproof_and_refuses_mixed_order_keys() {
+        let mut mixed = 0;
+        for (input, valid, flags) in wycheproof_inputs() {
+            assert_eq!(verify_with_rule(&input, true), valid, "{flags}");
+            if flags.contains("MixedOrderPublicKey") {
+                mixed += 1;
+                assert!(!verify_with_rule(&input, true), "mixed-order key accepted");
+            }
+        }
+        assert_eq!(mixed, 22, "every mixed-order key vector is exercised");
+    }
+
+    #[test]
+    fn tok1b_rule_refuses_every_speccheck_case() {
+        let doc: serde_json::Value = serde_json::from_str(SPECCHECK).expect("json");
+        for (i, c) in doc.as_array().expect("cases").iter().enumerate() {
+            let mut input = unhex(&c["pub_key"]);
+            input.extend_from_slice(&unhex(&c["signature"]));
+            input.extend_from_slice(&unhex(&c["message"]));
+            assert!(!verify_with_rule(&input, true), "speccheck case {i}");
+        }
+    }
+
+    #[test]
+    fn tok1b_rule_accepts_honest_signatures_and_default_path_is_unchanged() {
+        let message = b"tok1b honest signature";
+        let (pubkey, sig) = sign(0x42, message);
+        let input = build_input(&pubkey, &sig, message);
+        assert!(verify_with_rule(&input, true));
+        assert!(verify_with_rule(&input, false));
+        // No TOK1B genesis published in this process: the precompile is the existing rule.
+        assert!(!citrate_consensus::tok1b_hardening::active());
+        for (input, _, flags) in wycheproof_inputs() {
+            assert_eq!(verify(&input), verify_with_rule(&input, false), "{flags}");
+        }
     }
 }
