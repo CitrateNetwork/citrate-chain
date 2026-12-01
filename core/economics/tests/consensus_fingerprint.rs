@@ -57,7 +57,8 @@ fn config_for(profile: &str) -> GenesisConfig {
         "default" => GenesisConfig::default(),
         "testnet_beta" => GenesisConfig::testnet_beta(),
         "team_testnet" => GenesisConfig::team_testnet_genesis(),
-        "mainnet" => GenesisConfig::mainnet(),
+        // Historical profile bytes remain pinned even though runtime selection rejects it.
+        "mainnet" => GenesisConfig::mainnet_layout(),
         "r1006" => GenesisConfig::r1006().expect("the r1006 profile builds"),
         "r1007" => GenesisConfig::r1007().expect("the r1007 profile builds"),
         other => panic!("profile {other} has no config here; add it to config_for"),
