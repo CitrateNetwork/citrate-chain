@@ -17,6 +17,7 @@
 
 pub mod acceptance;
 pub mod block_sidecars;
+pub mod bls;
 pub mod chain_selection;
 pub mod checkpoint;
 pub mod checkpoint_gadget;
