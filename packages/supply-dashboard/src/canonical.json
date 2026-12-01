@@ -26,11 +26,9 @@
       "committee_size": 51000,
       "epoch_seconds": 3600,
       "evidence_window_seconds": 1209600,
-      "full_set_below_multiple": 10,
+      "full_set_rule": "count_below_size",
       "liveness_missed_steps": 24,
-      "quorum_bps": 6730,
-      "quorum_den": 3,
-      "quorum_num": 2
+      "quorum_bps": 6730
     },
     "emission": {
       "clock_median_window": 11,
@@ -293,5 +291,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "82250fe8cf992d1ef9957fd2864aed8e15da6d145d64e9688dc34559c531dd12"
+  "source_sha256": "2fe5dee57868404332e023f7aab64af346d12df34b27c4f6e32fcef85dfa6c2a"
 }
