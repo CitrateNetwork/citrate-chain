@@ -22,7 +22,7 @@ compile time (build.rs and RUSTFLAGS), which LTO does not touch, and LTO only re
 the link, never adds it, so the non-LTO rlib is a superset of what the shipped binary links.
 
 Ported from citrate-core #1045 (scripts/probe-dalek-backend.py). In citrate-chain
-.github/workflows/dalek-0620.yml runs it in two jobs, each after its --self-test:
+.github/workflows/dalek-0620.yml (root) and dalek-0620-fuzz.yml (fuzz) run it, each after its --self-test:
 
 - the root workspace (node, CLI, wallet-core) with the job's dtolnay `stable` install, which
   rust-toolchain.toml (1.96.0) overrides; that is the toolchain every shipped build uses;
@@ -174,8 +174,10 @@ def main() -> None:
     if findings:
         print(f"{ADVISORY} probe failed:", *findings, sep="\n  ")
         sys.exit(1)
+    tail = "the serial backend only (cfg(nightly) is expected on this nightly build)" if args.serial \
+        else "no AVX-512 IFMA backend and no nightly cfg"
     print(f"{ADVISORY} probe: curve25519-dalek {', '.join(versions)} built with this job's toolchain, config and "
-          f"environment{' for ' + args.target if args.target else ''} has no AVX-512 IFMA backend and no nightly cfg")
+          f"environment{' for ' + args.target if args.target else ''} has {tail}")
 
 
 if __name__ == "__main__":

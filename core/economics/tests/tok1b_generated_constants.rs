@@ -72,10 +72,50 @@ fn open_constants_fail_closed() {
         assert_eq!(g::require(value, name), Err(g::OpenConstant(name)));
     }
     assert_eq!(
-        g::require(g::ORACLE_STALENESS_SECONDS, "ORACLE_STALENESS_SECONDS")
-            .unwrap_err()
-            .to_string(),
-        "economics constant ORACLE_STALENESS_SECONDS is [open]: no owner value yet"
+        g::require(
+            g::EMISSION_TOPUP_TRIGGER_FLOOR_MIN,
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MIN"
+        )
+        .unwrap_err()
+        .to_string(),
+        "economics constant EMISSION_TOPUP_TRIGGER_FLOOR_MIN is [open]: no owner value yet"
     );
     assert_eq!(g::require(Some(7), "X"), Ok(7));
+}
+
+#[test]
+fn security_floor_bounds_fail_closed_until_the_ceremony() {
+    // Owner 2026-11-30 06:45Z: the E4 security-floor bounds are genesis ceremony inputs and are
+    // never written in a repo file. Fails (red) the moment either one gets a value here.
+    for (name, value) in [
+        (
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MIN",
+            g::EMISSION_TOPUP_TRIGGER_FLOOR_MIN,
+        ),
+        (
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MAX",
+            g::EMISSION_TOPUP_TRIGGER_FLOOR_MAX,
+        ),
+    ] {
+        assert_eq!(value, None, "{name} is a ceremony input, never a constant");
+        assert!(g::require(value, name).is_err());
+        assert!(g::OPEN_CONSTANTS.contains(&(name, None)));
+    }
+}
+
+#[test]
+fn owner_values_hold_their_relations() {
+    // Owner 2026-11-30 06:45Z (Q10, Q6).
+    const { assert!(g::GRANT_POOL_UNBONDING_SECONDS > g::COMMITTEE_EVIDENCE_WINDOW_SECONDS) };
+    const { assert!(g::COMMITTEE_QUORUM_BPS * 3 > 2 * 10_000) };
+    const { assert!(g::GOVERNANCE_QUORUM_BPS < g::ATTESTOR_GOVERNANCE_SHARE_CAP_BPS) };
+    assert_eq!(g::EMISSION_CLOCK_MEDIAN_WINDOW % 2, 1);
+    let grant_grains = g::GRANT_POOL_GRANT_SALT * g::GRAINS_PER_SALT;
+    let pool = g::ALLOCATION
+        .iter()
+        .find(|(n, _, _)| *n == "NODE_GRANT_POOL")
+        .map(|(_, _, w)| *w)
+        .expect("NODE_GRANT_POOL bucket present");
+    assert!(grant_grains > 0 && grant_grains <= pool);
+    assert_eq!(pool / grant_grains, 150_000);
 }
