@@ -180,6 +180,21 @@ immutable = ["supply.max_supply_salt", "emission.halving_period_months", "alloca
 min_venues = 3                     # INV-O1
 staleness_seconds = 900            # INV-O2, INV-E8: every consumer refuses older readings (owner 06:45Z)
 max_move_bps_per_update = 500      # INV-O3: one update moves the price at most 5% (owner 06:45Z)
+# Oracle v2 (ADR fed#745). LEAD DECISION (OWNER-DELEGATED) Q24, codex/LOG.md 2026-11-30 07:39Z.
+# Five committee seats, each bound to one membership SBT and added by governance; genesis has
+# 0 seats, so every feed is stale (every consumer fails closed) until the seats are added.
+# COMPUTE_USD is posted by the same committee. A round finalises at the median of
+# max(ceil(seats x committee_quorum_bps / 10,000), committee_min_quorum_count) submissions:
+# 4 of 5 at these values.
+committee_min_members = 5          # INV-O1: >= 3 (checked); below it no round finalises
+committee_quorum_bps = 6_700       # INV-O1: strict majority (> 5,000, checked)
+committee_min_quorum_count = 3     # INV-O1: >= 2 and over half of committee_min_members (checked)
+quote_twap_window_seconds = 1_800  # INV-O1, INV-F4: SALT_USD quote window and COMPUTE_USD
+min_update_interval_seconds = 60   # INV-O3: least time between two rounds of one feed
+# LEAD DECISION (OWNER-DELEGATED), codex/LOG.md 2026-11-30 09:59Z (OPEN_VALUES proposals).
+max_report_lag_seconds = 300       # INV-O2: oldest observation a round may carry; below staleness (checked)
+max_venue_dispersion_bps = 500     # INV-O1: venue TWAP beyond this from the venue median: no post
+committee_max_term_seconds = 31_557_600  # INV-P1, INV-P2: one Julian year; renewed by governance
 
 [attestor]
 mint_epoch_seconds = 3_600         # INV-I5: one H.3 epoch (owner 06:45Z)
@@ -214,8 +229,8 @@ names = [
 
 # Named open keys. No values. The two security-floor bounds are genesis CEREMONY inputs: the
 # owner enters them at the ceremony and they are never written in any repo file (owner
-# 2026-11-30 06:45Z); the genesis builder refuses to run without them. The treasury timelock
-# and the oracle v2 keys (ADR fed#745) wait for owner values.
+# 2026-11-30 06:45Z); the genesis builder refuses to run without them. Every oracle v2 key
+# (ADR fed#745) now has a value in [oracle].
 [open.key.emission_topup_trigger_floor_min]
 unit = "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
 invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
@@ -227,60 +242,4 @@ unit = "US dollars per epoch of validation rewards, fixed-point cents (ceremony 
 invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
 meaning = "upper governance bound of the same floor"
 consumers = "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)"
-
-# Oracle v2 (ADR fed#745, E2-6): no values; the ADR constraints are checked once values exist.
-[open.key.oracle_min_update_interval_seconds]
-unit = "seconds"
-invariants = "INV-O3"
-meaning = "least time between two finalised updates of one feed, so bounded moves cannot compound in one block"
-consumers = "E2-4 oracle v2"
-
-
-[open.key.oracle_max_report_lag_seconds]
-unit = "seconds"
-invariants = "INV-O2"
-meaning = "oldest observation (TWAP window end) an update may carry; must be below oracle_staleness_seconds"
-consumers = "E2-4 oracle v2"
-
-
-[open.key.oracle_quote_twap_window_seconds]
-unit = "seconds"
-invariants = "INV-O1, INV-F4"
-meaning = "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)"
-consumers = "E2-4 oracle v2, E2-2 FeeRouter, ComputeMarketplace, BulkComputeGateway"
-
-
-[open.key.oracle_max_venue_dispersion_bps]
-unit = "bps"
-invariants = "INV-O1"
-meaning = "largest distance of any venue TWAP from the venue median; beyond it the committee does not post"
-consumers = "oracle committee procedure, E2-4 update event"
-
-
-[open.key.oracle_committee_min_members]
-unit = "count"
-invariants = "INV-O1"
-meaning = "fewest committee seats with which a round can finalise; must be >= 3; below it every feed goes stale"
-consumers = "E2-4 oracle v2"
-
-
-[open.key.oracle_committee_quorum_bps]
-unit = "bps of current members"
-invariants = "INV-O1"
-meaning = "share of current members (rounded up) whose submissions finalise a round at their median; must be > 5000"
-consumers = "E2-4 oracle v2"
-
-
-[open.key.oracle_committee_min_quorum_count]
-unit = "count"
-invariants = "INV-O1"
-meaning = "fewest submissions that finalise a round, whatever the fraction gives; must be >= 2 and more than half of oracle_committee_min_members"
-consumers = "E2-4 oracle v2"
-
-
-[open.key.oracle_committee_max_term_seconds]
-unit = "seconds"
-invariants = "INV-P1, INV-P2"
-meaning = "seat lifetime before governance must renew it"
-consumers = "E2-4 oracle v2, SbtGovernor"
 
