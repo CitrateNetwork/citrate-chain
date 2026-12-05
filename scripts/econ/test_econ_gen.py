@@ -222,7 +222,19 @@ class EconConfig(unittest.TestCase):
                          "floating point scalar")
                 self.bad(lambda c, s=section, k=key: c[s].update({k: True}),
                          "boolean scalar")
+                self.bad(lambda c, s=section, k=key: c[s].update({k: "3"}),
+                         "string scalar")
         eg.validate(self.cfg)  # fees.base_fee_burned is the declared boolean scalar.
+
+    def test_nested_tier_and_cap_fields_are_integers(self):
+        self.bad(lambda c: c["staking"]["tier"][1].update(lock_months=3.5),
+                 "staking.tier[1].lock_months: must be an integer")
+        self.bad(lambda c: c["staking"]["tier"][1].update(multiplier_bps=11000.5),
+                 "staking.tier[1].multiplier_bps: must be an integer")
+        self.bad(lambda c: c["weight"]["institution_cap"][1].update(min_institutions=200.5),
+                 "weight.institution_cap[1].min_institutions: must be an integer")
+        self.bad(lambda c: c["weight"]["institution_cap"][1].update(cap_bps=50.5),
+                 "weight.institution_cap[1].cap_bps: must be an integer")
 
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):

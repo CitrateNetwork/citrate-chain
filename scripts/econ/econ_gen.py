@@ -36,6 +36,9 @@ SCALAR_SECTIONS = ("units", "supply", "emission", "beta", "grant_pool", "weight"
                    "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
                    "genesis", "tla")
 BOOL_SCALARS = {"fees.base_fee_burned"}
+STRING_SCALARS = {"units.calendar", "weight.stake_factor_curve",
+                  "weight.institution_pool_clamp", "weight.total_weight_basis",
+                  "committee.full_set_rule"}
 
 
 class EconError(Exception):
@@ -84,6 +87,8 @@ def validate(cfg: dict) -> None:
                 raise EconError(f"{sec}.{key}: must be an integer; floating point scalar would be omitted from generated constants")
             if isinstance(value, bool) and f"{sec}.{key}" not in BOOL_SCALARS:
                 raise EconError(f"{sec}.{key}: must be an integer; boolean scalar in an integer slot")
+            if isinstance(value, str) and f"{sec}.{key}" not in STRING_SCALARS:
+                raise EconError(f"{sec}.{key}: must be an integer; string scalar would be omitted from generated constants")
     u = cfg["units"]
     for k in ("decimals", "seconds_per_day", "seconds_per_year", "seconds_per_month"):
         _req_int(u, k, "units", 1)
@@ -138,6 +143,9 @@ def validate(cfg: dict) -> None:
         raise EconError("fees.base_fee_burned must be true (INV-F3)")
 
     tiers = cfg["staking"]["tier"]
+    for i, tier in enumerate(tiers):
+        for key in ("lock_months", "multiplier_bps"):
+            _req_int(tier, key, f"staking.tier[{i}]")
     locks = [t["lock_months"] for t in tiers]
     mults = [t["multiplier_bps"] for t in tiers]
     if locks != sorted(set(locks)) or mults != sorted(mults) or mults[0] != BPS:
@@ -147,6 +155,9 @@ def validate(cfg: dict) -> None:
     if not 1 <= w["stake_factor_min"] < w["stake_factor_max"]:
         raise EconError("weight: need 1 <= stake_factor_min < stake_factor_max (INV-W2)")
     caps = w["institution_cap"]
+    for i, cap in enumerate(caps):
+        for key in ("min_institutions", "cap_bps"):
+            _req_int(cap, key, f"weight.institution_cap[{i}]")
     if [c["min_institutions"] for c in caps] != sorted({c["min_institutions"] for c in caps}) \
             or caps[0]["min_institutions"] != 0:
         raise EconError("weight.institution_cap: thresholds must start at 0 and increase (INV-W4)")
