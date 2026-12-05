@@ -210,6 +210,10 @@ class EconConfig(unittest.TestCase):
         self.assertNotIn("ORACLE_MAX_REPORT_LAG_SECONDS: Option<u128> = None", rust)
         self.assertEqual(json.loads(eg.emit_json(cfg, self.src))["config"]["oracle"]["max_report_lag_seconds"], 60)
 
+    def test_oracle_min_venues_is_an_integer_before_emission(self):
+        self.bad(lambda c: c["oracle"].update(min_venues=3.5), "oracle.min_venues: must be an integer")
+        self.bad(lambda c: c["oracle"].update(min_venues=True), "oracle.min_venues: must be an integer")
+
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
             c["open"]["key"]["emission_topup_trigger_floor_min"]["value"] = 600
