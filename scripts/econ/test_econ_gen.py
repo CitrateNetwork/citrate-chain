@@ -214,6 +214,16 @@ class EconConfig(unittest.TestCase):
         self.bad(lambda c: c["oracle"].update(min_venues=3.5), "oracle.min_venues: must be an integer")
         self.bad(lambda c: c["oracle"].update(min_venues=True), "oracle.min_venues: must be an integer")
 
+    def test_emitted_scalar_types_cannot_silently_diverge(self):
+        for section, key in (("weight", "fleet_q_frac_bits"),
+                             ("committee", "committee_size"), ("genesis", "chain_id")):
+            with self.subTest(section=section, key=key):
+                self.bad(lambda c, s=section, k=key: c[s].update({k: 3.5}),
+                         "floating point scalar")
+                self.bad(lambda c, s=section, k=key: c[s].update({k: True}),
+                         "boolean scalar")
+        eg.validate(self.cfg)  # fees.base_fee_burned is the declared boolean scalar.
+
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
             c["open"]["key"]["emission_topup_trigger_floor_min"]["value"] = 600

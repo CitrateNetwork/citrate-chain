@@ -32,6 +32,10 @@ from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
 BPS = 10_000
+SCALAR_SECTIONS = ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
+                   "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
+                   "genesis", "tla")
+BOOL_SCALARS = {"fees.base_fee_burned"}
 
 
 class EconError(Exception):
@@ -72,6 +76,14 @@ def validate(cfg: dict) -> None:
     """Fail on anything that would make a consumer wrong. Each check names its invariant."""
     if cfg.get("schema_version") != 1:
         raise EconError("schema_version: expected 1")
+    # The generated constant emitters skip floats, while canonical JSON would retain them.
+    # Reject booleans in integer slots as well; only declared boolean keys may emit as bool.
+    for sec in SCALAR_SECTIONS:
+        for key, value in cfg.get(sec, {}).items():
+            if isinstance(value, float):
+                raise EconError(f"{sec}.{key}: must be an integer; floating point scalar would be omitted from generated constants")
+            if isinstance(value, bool) and f"{sec}.{key}" not in BOOL_SCALARS:
+                raise EconError(f"{sec}.{key}: must be an integer; boolean scalar in an integer slot")
     u = cfg["units"]
     for k in ("decimals", "seconds_per_day", "seconds_per_year", "seconds_per_month"):
         _req_int(u, k, "units", 1)
@@ -296,9 +308,7 @@ def emission_schedule(cfg: dict, epochs: int = 6) -> list[dict]:
 def _flat(cfg: dict) -> list[tuple[str, object]]:
     """(SECTION_KEY, value) for every scalar, in file order, skipping tables handled elsewhere."""
     out = []
-    for sec in ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
-                "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
-                "genesis", "tla"):
+    for sec in SCALAR_SECTIONS:
         for k, v in cfg.get(sec, {}).items():
             if isinstance(v, (bool, int)):
                 out.append((f"{sec}_{k}".upper(), v))
