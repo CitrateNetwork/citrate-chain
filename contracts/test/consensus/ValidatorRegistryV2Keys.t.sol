@@ -452,6 +452,24 @@ contract ValidatorRegistryV2KeysTest is Test {
         );
     }
 
+    /// A vote with an explicit epoch field. The registry never interprets the epoch (option A on
+    /// #548): only the height ages the evidence.
+    function _voteAt(uint64 height, uint64 epoch, bytes32 blockHash) internal view returns (bytes memory) {
+        return abi.encodePacked(
+            bytes21("CITRATE-CHECKPOINT-V2"),
+            _le64(uint64(block.chainid)),
+            GENESIS,
+            _le64(epoch),
+            _le64(height),
+            blockHash,
+            bytes32(uint256(1)),
+            bytes32(uint256(2))
+        );
+    }
+
+    /// The evidence window in blocks: the generated seconds over the generated slot length.
+    uint256 internal constant WINDOW_BLOCKS = E.COMMITTEE_EVIDENCE_WINDOW_SECONDS / E.GENESIS_SLOT_SECONDS;
+
     function _recordGenesis() internal {
         vm.roll(10);
         vm.setBlockhash(0, GENESIS);
@@ -532,23 +550,79 @@ contract ValidatorRegistryV2KeysTest is Test {
     }
     // ───────────── overall lead's decisions (owner-delegated), 2026-11-30 ─────────────
 
-    /// (2) RED TEST: the registry refuses evidence older than the generated 14-day window
-    /// (COMMITTEE_EVIDENCE_WINDOW_SECONDS), counted from the end of the votes' epoch.
+    /// (2) The registry refuses evidence older than the generated 14-day window, in blocks
+    /// (COMMITTEE_EVIDENCE_WINDOW_SECONDS / GENESIS_SLOT_SECONDS), counted from the votes' height.
     function test_evidenceTooOldIsRefusedAtTheRegistry() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         _recordGenesis();
         bytes memory va = _vote(5, "x");
         bytes memory vb = _vote(5, "y");
-        uint256 e = block.timestamp / E.COMMITTEE_EPOCH_SECONDS;
-        uint256 until = (e + 1) * E.COMMITTEE_EPOCH_SECONDS + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        uint256 until = 5 + WINDOW_BLOCKS;
         assertEq(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS, 14 days, "one generated constant");
-        vm.warp(until + 1);
-        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(e), until));
+        assertEq(WINDOW_BLOCKS, 1_209_600, "1 s slots: 14 days of blocks");
+        vm.roll(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(5), until));
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
         assertFalse(reg.tokenSlashed(ka));
-        vm.warp(until); // the last accepted second
+        vm.roll(until); // the last accepted block
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
         assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// RED TEST (#548 option A): evidence at a realistic snapshot height, whose epoch field holds
+    /// a snapshot height (the r1007 convention), is accepted inside the window. The registry does
+    /// not read the epoch, so the node's epoch convention cannot age the evidence.
+    function test_optionA_realisticHeightAcceptedInsideWindow() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        vm.roll(10_000 + 3); // three blocks deep, as the finality driver votes
+        reg.submitEquivocation(
+            keccak256("ed-a"), _voteAt(10_000, 9_990, "x"), new bytes(64), _voteAt(10_000, 9_990, "y"), new bytes(64)
+        );
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// RED TEST (#548 option A): the same evidence is refused one block after the window.
+    function test_optionA_refusedOneBlockAfterWindow() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        bytes memory va = _voteAt(10_000, 9_990, "x");
+        bytes memory vb = _voteAt(10_000, 9_990, "y");
+        uint256 until = 10_000 + WINDOW_BLOCKS;
+        vm.roll(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(10_000), until));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        vm.roll(until);
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// RED TEST (#548 option A): evidence from a height above block.number is refused.
+    function test_optionA_futureHeightRefused() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        vm.roll(5_000);
+        bytes memory va = _voteAt(5_001, 0, "x");
+        bytes memory vb = _voteAt(5_001, 0, "y");
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceFromFuture.selector, uint64(5_001), uint256(5_000)));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        vm.roll(5_001); // the vote's own height is not the future
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// RED TEST (#548 option A): an epoch field far in the "future" (a timestamp-derived epoch on
+    /// a chain at height 10,000) neither helps nor hurts: only the height counts.
+    function test_optionA_epochFieldIsNotInterpreted() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        _recordGenesis();
+        bytes memory va = _voteAt(10_000, type(uint64).max, "x");
+        bytes memory vb = _voteAt(10_000, 0, "y");
+        vm.roll(10_000 + WINDOW_BLOCKS + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(10_000), 10_000 + WINDOW_BLOCKS)
+        );
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
     }
 
     function _barGroup() internal returns (bytes32 nodeI, bytes32 evidenceId) {
@@ -674,38 +748,42 @@ contract ValidatorRegistryV2KeysTest is Test {
     /// recovery that takes longer than the window (7 d vote + 2 d reveal + 14 d timelock).
     function test_earlyEquivocationSlashableAfterLateGenesisRecovery() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
-        bytes memory va = _vote(5, "x"); // signed in the first hour after genesis
+        bytes memory va = _vote(5, "x"); // signed in the first blocks after genesis
         bytes memory vb = _vote(5, "y");
-        vm.roll(300); // the 256-block window was missed
-        vm.warp(block.timestamp + 23 days); // governance recovery lands after the 14-day window
+        // The 256-block window was missed and the governance recovery lands after the 14-day window
+        // (23 days of 1 s blocks).
+        vm.roll(23 days / E.GENESIS_SLOT_SECONDS);
+        vm.warp(block.timestamp + 23 days);
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
         assertEq(reg.genesisHashSetAt(), block.timestamp);
+        assertEq(reg.genesisHashSetAtBlock(), block.number);
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
         assertTrue(reg.tokenSlashed(ka), "early evidence still lands after a late recovery");
     }
 
-    /// The window still closes: 14 days after the hash was set, evidence from before is refused.
+    /// The window still closes: 14 days of blocks after the hash was set, evidence from before is
+    /// refused.
     function test_evidenceWindowClosesFourteenDaysAfterLateRecovery() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         bytes memory va = _vote(5, "x");
         bytes memory vb = _vote(5, "y");
-        // vm.getBlockTimestamp(): under via-IR a block.timestamp read may be re-evaluated after a later vm.warp.
-        uint64 e = uint64(vm.getBlockTimestamp() / E.COMMITTEE_EPOCH_SECONDS);
-        vm.roll(300);
-        vm.warp(vm.getBlockTimestamp() + 23 days);
+        uint256 setAt = 23 days / E.GENESIS_SLOT_SECONDS;
+        vm.roll(setAt);
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
-        uint256 until = vm.getBlockTimestamp() + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
-        vm.warp(until + 1);
-        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, e, until));
+        uint256 until = setAt + WINDOW_BLOCKS;
+        vm.roll(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(5), until));
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
-        vm.warp(until); // the last accepted second
+        vm.roll(until); // the last accepted block
         reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
         assertTrue(reg.tokenSlashed(ka));
     }
 
-    /// recordGenesisHash also stamps the time, so the normal path is unchanged (window from epoch end).
+    /// recordGenesisHash also stamps the time and the block, so the normal path is unchanged
+    /// (window from the votes' height).
     function test_recordGenesisHashStampsTime() public {
         _recordGenesis();
         assertEq(reg.genesisHashSetAt(), block.timestamp);
+        assertEq(reg.genesisHashSetAtBlock(), block.number);
     }
 }
