@@ -557,7 +557,9 @@ contract ValidatorRegistryV2KeysTest is Test {
         _recordGenesis();
         bytes memory va = _vote(5, "x");
         bytes memory vb = _vote(5, "y");
-        uint256 until = 5 + WINDOW_BLOCKS;
+        // The hash was recorded at block 10, after height 5, so the window runs from block 10.
+        assertEq(reg.genesisHashSetAtBlock(), 10);
+        uint256 until = 10 + WINDOW_BLOCKS;
         assertEq(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS, 14 days, "one generated constant");
         assertEq(WINDOW_BLOCKS, 1_209_600, "1 s slots: 14 days of blocks");
         vm.roll(until + 1);
