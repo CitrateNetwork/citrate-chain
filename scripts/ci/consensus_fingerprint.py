@@ -73,8 +73,13 @@ NODE_FILES = [
     "node/src/cold_resync.rs", "node/src/registry_sync.rs", "node/Cargo.toml", "node/build.rs",
 ]
 NODE_GLOB = re.compile(r"node/src/finality_[^/]*\.rs")
+# Data files consensus code reads at compile time (include_str!/include_bytes!) from outside the
+# crate dirs. contracts/addresses/r1007/40204.json: the r1007 book the TOK1B builder (chain#561,
+# tok1b::legacy_membership_stake_addresses) reads, so a change to it is a consensus change.
+# Optional (like rust-toolchain): in the set whenever the tree has it.
+INCLUDED_DATA = ["contracts/addresses/r1007/40204.json"]
 FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST, WORKFLOW]
-OPTIONAL_FILES = ["rust-toolchain"]
+OPTIONAL_FILES = ["rust-toolchain"] + INCLUDED_DATA
 PREFIXES = ["scripts/genesis/"]
 CARGO_CONFIG = re.compile(r"(?:.*/)?\.cargo/config(?:\.toml)?")
 CRATE_SKIP = ("tests/", "benches/", "examples/")
