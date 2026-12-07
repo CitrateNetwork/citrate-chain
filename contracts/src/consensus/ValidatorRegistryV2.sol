@@ -178,9 +178,15 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => bytes32) public institutionBarEvidence; // the evidence record that barred it
     mapping(bytes32 => bool) public usedEvidence;
     bytes32 public genesisHash;
-    /// When genesisHash was written (recordGenesisHash or the governance recovery); the evidence
-    /// window never closes before this time plus COMMITTEE_EVIDENCE_WINDOW_SECONDS.
+    /// When genesisHash was written (recordGenesisHash or the governance recovery).
     uint64 public genesisHashSetAt;
+    /// The block in which genesisHash was written; the evidence window never closes before this
+    /// block plus EVIDENCE_WINDOW_BLOCKS (late-recovery rule, TOK-REV-10 P2 on #548).
+    uint64 public genesisHashSetAtBlock;
+    /// The generated 14-day evidence window in blocks: COMMITTEE_EVIDENCE_WINDOW_SECONDS over the
+    /// generated slot length (GENESIS_SLOT_SECONDS, the node slot, owner O2 2026-11-09). The
+    /// generator refuses a window that is not a whole number of slots.
+    uint256 public constant EVIDENCE_WINDOW_BLOCKS = E.COMMITTEE_EVIDENCE_WINDOW_SECONDS / E.GENESIS_SLOT_SECONDS;
 
     mapping(uint256 => KeySet) private _keys;
     mapping(bytes32 => bool) public consensusKeyUsed; // keccak256(kind, key): a key binds once, ever (INV-C5)
@@ -298,7 +304,8 @@ contract ValidatorRegistryV2 {
     error GenesisNotRecorded();
     error GenesisAlreadyRecorded();
     error GenesisHashUnavailable();
-    error EvidenceTooOld(uint64 epoch, uint256 acceptedUntil);
+    error EvidenceTooOld(uint64 height, uint256 acceptedUntilBlock);
+    error EvidenceFromFuture(uint64 height, uint256 currentBlock);
     error NotGovernanceProposal();
     error NotBarred(bytes32 ownerGroup);
     error WrongEvidence(bytes32 ownerGroup, bytes32 evidenceId);
@@ -698,6 +705,7 @@ contract ValidatorRegistryV2 {
         if (h == bytes32(0)) revert GenesisHashUnavailable();
         genesisHash = h;
         genesisHashSetAt = uint64(block.timestamp);
+        genesisHashSetAtBlock = uint64(block.number);
         emit GenesisHashRecorded(h);
     }
 
@@ -720,7 +728,7 @@ contract ValidatorRegistryV2 {
         if (h.kind == KEY_NONE) revert UnknownKey(edKey);
         (uint64 height, bytes32 evidenceId) =
             EquivocationEvidence.verify(edKey, voteA, sigA, voteB, sigB, block.chainid, gh);
-        _requireFresh(voteA, voteB);
+        _requireFresh(height);
         if (usedEvidence[evidenceId]) revert EvidenceUsed(evidenceId);
         usedEvidence[evidenceId] = true;
         bool bondSlashed = false;
@@ -768,6 +776,7 @@ contract ValidatorRegistryV2 {
         if (h == bytes32(0)) revert ZeroId();
         genesisHash = h;
         genesisHashSetAt = uint64(block.timestamp);
+        genesisHashSetAtBlock = uint64(block.number);
         emit GenesisHashSetByGovernance(h);
     }
 
@@ -789,23 +798,24 @@ contract ValidatorRegistryV2 {
         emit InstitutionBarLifted(ownerGroup, evidenceId);
     }
 
-    /// Evidence-age limit at the registry (defense in depth beside #547's verifier).
-    /// Epoch convention (TOK1B lead decision, owner-confirmed 2026-11-30, TOK-REV-10 P1 on #548): on
-    /// the TOK1B profile a checkpoint vote's epoch is floor(block timestamp / COMMITTEE_EPOCH_SECONDS),
-    /// the one-hour epochs of the economics spec (H.3). The TOK1B node's vote binding must fill the
-    /// epoch that way (C2-2); r1005-r1007 votes, which carry a snapshot height, never reach this
-    /// registry. Evidence is accepted until the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days)
-    /// after the LATER of the end of the later vote's epoch and genesisHashSetAt, so a late
-    /// governance recovery of the genesis hash leaves early equivocations slashable (TOK-REV-10 P2).
-    function _requireFresh(bytes calldata voteA, bytes calldata voteB) private view {
-        uint64 ea = EquivocationEvidence.parse(voteA).epoch;
-        uint64 eb = EquivocationEvidence.parse(voteB).epoch;
-        uint64 e = ea > eb ? ea : eb;
-        uint256 start = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS;
-        uint256 setAt = genesisHashSetAt;
+    /// Evidence-age limit at the registry (defense in depth beside #547's verifier), in BLOCKS
+    /// (#548 option A). The evidence's height is the checkpoint height both votes sign
+    /// (EquivocationEvidence.verify refuses two different heights). It is the selected-parent
+    /// chain height, the same counter the EVM exposes as block.number: the finality driver votes
+    /// for the canonical block at boundary height H (header.height), and every transaction an
+    /// accepting chain block executes sees NUMBER = that block's header.height. The vote's
+    /// `epoch` field is NOT interpreted here, so the registry does not depend on the node's
+    /// epoch convention (r1007 binds a snapshot height there). Evidence is refused when its
+    /// height is above block.number, and accepted until EVIDENCE_WINDOW_BLOCKS after the LATER of
+    /// its height and genesisHashSetAtBlock, so a late governance recovery of the genesis hash
+    /// leaves early equivocations slashable (TOK-REV-10 P2).
+    function _requireFresh(uint64 height) private view {
+        if (height > block.number) revert EvidenceFromFuture(height, block.number);
+        uint256 start = height;
+        uint256 setAt = genesisHashSetAtBlock;
         if (setAt > start) start = setAt;
-        uint256 until = start + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
-        if (block.timestamp > until) revert EvidenceTooOld(e, until);
+        uint256 until = start + EVIDENCE_WINDOW_BLOCKS;
+        if (block.number > until) revert EvidenceTooOld(height, until);
     }
 
     function bindInstitutionKeysDigest(

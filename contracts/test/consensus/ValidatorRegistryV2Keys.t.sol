@@ -444,7 +444,7 @@ contract ValidatorRegistryV2KeysTest is Test {
             bytes21("CITRATE-CHECKPOINT-V2"),
             _le64(uint64(block.chainid)),
             GENESIS,
-            _le64(uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS)), // the vote's epoch (X7 convention)
+            _le64(uint64(block.timestamp / E.COMMITTEE_EPOCH_SECONDS)), // any epoch: the registry ignores it (option A)
             _le64(height),
             blockHash,
             bytes32(uint256(1)),
