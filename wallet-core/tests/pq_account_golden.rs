@@ -66,7 +66,12 @@ fn erc1271_and_recovery_digests_match_contract() {
         "a3665ec1bc9b62c7b0fe5e71dcf84cf95bbf694131ce0a3ba0efc0e5348da15b"
     );
     assert_eq!(
-        hex::encode(recovery_digest(&h20(ACCOUNT), CHAIN, 0, &golden_config().config_hash())),
+        hex::encode(recovery_digest(
+            &h20(ACCOUNT),
+            CHAIN,
+            0,
+            &golden_config().config_hash()
+        )),
         "abec364809170646e0142e8c57e9115ea95cf5a9b03428762b869f1fb0545b87"
     );
 }
@@ -102,8 +107,16 @@ fn user_op_hash_matches_entrypoint_v07() {
 fn signature_encoding_matches_abi_encode() {
     let parts = [
         // Given out of order: the encoder sorts by index as the contract requires.
-        PqSigPart { index: 1, public_key: vec![0u8; 33], signature: vec![0xff] },
-        PqSigPart { index: 0, public_key: vec![1, 2, 3, 4], signature: vec![0x0a, 0x0b] },
+        PqSigPart {
+            index: 1,
+            public_key: vec![0u8; 33],
+            signature: vec![0xff],
+        },
+        PqSigPart {
+            index: 0,
+            public_key: vec![1, 2, 3, 4],
+            signature: vec![0x0a, 0x0b],
+        },
     ];
     let enc = encode_signature(&parts, &[0xc0, 0xc0, 0xc0]);
     assert_eq!(enc.len(), 704);
@@ -119,7 +132,10 @@ fn keygen_matches_acvp_tc26() {
         "a991fd42b071d49c48ae3e75c647459e0daad1e1ba356a04801912d3294bcff8",
     ));
     assert_eq!(key.public_key().len(), PUBLIC_KEY_LEN);
-    assert_eq!(hex::encode(&key.public_key()[..16]), "36db0b5dce98bd190cb139e80b71b49c");
+    assert_eq!(
+        hex::encode(&key.public_key()[..16]),
+        "36db0b5dce98bd190cb139e80b71b49c"
+    );
     assert_eq!(
         hex::encode(key.public_key_hash()),
         "65e76553456f2ea9a44b190ecfa22c2bc317ca2c1112a4b33b9100b990e29176"
@@ -135,14 +151,22 @@ fn sign_verifies_only_under_its_context_and_digest() {
     assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig));
     assert!(!verify_digest(key.public_key(), CTX_1271, &d, &sig));
     assert!(!verify_digest(key.public_key(), CTX_RECOVERY, &d, &sig));
-    assert!(!verify_digest(key.public_key(), CTX_USEROP, &[0x43; 32], &sig));
+    assert!(!verify_digest(
+        key.public_key(),
+        CTX_USEROP,
+        &[0x43; 32],
+        &sig
+    ));
     let other = PqKey::from_seed(&[8u8; 32]);
     assert!(!verify_digest(other.public_key(), CTX_USEROP, &d, &sig));
     // Hedged signing: two signatures differ, both verify.
     let sig2 = key.sign_digest(CTX_USEROP, &d).expect("sign");
     assert_ne!(sig.to_vec(), sig2.to_vec());
     assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig2));
-    assert!(key.sign_digest(&[0u8; 256], &d).is_err(), "context over 255 bytes");
+    assert!(
+        key.sign_digest(&[0u8; 256], &d).is_err(),
+        "context over 255 bytes"
+    );
 }
 
 #[test]

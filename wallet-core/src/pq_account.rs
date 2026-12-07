@@ -118,7 +118,9 @@ impl PqKey {
         rnd: &[u8; 32],
     ) -> Result<[u8; SIGNATURE_LEN], WalletError> {
         if ctx.len() > 255 {
-            return Err(WalletError::SigningFailed("ML-DSA context over 255 bytes".into()));
+            return Err(WalletError::SigningFailed(
+                "ML-DSA context over 255 bytes".into(),
+            ));
         }
         let kp = generate_key_pair(*self.seed);
         let sk: MLDSA65SigningKey = kp.signing_key;
@@ -216,7 +218,11 @@ impl AccountConfig {
     /// The same rules as `PQAccount._validateConfig`, with the same codes, so
     /// the wallet refuses a config before it costs gas.
     pub fn validate(&self) -> Result<(), WalletError> {
-        let bad = |code: u8| Err(WalletError::KeyGeneration(format!("invalid PQ account config ({code})")));
+        let bad = |code: u8| {
+            Err(WalletError::KeyGeneration(format!(
+                "invalid PQ account config ({code})"
+            )))
+        };
         let ns = self.signers.len();
         if ns == 0 || ns > MAX_SIGNERS {
             return bad(1);
@@ -267,8 +273,14 @@ impl AccountConfig {
     pub fn config_hash(&self) -> [u8; 32] {
         let head_words = 8usize;
         let signers_off = head_words * 32;
-        let guardians_off = signers_off + 32 * (1 + self.signers.len());
-        let mut out = Vec::with_capacity(guardians_off + 32 * (1 + self.guardians.len()));
+        // Lists are bounded by MAX_SIGNERS / MAX_GUARDIANS in practice; saturating
+        // arithmetic keeps the encoder total for any input.
+        let guardians_off = signers_off
+            .saturating_add(32usize.saturating_mul(self.signers.len().saturating_add(1)));
+        let mut out = Vec::with_capacity(
+            guardians_off
+                .saturating_add(32usize.saturating_mul(self.guardians.len().saturating_add(1))),
+        );
         out.extend_from_slice(&config_tag());
         out.extend_from_slice(&word_usize(signers_off));
         out.extend_from_slice(&word_u64(u64::from(self.threshold)));
@@ -290,7 +302,7 @@ impl AccountConfig {
 }
 
 fn strictly_increasing_nonzero(v: &[[u8; 32]]) -> bool {
-    v.iter().all(|x| *x != [0u8; 32]) && v.windows(2).all(|w| w[0] < w[1])
+    v.iter().all(|x| *x != [0u8; 32]) && v.iter().zip(v.iter().skip(1)).all(|(a, b)| a < b)
 }
 
 // ------------------------------------------------------------------ addresses
@@ -321,7 +333,11 @@ pub fn clone_init_code_hash(implementation: &[u8; 20]) -> [u8; 32] {
 }
 
 /// CREATE2 address: keccak256(0xff || deployer || salt || initCodeHash)[12..].
-pub fn create2_address(deployer: &[u8; 20], salt: &[u8; 32], init_code_hash: &[u8; 32]) -> [u8; 20] {
+pub fn create2_address(
+    deployer: &[u8; 20],
+    salt: &[u8; 32],
+    init_code_hash: &[u8; 32],
+) -> [u8; 20] {
     let mut b = Vec::with_capacity(85);
     b.push(0xff);
     b.extend_from_slice(deployer);
@@ -438,10 +454,11 @@ pub fn encode_signature(parts: &[PqSigPart], ecdsa_sig: &[u8]) -> Vec<u8> {
         .map(|p| {
             let pk = enc_bytes(&p.public_key);
             let sig = enc_bytes(&p.signature);
-            let mut e = Vec::with_capacity(96 + pk.len() + sig.len());
+            let mut e =
+                Vec::with_capacity(96usize.saturating_add(pk.len()).saturating_add(sig.len()));
             e.extend_from_slice(&word_u64(u64::from(p.index)));
             e.extend_from_slice(&word_usize(96));
-            e.extend_from_slice(&word_usize(96 + pk.len()));
+            e.extend_from_slice(&word_usize(96usize.saturating_add(pk.len())));
             e.extend_from_slice(&pk);
             e.extend_from_slice(&sig);
             e
@@ -450,18 +467,22 @@ pub fn encode_signature(parts: &[PqSigPart], ecdsa_sig: &[u8]) -> Vec<u8> {
 
     let mut arr = Vec::new();
     arr.extend_from_slice(&word_usize(elems.len()));
-    let mut off = 32 * elems.len();
+    let mut off = 32usize.saturating_mul(elems.len());
     for e in &elems {
         arr.extend_from_slice(&word_usize(off));
-        off += e.len();
+        off = off.saturating_add(e.len());
     }
     for e in &elems {
         arr.extend_from_slice(e);
     }
 
-    let mut out = Vec::with_capacity(64 + arr.len() + 64 + ecdsa_sig.len());
+    let mut out = Vec::with_capacity(
+        128usize
+            .saturating_add(arr.len())
+            .saturating_add(ecdsa_sig.len()),
+    );
     out.extend_from_slice(&word_usize(64));
-    out.extend_from_slice(&word_usize(64 + arr.len()));
+    out.extend_from_slice(&word_usize(64usize.saturating_add(arr.len())));
     out.extend_from_slice(&arr);
     out.extend_from_slice(&enc_bytes(ecdsa_sig));
     out
@@ -487,11 +508,12 @@ fn word_address(a: &[u8; 20]) -> [u8; 32] {
 
 /// ABI `bytes`: length word, data, zero padding to a word boundary.
 fn enc_bytes(data: &[u8]) -> Vec<u8> {
-    let padded = data.len().div_ceil(32) * 32;
-    let mut out = Vec::with_capacity(32 + padded);
+    let padded = data.len().div_ceil(32).saturating_mul(32);
+    let total = padded.saturating_add(32);
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&word_usize(data.len()));
     out.extend_from_slice(data);
-    out.resize(32 + padded, 0);
+    out.resize(total, 0);
     out
 }
 
@@ -540,7 +562,11 @@ pub fn seal_seed(key: &PqKey, account: &str, password: &str) -> Result<SealedPqS
     let pk_hash_hex = hex::encode(key.public_key_hash());
     let seed = key.seed();
     let ct = aead
-        .seal(&nonce, seed.as_ref(), &seal_aad(kdf_version, account, &pk_hash_hex))
+        .seal(
+            &nonce,
+            seed.as_ref(),
+            &seal_aad(kdf_version, account, &pk_hash_hex),
+        )
         .map_err(|e| WalletError::Encryption(format!("AEAD seal failed: {e}")))?;
     Ok(SealedPqSeed {
         account: account.to_ascii_lowercase(),
@@ -589,7 +615,9 @@ pub fn open_seed(sealed: &SealedPqSeed, password: &str) -> Result<PqKey, WalletE
     );
     let key = PqKey::from_seed(&seed);
     if hex::encode(key.public_key_hash()) != sealed.public_key_hash {
-        return Err(WalletError::Decryption("sealed seed does not match its key hash".into()));
+        return Err(WalletError::Decryption(
+            "sealed seed does not match its key hash".into(),
+        ));
     }
     Ok(key)
 }
