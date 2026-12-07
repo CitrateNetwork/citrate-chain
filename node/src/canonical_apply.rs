@@ -638,12 +638,18 @@ pub struct RebuildPlan {
     pub abandoned: u64,
 }
 
-/// Registry snapshot-sync hook: given a snapshot-boundary height, rebuild the
-/// proposer selector and return the validator count (or an error string). A boxed
-/// async closure so production wires `RegistrySync::sync_for_snapshot` while tests
-/// inject a counter.
-type RegistrySyncHook =
-    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<usize, String>> + Send>> + Send + Sync>;
+/// Registry snapshot-sync hook: given a snapshot-boundary height and the applied
+/// snapshot block's header timestamp (TOK1B vote label input, `citrate_consensus::
+/// clock_epoch`; `None` if the block could not be read), rebuild the proposer
+/// selector and return the validator count (or an error string). A boxed async
+/// closure so production wires `RegistrySync::sync_for_snapshot` while tests inject a
+/// counter.
+#[allow(clippy::type_complexity)]
+type RegistrySyncHook = Arc<
+    dyn Fn(u64, Option<u64>) -> Pin<Box<dyn Future<Output = Result<usize, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// VALIDATOR-S1 §R' policy-only resync hook: given a snapshot-boundary height,
 /// re-materialize ONLY the reward-policy half of the epoch snapshot against the
@@ -1349,9 +1355,9 @@ impl CanonicalApplicator {
         registry_sync: Arc<crate::registry_sync::RegistrySync>,
     ) -> Self {
         let rs_full = registry_sync.clone();
-        self.registry_sync = Some(Arc::new(move |height| {
+        self.registry_sync = Some(Arc::new(move |height, ts| {
             let rs = rs_full.clone();
-            Box::pin(async move { rs.sync_for_snapshot(height).await })
+            Box::pin(async move { rs.sync_for_snapshot(height, ts).await })
         }));
         // The policy-only resync used inside `reorg_to`'s reapply loop, from the
         // SAME RegistrySync so it reads byte-identical policy inputs.
@@ -1375,11 +1381,13 @@ impl CanonicalApplicator {
     /// epoch-E membership is loaded before epoch-E blocks are admitted). Called
     /// after applying a received or reorged block. No-op unless a registry sync is
     /// attached and `height` is a boundary. Runs under the applied-state lock, so
-    /// the selector update is atomic with advancing past S(E).
-    async fn maybe_sync_registry(&self, height: u64) {
+    /// the selector update is atomic with advancing past S(E). `timestamp` is the
+    /// applied block's header timestamp (`None` only when the caller could not read
+    /// the block; the set is then recorded untimed, no TOK1B label).
+    async fn maybe_sync_registry(&self, height: u64, timestamp: Option<u64>) {
         if let Some(hook) = &self.registry_sync {
             if let Some(epoch) = crate::registry_sync::snapshot_epoch_at(height) {
-                match hook(height).await {
+                match hook(height, timestamp).await {
                     Ok(n) => info!(
                         "VALIDATOR-S1: synced validator set for epoch {} at snapshot height {} ({} validators) [receive/reorg path]",
                         epoch, height, n
@@ -2280,7 +2288,8 @@ impl CanonicalApplicator {
                         );
                     }
                     // VALIDATOR-S1: re-sync the selector if this crossed a snapshot boundary.
-                    self.maybe_sync_registry(height).await;
+                    self.maybe_sync_registry(height, Some(block.header.timestamp))
+                        .await;
                     // RC-1c: one block's execution is the most this task holds its
                     // runtime worker for (see `yield_between_blocks`).
                     yield_between_blocks().await;
@@ -2460,7 +2469,9 @@ impl CanonicalApplicator {
             .unwrap_or(state.tip.height);
         let mut below_ring = AppliedWalk::new(&self.storage, state.tip);
         // new_tip .. fork_point+1, as (hash, height, claimed state root).
-        let mut branch: Vec<(Hash, u64, Hash)> = Vec::new();
+        // (hash, height, state root, header timestamp): the timestamp feeds the
+        // registry re-sync at a crossed S(E) (TOK1B vote label, after the commit).
+        let mut branch: Vec<(Hash, u64, Hash, u64)> = Vec::new();
         let mut cursor = new_tip;
         let fork = loop {
             let block = match read_block(&self.storage, &cursor) {
@@ -2556,7 +2567,12 @@ impl CanonicalApplicator {
                 };
             }
             cursor = block.selected_parent();
-            branch.push((block.header.block_hash, h, block.state_root));
+            branch.push((
+                block.header.block_hash,
+                h,
+                block.state_root,
+                block.header.timestamp,
+            ));
         };
 
         // I4: never revert below the finalized floor (including a registered
@@ -2732,7 +2748,7 @@ impl CanonicalApplicator {
         let mut undo: Vec<citrate_execution::executor::BlockUndo> = Vec::new();
         let undo_floor = branch
             .last()
-            .map(|(_, h, _)| *h)
+            .map(|(_, h, _, _)| *h)
             .unwrap_or(fork.height)
             .saturating_sub(MAX_REORG_DEPTH);
         let mut prev: (Hash, u64, StateSnapshot) = (fork.hash, fork.height, base_snapshot.clone());
@@ -2792,7 +2808,7 @@ impl CanonicalApplicator {
         let mut win_index = ReceiptIndexBatch::default();
         // The winning branch's tx hashes, for the re-injection after the commit.
         let mut carried: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-        for (branch_hash, _, _) in &branch {
+        for (branch_hash, _, _, _) in &branch {
             let block = match read_block(&self.storage, branch_hash) {
                 Ok(Some(b)) => b,
                 other => {
@@ -2960,14 +2976,14 @@ impl CanonicalApplicator {
         }
         // Persist the new branch's state roots + re-sync the selector at any S(E)
         // the reorg crossed (deferred to here so an abort writes nothing durable).
-        for (block_hash, height, state_root) in &branch {
+        for (block_hash, height, state_root, timestamp) in &branch {
             if let Err(e) = self.storage.state.put_state_root(block_hash, state_root) {
                 warn!(
                     "execute-on-receive: failed to persist state root for {}: {}",
                     block_hash, e
                 );
             }
-            self.maybe_sync_registry(*height).await;
+            self.maybe_sync_registry(*height, Some(*timestamp)).await;
         }
 
         // Commit: adopt the new tip, drop every abandoned-branch snapshot (all
@@ -3900,7 +3916,8 @@ impl CanonicalApplicator {
                         block.header.height,
                         &block.state_root,
                     );
-                    self.maybe_sync_registry(block.header.height).await;
+                    self.maybe_sync_registry(block.header.height, Some(block.header.timestamp))
+                        .await;
                     // RC-1c: a spine replay can be tens of thousands of blocks.
                     yield_between_blocks().await;
                 }
@@ -7869,7 +7886,7 @@ pub(crate) mod tests {
     async fn registry_sync_absent_is_noop() {
         let (exec, storage, _dir) = fresh();
         let app = CanonicalApplicator::new(exec, storage);
-        app.maybe_sync_registry(800).await; // must not panic / do anything
+        app.maybe_sync_registry(800, Some(1)).await; // must not panic / do anything
     }
 
     // ========================================================================
@@ -8771,7 +8788,7 @@ pub(crate) mod tests {
 
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         let h_full = cross_policy_hook(follower.clone());
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             h_full();
             Box::pin(async { Ok(1usize) })
         }));
@@ -9037,7 +9054,7 @@ pub(crate) mod tests {
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         // Hooks materialize the CORRECT epoch-1 policy (2500) when called.
         let e_full = follower.clone();
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             *e_full.reward_policy_handle().write() = Some(policy(2500));
             Box::pin(async { Ok(1usize) })
         }));
@@ -9157,7 +9174,7 @@ pub(crate) mod tests {
 
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         let e_full = follower.clone();
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             *e_full.reward_policy_handle().write() = Some(policy(2500));
             Box::pin(async { Ok(1usize) })
         }));
@@ -9266,7 +9283,7 @@ pub(crate) mod tests {
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         // Constant-2500 hooks (isolate the registry read-through from any policy flip).
         let f1 = follower.clone();
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             *f1.reward_policy_handle().write() = Some(rprime_policy(2500));
             Box::pin(async { Ok(1usize) })
         }));
@@ -9486,7 +9503,7 @@ pub(crate) mod tests {
             .expect("seed tip");
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         let f1 = follower.clone();
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             *f1.reward_policy_handle().write() = Some(rprime_policy(2500));
             Box::pin(async { Ok(1usize) })
         }));
@@ -9574,7 +9591,7 @@ pub(crate) mod tests {
             *follower.reward_policy_handle().write() = Some(rprime_policy(2500));
             let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
             let f1 = follower.clone();
-            app.registry_sync = Some(Arc::new(move |_h| {
+            app.registry_sync = Some(Arc::new(move |_h, _ts| {
                 *f1.reward_policy_handle().write() = Some(rprime_policy(2500));
                 Box::pin(async { Ok(1usize) })
             }));
@@ -10209,7 +10226,7 @@ pub(crate) mod tests {
 
         let mut app = CanonicalApplicator::new(follower.clone(), storage.clone());
         let h_full = cross_policy_hook_p(follower.clone(), pre, post);
-        app.registry_sync = Some(Arc::new(move |_h| {
+        app.registry_sync = Some(Arc::new(move |_h, _ts| {
             h_full();
             Box::pin(async { Ok(1usize) })
         }));
@@ -10815,7 +10832,7 @@ pub(crate) mod tests {
         let e_full = exec.clone();
         let s_full = selector.clone();
         let st_full = storage.clone();
-        app.registry_sync = Some(Arc::new(move |h| {
+        app.registry_sync = Some(Arc::new(move |h, _ts| {
             let (policy, entries) = boundary_policy(h, set_change_epoch);
             *e_full.reward_policy_handle().write() = Some(policy.clone());
             if let Err(err) = st_full
