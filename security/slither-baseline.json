@@ -496,6 +496,24 @@
    "src_sha256": "b410db5af394057ad3e81f32adc978cf279f8caa5fd377d279c236568795521a"
   },
   {
+   "contract": "SemaphoreVerifier",
+   "count": 2,
+   "detector": "incorrect-return",
+   "file": "src/identity/zk/vendor/semaphore-4.14.5/base/SemaphoreVerifier.sol",
+   "function": "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256)",
+   "impact": "High",
+   "src_sha256": "aad8a53bb5e90edc0bf9eba91f79d5c85ecd6fc4a240d50d8a55a7ccade78c62"
+  },
+  {
+   "contract": "SemaphoreVerifier",
+   "count": 1,
+   "detector": "incorrect-return",
+   "file": "src/identity/zk/vendor/semaphore-4.14.5/base/SemaphoreVerifier.sol",
+   "function": "verifyProof.asm_0.checkPairing(uint256,uint256,uint256,uint256,uint256,uint256)",
+   "impact": "High",
+   "src_sha256": "287f9314b67535882dd396839c01753cf3f1f117b1bc7e2e1c718934efb98067"
+  },
+  {
    "contract": "GuardianRecoveryModule",
    "count": 1,
    "detector": "locked-ether",
