@@ -288,15 +288,16 @@ contract AttestorRegistryTest is PauseCheck {
     /// attestor cannot restore a pre-revocation root.
     function test_rootPostedOnce_noRollback() public {
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         vm.prank(kycA);
         reg.revoke(KYC, _one(7), 555);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(99)));
-        reg.commit(KYC, _one(8), 99);
+        reg.commit(KYC, _one(9), 99);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(555)));
-        reg.commit(KYC, _one(8), 555);
-        _commit(kycA, KYC, 8, 556);
+        reg.commit(KYC, _one(9), 555);
+        _commit(kycA, KYC, 9, 556);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.RootAlreadyUsed.selector, uint256(99)));
         reg.revoke(KYC, _one(8), 99);
@@ -306,12 +307,13 @@ contract AttestorRegistryTest is PauseCheck {
 
     function test_revoke_supersedesRootAndStampsTime() public {
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         assertEq(reg.lastRevocationAt(kycA, KYC), 0);
         vm.warp(block.timestamp + 10);
         vm.prank(kycA);
         reg.revoke(KYC, _one(7), 555);
         assertEq(reg.commitmentRoot(kycA, KYC), 555);
-        (bool known, uint64 sup) = _status(kycA, KYC, 99);
+        (bool known, uint64 sup) = _status(kycA, KYC, 100);
         assertTrue(known);
         assertEq(sup, block.timestamp);
         assertEq(reg.lastRevocationAt(kycA, KYC), block.timestamp);
@@ -327,6 +329,7 @@ contract AttestorRegistryTest is PauseCheck {
         reg.revoke(KYC, _one(7), 555);
 
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         _gov(abi.encodeCall(AttestorRegistry.setScopes, (kycA, KYC | DEVICE)));
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.UnknownCommitment.selector, 7));
@@ -593,6 +596,7 @@ contract AttestorRegistryTest is PauseCheck {
 
     function test_A2C07_guardianFreezesAttestorImmediately() public {
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotGuardian.selector, stranger));
         reg.freezeAttestor(kycA);
@@ -602,7 +606,7 @@ contract AttestorRegistryTest is PauseCheck {
         assertFalse(reg.hasScope(kycA, KYC)); // the verifier refuses its roots at once
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
-        reg.commit(KYC, _one(8), 100);
+        reg.commit(KYC, _one(9), 101);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.AttestorFrozen.selector, kycA));
         reg.consumeMint(KYC, kycA, 42);
@@ -633,13 +637,14 @@ contract AttestorRegistryTest is PauseCheck {
     /// leaf and reset every member's payout clock. Governance revokes for it instead.
     function test_removedAttestorCannotRevoke_governanceCan() public {
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         _gov(abi.encodeCall(AttestorRegistry.removeAttestor, (kycA)));
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
         reg.revoke(KYC, _one(7), 555);
         vm.prank(kycA);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotActiveAttestor.selector, kycA));
-        reg.commit(KYC, _one(8), 100);
+        reg.commit(KYC, _one(9), 101);
         // only an Attestor-class proposal revokes on its behalf
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NotAttestorClass.selector, stranger));
@@ -675,6 +680,17 @@ contract AttestorRegistryTest is PauseCheck {
         assertEq(sup, uint64(block.timestamp), "the last root is superseded");
     }
 
+    /// A caller cannot advertise a known nonzero root after revoking the final live leaf.
+    function test_revokingTheLastLeafRejectsNonzeroRoot() public {
+        _commit(kycA, KYC, 7, 99);
+        vm.prank(kycA);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NonzeroEmptyRoot.selector, 555));
+        reg.revoke(KYC, _one(7), 555);
+        assertEq(reg.commitmentRoot(kycA, KYC), 99, "failed revoke leaves the prior root");
+        (bool known555,) = reg.rootStatus(kycA, KYC, 555);
+        assertFalse(known555, "an empty tree cannot advertise a known root");
+    }
+
     /// Root 0 is refused while any leaf is still live.
     function test_zeroRootRefusedWhileLeavesRemain() public {
         _commit(kycA, KYC, 7, 99);
@@ -696,6 +712,7 @@ contract AttestorRegistryTest is PauseCheck {
     /// Only commit is named: revocations and mints still work while the registry is paused.
     function test_pause_doesNotBlockRevokeOrMint() public {
         _commit(kycA, KYC, 7, 99);
+        _commit(kycA, KYC, 8, 100);
         pauseSwitch.set(address(reg), true);
         vm.prank(kycA);
         reg.revoke(KYC, _one(7), 555);

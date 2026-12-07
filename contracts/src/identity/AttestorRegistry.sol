@@ -180,6 +180,7 @@ contract AttestorRegistry is IAttestorRegistry {
     error UnknownCommitment(uint256 commitment);
     error AlreadyRevoked(uint256 commitment);
     error RootAlreadyUsed(uint256 root);
+    error NonzeroEmptyRoot(uint256 root);
     error NotMinter(address caller);
     error NullifierUsed(uint256 nullifier);
     error MintCapReached(address attestor);
@@ -460,7 +461,9 @@ contract AttestorRegistry is IAttestorRegistry {
         t.revoked += n;
         t.revLog = h;
         t.lastRevocationAt = uint64(block.timestamp);
-        if (newRoot == 0 && t.count <= t.revoked) { // revoked never exceeds count: the tree is empty
+        if (t.count <= t.revoked) {
+            // revoked never exceeds count: the tree is empty
+            if (newRoot != 0) revert NonzeroEmptyRoot(newRoot);
             _postEmptyRoot(attestor, scope, t);
         } else {
             _postRoot(attestor, scope, t, newRoot);

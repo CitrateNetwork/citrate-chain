@@ -1,0 +1,288 @@
+# salt-economics.toml: the one home of the TOK1B (1B SALT genesis) economic constants.
+#
+# created: 2026-11-30
+# branch: feat/tok1b-e0-econ-toml
+# author: Larry Klosowski
+# status: draft (TOK1B ECON-S0 E0-1; values pending gate G1)
+#
+# Every consumer is GENERATED from this file by scripts/econ/econ_gen.py:
+#   core/economics/src/generated.rs                 (Rust constants)
+#   contracts/src/lib/SaltEconomics.sol             (Solidity constants; emitter owned by E0-2-sol)
+#   specs/tla/tok1b/generated/EconConstants.tla     (TLA+ constants module, model units)
+#   economics/generated/constants.md                (white-paper constant tables)
+#   economics/generated/canonical.json              (citrate-simulation salt_1b/canonical.json)
+# scripts/ci/econ_parity_tripwire.sh regenerates every consumer and fails on any diff.
+# Do not hand-edit a generated file; change this file and run `python3 scripts/econ/econ_gen.py`.
+#
+# Sources (Rule 0): white paper v0.4 Parts D.5, E.9, G, H and Internal annex 1; the TOK1B
+# planset 03_TLA_SPECS register and 04_FEATURES_BDD. Each value names its invariant.
+# Representation rules: integers only; shares in basis points (1 bp = 0.01%); amounts in whole
+# SALT (the generator derives grains = SALT x 10^decimals); durations in seconds, days or months
+# as the key name says. A value the sources do not fix is listed under [open] with no value,
+# and no consumer may invent one.
+
+schema_version = 1
+
+[units]
+decimals = 18                      # 1 SALT = 10^18 grains
+# Calendar used to turn months and years into seconds. The paper states emission per unit of
+# time (H.5) but fixes no calendar; the Julian year (365.25 days, 12 equal months) is the
+# owner's choice (owner 2026-11-30 06:45Z).
+calendar = "julian"
+seconds_per_day = 86_400
+seconds_per_year = 31_557_600      # 365.25 x 86,400
+seconds_per_month = 2_629_800      # seconds_per_year / 12
+
+[supply]
+max_supply_salt = 1_000_000_000    # INV-S1, INV-S2 (G.2 total)
+
+# Genesis allocation, basis points of max supply; must sum to 10,000 (INV-S2).
+# Neutral identifiers (owner-approved 2026-11-30). Amounts only.
+[allocation]
+EMISSION_POOL = 5_000              # 500,000,000 SALT; released only by beta releases and emission (INV-E1..E7)
+NODE_GRANT_POOL = 300              # 30,000,000 SALT; granted node stake (INV-G1..G5)
+TEAM_VESTING = 500                 # 50,000,000 SALT; vesting below (INV-V1)
+TREASURY = 1_900                   # 190,000,000 SALT; held by a timelocked contract (INV-T2)
+RESERVE_A = 1_700                  # 170,000,000 SALT
+RESERVE_B = 400                    # 40,000,000 SALT
+RESERVE_C = 200                    # 20,000,000 SALT
+
+[vesting.TEAM_VESTING]
+vest_months = 48                   # INV-V1: 4-year vest
+cliff_months = 12                  # INV-V1: 1-year cliff
+
+[emission]
+first_epoch_salt = 20_000_000      # INV-E1: released over the first halving epoch after T0 (H.5)
+halving_period_months = 24         # INV-E1, INV-P4 (not governable)
+floor_salt_per_year = 2_500_000    # INV-E3
+consensus_share_bps = 6_000        # INV-E6: block production and finality committees
+participation_share_bps = 4_000    # INV-E6: verification and availability
+topup_max_bps_of_base = 10_000     # INV-E5: top-up per period <= base emission (total <= 2 x base)
+topup_twap_days = 90               # INV-E8: trigger reads a 90-day TWAP
+topup_min_venues = 3               # INV-E8: from >= 3 independent venues
+# The security floor's governance bounds (emission_topup_trigger_floor_min/max) are genesis
+# CEREMONY inputs entered by the owner; they never appear in any repo file (owner 06:45Z).
+clock_median_window = 11           # INV-E1, INV-E2: clock = max(prev, median of last 11 producer timestamps) (owner 06:45Z)
+
+[beta]
+release_salt_per_month = 1_000_000 # INV-E7: flat, from the emission pool, off the halving clock
+duration_min_months = 4            # E.9
+duration_max_months = 6            # E.9
+per_identity_cap_bps = 50          # INV-E9: per identity <= 0.5% of the beta pool
+
+[grant_pool]
+treasury_topup_cap_bps_per_year = 100   # INV-G4: replenishment <= 1% of max supply per year
+grant_salt = 200                   # INV-G1, INV-W2: granted node stake per eligible member, s_min (owner 06:45Z)
+# INV-G2, INV-G3: SELF-stake unlock delay after exit; must exceed committee.evidence_window_seconds.
+# Granted stake is soulbound to the node, never withdrawable, and returns to the pool on exit.
+unbonding_seconds = 1_814_400      # 21 days (owner 06:45Z)
+
+[weight]
+stake_factor_min = 1               # INV-W2: the granted stake gives weight 1
+stake_factor_max = 2               # INV-W2, INV-W5: W_MAX
+stake_factor_max_at_multiple = 4   # 04 F3: stake 4 x s_min reaches the maximum factor
+fleet_full_count_nodes = 100       # INV-W3: fleet(N) = N for N <= 100
+fleet_sqrt_coefficient = 10        # INV-W3: else 100 + 10 x isqrt(N - 100)
+fleet_staff_multiplier = 2         # INV-W3: <= 2 x distinct verified staff operators
+fleet_q_frac_bits = 16             # INV-W3: Q16.16 fixed point
+institution_pool_cap_bps = 2_500   # INV-W4: all institutions <= 25% of total weight
+# Rules between the anchors (owner 06:45Z): factor = clamp(sqrt(stake / s_min), 1, 2) in Q16.16;
+# a pool above 25% is scaled pro rata; caps use the previous epoch's total weight.
+stake_factor_curve = "sqrt_q16_16"
+institution_pool_clamp = "pro_rata"
+total_weight_basis = "previous_epoch"
+
+# INV-W4: per beneficial owner cap, by number of registered institutions (H.3).
+[[weight.institution_cap]]
+min_institutions = 0
+cap_bps = 100                      # 1% at launch
+[[weight.institution_cap]]
+min_institutions = 200
+cap_bps = 50                       # 0.5%
+[[weight.institution_cap]]
+min_institutions = 1_000
+cap_bps = 25                       # 0.25%
+
+[identity]
+revocation_time_limit_days = 30    # INV-W1, INV-I7: d
+reproof_interval_days = 30         # H.4: non-revocation re-proof every 30 days
+
+[committee]
+epoch_seconds = 3_600              # H.3: one-hour epochs
+# INV-C1: C, the EXPECTED committee weight per checkpoint step (Q6, owner 06:45Z; the 10x-margin
+# 50,844 rounded up). Whether the draw counts members or weight units is open until C2-2.
+committee_size = 51_000
+checkpoint_step_seconds = 12       # INV-C1, INV-C6: one checkpoint step (Q6, 12 s finality)
+# INV-C2, the one committee quorum (Q6: 0.673 n). STRICT: quorum when
+# signed x 10,000 > expected x quorum_bps, never >=. The generator refuses a value at or below 2/3.
+quorum_bps = 6_730
+evidence_window_seconds = 1_209_600   # INV-C3, INV-G3: equivocation evidence accepted for 14 days (owner 06:45Z)
+# INV-C1, Q6 (a): ALL eligible validators vote while the eligible validator COUNT is below
+# committee_size; self-selected committees only from then on. A rule name, not a number.
+full_set_rule = "count_below_size"
+liveness_missed_steps = 24         # INV-C6
+
+[fees]
+marketplace_fee_bps = 1_000        # INV-F1: 10% of job value
+marketplace_fee_max_bps = 1_500    # INV-P1 bound (04 F5: 30% reverts, bound 15%)
+marketplace_fee_min_bps = 0        # INV-P1 lower bound (owner 06:45Z)
+marketplace_fee_step_bps = 100     # INV-P3: largest change per proposal (owner 06:45Z)
+buy_and_burn_max_delay_seconds = 86_400   # INV-F4: purchase within one day (owner 06:45Z)
+buy_and_burn_band_bps = 200        # INV-F4: pool price within 2% of the oracle TWAP (owner 06:45Z)
+burn_share_bps = 5_000             # INV-F1, INV-F4: buys and burns SALT
+stakers_share_bps = 2_500          # INV-F1
+treasury_share_bps = 2_500         # INV-F1
+base_fee_burned = true             # INV-F3
+
+[staking]
+loyalty_multiplier_bps = 10_000    # INV-F5: 1.0x, no loyalty boost at genesis (owner 06:45Z)
+
+# INV-F5: staking tiers (G.4); multipliers fixed by tier, principal never reduced.
+[[staking.tier]]
+lock_months = 0
+multiplier_bps = 10_000
+[[staking.tier]]
+lock_months = 3
+multiplier_bps = 11_000
+[[staking.tier]]
+lock_months = 6
+multiplier_bps = 12_500
+[[staking.tier]]
+lock_months = 12
+multiplier_bps = 15_000
+
+[governance]
+voter_min_sbt_age_days = 30        # INV-V4
+delegation_expiry_months = 12      # INV-V4
+delegation_cap_bps_of_live_sbts = 10   # INV-V4: 0.1%
+delegation_cap_floor = 5           # INV-V4: cap = max(floor, 0.1% of live SBTs) (owner 2026-11-30, paper G.7)
+delegation_max_hops = 1            # INV-V3 (02 s5: one hop)
+emergency_multisig_threshold = 3   # G.7: 3 of 5
+emergency_multisig_signers = 5
+guardian_threshold = 2             # G.7: 2 of 3
+guardian_signers = 3
+privileged_expiry_months_after_gm = 12   # INV-P5
+emergency_pause_max_seconds = 259_200    # G.7, Q9: named contracts only, 72 h, auto-expiry, no renewal without governance
+timelock_seconds = 1_209_600       # INV-P2: 14 days (owner 06:45Z)
+quorum_bps = 2_000                 # 20% of the snapshot electorate, simple majority, every class (owner 06:45Z)
+voting_period_seconds = 604_800    # 7 days (owner 06:45Z)
+reveal_period_seconds = 172_800    # 2 days (owner 06:45Z)
+execution_window_seconds = 1_209_600   # 14 days (owner 06:45Z)
+# INV-P4: never governable.
+immutable = ["supply.max_supply_salt", "emission.halving_period_months", "allocation"]
+
+[oracle]
+min_venues = 3                     # INV-O1
+staleness_seconds = 900            # INV-O2, INV-E8: every consumer refuses older readings (owner 06:45Z)
+max_move_bps_per_update = 500      # INV-O3: one update moves the price at most 5% (owner 06:45Z)
+
+[attestor]
+mint_epoch_seconds = 3_600         # INV-I5: one H.3 epoch (owner 06:45Z)
+mint_cap_per_epoch = 500           # INV-I5: mints per attestor per epoch (owner 06:45Z)
+governance_share_cap_bps = 3_300   # INV-I8: above governance.quorum_bps, below one third (owner 06:45Z)
+
+[treasury]
+# No value is fixed yet: the treasury timelock is a named key under [open.key.treasury_*]
+# below (INV-T2). It is separate from governance.timelock_seconds (INV-P2).
+
+[genesis]
+chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
+nonce_floor_margin = 1_000         # INV-S4 (02 s6)
+
+# TLA+ model units. TLC integers are 32-bit, so the specs count SALT in units of
+# supply_unit_salt; every amount above must be an exact multiple (the generator checks).
+[tla]
+supply_unit_salt = 100_000
+
+# Constants the register needs but the sources do not fix. The generator emits them as
+# absent (not zero); a consumer that needs one must fail closed until the owner sets it.
+# `names` is the free-text list. A constant a consumer already codes against is a NAMED key
+# under [open.key.<section>_<name>]: it carries metadata only and NEVER a value (the generator
+# refuses one). Rust gets `pub const <SECTION_NAME>: Option<u128> = None` and `require()`, which
+# returns Err(OpenConstant) while the value is unset; Solidity and TLA+ get nothing, so any
+# reference fails to compile or must use a small-model cfg constant. Values come only from the
+# owner: the PR that records an owner value moves the key to its section and drops the
+# consumers' `require()` in the same change.
+[open]
+names = [
+  "governance.parameter_bounds_and_steps for every governable parameter other than the marketplace fee (INV-P1, INV-P3)",
+]
+
+# Named open keys. No values. The two security-floor bounds are genesis CEREMONY inputs: the
+# owner enters them at the ceremony and they are never written in any repo file (owner
+# 2026-11-30 06:45Z); the genesis builder refuses to run without them. The treasury timelock
+# and the oracle v2 keys (ADR fed#745) wait for owner values.
+[open.key.emission_topup_trigger_floor_min]
+unit = "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
+invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
+meaning = "lower governance bound of the E4 validation-reward floor that triggers the security top-up"
+consumers = "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)"
+
+[open.key.emission_topup_trigger_floor_max]
+unit = "US dollars per epoch of validation rewards, fixed-point cents (ceremony input)"
+invariants = "INV-E5, INV-E8, INV-P1 (D-4)"
+meaning = "upper governance bound of the same floor"
+consumers = "E1-3 top-up trigger, governance parameter bounds, genesis builder (ceremony input)"
+
+[open.key.treasury_timelock_seconds]
+unit = "seconds"
+invariants = "INV-T2, INV-T1"
+meaning = "delay between queueing a treasury spend and executing it; separate from the governance timelock"
+consumers = "E2-5 Treasury constructor (delay), genesis builder"
+
+# Oracle v2 (ADR fed#745, E2-6): no values; the ADR constraints are checked once values exist.
+[open.key.oracle_min_update_interval_seconds]
+unit = "seconds"
+invariants = "INV-O3"
+meaning = "least time between two finalised updates of one feed, so bounded moves cannot compound in one block"
+consumers = "E2-4 oracle v2"
+
+
+[open.key.oracle_max_report_lag_seconds]
+unit = "seconds"
+invariants = "INV-O2"
+meaning = "oldest observation (TWAP window end) an update may carry; must be below oracle_staleness_seconds"
+consumers = "E2-4 oracle v2"
+
+
+[open.key.oracle_quote_twap_window_seconds]
+unit = "seconds"
+invariants = "INV-O1, INV-F4"
+meaning = "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)"
+consumers = "E2-4 oracle v2, E2-2 FeeRouter, ComputeMarketplace, BulkComputeGateway"
+
+
+[open.key.oracle_max_venue_dispersion_bps]
+unit = "bps"
+invariants = "INV-O1"
+meaning = "largest distance of any venue TWAP from the venue median; beyond it the committee does not post"
+consumers = "oracle committee procedure, E2-4 update event"
+
+
+[open.key.oracle_committee_min_members]
+unit = "count"
+invariants = "INV-O1"
+meaning = "fewest committee seats with which a round can finalise; must be >= 3; below it every feed goes stale"
+consumers = "E2-4 oracle v2"
+
+
+[open.key.oracle_committee_quorum_bps]
+unit = "bps of current members"
+invariants = "INV-O1"
+meaning = "share of current members (rounded up) whose submissions finalise a round at their median; must be > 5000"
+consumers = "E2-4 oracle v2"
+
+
+[open.key.oracle_committee_min_quorum_count]
+unit = "count"
+invariants = "INV-O1"
+meaning = "fewest submissions that finalise a round, whatever the fraction gives; must be >= 2 and more than half of oracle_committee_min_members"
+consumers = "E2-4 oracle v2"
+
+
+[open.key.oracle_committee_max_term_seconds]
+unit = "seconds"
+invariants = "INV-P1, INV-P2"
+meaning = "seat lifetime before governance must renew it"
+consumers = "E2-4 oracle v2, SbtGovernor"
+

@@ -342,7 +342,7 @@ fn test_unified_ed25519_sign_consistency() {
 
 #[test]
 fn test_unified_secp256k1_sign_consistency() {
-    let key = k256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let key = citrate_wallet_core::Secp256k1Key::random();
     let unified = UnifiedKey::Secp256k1(key);
 
     let data = b"test transaction data";
@@ -359,7 +359,7 @@ fn test_unified_key_types_produce_different_signatures() {
     // Same 32 bytes interpreted as both Ed25519 and secp256k1
     let secret: [u8; 32] = rand::random();
     let ed_key = Ed25519SigningKey::from_bytes(&secret);
-    let secp_key = k256::ecdsa::SigningKey::from_bytes((&secret).into()).expect("secp key");
+    let secp_key = citrate_wallet_core::Secp256k1Key::from_slice(&secret).expect("secp key");
 
     let ed_unified = UnifiedKey::Ed25519(ed_key);
     let secp_unified = UnifiedKey::Secp256k1(secp_key);
