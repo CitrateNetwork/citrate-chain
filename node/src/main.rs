@@ -650,6 +650,8 @@ async fn node_main() -> Result<()> {
                     .and_then(|c| c.chain.vrf_canonical_encoding_height),
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
+            // TOK1B consensus hardening: on only for a listed TOK1B genesis.
+            citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::tok1b_exec::init_for_genesis(chain_id, g);
@@ -1898,6 +1900,16 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             vrf_encoding_source
         ),
     }
+    // TOK1B consensus hardening (strict ed25519 for block signatures and 0x0120, and the
+    // registry-bound RFC 9381 block VRF), published before the DAG store and the executor
+    // are built. On only for a genesis listed in `tok1b_hardening::TOK1B_HARDENED_GENESES`;
+    // every other genesis keeps its rules.
+    if citrate_consensus::tok1b_hardening::init_for_genesis(
+        config.chain.chain_id,
+        running_genesis.as_ref(),
+    ) {
+        info!("TOK1B consensus hardening active for this genesis");
+    }
     // Supply-accounting hardening fork height, published before any execution
     // component is built. Not scheduled on 40204 until a release pins it; on a
     // release network a disagreeing env or config value aborts start-up.
@@ -2746,8 +2758,16 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
     // follower runs out near 150k blocks. Opt-in via CITRATE_DAG_PRUNE_RETAIN
     // (no-op when unset). Merge blocks are scored from a bounded window
     // (MS-BOUND, ghostdag::MERGE_SCORE_WINDOW), so pruning no longer breaks them.
-    dag_prune::spawn(storage.clone(), shared_dag_store.clone());
-    memory_bounds::spawn_report(storage.clone(), shared_dag_store.clone());
+    dag_prune::spawn(
+        storage.clone(),
+        shared_dag_store.clone(),
+        shared_ghostdag.clone(),
+    );
+    memory_bounds::spawn_report(
+        storage.clone(),
+        shared_dag_store.clone(),
+        shared_ghostdag.clone(),
+    );
     // r1007 CV-4b: slot statistics for the S1 sortition decision (measure only).
     slot_stats::spawn(storage.clone(), shared_dag_store.clone());
 

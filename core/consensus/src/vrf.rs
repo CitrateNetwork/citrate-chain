@@ -89,6 +89,10 @@ pub struct VrfProposerSelector {
     /// compressed form ([`crate::vrf_encoding`]). Captured from the process
     /// store at construction; `None` = not activated.
     canonical_encoding_height: Option<u64>,
+    /// TOK1B consensus hardening ([`crate::tok1b_hardening`]): the block signature in the
+    /// admission binding check uses the strict ed25519 rule. Captured from the process
+    /// store at construction.
+    tok1b_hardening: bool,
 }
 
 /// PSET-EPOCH: one epoch's materialised proposer set.
@@ -128,7 +132,19 @@ impl VrfProposerSelector {
             snapshot_schedule: None,
             history: Arc::new(RwLock::new(BTreeMap::new())),
             canonical_encoding_height: crate::vrf_encoding::vrf_canonical_encoding_height(),
+            tok1b_hardening: crate::tok1b_hardening::active(),
         }
+    }
+
+    /// TOK1B: set the hardening rule explicitly (tests; the node uses the process store).
+    pub fn with_tok1b_hardening(mut self, on: bool) -> Self {
+        self.tok1b_hardening = on;
+        self
+    }
+
+    /// Whether the TOK1B hardening rules apply to this selector.
+    pub fn tok1b_hardening(&self) -> bool {
+        self.tok1b_hardening
     }
 
     /// PSET-EPOCH: attach the registry snapshot schedule (S(E) = E*`epoch` -
@@ -495,6 +511,14 @@ impl VrfProposerSelector {
         // Without this check the math attests only that *some* P-256
         // key signed alpha; with this check it attests that the
         // ed25519 proposer identity claimed the proof.
+        // TOK1B genesis: the strict rule, the same predicate as `verify_block_signature`.
+        if self.tok1b_hardening {
+            return Ok(crate::crypto::verify_ed25519_strict(
+                pubkey.as_bytes(),
+                signed_payload,
+                block_signature.as_bytes(),
+            ));
+        }
         use ed25519_dalek::Verifier;
         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(pubkey.as_bytes())
             .map_err(|_| VrfError::CryptoError("REM-N-01: invalid ed25519 pubkey".to_string()))?;
@@ -1386,5 +1410,58 @@ mod tests {
             .is_eligible_proposer(&a, &Hash::default(), 5_000)
             .await
             .unwrap());
+    }
+
+    // ── TOK1B: strict ed25519 in the admission binding check ───────────────
+
+    /// Identity public key with R = identity and s = 0: not a valid signature under the
+    /// TOK1B rule (small-order key and R).
+    fn identity_key_signature() -> (PublicKey, crate::types::Signature) {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut sig = [0u8; 64];
+        sig[0] = 1;
+        (PublicKey::new(identity), crate::types::Signature::new(sig))
+    }
+
+    #[test]
+    fn tok1b_binding_check_uses_the_strict_signature_rule() {
+        let selector = VrfProposerSelector::production().with_tok1b_hardening(true);
+        let prev = Hash::new([3; 32]);
+        let payload = b"block hash bytes";
+
+        let (key, sig) = identity_key_signature();
+        let proof = selector
+            .generate_vrf_proof(&[0x44; 32], &key, &prev, 7)
+            .expect("vrf");
+        assert!(!selector
+            .verify_vrf_with_block_signature_at(&key, &proof, &prev, 10, 7, payload, &sig)
+            .expect("verify"));
+
+        // An honest proposer passes the same check.
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+        let honest = PublicKey::new(signing.verifying_key().to_bytes());
+        let proof = selector
+            .generate_vrf_proof(&[0x21; 32], &honest, &prev, 7)
+            .expect("vrf");
+        assert!(selector
+            .verify_vrf_with_block_signature_at(
+                &honest,
+                &proof,
+                &prev,
+                10,
+                7,
+                payload,
+                &ed25519_sign_payload(&signing, payload),
+            )
+            .expect("verify"));
+    }
+
+    /// No TOK1B genesis published in this process: selectors keep the existing rules.
+    #[test]
+    fn tok1b_rules_are_off_by_default() {
+        assert!(!crate::tok1b_hardening::active());
+        assert!(!VrfProposerSelector::new().tok1b_hardening());
+        assert!(!VrfProposerSelector::production().tok1b_hardening());
     }
 }
