@@ -28,8 +28,11 @@ You need ≥ 0.1 SALT per model (registration fee) plus the provider stake
 
 ## 1. Register starter models (ModelRegistry)
 
-`script/RegisterStarterModels.s.sol` is ready — the default gemma model
-already has its IPFS CID filled in.
+`script/RegisterStarterModels.s.sol` is ready: the two Gemma 4 models Citrate
+Core downloads (E4B and E2B, Q4_0, at the core pins) have their IPFS CIDs filled
+in; every other entry has none and is skipped. Pin both files with
+`ipfs add --cid-version=0` and check the CIDs match the script first. Run it
+once without `--broadcast` to see the fee the registry reports.
 
 ```bash
 cd contracts
@@ -38,7 +41,7 @@ forge script script/RegisterStarterModels.s.sol:RegisterStarterModels \
   --rpc-url https://rpc.citrate.ai --broadcast --private-key $REGISTRAR_PRIVATE_KEY
 ```
 
-- 0.1 SALT fee per model; safe to re-run (duplicates are skipped, not reverted).
+- The fee per model is `ModelRegistry.REGISTRATION_FEE()`, read from the contract (0.1 SALT on r1007; it follows the supply scale after the reroll). Safe to re-run: a CID the registrar already registered is skipped.
 - Verify — the gateway reads `ModelRegistry.listModels()`:
 
 ```bash
