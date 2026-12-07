@@ -65,10 +65,10 @@ contract GovernedParameters {
     }
 
     uint8 internal constant PARAMETER_CLASS = 1;
-    /// @notice salt-economics.toml fees.marketplace_fee_min_bps (owner 2026-11-30 06:45Z).
-    uint256 public constant MARKETPLACE_FEE_MIN_BPS = 0;
-    /// @notice salt-economics.toml fees.marketplace_fee_step_bps (owner 2026-11-30 06:45Z).
-    uint256 public constant MARKETPLACE_FEE_STEP_BPS = 100;
+    /// @notice salt-economics.toml fees.marketplace_fee_min_bps (generated SaltEconomics).
+    uint256 public constant MARKETPLACE_FEE_MIN_BPS = E.FEES_MARKETPLACE_FEE_MIN_BPS;
+    /// @notice salt-economics.toml fees.marketplace_fee_step_bps (generated SaltEconomics).
+    uint256 public constant MARKETPLACE_FEE_STEP_BPS = E.FEES_MARKETPLACE_FEE_STEP_BPS;
 
     bytes32 public constant MARKETPLACE_FEE_BPS = keccak256("fees.marketplace_fee_bps");
     bytes32 public constant MAX_SUPPLY = keccak256("supply.max_supply_salt");
