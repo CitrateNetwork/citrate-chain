@@ -102,3 +102,41 @@ fn prove_checks_the_root_first_and_returns_a_proof_0x0131_accepts() {
     air[3] = 2;
     assert!(member::verify_precompile_input(&air).is_err());
 }
+
+/// Cross-repo golden (B21): a 0x0131 input made by Citrate Core's in-app prover
+/// (citrate-core crates/citrate-membership-prover, `write_core_golden`: seed 0x0c x 32, member at
+/// index 2 of a 5-leaf tree, scope 0x5c x 32, message 0x3a x 32). The chain side must accept it;
+/// the 0x0131 precompile test reads the same file.
+#[test]
+fn core_made_proof_verifies_on_the_chain_side() {
+    let input = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/core_proof_v1.bin"
+    ))
+    .expect("tests/vectors/core_proof_v1.bin");
+    member::verify_precompile_input(&input).expect("the core-made proof verifies");
+    // It is the proof of exactly that statement.
+    let mut leaves: Vec<Limbs> = (0..4u8)
+        .map(|i| Secret::from_seed(&[100 + i; 32]).commitment())
+        .collect();
+    leaves.insert(2, Secret::from_seed(&[0x0c; 32]).commitment());
+    let root = tree::root(&leaves).expect("root");
+    let limb = |i: usize| {
+        u32::from_be_bytes([
+            input[4 + 4 * i],
+            input[5 + 4 * i],
+            input[6 + 4 * i],
+            input[7 + 4 * i],
+        ])
+    };
+    assert_eq!(core::array::from_fn::<u32, 8, _>(limb), root);
+    let scope = member::scope_from_bytes32(&[0x5c; 32]);
+    assert_eq!(
+        core::array::from_fn::<u32, 8, _>(|i| limb(8 + i)),
+        Secret::from_seed(&[0x0c; 32]).nullifier(&scope)
+    );
+    assert_eq!(
+        core::array::from_fn::<u32, 8, _>(|i| limb(23 + i)),
+        member::message_from_bytes32(&[0x3a; 32])
+    );
+}
