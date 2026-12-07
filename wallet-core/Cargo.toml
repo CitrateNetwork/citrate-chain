@@ -70,7 +70,10 @@ base64 = "0.22"
 
 # Native-only dependencies (not compiled for WASM)
 tokio = { version = "1", features = ["full"], optional = true }
-reqwest = { version = "0.12", features = ["json"], optional = true }
+# rustls only (PQ-TRANSIT, private security #224 CR-5/CR-7): never the host's classical
+# native-tls. reqwest uses the process crypto provider when the binary installs one (the
+# apps install aws-lc-rs with X25519MLKEM768 first). scripts/ci/wallet_core_no_native_tls.sh.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 bincode = { version = "1", optional = true }
 dirs = { version = "5", optional = true }
 primitive-types = { version = "0.12", optional = true }

@@ -81,6 +81,8 @@ jobs:
         run: cargo test --workspace --exclude citrate-node --no-run --locked
       - name: Run core workspace tests
         run: cargo test --workspace --exclude citrate-node --quiet --locked
+      - name: wallet-core links no native-tls (PQ transport, rustls only)
+        run: bash scripts/ci/wallet_core_no_native_tls.sh
 
   # Every citrate-node test (unit, harness, integration), in the `harness`
   # profile: opt-level 2 with debug assertions and overflow checks
