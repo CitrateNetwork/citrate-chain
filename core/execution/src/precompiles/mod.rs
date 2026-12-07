@@ -11,6 +11,7 @@ pub mod ed25519;
 pub mod inference;
 pub mod lora;
 pub mod memory_anchor;
+pub mod mldsa65;
 pub mod q16;
 pub mod tensor_format;
 pub mod verify;
@@ -184,6 +185,33 @@ pub const AGENT_FORK_PRECOMPILE_ADDRESSES: [[u8; 20]; 4] = [
     agent_ops::AGENT_OPS,                // 0x0122
 ];
 
+/// ADR_PQ_ACCOUNTS_2026-12-07 (3.1): the post-quantum precompiles bridged into
+/// REVM ONLY on a TOK1B genesis ([`pq_precompiles_active`]), from block 0. On
+/// every other genesis they are not in the bridged set and behave exactly as
+/// before (an empty account, or a reserved always-failing address once
+/// `pba_hardening_height` is active). Every address here MUST route in
+/// [`execute_pq`] and lie inside the reserved ranges (`pq_table_routes`).
+pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 1] = [
+    mldsa65::MLDSA65_VERIFY, // 0x0123
+];
+
+/// Whether the post-quantum precompiles are live on this node: exactly the
+/// TOK1B genesis flag. No height, env or config override (a node that switched
+/// them on alone would fork from its peers).
+pub fn pq_precompiles_active() -> bool {
+    citrate_consensus::tok1b_hardening::active()
+}
+
+/// Route a post-quantum precompile address. Pure and stateless; the REVM
+/// bridge calls it only when [`pq_precompiles_active`].
+pub fn execute_pq(address: &Address, input: &[u8], gas_limit: u64) -> Result<PrecompileResult> {
+    if *address.as_bytes() == mldsa65::MLDSA65_VERIFY {
+        mldsa65::execute(input, gas_limit)
+    } else {
+        Err(anyhow::anyhow!("Not a post-quantum precompile address"))
+    }
+}
+
 /// Route an agent precompile fork address. Pure and stateless, like
 /// [`execute_pure`]; the REVM bridge calls it only for blocks at or after the
 /// fork height.
@@ -318,6 +346,11 @@ impl PrecompileExecutor {
             let selector = addr_bytes[19];
             if selector == 0x20 {
                 return ed25519::execute(input, gas_limit);
+            }
+            // 0x0123 ML-DSA-65 verify: live only on a TOK1B genesis (same gate
+            // as the REVM bridge, `PQ_PRECOMPILE_ADDRESSES`).
+            if selector == 0x23 && pq_precompiles_active() {
+                return mldsa65::execute(input, gas_limit);
             }
             return Err(anyhow::anyhow!(
                 "Unknown crypto precompile selector 0x{:02x}",
@@ -1945,6 +1978,45 @@ mod tests {
             assert!(execute_pure(&addr, &[0xde, 0xad], 10_000_000).is_err());
         }
         assert!(execute_agent_fork(&Address(PURE_PRECOMPILE_ADDRESSES[0]), &[], 1).is_err());
+    }
+
+    /// ADR_PQ_ACCOUNTS_2026-12-07: every PQ precompile address (a) routes in
+    /// `execute_pq`, (b) is in neither the pure nor the agent-fork bridged set,
+    /// (c) is reserved on a non-TOK1B genesis, (d) is outside the inference
+    /// family, and (e) the process default (no TOK1B genesis) leaves it off.
+    #[test]
+    fn pq_table_routes() {
+        let executor = PrecompileExecutor::new();
+        let reserved = reserved_unbridged_addresses();
+        assert!(!pq_precompiles_active(), "off unless a TOK1B genesis is published");
+        for raw in PQ_PRECOMPILE_ADDRESSES {
+            let addr = Address(raw);
+            assert!(executor.is_precompile(&addr), "{addr:?} inside the Citrate ranges");
+            assert!(!PURE_PRECOMPILE_ADDRESSES.contains(&raw), "{addr:?} not pure-bridged");
+            assert!(
+                !AGENT_FORK_PRECOMPILE_ADDRESSES.contains(&raw),
+                "{addr:?} not an agent-fork address"
+            );
+            assert!(reserved.contains(&raw), "{addr:?} reserved off TOK1B");
+            assert!(!(raw[18] == 1 && raw[19] <= 0x06), "{addr:?} not inference");
+            let r = execute_pq(&addr, &[0xde, 0xad], 10_000_000).expect("routed");
+            assert!(r.success);
+            assert_eq!(r.output, vec![0u8; 32], "malformed input is the false word");
+            assert!(execute_pure(&addr, &[0xde, 0xad], 10_000_000).is_err());
+            assert!(execute_agent_fork(&addr, &[0xde, 0xad], 10_000_000).is_err());
+        }
+        assert!(execute_pq(&Address(PURE_PRECOMPILE_ADDRESSES[0]), &[], 1).is_err());
+    }
+
+    /// Off a TOK1B genesis the Rust-side executor refuses 0x0123 exactly like
+    /// any other unassigned crypto selector.
+    #[test]
+    fn executor_refuses_mldsa_off_tok1b() {
+        let mut executor = PrecompileExecutor::new();
+        let e = executor
+            .execute(&Address(mldsa65::MLDSA65_VERIFY), &[0u8; 8], 10_000_000)
+            .expect_err("not live off TOK1B");
+        assert!(e.to_string().contains("Unknown crypto precompile selector 0x23"));
     }
 
     /// The inference family needs the hosted runtime and must NOT be
