@@ -130,3 +130,17 @@ Steps 4 and 5 above referred to the dispatch-only `slither` job in solidity-ci.y
 - Adding a baseline entry needs a reviewer note in the PR body under `## Slither baseline additions` that links the reviewer's comment, and it lands in a baseline-only PR: never together with a contracts/src, contracts/lib, remappings, foundry.toml or .gitmodules change.
 - Entries outside `lib/` (21 High, 104 Medium at generation) are accepted ONLY as pre-existing findings of main, pending the internal audit (AUD-S2); each High is triaged in the A1-4 remediation register (chain#522) before the TOK1B genesis freeze.
 - Entries for vendored code under `lib/` carry the file's sha256 and match only byte-identical audited code (owner rule 2026-11-30); the internal audit re-checks each.
+
+## TOK1B I3-1 / I3-8: vendored Semaphore verifier and the membership modules (2026-11-30)
+
+**Run**: slither 0.11.3, `slither . --foundry-compile-all --filter-paths "lib/|test/" --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/identity/zk/**` (chain#525 + chain#529) with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Host 1. Result: 3 High, 0 Medium, 2 Low. No other snarkjs-generated verifier exists in this repo, so all five are new.
+
+### T1-T3. `incorrect-return` (High, 3) in `SemaphoreVerifier.verifyProof` (vendored, byte-identical to semaphore-protocol v4.14.5)
+
+- **File**: `src/identity/zk/vendor/semaphore-4.14.5/base/SemaphoreVerifier.sol#37-187` (Yul helpers `checkField` #47-52, `g1_mulAccC` #55-84, `checkPairing` #86-164).
+- **What Slither sees**: Yul helper functions that end the whole call with `return(0, 0x20)` instead of returning to the caller.
+- **Disposition**: 🟡 **REVIEW-WITH-AUDITOR** (believed false positive). This is the snarkjs Groth16 template's reject path: each helper writes 0 to memory word 0 and halts with `return(0, 0x20)`, which is a well-formed ABI-encoded `false` for `verifyProof(...) returns (bool)`. A non-canonical public input (`checkField`) or a failed ecMul/ecAdd/ecPairing precompile call therefore makes the external call return `false`, which `CitrateMembershipVerifier.verify` turns into `InvalidProof`. Evidence: `test_nonCanonicalNullifierFails` (checkField path), `test_zeroAndInfinityPointsFail` and `testFuzz_mutatedPointFails` (precompile/pairing path) all observe `false`. No inline suppression: the file must stay byte-identical to upstream (`SHA256SUMS`). The circuit and verifier audit item in AUD-S2 (see docs/tok1b/I3-1_MEMBERSHIP_CIRCUIT.md section 2) covers it.
+
+### T4-T5. `timestamp` (Low, 2)
+
+- `CitrateMembershipVerifier.verify` (`block.timestamp - supersededAt >= rootGrace`) and `NonRevocationReproof.attestationStatus` (`block.timestamp < attestedUntil`): 🟢 **FALSE-POSITIVE / design**. The mechanism is time-based by specification (grace window of 1 hour, d = 30 days); producer timestamp skew of seconds is negligible at those scales. Modelled in `specs/tla/tok1b/NonRevocation.tla`.
