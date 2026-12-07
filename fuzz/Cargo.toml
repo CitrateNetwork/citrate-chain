@@ -129,3 +129,15 @@ doc = false
 name = "fuzz_bridge_oracle"
 path = "fuzz_targets/fuzz_bridge_oracle.rs"
 doc = false
+
+# TOK1B C2-6: stateful checkpoint inbound path + ECVRF soundness. Seed corpus in
+# fuzz/corpus/<target>/ (cargo-fuzz's default corpus directory).
+[[bin]]
+name = "fuzz_checkpoint_inbound"
+path = "fuzz_targets/fuzz_checkpoint_inbound.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ecvrf_soundness"
+path = "fuzz_targets/fuzz_ecvrf_soundness.rs"
+doc = false

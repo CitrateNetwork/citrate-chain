@@ -762,6 +762,31 @@ pub fn calls_bn254_precompile(code: &[u8]) -> bool {
     })
 }
 
+/// Whether `cfg` is the generated TOK1B distribution in shape: nothing left to mint, the
+/// accounts hold exactly MAX_SUPPLY_GRAINS, and exactly one emission account holds exactly
+/// its bucket with no code, storage or nonce. [`config_from_alloc`] enforces this and more;
+/// the shared genesis function uses this check to refuse any other block 0 on the TOK1B
+/// chain id.
+pub fn is_generated_distribution(cfg: &GenesisConfig) -> bool {
+    let Some(emission) = bucket_grains(EMISSION_BUCKET) else {
+        return false;
+    };
+    let mut pools = cfg
+        .accounts
+        .iter()
+        .filter(|a| a.address == EMISSION_POOL_ADDRESS);
+    let pool_ok = matches!(
+        (pools.next(), pools.next()),
+        (Some(a), None) if a.balance == U256::from(emission)
+            && a.code.is_none()
+            && a.storage.is_empty()
+            && a.nonce == 0
+    );
+    pool_ok
+        && cfg.mining_pool_max.is_zero()
+        && cfg.total_preallocation() == Some(U256::from(MAX_SUPPLY_GRAINS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

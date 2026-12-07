@@ -465,6 +465,7 @@ pub async fn initialize_genesis_state_with_profile(
         Some("mainnet") => {
             tracing::info!("Using mainnet genesis profile");
             EconomicsGenesisConfig::mainnet()
+                .map_err(|e| anyhow::anyhow!("invalid mainnet genesis: {e}"))?
         }
         Some(R1006_PROFILE) => {
             tracing::info!("Using r1006 genesis profile (genesis from ceremony state)");
