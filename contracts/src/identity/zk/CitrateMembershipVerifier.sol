@@ -20,7 +20,8 @@ import {IMembershipRootSource} from "./IMembershipRootSource.sol";
 ///         - scope is fixed per deployment to `sbtScope` = keccak256(abi.encode("citrate-sbt/v1",
 ///           chainid)), so one secret yields exactly one nullifier on this chain (INV-I2, INV-I3;
 ///           the nullifier itself is consumed by the caller, never here);
-///         - the root must be known to the attestor registry for (attestor, credScope), and the
+///         - the root must be nonzero (audit A2K-05: an out-of-range merkleProofLength proves
+///           root 0 for any secret) and known to the attestor registry for (attestor, credScope), and the
 ///           attestor must hold credScope (INV-I4); a replaced root is accepted only for
 ///           `rootGrace` seconds after it was replaced;
 ///         - the message is built by the consumer from its own address, the chain id and the
@@ -83,6 +84,10 @@ contract CitrateMembershipVerifier {
         returns (uint64 asOf)
     {
         if (p.merkleTreeDepth < MIN_DEPTH || p.merkleTreeDepth > MAX_DEPTH) revert DepthNotSupported(p.merkleTreeDepth);
+        // Audit fed#753 A2K-05: Semaphore 4.14.5 does not range-check merkleProofLength, so a
+        // length above the circuit depth yields a VALID proof of root 0 for any secret. No real
+        // tree has root 0; refuse it here, independent of what the root source reports.
+        if (p.merkleTreeRoot == 0) revert UnknownRoot(0);
         if (p.scope != sbtScope) revert WrongScope(p.scope);
         if (!rootSource.hasScope(attestor, credScope)) revert AttestorNotInScope(attestor, credScope);
 
