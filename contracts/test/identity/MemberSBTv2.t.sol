@@ -236,7 +236,7 @@ contract MemberSBTv2Test is Test {
         uint256[] memory a = new uint256[](1);
         a[0] = 7;
         vm.prank(kycA);
-        reg.revoke(1, a, 777); // at T0
+        reg.revoke(1, a, 0); // at T0; the only leaf goes, so the empty root 0 (#604 NonzeroEmptyRoot)
         vm.warp(T0 + GRACE);
         CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
         vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.RootExpired.selector, ROOT, T0));
@@ -837,7 +837,7 @@ contract MemberSBTv2Test is Test {
         uint256[] memory a = new uint256[](1);
         a[0] = 7;
         vm.prank(kycA);
-        reg.revoke(1, a, 777);
+        reg.revoke(1, a, 0); // the only leaf goes: the empty root 0 (#604 NonzeroEmptyRoot)
         assertTrue(sbt.isLive(1));
         assertFalse(sbt.isEligible(1));
         vm.warp(T0 + 1 days + 1);
