@@ -9,6 +9,7 @@ import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.s
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
 import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
 import {IPausable} from "../../src/governance/IPausable.sol";
+import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
 import {PauseSwitch} from "../helpers/PauseSwitch.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
@@ -550,6 +551,21 @@ contract MemberSBTv2Test is Test {
         // the deployer is not governance
         vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.NotStatusAuthority.selector, address(this)));
         fresh.unsuspend(1);
+    }
+
+    /// REVIEWER-2 P3 on #530: bindGovernor refuses the Arachnid factory and the ceremony
+    /// deployer itself, like the other block-0 binds (InitialAdmin.check plus no overlap).
+    function test_bindGovernor_refusesFactoryAndCeremonyDeployer() public {
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
+        fresh.bindGovernor(address(0));
+        vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
+        fresh.bindGovernor(InitialAdmin.CREATE2_FACTORY);
+        vm.expectRevert(abi.encodeWithSelector(MemberSBTv2.GovernanceIsCeremonyDeployer.selector, address(this)));
+        fresh.bindGovernor(address(this));
+        assertEq(fresh.governance(), address(0), "nothing bound");
+        fresh.bindGovernor(gov);
+        assertEq(fresh.governance(), gov);
     }
 
     function test_mint_beforeSeal_reverts() public {
