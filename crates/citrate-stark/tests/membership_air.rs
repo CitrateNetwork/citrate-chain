@@ -190,3 +190,18 @@ fn golden_hash_vectors_v1() {
     let want = include_str!("vectors/membership_v1_hashes.txt");
     assert_eq!(got, want, "golden vectors moved:\n{got}");
 }
+
+#[test]
+fn witness_debug_prints_no_secret_or_path_limb() {
+    let (w, _) = fixture(31);
+    let text = format!("{w:?} {w:#?}");
+    assert!(text.contains("redacted"));
+    for limb in w.s.iter().chain(w.sibs.iter().flatten()) {
+        let v = limb.as_canonical_u32();
+        assert!(!text.contains(&v.to_string()), "Debug printed limb {v}");
+        assert!(
+            !text.contains(&format!("{v:x}")),
+            "Debug printed limb {v:x}"
+        );
+    }
+}

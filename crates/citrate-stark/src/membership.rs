@@ -150,12 +150,32 @@ pub fn root_from_path(leaf: &Digest, sibs: &[Digest; DEPTH], dirs: &[bool; DEPTH
 
 // ---------------------------------------------------------------- statement / witness
 
-/// Private witness.
-#[derive(Clone, Debug)]
+/// Private witness: the member secret and the Merkle path (which reveals the leaf
+/// position). Not `Clone`, and `Debug` prints no limb. On drop the secret, siblings and
+/// direction bits are overwritten; the writes go through `black_box` so the optimizer
+/// keeps them, which is best effort (no `unsafe` volatile writes in this crate). Copies
+/// the prover makes (the trace matrix) are the caller's to bound; see `prove`.
 pub struct Witness {
     pub s: Digest,
     pub sibs: [Digest; DEPTH],
     pub dirs: [bool; DEPTH],
+}
+
+impl core::fmt::Debug for Witness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Witness { s: <redacted>, sibs: <redacted>, dirs: <redacted> }")
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.s = [F::ZERO; DIGEST];
+        self.sibs = [[F::ZERO; DIGEST]; DEPTH];
+        self.dirs = [false; DEPTH];
+        core::hint::black_box(&mut self.s);
+        core::hint::black_box(&mut self.sibs);
+        core::hint::black_box(&mut self.dirs);
+    }
 }
 
 /// Public statement.
