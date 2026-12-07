@@ -36,6 +36,15 @@ interface IClassGovernor {
 ///         Emergency multisig (G1-3, INV-P5): may only roll a parameter back to its value before
 ///         the last governed change (always within bounds), and only while PrivilegedSunset says
 ///         the transitional roles are active (until GM + 12 months). It cannot set a new value.
+///         Rollback is multi-level (A2C-16): every governed change is kept, and each rollback
+///         undoes the most recent one still standing, so the multisig can walk back a run of
+///         changes one at a time, but never past the genesis value and never to a value
+///         governance did not set.
+///
+///         Marketplace fee bounds are fixed (owner 2026-11-30 06:45Z; salt-economics.toml
+///         fees.marketplace_fee_{bps,min_bps,max_bps,step_bps}): start 1,000, range [0, 1,500],
+///         step 100. The min and step become generated SaltEconomics constants when the Solidity
+///         emitter re-runs over chain#550.
 contract GovernedParameters {
     struct Param {
         uint256 value;
@@ -43,8 +52,8 @@ contract GovernedParameters {
         uint256 max;
         uint256 maxStep;
         bool exists;
-        bool hasPrevious;
-        uint256 previous;
+        /// @dev Values before each governed change still standing, oldest first (A2C-16).
+        uint256[] history;
     }
 
     struct Init {
@@ -56,6 +65,10 @@ contract GovernedParameters {
     }
 
     uint8 internal constant PARAMETER_CLASS = 1;
+    /// @notice salt-economics.toml fees.marketplace_fee_min_bps (owner 2026-11-30 06:45Z).
+    uint256 public constant MARKETPLACE_FEE_MIN_BPS = 0;
+    /// @notice salt-economics.toml fees.marketplace_fee_step_bps (owner 2026-11-30 06:45Z).
+    uint256 public constant MARKETPLACE_FEE_STEP_BPS = 100;
 
     bytes32 public constant MARKETPLACE_FEE_BPS = keccak256("fees.marketplace_fee_bps");
     bytes32 public constant MAX_SUPPLY = keccak256("supply.max_supply_salt");
@@ -108,14 +121,20 @@ contract GovernedParameters {
             if (_params[q.id].exists) revert Duplicate(q.id);
             if (q.min > q.max || q.value < q.min || q.value > q.max || q.maxStep == 0) revert BadBounds(q.id);
             if (q.id == MARKETPLACE_FEE_BPS) {
-                if (q.value != E.FEES_MARKETPLACE_FEE_BPS || q.max != E.FEES_MARKETPLACE_FEE_MAX_BPS) {
+                if (
+                    q.value != E.FEES_MARKETPLACE_FEE_BPS || q.max != E.FEES_MARKETPLACE_FEE_MAX_BPS
+                        || q.min != MARKETPLACE_FEE_MIN_BPS || q.maxStep != MARKETPLACE_FEE_STEP_BPS
+                ) {
                     revert FixedValueMismatch(q.id);
                 }
                 sawFee = true;
             }
-            _params[q.id] = Param({
-                value: q.value, min: q.min, max: q.max, maxStep: q.maxStep, exists: true, hasPrevious: false, previous: 0
-            });
+            Param storage n = _params[q.id];
+            n.value = q.value;
+            n.min = q.min;
+            n.max = q.max;
+            n.maxStep = q.maxStep;
+            n.exists = true;
             _ids.push(q.id);
         }
         if (!sawFee) revert MissingRequired(MARKETPLACE_FEE_BPS);
@@ -135,22 +154,30 @@ contract GovernedParameters {
         uint256 delta = to > from ? to - from : from - to;
         if (delta > q.maxStep) revert StepTooLarge(id, from, to, q.maxStep);
         q.value = to;
-        q.previous = from;
-        q.hasPrevious = true;
+        q.history.push(from);
         emit ParameterSet(id, from, to);
     }
 
-    /// @notice Emergency rollback of `id` to its value before the last governed change.
+    /// @notice Emergency rollback of `id` to its value before the most recent governed change still
+    ///         standing (multi-level: call again to undo the change before that).
     function rollback(bytes32 id) external {
         if (emergency == address(0) || msg.sender != emergency) revert NotEmergency(msg.sender);
         if (!governor.sunset().privilegedActive()) revert EmergencyExpired();
         Param storage q = _params[id];
         if (!q.exists) revert UnknownParameter(id);
-        if (!q.hasPrevious) revert NothingToRollBack(id);
+        uint256 n = q.history.length;
+        if (n == 0) revert NothingToRollBack(id);
         uint256 from = q.value;
-        q.value = q.previous;
-        q.hasPrevious = false;
+        q.value = q.history[n - 1];
+        q.history.pop();
         emit ParameterRolledBack(id, from, q.value);
+    }
+
+    /// @notice How many governed changes of `id` the emergency rollback can still undo.
+    function rollbackDepth(bytes32 id) external view returns (uint256) {
+        Param storage q = _params[id];
+        if (!q.exists) revert UnknownParameter(id);
+        return q.history.length;
     }
 
     function value(bytes32 id) external view returns (uint256) {
