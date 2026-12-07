@@ -58,8 +58,6 @@ const GAS: u64 = 500_000;
 const CALL_BASE: u64 = 700;
 /// The plain value transfer (gas schedule `transfer`).
 const TRANSFER_GAS: u64 = 21_000;
-/// The nonce of a sender that has sent nothing yet (each test builds a fresh chain).
-const FRESH_ACCOUNT_NONCE: u64 = 0;
 
 static GATE: Mutex<()> = Mutex::const_new(());
 
@@ -403,13 +401,15 @@ async fn plain_account_is_still_a_plain_transfer() {
 async fn simulation_takes_the_same_path() {
     let _g = gate(true).await;
     let exec = chain();
+    // The sender's current nonce, read from state as `send` does.
+    let nonce = exec.get_nonce(&sender());
     let r = exec
-        .simulate_transaction(&block(), &tx(A, VALUE, FRESH_ACCOUNT_NONCE))
+        .simulate_transaction(&block(), &tx(A, VALUE, nonce))
         .await
         .expect("simulates");
     assert!(!r.status, "eth_call reports the revert");
     let r = exec
-        .simulate_transaction(&block(), &tx(B, VALUE, FRESH_ACCOUNT_NONCE))
+        .simulate_transaction(&block(), &tx(B, VALUE, nonce))
         .await
         .expect("simulates");
     assert!(r.status);
