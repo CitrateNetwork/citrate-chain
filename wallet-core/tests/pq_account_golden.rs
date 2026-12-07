@@ -1,0 +1,204 @@
+//! ADR_PQ_ACCOUNTS_2026-12-07 (W1): wallet-core reproduces the PQ account
+//! contracts byte for byte. Every constant below is asserted by
+//! `contracts/test/aa/pq/PQAccountGolden.t.sol` against the real `PQAccount`,
+//! Solady `LibClone` and the EntryPoint v0.7 runtime, so the two sides cannot
+//! drift. The ML-DSA-65 key-generation answer is NIST ACVP ML-DSA-keyGen-FIPS204
+//! tcId 26 (the vector citrate-pqc vendors).
+
+use citrate_wallet_core::pq_account::{
+    encode_signature, erc1271_digest, pack_u128_pair, predict_account_address, recovery_digest,
+    user_op_hash, verify_digest, AccountConfig, Mode, PackedUserOp, PqKey, PqSigPart, CTX_1271,
+    CTX_RECOVERY, CTX_USEROP, PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
+use sha3::{Digest, Keccak256};
+
+fn h32(s: &str) -> [u8; 32] {
+    hex::decode(s).expect("hex").try_into().expect("32 bytes")
+}
+
+fn h20(s: &str) -> [u8; 20] {
+    hex::decode(s).expect("hex").try_into().expect("20 bytes")
+}
+
+fn golden_config() -> AccountConfig {
+    AccountConfig {
+        signers: vec![[0x11; 32], [0x22; 32]],
+        threshold: 2,
+        mode: Mode::Hybrid,
+        ecdsa_cosigner: h20("000000000000000000000000000000000000c051"),
+        guardians: vec![[0x33; 32]],
+        guardian_threshold: 1,
+        recovery_delay: 7 * 86_400,
+    }
+}
+
+const ACCOUNT: &str = "acc0000000000000000000000000000000000001";
+const CHAIN: u64 = 40204;
+
+#[test]
+fn config_hash_matches_contract() {
+    let c = golden_config();
+    c.validate().expect("valid");
+    assert_eq!(
+        hex::encode(c.config_hash()),
+        "eb6ccf2804bded7b3a9408b5e86e39b93964bb7ee4ae3e814ad194a3c9566f10"
+    );
+}
+
+#[test]
+fn factory_address_matches_contract() {
+    let mut salt = [0u8; 32];
+    salt[31] = 1;
+    let a = predict_account_address(
+        &h20("fac7000000000000000000000000000000000001"),
+        &h20("1111111111111111111111111111111111111111"),
+        &golden_config(),
+        &salt,
+    );
+    assert_eq!(hex::encode(a), "0358ec588005131b012efb77d4401423aea53fdc");
+}
+
+#[test]
+fn erc1271_and_recovery_digests_match_contract() {
+    let hello: [u8; 32] = Keccak256::digest(b"hello").into();
+    assert_eq!(
+        hex::encode(erc1271_digest(&h20(ACCOUNT), CHAIN, &hello)),
+        "a3665ec1bc9b62c7b0fe5e71dcf84cf95bbf694131ce0a3ba0efc0e5348da15b"
+    );
+    assert_eq!(
+        hex::encode(recovery_digest(&h20(ACCOUNT), CHAIN, 0, &golden_config().config_hash())),
+        "abec364809170646e0142e8c57e9115ea95cf5a9b03428762b869f1fb0545b87"
+    );
+}
+
+#[test]
+fn user_op_hash_matches_entrypoint_v07() {
+    let mut nonce = [0u8; 32];
+    nonce[31] = 5;
+    let mut pvg = [0u8; 32];
+    pvg[24..].copy_from_slice(&100_000u64.to_be_bytes());
+    let op = PackedUserOp {
+        sender: h20(ACCOUNT),
+        nonce,
+        init_code: vec![0xaa, 0xbb],
+        call_data: vec![0xb6, 0x1d, 0x27, 0xf6],
+        account_gas_limits: pack_u128_pair(2_000_000, 500_000),
+        pre_verification_gas: pvg,
+        gas_fees: pack_u128_pair(1_000_000_000, 2_000_000_000),
+        paymaster_and_data: Vec::new(),
+        signature: Vec::new(),
+    };
+    assert_eq!(
+        hex::encode(user_op_hash(
+            &op,
+            &h20("0000000071727de22e5e9d8baf0edac6f37da032"),
+            CHAIN
+        )),
+        "e5b26d710d79216df9dbbebb6ab998c262432cffe76fc12d494fbfd270973fdf"
+    );
+}
+
+#[test]
+fn signature_encoding_matches_abi_encode() {
+    let parts = [
+        // Given out of order: the encoder sorts by index as the contract requires.
+        PqSigPart { index: 1, public_key: vec![0u8; 33], signature: vec![0xff] },
+        PqSigPart { index: 0, public_key: vec![1, 2, 3, 4], signature: vec![0x0a, 0x0b] },
+    ];
+    let enc = encode_signature(&parts, &[0xc0, 0xc0, 0xc0]);
+    assert_eq!(enc.len(), 704);
+    assert_eq!(
+        hex::encode(Keccak256::digest(&enc)),
+        "9ee0663199a1362dfda0ea321a6520d1c2b86ffbe77452460b6927375a6dab38"
+    );
+}
+
+#[test]
+fn keygen_matches_acvp_tc26() {
+    let key = PqKey::from_seed(&h32(
+        "a991fd42b071d49c48ae3e75c647459e0daad1e1ba356a04801912d3294bcff8",
+    ));
+    assert_eq!(key.public_key().len(), PUBLIC_KEY_LEN);
+    assert_eq!(hex::encode(&key.public_key()[..16]), "36db0b5dce98bd190cb139e80b71b49c");
+    assert_eq!(
+        hex::encode(key.public_key_hash()),
+        "65e76553456f2ea9a44b190ecfa22c2bc317ca2c1112a4b33b9100b990e29176"
+    );
+}
+
+#[test]
+fn sign_verifies_only_under_its_context_and_digest() {
+    let key = PqKey::from_seed(&[7u8; 32]);
+    let d = [0x42u8; 32];
+    let sig = key.sign_digest(CTX_USEROP, &d).expect("sign");
+    assert_eq!(sig.len(), SIGNATURE_LEN);
+    assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig));
+    assert!(!verify_digest(key.public_key(), CTX_1271, &d, &sig));
+    assert!(!verify_digest(key.public_key(), CTX_RECOVERY, &d, &sig));
+    assert!(!verify_digest(key.public_key(), CTX_USEROP, &[0x43; 32], &sig));
+    let other = PqKey::from_seed(&[8u8; 32]);
+    assert!(!verify_digest(other.public_key(), CTX_USEROP, &d, &sig));
+    // Hedged signing: two signatures differ, both verify.
+    let sig2 = key.sign_digest(CTX_USEROP, &d).expect("sign");
+    assert_ne!(sig.to_vec(), sig2.to_vec());
+    assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig2));
+    assert!(key.sign_digest(&[0u8; 256], &d).is_err(), "context over 255 bytes");
+}
+
+#[test]
+fn config_validation_mirrors_contract_codes() {
+    let code = |c: &AccountConfig| match c.validate() {
+        Ok(()) => 0,
+        Err(e) => {
+            let s = e.to_string();
+            s[s.rfind('(').expect("code") + 1..s.rfind(')').expect("code")]
+                .parse::<u8>()
+                .expect("numeric code")
+        }
+    };
+    let ok = golden_config();
+    assert_eq!(code(&ok), 0);
+    let mut c = ok.clone();
+    c.signers.clear();
+    assert_eq!(code(&c), 1);
+    let mut c = ok.clone();
+    c.signers.reverse();
+    assert_eq!(code(&c), 2);
+    assert_eq!(code(&c.clone().normalized()), 0, "normalized sorts");
+    let mut c = ok.clone();
+    c.threshold = 3;
+    assert_eq!(code(&c), 3);
+    let mut c = ok.clone();
+    c.ecdsa_cosigner = [0; 20];
+    assert_eq!(code(&c), 4);
+    let mut c = ok.clone();
+    c.mode = Mode::PqOnly;
+    assert_eq!(code(&c), 5);
+    let mut c = ok.clone();
+    c.guardian_threshold = 0;
+    assert_eq!(code(&c), 8);
+    let mut c = ok.clone();
+    c.recovery_delay = 86_400;
+    assert_eq!(code(&c), 9);
+    let mut c = ok.clone();
+    c.guardians = vec![[0x22; 32]];
+    assert_eq!(code(&c), 10);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn sealed_seed_round_trip_and_binding() {
+    use citrate_wallet_core::pq_account::{open_seed, seal_seed};
+    let key = PqKey::from_seed(&[9u8; 32]);
+    let sealed = seal_seed(&key, "0xACC0000000000000000000000000000000000001", "pw").expect("seal");
+    assert!(!sealed.ciphertext.contains(&hex::encode([9u8; 32])));
+    let back = open_seed(&sealed, "pw").expect("open");
+    assert_eq!(back.public_key_hash(), key.public_key_hash());
+    assert!(open_seed(&sealed, "wrong").is_err(), "wrong password");
+    let mut moved = sealed.clone();
+    moved.account = "0xacc0000000000000000000000000000000000002".into();
+    assert!(open_seed(&moved, "pw").is_err(), "AAD binds the account");
+    let mut swapped = sealed;
+    swapped.public_key_hash = hex::encode(PqKey::from_seed(&[10u8; 32]).public_key_hash());
+    assert!(open_seed(&swapped, "pw").is_err(), "AAD binds the key hash");
+}
