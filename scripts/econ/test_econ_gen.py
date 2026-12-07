@@ -171,6 +171,27 @@ class EconConfig(unittest.TestCase):
         self.bad(lambda c: c["treasury"].update(timelock_seconds=1), "no separate treasury delay")
         self.bad(lambda c: c["treasury"].update(delay_seconds=1), "no separate treasury delay")
 
+    # TOK-REV-9 P3 on #565: the delay guard is an allowlist, not a name match, so a delay under
+    # any other name (spend_wait, cooldown, ...) is refused too.
+    def test_treasury_keys_need_an_allowlist_entry(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertEqual(eg.TREASURY_SCALAR_ALLOWLIST, frozenset())
+        self.assertEqual(eg.TREASURY_OPEN_KEY_ALLOWLIST, frozenset())
+        for name in ("treasury_spend_wait_seconds", "treasury_cooldown_seconds", "treasury_x"):
+            self.bad(lambda c, n=name: c["open"]["key"].update({n: dict(meta)}), "not on the treasury allowlist")
+        for name, value in (("spend_wait_seconds", 1), ("cooldown_blocks", 10), ("enabled", True),
+                            ("label", "x")):
+            self.bad(lambda c, n=name, v=value: c["treasury"].update({n: v}), "not on the treasury allowlist")
+        # The allowlist is the only way in: an allowlisted name passes the guard.
+        cfg = copy.deepcopy(self.cfg)
+        cfg["treasury"]["spend_wait_seconds"] = 1
+        orig = eg.TREASURY_SCALAR_ALLOWLIST
+        try:
+            eg.TREASURY_SCALAR_ALLOWLIST = frozenset({"spend_wait_seconds"})
+            eg.validate_treasury(cfg)
+        finally:
+            eg.TREASURY_SCALAR_ALLOWLIST = orig
+
     def test_owner_value_relations_bite(self):
         cases = [
             (lambda c: c["grant_pool"].update(unbonding_seconds=1_209_600), "must exceed"),
