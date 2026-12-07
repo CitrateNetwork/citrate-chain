@@ -290,11 +290,12 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     function bindGovernor(address governance_) external {
         _onlyCeremonyUnsealed();
         if (governance_ == address(0)) revert ZeroAddress();
-        InitialAdmin.check(governance_); // not the CREATE2 factory, like every block-0 bind
-        if (governance_ == ceremonyDeployer) revert GovernanceIsCeremonyDeployer(governance_);
+        // Not the CREATE2 factory and not the deployer itself, like every block-0 bind.
+        address g = InitialAdmin.check(governance_);
+        if (g == ceremonyDeployer) revert GovernanceIsCeremonyDeployer(g);
         if (governance != address(0)) revert GovernanceAlreadyBound();
-        governance = governance_;
-        emit GovernanceBound(governance_);
+        governance = g;
+        emit GovernanceBound(g);
     }
 
     function seal() external {
