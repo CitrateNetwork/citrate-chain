@@ -1856,6 +1856,7 @@ impl DagStore {
             .collect();
 
         let mut unindexed: Vec<(u64, Hash)> = Vec::new();
+        let mut pruned_hashes: Vec<Hash> = Vec::new();
         for height in heights_to_remove {
             if let Some(hashes) = blocks_by_height.remove(&height) {
                 for hash in hashes {
@@ -1870,6 +1871,7 @@ impl DagStore {
                         self.persist_delete_ghostdag_data(&hash);
                         self.persist_delete_disqualified_root(&hash);
                         pruned_count = pruned_count.saturating_add(1);
+                        pruned_hashes.push(hash);
                     }
                 }
                 // Remove height index from persistence
@@ -1881,6 +1883,25 @@ impl DagStore {
 
         drop(blocks);
         drop(blocks_by_height);
+        // B20: the parent -> children index and the tip set are keyed by the
+        // same hashes and must go with them, or every block ever stored keeps
+        // an entry. Retained blocks' children lists only name higher blocks.
+        if !pruned_hashes.is_empty() {
+            {
+                let mut children = self.children.write().await;
+                for hash in &pruned_hashes {
+                    children.remove(hash);
+                }
+                let len = children.len();
+                if children.capacity() > 1024 && children.capacity() > len.saturating_mul(4) {
+                    children.shrink_to(len.saturating_mul(2));
+                }
+            }
+            let mut tips = self.tips.write().await;
+            for hash in &pruned_hashes {
+                tips.remove(hash);
+            }
+        }
         if !unindexed.is_empty() {
             let mut index = self.slot_index.write().await;
             for (slot, hash) in unindexed {
