@@ -113,6 +113,24 @@
    "src_sha256": "ce73751add3bc2999dbfa9d0d2a3563b8e3c020ef4de6490c1f66d2625ccf2f1"
   },
   {
+   "contract": "StakingTiers",
+   "count": 1,
+   "detector": "divide-before-multiply",
+   "file": "src/econ/StakingTiers.sol",
+   "function": "_update()",
+   "impact": "Medium",
+   "src_sha256": "38d546e42d0df8b856415b9fb5d274828c0d39fd50b04c1525247b68aa00fa8a"
+  },
+  {
+   "contract": "StakingTiers",
+   "count": 2,
+   "detector": "divide-before-multiply",
+   "file": "src/econ/StakingTiers.sol",
+   "function": "notifyReward()",
+   "impact": "Medium",
+   "src_sha256": "17d9a623accce630123f2c426188865c2746f555979b6231076978723c387f5d"
+  },
+  {
    "contract": "ComputeLib",
    "count": 1,
    "detector": "divide-before-multiply",
