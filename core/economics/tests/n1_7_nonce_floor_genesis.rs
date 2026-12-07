@@ -6,7 +6,9 @@
 //! The execution half (a replayed, validly signed transaction is refused by the nonce
 //! rule alone) is `core/execution/tests/n1_7_cross_genesis_replay.rs`.
 
-use citrate_economics::genesis::{initialize_shared_genesis_state, GenesisAccount, GenesisConfig};
+use citrate_economics::genesis::{
+    initialize_shared_genesis_state, GenesisAccount, GenesisConfig, DEVNET_CHAIN_ID,
+};
 use citrate_economics::nonce_floor::{
     apply_nonce_floors, check_nonce_floors, compute_nonce_floors, default_margin, floored_chain_id,
     PriorAccount, PriorChainSnapshot, SNAPSHOT_SCHEMA,
@@ -61,10 +63,28 @@ fn base_config() -> GenesisConfig {
     }
 }
 
+/// Seeds `config` (floors already applied on the floored chain id) through the shared
+/// genesis function. On the TOK1B chain id that function builds only the generated TOK1B
+/// distribution (chain#541, X19), which this minimal fixture is not, so the seeding runs on
+/// the devnet chain id: the accounts, nonces and balances, which are all the floor touches,
+/// are unchanged. `the_tok1b_chain_id_refuses_this_fixture` keeps the refusal in view.
 fn build(config: &GenesisConfig) -> ([u8; 32], Arc<Executor>) {
+    let mut devnet = config.clone();
+    devnet.chain_id = DEVNET_CHAIN_ID;
     let executor = Arc::new(Executor::new(Arc::new(StateDB::new())));
-    let root = initialize_shared_genesis_state(&executor, config).expect("genesis builds");
+    let root = initialize_shared_genesis_state(&executor, &devnet).expect("genesis builds");
     (root, executor)
+}
+
+#[test]
+fn the_tok1b_chain_id_refuses_this_fixture() {
+    let executor = Arc::new(Executor::new(Arc::new(StateDB::new())));
+    let config = base_config();
+    assert_eq!(config.chain_id, floored_chain_id().expect("chain id"));
+    assert!(
+        initialize_shared_genesis_state(&executor, &config).is_err(),
+        "on the TOK1B chain id only the generated distribution builds (X19)"
+    );
 }
 
 #[test]
