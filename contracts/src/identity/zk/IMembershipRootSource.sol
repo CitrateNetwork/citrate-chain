@@ -5,9 +5,9 @@ pragma solidity ^0.8.26;
 /// @notice TOK1B ID-S3 I3-1 / I3-8. Implemented by AttestorRegistry (ID-S2 I2-2). Posted as
 ///         `TOK1B INTERFACE X6` in codex/LOG.md before any code against it.
 ///
-///         Revocation model (Semaphore v4 circuit reused unchanged, no non-membership circuit):
-///         an attestor revokes a commitment by setting its leaf to zero in its Lean incremental
-///         Merkle tree and posting the new root. A proof of membership against a root is
+///         Revocation model (AIR_MEMBERSHIP_V1 via precompile 0x0131, no non-membership
+///         circuit): an attestor revokes a commitment by setting its leaf to zero in its depth-20
+///         Poseidon2-KoalaBear Merkle tree and posting the new root. A proof of membership against a root is
 ///         therefore also a proof of non-revocation as of the moment that root stopped being
 ///         current. Every root the attestor replaces (by an add batch or by a revocation) gets a
 ///         superseded timestamp; the verifier accepts a replaced root only for a short grace

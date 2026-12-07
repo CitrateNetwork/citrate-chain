@@ -33,8 +33,15 @@ contract AttestorRegistryTest is PauseCheck {
     uint64 internal constant EPOCH = 3600;
     uint32 internal constant MAX_MINT_CAP = 500;
     uint16 internal constant MAX_GOV_CAP_BPS = 3300;
-    uint256 internal constant FIELD =
+    /// KoalaBear prime: a limb equal to it is the smallest non-canonical limb.
+    uint256 internal constant P = 2130706433;
+    /// The old BN254 scalar order: no longer the range rule (ADR G7), and not a valid digest
+    /// (its second limb 0xe131a029 >= P).
+    uint256 internal constant BN254_R =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    /// Largest valid digest: every limb p - 1.
+    uint256 internal constant MAX_DIGEST =
+        0x7f0000007f0000007f0000007f0000007f0000007f0000007f0000007f000000;
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -233,9 +240,9 @@ contract AttestorRegistryTest is PauseCheck {
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
         reg.commit(KYC, _one(0), 99);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        reg.commit(KYC, _one(FIELD), 99);
+        reg.commit(KYC, _one(BN254_R), 99);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        reg.commit(KYC, _one(7), FIELD);
+        reg.commit(KYC, _one(7), BN254_R);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
         reg.commit(KYC, _one(7), 0);
         vm.expectRevert(AttestorRegistry.EmptyBatch.selector);
@@ -397,8 +404,45 @@ contract AttestorRegistryTest is PauseCheck {
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
         reg.consumeMint(KYC, kycA, 0);
         vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
-        reg.consumeMint(KYC, kycA, FIELD);
+        reg.consumeMint(KYC, kycA, BN254_R);
         vm.stopPrank();
+    }
+
+    /// ADR G7: a digest is 8 big-endian 32-bit limbs, each < p. A limb equal to p (or the all-ones
+    /// limb) in ANY position is refused for commitments, roots and nullifiers; p - 1 in every
+    /// position is accepted.
+    function test_digestLimbRule_everyPosition() public {
+        assertEq(reg.KOALABEAR_P(), P);
+        assertEq(reg.DIGEST_LIMBS(), 8);
+        for (uint256 i; i < 8; ++i) {
+            uint256 atP = 7 | (P << (32 * i));
+            uint256 allOnes = 7 | (uint256(0xffffffff) << (32 * i));
+            vm.startPrank(kycA);
+            vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+            reg.commit(KYC, _one(atP), 99);
+            vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+            reg.commit(KYC, _one(allOnes), 99);
+            vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+            reg.commit(KYC, _one(7), atP | 1);
+            vm.stopPrank();
+            vm.prank(minter);
+            vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+            reg.consumeMint(KYC, kycA, atP);
+        }
+        // p - 1 in every limb is a valid commitment and root; a single 1 in the top limb too.
+        _commit(kycA, KYC, MAX_DIGEST, MAX_DIGEST - 1);
+        _commit(kycA, KYC, uint256(1) << 224, 99);
+    }
+
+    /// Fuzz: the rule is exactly "non-zero and every limb < p".
+    function testFuzz_digestLimbRule(uint256 x) public {
+        bool ok = x != 0;
+        for (uint256 i; i < 8; ++i) {
+            if ((x >> (32 * i)) & 0xffffffff >= P) ok = false;
+        }
+        vm.prank(kycA);
+        if (!ok) vm.expectRevert(AttestorRegistry.InvalidFieldElement.selector);
+        reg.commit(KYC, _one(x), 99);
     }
 
     /// INV-I4: a removed attestor's tree no longer admits mints.
@@ -755,9 +799,17 @@ contract AttestorRegistryTest is PauseCheck {
 
     // ── fuzz ───────────────────────────────────────────────────────────
 
+    /// Maps any word to a valid packed digest: each limb reduced mod p, never all-zero.
+    function _digest(uint256 x) internal pure returns (uint256 d) {
+        for (uint256 i; i < 8; ++i) {
+            d |= (((x >> (32 * i)) & 0xffffffff) % P) << (32 * i);
+        }
+        if (d == 0) d = 1;
+    }
+
     /// INV-I3 for any nullifier: the second consume always reverts.
     function testFuzz_nullifierSecondUseAlwaysReverts(uint256 n) public {
-        n = bound(n, 1, FIELD - 1);
+        n = _digest(n);
         _mint(n);
         vm.prank(minter);
         vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n));
@@ -774,8 +826,8 @@ contract AttestorRegistryTest is PauseCheck {
 
     /// No rollback for any root sequence: every posted root is refused a second time.
     function testFuzz_rootNeverReposted(uint256 r1, uint256 r2) public {
-        r1 = bound(r1, 1, FIELD - 1);
-        r2 = bound(r2, 1, FIELD - 1);
+        r1 = _digest(r1);
+        r2 = _digest(r2);
         vm.assume(r1 != r2);
         _commit(kycA, KYC, 7, r1);
         _commit(kycA, KYC, 8, r2);

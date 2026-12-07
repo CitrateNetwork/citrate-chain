@@ -7,7 +7,7 @@ import {IMembershipRootSource} from "./zk/IMembershipRootSource.sol";
 /// @notice TOK1B ID-S2 I2-2. Spec: specs/tla/tok1b/AttestorRegistry.tla (T2-3), invariants
 ///         INV-I2..INV-I5. The registry holds no identity data: only hiding commitments, roots,
 ///         nullifiers and counters (INV-I1, tripwire I3-7). The root reads the membership
-///         verifier needs are IMembershipRootSource (chain#525, Semaphore v4 model).
+///         verifier needs are IMembershipRootSource (AIR_MEMBERSHIP_V1 model, ADR G7).
 interface IAttestorRegistry is IMembershipRootSource {
     /// @notice Records one mint for `attestor` in `scope` and burns `nullifier` forever.
     ///         Only the minter governance set for `scope` may call it. Reverts unless the

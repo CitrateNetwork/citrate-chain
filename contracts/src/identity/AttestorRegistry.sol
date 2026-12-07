@@ -20,13 +20,15 @@ interface IGuardianSunset {
 
 /// @title AttestorRegistry: governed attestors, their commitment roots, nullifiers and mint caps
 /// @notice TOK1B ID-S2 I2-2. Spec: specs/tla/tok1b/AttestorRegistry.tla (SPEC-S2 T2-3); planset
-///         02 section 2.2; BDD 04 F2. Proof model: Semaphore v4 reused unchanged (TOK-ZK, I3-1,
-///         chain#525): a revocation zeroes the leaf in the attestor's Lean incremental Merkle tree
-///         and posts the new commitment root, so membership against a root is also
-///         non-revocation as of the moment that root stopped being current. The verifier reads
-///         this registry through IMembershipRootSource.
+///         02 section 2.2; BDD 04 F2. Proof model: AIR_MEMBERSHIP_V1, a hash-based STARK verified
+///         by precompile 0x0131 (crates/citrate-stark): commitments, roots and nullifiers are
+///         Poseidon2-KoalaBear digests (8 limbs, packed big-endian into one word, limb 0 in the
+///         top 32 bits). A revocation zeroes the leaf in the attestor's depth-20 Merkle tree and
+///         posts the new commitment root, so membership against a root is also non-revocation as
+///         of the moment that root stopped being current. The verifier reads this registry
+///         through IMembershipRootSource.
 ///         Invariants enforced here:
-///         - INV-I1: storage holds only hiding commitments (Semaphore identity commitments),
+///         - INV-I1: storage holds only hiding commitments (member secret commitments),
 ///           roots, nullifiers, counters and attestor parameters. No identity attribute,
 ///           document, biometric or hash of one is ever written (tripwire I3-7).
 ///         - INV-I2 / INV-I3: a nullifier, once consumed in a scope, is never accepted again.
@@ -34,7 +36,7 @@ interface IGuardianSunset {
 ///           only within its scope bitmap; removal freezes its roots.
 ///         - INV-I5 (mint half): mints per attestor per epoch <= its cap.
 ///
-///         Trust model. The registry cannot recompute Poseidon roots; the attestor posts them.
+///         Trust model. The registry cannot recompute Poseidon2 roots; the attestor posts them.
 ///         Two rules bound what a wrong or malicious attestor key can do: (1) a root can be
 ///         posted ONCE, so no earlier (pre-revocation) root can ever become current again; (2)
 ///         a removed attestor is frozen. A freshly fabricated root that re-includes a revoked
@@ -77,9 +79,11 @@ contract AttestorRegistry is IAttestorRegistry {
     /// @notice SbtGovernor.ProposalClass.Attestor.
     uint8 public constant ATTESTOR_CLASS = 2;
 
-    /// @notice BN254 scalar field order; every commitment, root and nullifier is a field element.
-    uint256 public constant SNARK_SCALAR_FIELD =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    /// @notice KoalaBear prime p = 2^31 - 2^24 + 1. Every commitment, root and nullifier is a
+    ///         Poseidon2-KoalaBear digest: 8 limbs packed big-endian into one word, each < p.
+    uint256 public constant KOALABEAR_P = 2130706433;
+    /// @notice Limbs per packed digest.
+    uint256 public constant DIGEST_LIMBS = 8;
 
     uint16 internal constant BPS = 10_000;
 
@@ -632,7 +636,13 @@ contract AttestorRegistry is IAttestorRegistry {
         emit GovCapCheckpointed(attestor, previous, current);
     }
 
+    /// @dev A packed digest is non-zero (zero is the empty/revoked leaf) and each of its 8
+    ///      32-bit limbs is a canonical KoalaBear element (< p), so one digest has exactly one
+    ///      word encoding (0x0131 rejects a non-canonical limb too).
     function _requireField(uint256 x) internal pure {
-        if (x == 0 || x >= SNARK_SCALAR_FIELD) revert InvalidFieldElement();
+        if (x == 0) revert InvalidFieldElement();
+        for (uint256 i; i < DIGEST_LIMBS; ++i) {
+            if ((x >> (32 * i)) & 0xffffffff >= KOALABEAR_P) revert InvalidFieldElement();
+        }
     }
 }
