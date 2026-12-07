@@ -1,0 +1,39 @@
+# Vendored Plonky3 (B21: hash-based proofs, verifier precompile 0x0131).
+# Checked by scripts/ci/plonky3_vendor.py (check / no-curves), run from
+# scripts/ci/plonky3_vendor_check.sh in rust-ci.yml.
+
+[upstream]
+repo = "https://github.com/Plonky3/Plonky3"
+rev = "0d803737b681774186cd283b1fd2d8e493655c82"
+commit_date = "2026-10-26"
+commit_subject = "fix(stark): report a constraint read of an undeclared next-row column (#2585)"
+root_tree = "5c76fd1af47080f5287d0e08a87cddcbb125e759"
+version = "0.8.0"
+licence = "MIT OR Apache-2.0"
+
+[vendoring]
+# Reproduce (on a Linux build host; never cargo on a workstation that is not a build host):
+#   git clone https://github.com/Plonky3/Plonky3 && git -C Plonky3 checkout <rev>
+#   a throwaway crate depending on the 16 direct crates below with
+#     { git = "file://<abs>/Plonky3", rev = "<rev>" }
+#   cargo vendor --versioned-dirs vendor
+#   python3 scripts/ci/plonky3_vendor.py normalize vendor third_party/plonky3
+# normalize keeps src/, README.md, CHANGELOG.md and the manifest; it drops tests/,
+# benches/, examples/, testdata/ and every dev-dependency / test / bench / example
+# target (the dev-dependencies are where p3-bn254 appears upstream). No source file
+# is edited. MANIFEST.sha256 records every vendored byte.
+direct = [
+  "air", "challenger", "commit", "dft", "field", "fri", "keccak", "koala-bear",
+  "matrix", "maybe-rayon", "merkle-tree", "poseidon2", "poseidon2-air", "security",
+  "symmetric", "uni-stark",
+]
+transitive = ["mds", "monty-31", "poseidon1", "util"]
+
+[notes]
+# p3-poseidon2-air is deprecated upstream since v0.9.0-dev (no in-tree replacement)
+# and its constraint evaluator is pub(crate). We vendor it for trace generation and
+# own a copy of its constraint code in crates/citrate-stark (B21 M1).
+# Hiding mode (HidingFriPcs, MerkleTreeHidingMmcs) postdates the only upstream audit
+# (Least Authority, 2024); it is in scope of the B21 M7 independent review.
+# Updating the pin: a reviewed PR that re-runs the steps above at the new rev, with
+# the upstream diff summarised in the PR body. Never edit a vendored file in place.
