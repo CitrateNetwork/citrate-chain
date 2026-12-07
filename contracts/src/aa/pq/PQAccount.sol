@@ -299,7 +299,11 @@ contract PQAccount {
         if (msg.sender != entryPoint && msg.sender != address(this)) revert NotEntryPointOrSelf();
     }
 
+    /// The only value-moving call. Re-checks the caller itself (EntryPoint or
+    /// the account) so the guard sits next to the transfer, not only in the
+    /// external entry points.
     function _call(uint256 index, address dest, uint256 value, bytes calldata data) internal {
+        if (msg.sender != entryPoint && msg.sender != address(this)) revert NotEntryPointOrSelf();
         (bool ok, bytes memory ret) = dest.call{value: value}(data);
         if (!ok) revert CallFailed(index, ret);
     }
@@ -318,8 +322,12 @@ contract PQAccount {
         (PQSig[] memory pq, bytes memory ecdsaSig) = abi.decode(signature, (PQSig[], bytes));
         if (!_checkPQ(pq, _signers, threshold, digest, ctx)) return false;
         if (mode == Mode.HYBRID) {
-            (address rec, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest.toEthSignedMessageHash(), ecdsaSig);
-            if (err != ECDSA.RecoverError.NoError || rec == address(0) || rec != ecdsaCosigner) return false;
+            (address rec, ECDSA.RecoverError err, bytes32 errArg) =
+                ECDSA.tryRecover(digest.toEthSignedMessageHash(), ecdsaSig);
+            if (err != ECDSA.RecoverError.NoError || errArg != bytes32(0) || rec == address(0) || rec != ecdsaCosigner)
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -333,7 +341,7 @@ contract PQAccount {
     {
         uint256 n = set.length;
         if (need == 0 || sigs.length < need || sigs.length > n) return false;
-        uint256 last;
+        uint256 last = 0;
         for (uint256 i = 0; i < sigs.length; ++i) {
             uint256 idx = sigs[i].index;
             if (idx >= n || (i > 0 && idx <= last)) return false;
