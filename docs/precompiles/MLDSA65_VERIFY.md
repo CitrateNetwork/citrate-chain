@@ -58,4 +58,24 @@ A typical account check (32-byte digest, 28-byte context) is 5,322 bytes of inpu
 Measured on `citrate-core-linux-build-2` (16 vCPU), release profile, criterion
 medians. The schedule is safe when 0x0123 costs no more ns per gas than ECRECOVER.
 
-GAS_TABLE_PLACEHOLDER
+| Case | Input bytes | Gas | Median time | ns per gas |
+|---|---|---|---|---|
+| ECRECOVER reference (this node's implementation) | 128 | 3,000 | 231.7 us | 77.2 |
+| 0x0123, 32-byte digest, 28-byte context | 5,322 | 16,004 | 84.8 us | 5.3 |
+| 0x0123, 8,192-byte message | 13,482 | 19,064 | 119.0 us | 6.2 |
+| 0x0123, malformed (64 bytes) | 64 | 14,024 | 0.05 us | 0.003 |
+
+0x0123 costs far less time per gas than this node's ECRECOVER. Against a fast
+secp256k1 recovery (about 50 us for 3,000 gas, 16.7 ns per gas, the figure an
+optimized client reaches) it is still about 3x cheaper per gas, so the 14,000 base
+leaves margin for slower validator hardware. EIP-8051's suggested ~4,500 gas would be
+about 19 ns per gas here, i.e. underpriced relative to ECRECOVER; we do not adopt it.
+
+## Context and message boundary
+
+FIPS 204 signs `M' = 0 || len(ctx) || ctx || M`. Two (ctx, msg) pairs that produce the
+same `M'` are the same statement, so the precompile cannot tell them apart and does not
+try. Callers must use fixed context strings (the PQ account uses
+`citrate-pq-account/v1/{userop,1271,recovery}`), never a caller-chosen context. A
+context longer than 255 bytes cannot be expressed in the layout; the Wycheproof case
+that signs one is counted as rejected.

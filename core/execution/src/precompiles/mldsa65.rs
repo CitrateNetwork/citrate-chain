@@ -39,7 +39,9 @@
 )]
 
 use anyhow::{anyhow, Result};
-use libcrux_ml_dsa::ml_dsa_65::{verify as mldsa65_verify, MLDSA65Signature, MLDSA65VerificationKey};
+use libcrux_ml_dsa::ml_dsa_65::{
+    verify as mldsa65_verify, MLDSA65Signature, MLDSA65VerificationKey,
+};
 
 use super::PrecompileResult;
 
@@ -167,7 +169,11 @@ pub fn encode_input(
     if msg.len() > MAX_MESSAGE_LEN {
         return None;
     }
-    let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(ctx.len()).saturating_add(msg.len()));
+    let mut out = Vec::with_capacity(
+        HEADER_LEN
+            .saturating_add(ctx.len())
+            .saturating_add(msg.len()),
+    );
     out.extend_from_slice(pk);
     out.extend_from_slice(sig);
     out.push(ctx_len);
@@ -223,12 +229,22 @@ mod tests {
     fn wrong_message_context_or_key_is_false() {
         let ctx = b"ctx".as_slice();
         let (pk, sig) = signed(3, ctx, b"hello");
-        assert!(verify(&encode_input(&pk, &sig, ctx, b"hello").expect("enc")));
-        assert!(!verify(&encode_input(&pk, &sig, ctx, b"hellp").expect("enc")));
-        assert!(!verify(&encode_input(&pk, &sig, b"cty", b"hello").expect("enc")));
-        assert!(!verify(&encode_input(&pk, &sig, b"", b"hello").expect("enc")));
+        assert!(verify(
+            &encode_input(&pk, &sig, ctx, b"hello").expect("enc")
+        ));
+        assert!(!verify(
+            &encode_input(&pk, &sig, ctx, b"hellp").expect("enc")
+        ));
+        assert!(!verify(
+            &encode_input(&pk, &sig, b"cty", b"hello").expect("enc")
+        ));
+        assert!(!verify(
+            &encode_input(&pk, &sig, b"", b"hello").expect("enc")
+        ));
         let (other_pk, _) = signed(4, ctx, b"hello");
-        assert!(!verify(&encode_input(&other_pk, &sig, ctx, b"hello").expect("enc")));
+        assert!(!verify(
+            &encode_input(&other_pk, &sig, ctx, b"hello").expect("enc")
+        ));
     }
 
     #[test]

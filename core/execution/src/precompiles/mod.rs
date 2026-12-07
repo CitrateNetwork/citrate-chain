@@ -1988,11 +1988,20 @@ mod tests {
     fn pq_table_routes() {
         let executor = PrecompileExecutor::new();
         let reserved = reserved_unbridged_addresses();
-        assert!(!pq_precompiles_active(), "off unless a TOK1B genesis is published");
+        assert!(
+            !pq_precompiles_active(),
+            "off unless a TOK1B genesis is published"
+        );
         for raw in PQ_PRECOMPILE_ADDRESSES {
             let addr = Address(raw);
-            assert!(executor.is_precompile(&addr), "{addr:?} inside the Citrate ranges");
-            assert!(!PURE_PRECOMPILE_ADDRESSES.contains(&raw), "{addr:?} not pure-bridged");
+            assert!(
+                executor.is_precompile(&addr),
+                "{addr:?} inside the Citrate ranges"
+            );
+            assert!(
+                !PURE_PRECOMPILE_ADDRESSES.contains(&raw),
+                "{addr:?} not pure-bridged"
+            );
             assert!(
                 !AGENT_FORK_PRECOMPILE_ADDRESSES.contains(&raw),
                 "{addr:?} not an agent-fork address"
@@ -2016,7 +2025,9 @@ mod tests {
         let e = executor
             .execute(&Address(mldsa65::MLDSA65_VERIFY), &[0u8; 8], 10_000_000)
             .expect_err("not live off TOK1B");
-        assert!(e.to_string().contains("Unknown crypto precompile selector 0x23"));
+        assert!(e
+            .to_string()
+            .contains("Unknown crypto precompile selector 0x23"));
     }
 
     /// The inference family needs the hosted runtime and must NOT be

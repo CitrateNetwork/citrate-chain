@@ -19,8 +19,7 @@ fn mldsa_input(msg_len: usize) -> Vec<u8> {
     let msg = vec![0x42u8; msg_len];
     let ctx = b"citrate-pq-account/v1/userop";
     let sig = sign(&kp.signing_key, &msg, ctx, [8u8; 32]).unwrap_or_else(|_| std::process::abort());
-    mldsa65::encode_input(kp.verification_key.as_ref(), sig.as_ref(), ctx, &msg)
-        .unwrap_or_default()
+    mldsa65::encode_input(kp.verification_key.as_ref(), sig.as_ref(), ctx, &msg).unwrap_or_default()
 }
 
 fn ecrecover_input() -> Vec<u8> {
@@ -41,7 +40,10 @@ fn ecrecover_input() -> Vec<u8> {
 fn bench(c: &mut Criterion) {
     let cases = [
         ("mldsa65_verify_digest32", mldsa_input(32)),
-        ("mldsa65_verify_msg8k", mldsa_input(mldsa65::MAX_MESSAGE_LEN)),
+        (
+            "mldsa65_verify_msg8k",
+            mldsa_input(mldsa65::MAX_MESSAGE_LEN),
+        ),
         ("mldsa65_verify_malformed", vec![0u8; 64]),
     ];
     for (name, input) in &cases {

@@ -777,7 +777,9 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
                     .filter(|raw| {
                         !(agent_fork
                             && crate::precompiles::AGENT_FORK_PRECOMPILE_ADDRESSES.contains(raw))
-                            && !(pq && crate::precompiles::PQ_PRECOMPILE_ADDRESSES.contains(raw))
+                    })
+                    .filter(|raw| {
+                        !(pq && crate::precompiles::PQ_PRECOMPILE_ADDRESSES.contains(raw))
                     })
                     .map(|raw| {
                         (
@@ -806,16 +808,20 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
             );
         }
         if pq {
-            precompiles.extend(crate::precompiles::PQ_PRECOMPILE_ADDRESSES.iter().map(|raw| {
-                (
-                    RevmAddress::from_slice(raw),
-                    ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
-                        CitratePqPrecompile {
-                            addr: Address(*raw),
-                        },
-                    ))),
-                )
-            }));
+            precompiles.extend(
+                crate::precompiles::PQ_PRECOMPILE_ADDRESSES
+                    .iter()
+                    .map(|raw| {
+                        (
+                            RevmAddress::from_slice(raw),
+                            ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
+                                CitratePqPrecompile {
+                                    addr: Address(*raw),
+                                },
+                            ))),
+                        )
+                    }),
+            );
         }
         precompiles
     });

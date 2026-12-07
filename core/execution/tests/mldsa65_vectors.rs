@@ -21,7 +21,10 @@ use citrate_execution::types::Address;
 use serde::Deserialize;
 
 fn fixture(name: &str) -> String {
-    let p = format!("{}/tests/fixtures/mldsa65/{name}", env!("CARGO_MANIFEST_DIR"));
+    let p = format!(
+        "{}/tests/fixtures/mldsa65/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
     std::fs::read_to_string(&p).expect("vendored vector file")
 }
 
@@ -29,29 +32,41 @@ fn unhex(s: &str) -> Vec<u8> {
     hex::decode(s).expect("vector hex")
 }
 
-/// The precompile input for (pk, msg, ctx, sig) when every field fits the
-/// layout; otherwise the raw concatenation (which must never verify).
-fn precompile_input(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> (Vec<u8>, bool) {
+/// The precompile input for (pk, msg, ctx, sig), or `None` when the case
+/// cannot be expressed in the layout because the context is over 255 bytes
+/// (FIPS 204 rejects it; the one-byte length field cannot carry it).
+/// Mis-sized keys and signatures are sent as the raw concatenation, which the
+/// precompile must parse as SOME statement and reject.
+fn precompile_input(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let ctx_len = u8::try_from(ctx.len()).ok()?;
     if let (Ok(pk), Ok(sig)) = (
         <&[u8; PUBLIC_KEY_LEN]>::try_from(pk),
         <&[u8; SIGNATURE_LEN]>::try_from(sig),
     ) {
-        if let Some(i) = mldsa65::encode_input(pk, sig, ctx, msg) {
-            return (i, true);
-        }
+        return mldsa65::encode_input(pk, sig, ctx, msg).map(|i| (i, true));
     }
-    let ctx_len = u8::try_from(ctx.len()).unwrap_or(u8::MAX);
-    ([pk, sig, &[ctx_len], ctx, msg].concat(), false)
+    Some(([pk, sig, &[ctx_len], ctx, msg].concat(), false))
 }
 
+/// Run one case through the precompile. A context over 255 bytes is not
+/// expressible (the FIPS 204 encoding `0 || len || ctx || M` would make it a
+/// different, shorter-context statement), so it counts as rejected.
 fn run(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
-    let (input, well_formed) = precompile_input(pk, msg, ctx, sig);
+    let Some((input, well_formed)) = precompile_input(pk, msg, ctx, sig) else {
+        assert!(ctx.len() > mldsa65::MAX_CONTEXT_LEN || msg.len() > mldsa65::MAX_MESSAGE_LEN);
+        return false;
+    };
     let r = mldsa65::execute(&input, u64::MAX).expect("unbounded gas never errors");
     assert!(r.success);
     assert_eq!(r.output.len(), 32);
     assert!(r.output[..31].iter().all(|b| *b == 0));
     let ok = r.output[31] == 1;
-    assert!(well_formed || !ok, "a mis-sized field must never verify");
+    assert!(
+        well_formed || !ok,
+        "a mis-sized key or signature must never verify (pk {}, sig {})",
+        pk.len(),
+        sig.len()
+    );
     ok
 }
 
@@ -153,7 +168,11 @@ fn wycheproof_mldsa65_verify() {
             }
         }
     }
-    assert_eq!((valid, invalid), (79, 131), "same counts as citrate-pqc sig_kat");
+    assert_eq!(
+        (valid, invalid),
+        (79, 131),
+        "same counts as citrate-pqc sig_kat"
+    );
 }
 
 #[test]
