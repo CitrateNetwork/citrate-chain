@@ -16,6 +16,7 @@ Fuzz testing targets using cargo-fuzz (libfuzzer). Covers critical parsing and d
 - `fuzz_targets/fuzz_config_toml.rs` -- TOML config parsing
 - `fuzz_targets/fuzz_precompile_inputs.rs` -- Precompile input handling
 - `fuzz_targets/fuzz_mldsa65_verify.rs` -- 0x0123 ML-DSA-65 verify: no panic, exact 0/1 word and gas, determinism, and no mutation of a valid (pk, sig, ctx, msg) input is ever accepted
+- `fuzz_targets/fuzz_stark_verify.rs` -- 0x0131 STARK verify: no panic, exact 0/1 word and gas, determinism, and no mutation of a valid (AIR id, public values, proof) input is ever accepted
 - `fuzz_targets/fuzz_bridge_attestation.rs` -- Bridge attestation parsing
 - `fuzz_targets/fuzz_checkpoint_vote.rs` -- Checkpoint vote handling
 - `fuzz_targets/fuzz_checkpoint_inbound.rs` -- Stateful finality gadget inbound path: forged, replayed, mis-bound and early votes; checks rejection, single relay, quorum before finalization and certificate validity (TOK1B C2-6)

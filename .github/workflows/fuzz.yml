@@ -46,6 +46,7 @@ jobs:
           - fuzz_network_message
           - fuzz_precompile_inputs
           - fuzz_rlp_decoder
+          - fuzz_stark_verify
           - fuzz_routing_inference
           - fuzz_rpc_hex
           - fuzz_state_key
