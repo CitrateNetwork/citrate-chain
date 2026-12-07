@@ -171,6 +171,15 @@ class EconConfig(unittest.TestCase):
         self.bad(lambda c: c["treasury"].update(timelock_seconds=1), "no separate treasury delay")
         self.bad(lambda c: c["treasury"].update(delay_seconds=1), "no separate treasury delay")
 
+    # Option A on #548: the chain's slot length is generated (owner O2 2026-11-09, 1 s), so a
+    # contract can turn the evidence window from seconds into blocks without a literal.
+    def test_genesis_slot_seconds(self):
+        self.assertEqual(self.cfg["genesis"]["slot_seconds"], 1)
+        self.assertEqual(self.cfg["committee"]["evidence_window_seconds"] % self.cfg["genesis"]["slot_seconds"], 0)
+        self.bad(lambda c: c["genesis"].update(slot_seconds=0), "genesis.slot_seconds: must be >= 1")
+        self.bad(lambda c: c["genesis"].pop("slot_seconds"), "genesis.slot_seconds: missing")
+        self.bad(lambda c: c["genesis"].update(slot_seconds=7), "multiple of genesis.slot_seconds")
+
     def test_owner_value_relations_bite(self):
         cases = [
             (lambda c: c["grant_pool"].update(unbonding_seconds=1_209_600), "must exceed"),

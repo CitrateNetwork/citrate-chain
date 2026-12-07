@@ -119,3 +119,15 @@ fn owner_values_hold_their_relations() {
     assert!(grant_grains > 0 && grant_grains <= pool);
     assert_eq!(pool / grant_grains, 150_000);
 }
+
+/// Option A on #548: the generated slot length (economics/salt-economics.toml [genesis]) is the
+/// node's slot (core/consensus/src/slots.rs, owner decision O2 2026-11-09), so a contract that
+/// turns COMMITTEE_EVIDENCE_WINDOW_SECONDS into blocks uses the chain's real block cadence.
+#[test]
+fn generated_slot_seconds_is_the_node_slot() {
+    assert_eq!(
+        u64::try_from(g::GENESIS_SLOT_SECONDS).expect("fits u64"),
+        citrate_consensus::slots::SLOT_DURATION_SECS
+    );
+    assert_eq!(g::COMMITTEE_EVIDENCE_WINDOW_SECONDS % g::GENESIS_SLOT_SECONDS, 0);
+}
