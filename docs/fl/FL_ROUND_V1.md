@@ -7,6 +7,9 @@ status: active (v1; values marked "pending owner sign-off" are placeholders)
 
 # Federated LoRA round, v1 (HUP-S9.1 / S9.2)
 
+> Amended by [FL_ROUND_V2](FL_ROUND_V2.md) (2026-11-30): the round config carries a per-member
+> L2 clip bound and hashes under the `/2` domain; new rounds are v2 only.
+
 One cluster-scoped federated round: devices train a LoRA adapter on their own verified
 trajectories, a coordinator aggregates the adapter deltas through the `0x0110` Belnap-FOUR
 precompile, the result is recorded on chain in `FederatedRoundLedger`, anyone can prove a wrong
