@@ -8,13 +8,16 @@
 //! | `CITRATE_ROCKSDB_MEMTABLE_MB` | RocksDB memtables, all column families | 128 MiB |
 //! | `CITRATE_ROCKSDB_BLOCK_CACHE_MB` | RocksDB block cache, shared | 64 MiB |
 //!
+//! `fork_choice_blocks` is the number of blocks fork choice holds in memory;
+//! with pruning on it tracks `dag_blocks` (B20: it used to grow without bound).
+//!
 //! The RocksDB budget is applied where the database is opened
 //! (`citrate_storage::db::RocksMemoryBudget`). The report logs the live sizes
 //! of these structures and the process RSS once a minute (`memory:` lines), so
 //! a soak can show which one, if any, is still growing.
 
 use citrate_consensus::dag_store::DEFAULT_RESIDENT_BODY_CAP;
-use citrate_consensus::DagStore;
+use citrate_consensus::{DagStore, GhostDag};
 use citrate_storage::StorageManager;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,16 +57,18 @@ pub fn rss_kib() -> Option<u64> {
 }
 
 /// One report line's worth of measurements.
-pub async fn report_line(storage: &StorageManager, dag: &DagStore) -> String {
+pub async fn report_line(storage: &StorageManager, dag: &DagStore, ghostdag: &GhostDag) -> String {
     let stats = dag.get_stats().await;
+    let relations = ghostdag.relation_count().await;
     let rocks = storage.db.memory_usage();
     let mib = |b: u64| b / (1024 * 1024);
     format!(
-        "memory: rss={} MiB dag_blocks={} dag_resident_bodies={} rocksdb_memtables={} MiB \
-         rocksdb_block_cache={} MiB rocksdb_table_readers={} MiB",
+        "memory: rss={} MiB dag_blocks={} dag_resident_bodies={} fork_choice_blocks={} \
+         rocksdb_memtables={} MiB rocksdb_block_cache={} MiB rocksdb_table_readers={} MiB",
         rss_kib().map(|k| k / 1024).unwrap_or(0),
         stats.total_blocks,
         dag.resident_body_count(),
+        relations,
         mib(rocks.memtables),
         mib(rocks.block_cache),
         mib(rocks.table_readers),
@@ -71,7 +76,7 @@ pub async fn report_line(storage: &StorageManager, dag: &DagStore) -> String {
 }
 
 /// Spawn the periodic memory report (no-op when the interval is 0).
-pub fn spawn_report(storage: Arc<StorageManager>, dag: Arc<DagStore>) {
+pub fn spawn_report(storage: Arc<StorageManager>, dag: Arc<DagStore>, ghostdag: Arc<GhostDag>) {
     let secs = parse_report_secs(std::env::var(MEMORY_REPORT_SECS_ENV).ok().as_deref());
     if secs == 0 {
         return;
@@ -80,7 +85,7 @@ pub fn spawn_report(storage: Arc<StorageManager>, dag: Arc<DagStore>) {
         let mut tick = tokio::time::interval(Duration::from_secs(secs));
         loop {
             tick.tick().await;
-            info!("{}", report_line(&storage, &dag).await);
+            info!("{}", report_line(&storage, &dag, &ghostdag).await);
         }
     });
 }
@@ -123,12 +128,17 @@ mod tests {
             citrate_storage::pruning::PruningConfig::default(),
         )
         .expect("storage");
-        let dag = DagStore::with_permissive_vrf_for_testing();
-        let line = report_line(&storage, &dag).await;
+        let dag = Arc::new(DagStore::with_permissive_vrf_for_testing());
+        let ghostdag = GhostDag::new(
+            citrate_consensus::types::GhostDagParams::default(),
+            dag.clone(),
+        );
+        let line = report_line(&storage, &dag, &ghostdag).await;
         for key in [
             "rss=",
             "dag_blocks=0",
             "dag_resident_bodies=0",
+            "fork_choice_blocks=0",
             "rocksdb_memtables=",
             "rocksdb_block_cache=",
             "rocksdb_table_readers=",
