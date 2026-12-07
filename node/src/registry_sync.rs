@@ -74,11 +74,6 @@ pub mod clock_epoch_invariants {
         g::GRANT_POOL_UNBONDING_SECONDS
             > g::COMMITTEE_EVIDENCE_WINDOW_SECONDS.saturating_add(g::COMMITTEE_EPOCH_SECONDS)
     );
-    /// How much longer self-stake stays locked than the latest evidence expiry (seconds):
-    /// 21 d - 14 d - 1 h on the TOK1B schedule (positive by the assertion above).
-    pub const UNBONDING_MARGIN_SECONDS: u128 = g::GRANT_POOL_UNBONDING_SECONDS.saturating_sub(
-        g::COMMITTEE_EVIDENCE_WINDOW_SECONDS.saturating_add(g::COMMITTEE_EPOCH_SECONDS),
-    );
 }
 
 /// If `height` is the snapshot block S(E) = E*EPOCH - SNAPSHOT_LAG for some epoch E >= 1,
@@ -1705,6 +1700,7 @@ mod tests {
                 );
             }
         }
-        assert!(clock_epoch_invariants::UNBONDING_MARGIN_SECONDS > 0);
+        // The margin on the TOK1B schedule: 21 d - 14 d - 1 h.
+        assert_eq!(u - w - 3_600, 7 * 86_400 - 3_600);
     }
 }
