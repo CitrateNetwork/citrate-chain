@@ -201,3 +201,15 @@ pub fn seeded_prover_config_for_tests(p: &ParamSet, domain_tag: &[u8], seed: u64
         StdRng::seed_from_u64(seed ^ 0x9e37_79b9),
     )
 }
+
+/// FRI parameters of a set with a throwaway MMCS, for the soundness calculator.
+pub fn fri_parameters_for_analysis(p: &ParamSet) -> FriParameters<ChallengeMmcs> {
+    let u64_hash = U64Hash::new(KeccakF {});
+    let mmcs = ValMmcs::new(
+        FieldHash::new(u64_hash),
+        Compress::new(u64_hash),
+        p.cap_height,
+        StdRng::seed_from_u64(0),
+    );
+    fri_params(p, ChallengeMmcs::new(mmcs))
+}

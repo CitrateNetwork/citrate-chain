@@ -1,0 +1,192 @@
+//! AIR-level tests for AIR_MEMBERSHIP_V1 (no proving; fast in any profile). These are
+//! the tests the mutation harness runs once per deleted constraint.
+
+mod common;
+
+use citrate_stark::membership::*;
+use citrate_stark::poseidon2::{self, F, OFF_OUTPUT, P2_COLS, WIDTH};
+use common::*;
+use p3_air::check_all_constraints;
+use p3_field::{PrimeCharacteristicRing, PrimeField32};
+use p3_symmetric::Permutation;
+
+#[test]
+fn owned_poseidon2_matches_reference_permutation() {
+    let reference = p3_koala_bear::default_koalabear_poseidon2_16();
+    for seed in 0..32u32 {
+        let x: [F; WIDTH] = core::array::from_fn(|i| {
+            F::from_u32(seed.wrapping_mul(2_654_435_761).wrapping_add(i as u32 * 97) % F::ORDER_U32)
+        });
+        assert_eq!(
+            poseidon2::permute(x),
+            reference.permute(x),
+            "input seed {seed}"
+        );
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn owned_poseidon2_columns_match_upstream_trace_generator() {
+    use p3_koala_bear::{
+        GenericPoseidon2LinearLayersKoalaBear, KOALABEAR_POSEIDON2_RC_16_EXTERNAL_FINAL,
+        KOALABEAR_POSEIDON2_RC_16_EXTERNAL_INITIAL, KOALABEAR_POSEIDON2_RC_16_INTERNAL,
+    };
+    use p3_poseidon2_air::{RoundConstants, generate_trace_rows};
+    let consts = RoundConstants::<F, 16, 4, 20>::new(
+        KOALABEAR_POSEIDON2_RC_16_EXTERNAL_INITIAL,
+        KOALABEAR_POSEIDON2_RC_16_INTERNAL,
+        KOALABEAR_POSEIDON2_RC_16_EXTERNAL_FINAL,
+    );
+    let inputs: Vec<[F; WIDTH]> = (0..8u32)
+        .map(|s| core::array::from_fn(|i| F::from_u32(s * 1000 + i as u32)))
+        .collect();
+    let up = generate_trace_rows::<F, GenericPoseidon2LinearLayersKoalaBear, 16, 3, 0, 4, 20>(
+        inputs.clone(),
+        &consts,
+        0,
+    );
+    for (r, x) in inputs.iter().enumerate() {
+        assert_eq!(
+            &up.values[r * P2_COLS..(r + 1) * P2_COLS],
+            &poseidon2::fill_row(*x, None)[..],
+            "row {r}"
+        );
+    }
+}
+
+#[test]
+fn honest_trace_satisfies_air() {
+    let air = MembershipAir::new();
+    for seed in 0..5 {
+        let (w, st) = fixture(seed);
+        let rows = honest_rows(&w, &st.scope);
+        assert_eq!(rows.len(), HEIGHT);
+        assert!(air_ok(&air, &rows, &st.public_values()), "seed {seed}");
+        // Output column block is the permutation output.
+        let t = build_trace(&rows);
+        for (i, r) in rows.iter().enumerate().take(ROW_NULL + 1) {
+            let got = &t.values[i * NUM_COLS + OFF_OUTPUT..i * NUM_COLS + OFF_OUTPUT + WIDTH];
+            assert_eq!(got, &poseidon2::permute(r.input)[..]);
+        }
+    }
+}
+
+/// Mutation killer: each of the 229 constraints has a forgery that only it stops.
+#[test]
+fn every_constraint_has_a_rejected_forgery() {
+    let air = MembershipAir::new();
+    let (w, st) = fixture(42);
+    let mut accepted = vec![];
+    for k in 0..NUM_CONSTRAINTS {
+        let (rows, pv) = forge(k, &w, &st);
+        if air_ok(&air, &rows, &pv) {
+            accepted.push(k);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "AIR accepted forgeries for constraints {accepted:?}"
+    );
+}
+
+#[test]
+fn every_glue_cell_on_active_rows_is_constrained() {
+    // Bumping any single non-Poseidon2 cell on rows 0..=ROW_NULL (or a Poseidon2 input
+    // cell) violates some constraint. Padding rows' sib/cur/dir are free by design.
+    let (w, st) = fixture(16);
+    let rows = honest_rows(&w, &st.scope);
+    let air = MembershipAir::new();
+    let honest = build_trace(&rows);
+    let pv = st.public_values();
+    let mut free = vec![];
+    for r in 0..=ROW_NULL {
+        let mut cols: Vec<usize> = (0..WIDTH).collect();
+        cols.extend(COL_S..COL_S + DIGEST);
+        if (1..=DEPTH).contains(&r) {
+            cols.extend(COL_SIB..COL_SIB + DIGEST);
+            cols.extend(COL_CUR..COL_CUR + DIGEST);
+            cols.push(COL_DIR);
+        }
+        for c in cols {
+            let mut t = honest.clone();
+            t.values[r * NUM_COLS + c] += F::ONE;
+            if check_all_constraints(&air, &t, &pv, Some(1)).is_ok() {
+                free.push((r, c));
+            }
+        }
+    }
+    assert!(free.is_empty(), "unconstrained cells: {free:?}");
+}
+
+#[test]
+fn every_poseidon2_cell_on_every_row_kind_is_constrained() {
+    // A single Poseidon2 cell bump (no carry) breaks the AIR on leaf, node, null and padding rows.
+    let (w, st) = fixture(17);
+    let rows = honest_rows(&w, &st.scope);
+    let air = MembershipAir::new();
+    let honest = build_trace(&rows);
+    let pv = st.public_values();
+    for r in [0, 1, DEPTH, ROW_NULL, PAD_ROW, HEIGHT - 1] {
+        for c in WIDTH..P2_COLS {
+            let mut t = honest.clone();
+            t.values[r * NUM_COLS + c] += F::ONE;
+            assert!(
+                !check_all_constraints(&air, &t, &pv, Some(1)).is_ok(),
+                "row {r} col {c} free"
+            );
+        }
+    }
+}
+
+#[test]
+fn statement_decode_is_canonical() {
+    let (_, st) = fixture(7);
+    let mut v = st.to_u32s().to_vec();
+    assert_eq!(Statement::from_u32s(&v), Some(st.clone()));
+    v[0] = F::ORDER_U32; // == p, aliases 0
+    assert!(Statement::from_u32s(&v).is_none());
+    v[0] = u32::MAX;
+    assert!(Statement::from_u32s(&v).is_none());
+    assert!(Statement::from_u32s(&v[..NUM_PV - 1]).is_none());
+    let mut long = st.to_u32s().to_vec();
+    long.push(0);
+    assert!(Statement::from_u32s(&long).is_none());
+}
+
+#[test]
+fn domain_separation_of_leaf_node_and_nullifier() {
+    let s = felts([1, 2, 3, 4, 5, 6, 7, 8]);
+    let zero7 = [F::ZERO; SCOPE_LIMBS];
+    // Same 8 data limbs under the LEAF and NULL domains (scope all-zero) differ.
+    assert_ne!(leaf_hash(&s), nullifier(&s, &zero7));
+    // A node hash of (s, 0) is not the leaf of s.
+    assert_ne!(node_hash(&s, &[F::ZERO; DIGEST]), leaf_hash(&s));
+}
+
+/// Frozen hash vectors (for the identity service's tree and the in-app prover, B21 M4/M5).
+/// A change here is a new AIR id, never an edit.
+#[test]
+fn golden_hash_vectors_v1() {
+    let s = felts([1, 2, 3, 4, 5, 6, 7, 8]);
+    let scope = felts([11, 22, 33, 44, 55, 66, 77]);
+    let leaf = leaf_hash(&s);
+    let node = node_hash(&leaf, &felts([9, 10, 11, 12, 13, 14, 15, 16]));
+    let null = nullifier(&s, &scope);
+    let mut sibs = [[F::ZERO; DIGEST]; DEPTH];
+    for (i, sib) in sibs.iter_mut().enumerate() {
+        *sib = core::array::from_fn(|j| F::from_u32((i * DIGEST + j) as u32 + 100));
+    }
+    let dirs: [bool; DEPTH] = core::array::from_fn(|i| i % 3 == 1);
+    let root = root_from_path(&leaf, &sibs, &dirs);
+    let u = |d: Digest| d.map(|x| x.as_canonical_u32());
+    let got = format!(
+        "leaf={:?}\nnode={:?}\nnullifier={:?}\nroot={:?}\n",
+        u(leaf),
+        u(node),
+        u(null),
+        u(root)
+    );
+    let want = include_str!("vectors/membership_v1_hashes.txt");
+    assert_eq!(got, want, "golden vectors moved:\n{got}");
+}
