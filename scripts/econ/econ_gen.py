@@ -230,11 +230,27 @@ def validate_open(cfg: dict) -> None:
             raise EconError(f"{where}: name must start with a section name and '_'")
         if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
             raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
-    # The treasury delay is governance.timelock_seconds (lead decision 2026-11-30); no separate
-    # treasury delay key may exist, open or set.
-    if any(k.startswith("treasury_") and "timelock" in k or k.startswith("treasury_delay")
-           for k in open_keys(cfg)) or any("timelock" in k or "delay" in k for k in cfg.get("treasury", {})):
-        raise EconError("treasury: no separate treasury delay; it is governance.timelock_seconds")
+    validate_treasury(cfg)
+
+
+# The treasury delay is governance.timelock_seconds (lead decision 2026-11-30): the controller IS
+# the governance timelock. A name match alone would let a delay through under another name
+# (spend_wait, cooldown, ...), so every [treasury] scalar and every treasury_* open key must be
+# on these allowlists; adding a treasury constant is a reviewed change to this file.
+TREASURY_SCALAR_ALLOWLIST: frozenset[str] = frozenset()
+TREASURY_OPEN_KEY_ALLOWLIST: frozenset[str] = frozenset()
+_TREASURY_REFUSAL = ("is not on the treasury allowlist in econ_gen.py; no separate treasury delay "
+                     "(it is governance.timelock_seconds)")
+
+
+def validate_treasury(cfg: dict) -> None:
+    for k in open_keys(cfg):
+        if k.startswith("treasury_") and (k not in TREASURY_OPEN_KEY_ALLOWLIST
+                                          or "timelock" in k or "delay" in k):
+            raise EconError(f"open.key.{k}: {_TREASURY_REFUSAL}")
+    for k in cfg.get("treasury", {}):
+        if k not in TREASURY_SCALAR_ALLOWLIST or "timelock" in k or "delay" in k:
+            raise EconError(f"treasury.{k}: {_TREASURY_REFUSAL}")
 
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
