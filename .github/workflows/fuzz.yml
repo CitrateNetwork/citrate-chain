@@ -62,7 +62,8 @@ jobs:
 
       - name: Install cargo-fuzz
         # RM-B1 / WP-F1.4 (audit CI-08, CI-10): --locked install.
-        run: cargo install cargo-fuzz --locked
+        # Pinned: the version these flags were checked with (0.13.2, 2026-12-07).
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Run fuzzer (5 minutes)
         working-directory: fuzz
@@ -70,9 +71,11 @@ jobs:
           cargo +nightly fuzz run ${{ matrix.target }} -- \
             -max_total_time=300 \
             -max_len=4096
-        env:
-          # Replaces the workflow-level RUSTFLAGS, so it repeats the serial backend (RUSTSEC-2026-0620).
-          RUSTFLAGS: "--cfg curve25519_dalek_backend=\"serial\" -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=edge -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Clink-dead-code -Cllvm-args=-sanitizer-coverage-stack-depth -C codegen-units=1"
+        # No step-level RUSTFLAGS: cargo-fuzz appends its own sanitizer-coverage flags to the
+        # inherited workflow RUSTFLAGS (the serial dalek backend, RUSTSEC-2026-0620). The old
+        # override repeated those flags by hand with `-sanitizer-coverage-level=edge`, which
+        # current LLVM rejects ("'edge' value invalid for integer argument"), so every
+        # scheduled run failed at build.
 
       - name: Upload crash artifacts
         if: failure()
