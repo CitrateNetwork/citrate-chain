@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - 'third_party/plonky3/**'
+      - 'scripts/ci/plonky3_vendor.py'
+      - 'scripts/ci/plonky3_vendor_check.sh'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '**/*.rs'
@@ -16,6 +19,9 @@ on:
       - 'scripts/ci/workflow_run_steps.py'
   pull_request:
     paths:
+      - 'third_party/plonky3/**'
+      - 'scripts/ci/plonky3_vendor.py'
+      - 'scripts/ci/plonky3_vendor_check.sh'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '**/*.rs'
@@ -283,3 +289,30 @@ jobs:
         run: scripts/ci/test_commd_workspaces.sh --self-test
       - name: Test commd fold + verify workspaces (--release --locked, pinned tests by name)
         run: scripts/ci/test_commd_workspaces.sh
+
+  # B21: the vendored Plonky3 copy (third_party/plonky3, excluded from the workspace) is
+  # byte-pinned and curve-free, and crates/citrate-stark (its only consumer) passes in
+  # release. Fails on any edited/added/removed vendored file, any elliptic-curve or
+  # pairing crate in a vendored manifest or in citrate-stark's normal/build tree.
+  plonky3-vendor:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Show toolchain
+        run: rustc -Vv && cargo -V
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: plonky3-vendor-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: plonky3-vendor-${{ runner.os }}-
+      - name: Vendored Plonky3 gate (self-test, byte pin, no curves, citrate-stark tests)
+        run: scripts/ci/plonky3_vendor_check.sh
