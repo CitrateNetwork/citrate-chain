@@ -7079,27 +7079,33 @@ pub(crate) mod tests {
     async fn registry_sync_fires_only_at_snapshot_boundaries() {
         use std::sync::atomic::AtomicUsize;
         let (exec, storage, _dir) = fresh();
-        let hits: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        #[allow(clippy::type_complexity)]
+        let hits: Arc<std::sync::Mutex<Vec<(u64, Option<u64>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let hits2 = hits.clone();
         let calls2 = calls.clone();
         let mut app = CanonicalApplicator::new(exec, storage);
-        app.registry_sync = Some(Arc::new(move |h| {
-            hits2.lock().expect("lock").push(h);
+        app.registry_sync = Some(Arc::new(move |h, ts| {
+            hits2.lock().expect("lock").push((h, ts));
             calls2.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(3usize) })
         }));
 
         // Non-boundary heights: no sync.
         for h in [1u64, 500, 799, 801, 1000] {
-            app.maybe_sync_registry(h).await;
+            app.maybe_sync_registry(h, Some(h)).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no sync off a boundary");
 
-        // Boundaries S(1)=800, S(2)=1800: sync fires.
-        app.maybe_sync_registry(800).await;
-        app.maybe_sync_registry(1800).await;
-        assert_eq!(*hits.lock().expect("lock"), vec![800, 1800]);
+        // Boundaries S(1)=800, S(2)=1800: sync fires, with the timestamp of the applied
+        // snapshot block (TOK1B clock-epoch label, chain#548 option B).
+        app.maybe_sync_registry(800, Some(1_796_083_999)).await;
+        app.maybe_sync_registry(1800, Some(1_796_087_600)).await;
+        assert_eq!(
+            *hits.lock().expect("lock"),
+            vec![(800, Some(1_796_083_999)), (1800, Some(1_796_087_600))]
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

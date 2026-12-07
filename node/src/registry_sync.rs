@@ -1437,4 +1437,106 @@ mod tests {
             "y is not eligible in epoch 3"
         );
     }
+    /// TOK1B clock epochs (chain#548 option B): the durable snapshot carries the timestamp
+    /// of block S(E) as an optional trailer, so a restarted node derives the same vote
+    /// label as a node that stayed up. Old blobs (no trailer) decode with no time; any
+    /// other trailer is refused, never guessed.
+    #[test]
+    fn snapshot_time_trailer_round_trips_and_untimed_blobs_have_none() {
+        use citrate_execution::block_rewards::EpochRewardPolicy;
+        let policy = EpochRewardPolicy {
+            epoch: 2,
+            snapshot_height: 1800,
+            activation_height: 800,
+            registry: [0x99u8; 20],
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: 2500,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let entries = [([0xA1u8; 32], 32u128)];
+        let ts = 1_796_111_999u64;
+        let timed = encode_reward_snapshot_timed(&policy, &entries, 32, Some(ts));
+        let untimed = encode_reward_snapshot(&policy, &entries, 32);
+        assert_eq!(timed.get(..untimed.len()), Some(&untimed[..]), "trailer only appends");
+        assert_eq!(decode_snapshot_time(&timed), Ok(Some(ts)));
+        assert_eq!(decode_snapshot_time(&untimed), Ok(None));
+        // The policy half decodes identically from both (an older binary reads it too).
+        let (p1, e1, m1) = decode_reward_snapshot(&timed).expect("timed decodes");
+        let (p2, e2, m2) = decode_reward_snapshot(&untimed).expect("untimed decodes");
+        assert_eq!((p1.snapshot_height, e1, m1), (p2.snapshot_height, e2, m2));
+        let mut bad = timed.clone();
+        if let Some(tag) = bad.get_mut(untimed.len()) {
+            *tag = 0x02;
+        }
+        assert!(decode_snapshot_time(&bad).is_err(), "unknown trailer tag");
+        let mut short = timed.clone();
+        short.pop();
+        assert!(decode_snapshot_time(&short).is_err(), "truncated trailer");
+    }
+
+    /// The restart path: `hydrate_on_boot` reloads each epoch's set WITH the time of its
+    /// snapshot block, latest and older epochs alike.
+    #[tokio::test]
+    async fn boot_rehydration_restores_snapshot_times() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = Arc::new(
+            citrate_storage::StorageManager::new(dir.path(), PruningConfig::default())
+                .expect("storage"),
+        );
+        let x = [0x11u8; 32];
+        let policy_at = |snapshot_height: u64| EpochRewardPolicy {
+            epoch: snapshot_epoch_at(snapshot_height).expect("boundary"),
+            snapshot_height,
+            activation_height: ACTIVATION,
+            registry: REG,
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: SHARE_BPS,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let (t2, t3) = (1_796_090_000u64, 1_796_093_700u64);
+        let s2 = encode_reward_snapshot_timed(&policy_at(1800), &[(x, 32)], 32, Some(t2));
+        let s3 = encode_reward_snapshot_timed(&policy_at(2800), &[(x, 32)], 32, Some(t3));
+        storage.blocks.put_reward_snapshot_at(1800, &s2).expect("put");
+        storage.blocks.put_reward_snapshot_at(2800, &s3).expect("put");
+        storage.blocks.put_reward_snapshot(&s3).expect("put latest");
+
+        let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
+        let sel =
+            Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
+        let rs = RegistrySync::new(r, sel.clone(), REG, ACTIVATION, storage);
+        rs.hydrate_on_boot(2900).await.expect("hydrate");
+        assert_eq!(sel.snapshot_timestamp(2800).await, Some(t3));
+        assert_eq!(sel.snapshot_timestamp(1800).await, Some(t2));
+    }
+
+    /// The evidence window, the clock epoch and the unbonding time are one system: the
+    /// node's label length is the generated COMMITTEE_EPOCH_SECONDS the registry compiles
+    /// in, and self-stake stays locked past the latest expiry of evidence for any vote a
+    /// token cast with weight (see `clock_epoch_invariants`).
+    #[test]
+    fn clock_epoch_matches_the_economics_and_unbonding_outlasts_evidence() {
+        use citrate_consensus::clock_epoch::{evidence_accepted_until, vote_epoch_label};
+        use citrate_economics::generated as g;
+        assert_eq!(
+            u128::from(citrate_consensus::clock_epoch::VOTE_EPOCH_SECONDS),
+            g::COMMITTEE_EPOCH_SECONDS
+        );
+        let w = u64::try_from(g::COMMITTEE_EVIDENCE_WINDOW_SECONDS).expect("fits");
+        let u = u64::try_from(g::GRANT_POOL_UNBONDING_SECONDS).expect("fits");
+        // Worst case: the snapshot that last carried the token's weight is stamped one
+        // second before the block that finalizes its exit, at the start of an hour.
+        for exit_ts in [1_796_083_201u64, 1_796_086_799, 1_796_086_800, 1_796_090_000] {
+            for snapshot_ts in [exit_ts - 1, exit_ts - 3_600, exit_ts - 59] {
+                let until = evidence_accepted_until(vote_epoch_label(snapshot_ts), w);
+                let unlock = exit_ts + u;
+                assert!(
+                    unlock > until,
+                    "exit {exit_ts}, snapshot {snapshot_ts}: unlock {unlock} <= evidence until {until}"
+                );
+            }
+        }
+        assert!(clock_epoch_invariants::UNBONDING_MARGIN_SECONDS > 0);
+    }
 }
