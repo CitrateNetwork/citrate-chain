@@ -2748,8 +2748,16 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
     // follower runs out near 150k blocks. Opt-in via CITRATE_DAG_PRUNE_RETAIN
     // (no-op when unset). Merge blocks are scored from a bounded window
     // (MS-BOUND, ghostdag::MERGE_SCORE_WINDOW), so pruning no longer breaks them.
-    dag_prune::spawn(storage.clone(), shared_dag_store.clone());
-    memory_bounds::spawn_report(storage.clone(), shared_dag_store.clone());
+    dag_prune::spawn(
+        storage.clone(),
+        shared_dag_store.clone(),
+        shared_ghostdag.clone(),
+    );
+    memory_bounds::spawn_report(
+        storage.clone(),
+        shared_dag_store.clone(),
+        shared_ghostdag.clone(),
+    );
     // r1007 CV-4b: slot statistics for the S1 sortition decision (measure only).
     slot_stats::spawn(storage.clone(), shared_dag_store.clone());
 
