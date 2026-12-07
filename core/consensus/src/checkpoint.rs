@@ -835,12 +835,34 @@ pub fn verify_vote_signature(
         &vote.binding,
     );
 
+    verify_vote_message_signature(vote, &message, crate::tok1b_hardening::active())
+}
+
+/// The signature check of [`verify_vote_signature`] with the rule chosen by the caller:
+/// `strict` is the TOK1B rule ([`crate::crypto::verify_ed25519_strict`]), otherwise the
+/// existing one.
+pub fn verify_vote_message_signature(
+    vote: &CheckpointVote,
+    message: &[u8],
+    strict: bool,
+) -> Result<(), CheckpointError> {
+    if strict {
+        return if crate::crypto::verify_ed25519_strict(
+            vote.voter.as_bytes(),
+            message,
+            vote.signature.as_bytes(),
+        ) {
+            Ok(())
+        } else {
+            Err(CheckpointError::InvalidSignature(vote.voter))
+        };
+    }
     let pubkey = VerifyingKey::from_bytes(vote.voter.as_bytes())
         .map_err(|_| CheckpointError::InvalidSignature(vote.voter))?;
     let sig = DalekSignature::from_bytes(vote.signature.as_bytes());
 
     pubkey
-        .verify(&message, &sig)
+        .verify(message, &sig)
         .map_err(|_| CheckpointError::InvalidSignature(vote.voter))
 }
 
