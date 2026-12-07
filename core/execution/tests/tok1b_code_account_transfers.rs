@@ -15,6 +15,12 @@
 //       output equal REVM's own top-level call with empty calldata, and on
 //       success the gas is the Citrate call base plus REVM's gas.
 //   (e) a plain account (no code) is still the 21,000-gas value transfer.
+//   (g) an EOA carrying an EIP-7702 delegation designator (0xef0100 || delegate)
+//       is routed to the call path like any code account. This EVM runs the
+//       Cancun spec (REVM 10) with no EIP-7702: the designator is raw legacy
+//       code, its first byte 0xEF is an undefined opcode, so the transfer halts
+//       and no value moves (on Ethereum Prague the delegate's code would run).
+//       A plain EOA alongside it stays the 21,000-gas transfer.
 //   (f) the receive() patterns of the contracts that take SALT at block 0 and on
 //       the 0.6.0 genesis: an empty receive() (stake holders, vesting, timelocks),
 //       a receive() that only emits a deposit event (treasury, vaults), and a
@@ -99,6 +105,17 @@ const B: Address = Address([0xB1; 20]);
 const B2: Address = Address([0xB2; 20]);
 const C: Address = Address([0xC1; 20]);
 const EOA: Address = Address([0xE0; 20]);
+/// (g) an EOA delegated, EIP-7702 style, to `B` (the recording `receive()`).
+const D7702: Address = Address([0xD7; 20]);
+/// (g) a plain EOA control next to it, never touched by any other case.
+const EOA2: Address = Address([0xE2; 20]);
+
+/// (g) the EIP-7702 delegation designator: `0xef0100 || delegate`.
+fn designator(delegate: Address) -> Vec<u8> {
+    let mut c = vec![0xef, 0x01, 0x00];
+    c.extend_from_slice(&delegate.0);
+    c
+}
 
 fn sender_pk() -> PublicKey {
     let mut b = [0u8; 32];
@@ -175,6 +192,7 @@ fn chain() -> Executor {
     exec.set_code(&F_EVENT, RECEIVE_EVENT.to_vec());
     exec.set_code(&F_GATED_OTHER, gated(Address([0x99; 20])));
     exec.set_code(&F_GATED_SELF, gated(sender()));
+    exec.set_code(&D7702, designator(B));
     exec
 }
 
@@ -437,6 +455,38 @@ async fn sender_gated_receive_refuses_everyone_else() {
     assert_eq!(exec.get_balance(&F_GATED_SELF), U256::from(VALUE));
 }
 
+/// (g) TOK-REV-9 P3 on #572: an EIP-7702-delegated EOA is a code account to the rule (its
+/// code hash is the designator's), so the transfer takes the call path, and the outcome is
+/// REVM's own top-level call. Under this chain's Cancun EVM that is a halt on the 0xEF byte:
+/// the transfer fails, no value moves, and the delegate's code does not run in the EOA's
+/// storage. A plain EOA control is still the 21,000-gas transfer. A change to
+/// `transfer_target_runs_code`, or an EVM spec change that adopts EIP-7702, fails this test.
+#[tokio::test]
+async fn eip7702_delegated_eoa_takes_the_call_path_plain_eoa_does_not() {
+    let _g = gate(true).await;
+    let exec = chain();
+    let before = exec.get_balance(&sender());
+    let r = send(&exec, D7702).await;
+    assert!(
+        revm_reference_with_code(D7702, &designator(B)).is_none(),
+        "REVM (Cancun, no EIP-7702) halts on the designator"
+    );
+    assert!(!r.status, "the designator halts, so the transfer fails");
+    assert!(r.gas_used > TRANSFER_GAS, "the EVM ran: routed as a code account");
+    assert_eq!(exec.get_balance(&D7702), U256::zero(), "no value landed");
+    assert_eq!(exec.get_balance(&sender()), before - wei(r.gas_used), "the sender pays gas only");
+    assert_eq!(slot(&exec, &D7702, 0), U256::zero(), "the delegate's receive() did not run");
+    assert_eq!(slot(&exec, &B, 0), U256::zero(), "nor in the delegate's own storage");
+
+    let before = exec.get_balance(&sender());
+    let r = send(&exec, EOA2).await;
+    assert!(r.status, "{:?}", r.revert_reason);
+    assert_eq!(r.gas_used, TRANSFER_GAS, "a plain EOA is the plain transfer");
+    assert!(r.output.is_empty());
+    assert_eq!(exec.get_balance(&EOA2), U256::from(VALUE));
+    assert_eq!(exec.get_balance(&sender()), before - U256::from(VALUE) - wei(TRANSFER_GAS));
+}
+
 // ─────────────── every other genesis (r1006, r1007): the legacy rule, pinned ───────────────
 
 /// Without the TOK1B rule, empty calldata to a contract or precompile is the plain
@@ -452,6 +502,7 @@ async fn without_the_tok1b_rule_the_legacy_transfer_is_unchanged() {
         F_EMPTY,
         F_EVENT,
         F_GATED_OTHER,
+        D7702,
         short(0x04),
         short(0x08),
         short(0x09),
@@ -504,6 +555,7 @@ const CASES: &[&str] = &[
     "empty_receive",
     "event_only_receive",
     "sender_gated_receive",
+    "eip7702_delegated_eoa",
     "legacy_pinned",
 ];
 
