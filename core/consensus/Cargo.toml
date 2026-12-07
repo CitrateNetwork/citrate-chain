@@ -37,6 +37,13 @@ rlp = "0.5"
 secp256k1 = { version = "0.27", features = ["recovery"] }
 # Audit M-05: zeroize secret material in consensus crypto paths.
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
+# TOK1B C2-3: BLS12-381 aggregation (min-pk, IETF PoP ciphersuite). blst is the
+# audited library already compiled into the node via revm-precompile -> c-kzg;
+# same version as Cargo.lock. X11 (LQ, codex/LOG.md 06:19Z): exact pin and `portable`, so the
+# build never picks ADX from the build host's CPU (reproducible bytes, no illegal-instruction
+# fault on CPUs without ADX). Portable mode still uses the ADX code path at RUN time: blst's
+# cpuid.c sets __blst_platform_cap and the mulq assembly branches to mulx when ADX is present.
+blst = { version = "=0.3.16", features = ["portable"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
