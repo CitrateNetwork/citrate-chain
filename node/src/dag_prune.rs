@@ -58,6 +58,7 @@
 use std::sync::Arc;
 
 use citrate_consensus::dag_store::DagStore;
+use citrate_consensus::ghostdag::GhostDag;
 use citrate_storage::StorageManager;
 use tracing::{debug, info, warn};
 
@@ -207,10 +208,35 @@ pub async fn prune_once(
     }
 }
 
+/// One pass of the periodic task: prune the DAG store, then drop the same
+/// range from fork choice's in-memory maps (B20). Returns the blocks dropped
+/// from the DAG store.
+///
+/// Fork choice is trimmed to the store's pruning floor on every pass, even one
+/// that dropped nothing, so it never holds a block the store no longer has
+/// for longer than one interval.
+pub async fn prune_pass(
+    storage: &StorageManager,
+    dag_store: &DagStore,
+    ghostdag: &GhostDag,
+    applied_height: u64,
+    retain: u64,
+) -> usize {
+    let n = prune_once(storage, dag_store, applied_height, retain).await;
+    let floor = pruned_below(dag_store).await;
+    if floor > 0 {
+        let forgotten = ghostdag.forget_below(floor).await;
+        if forgotten > 0 {
+            debug!("dag-prune: fork choice dropped {forgotten} block(s) below height {floor}");
+        }
+    }
+    n
+}
+
 /// Spawn the periodic pruning task. No-op (and no task) unless [`RETAIN_ENV`] is
 /// set. `applied_height` is read fresh each pass from the durable applied tip,
 /// so pruning tracks the APPLIED chain and never runs ahead of executed state.
-pub fn spawn(storage: Arc<StorageManager>, dag_store: Arc<DagStore>) {
+pub fn spawn(storage: Arc<StorageManager>, dag_store: Arc<DagStore>, ghostdag: Arc<GhostDag>) {
     let Some(retain) = configured_retain() else {
         debug!(
             "dag-prune: disabled (set {RETAIN_ENV}=<blocks> to bound DagStore memory; \
@@ -235,7 +261,7 @@ pub fn spawn(storage: Arc<StorageManager>, dag_store: Arc<DagStore>) {
                 .flatten()
                 .map(|(_, h)| h)
                 .unwrap_or(0);
-            prune_once(&storage, &dag_store, applied_height, retain).await;
+            prune_pass(&storage, &dag_store, &ghostdag, applied_height, retain).await;
         }
     });
 }
@@ -243,6 +269,89 @@ pub fn spawn(storage: Arc<StorageManager>, dag_store: Arc<DagStore>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B20: a live pruning pass must leave fork choice holding what a node
+    /// restarted on the same store holds, nothing below the pruning floor.
+    /// Before the fix `GhostDag` kept every block the process had admitted
+    /// (about 1 KB each, ~300k blocks a day at r1007's rate), so producer RSS
+    /// grew ~250 MiB a day without bound. The retained chain keeps its scores
+    /// and its tip.
+    #[tokio::test]
+    async fn live_prune_trims_fork_choice_to_the_floor() {
+        use crate::persistent_dag::RocksDbKvStore;
+        use citrate_consensus::types::{BlockBuilder, GhostDagParams, Hash, VrfProof};
+        use citrate_storage::pruning::PruningConfig;
+
+        fn mk(height: u64, parent: Hash) -> citrate_consensus::types::Block {
+            let mut b = BlockBuilder::new()
+                .version(2)
+                .height(height)
+                .parent(parent)
+                .coinbase([0x34; 20])
+                .timestamp(1000 + height)
+                .vrf_reveal(VrfProof {
+                    proof: vec![],
+                    output: Hash::new([0x5B; 32]),
+                })
+                .transactions(vec![])
+                .state_root(Hash::default())
+                .blue_score(height)
+                .blue_work(citrate_consensus::types::blue_work_for_score(height))
+                .pruning_point(crate::g11_test_seal::pruning_point(height, parent))
+                .build_unhashed();
+            b.header.proposer_pubkey =
+                citrate_consensus::types::PublicKey::new(*b.compute_hash().as_bytes());
+            b.header.block_hash = b.compute_hash();
+            crate::g11_test_seal::record(&b);
+            b
+        }
+
+        const RETAIN: u64 = MIN_RETAIN_BLOCKS;
+        const N: u64 = RETAIN + 700;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage =
+            Arc::new(StorageManager::new(dir.path(), PruningConfig::default()).expect("storage"));
+        let kv = Arc::new(RocksDbKvStore::new(storage.db.clone()));
+        let dag = Arc::new(DagStore::persistent_with_strict_vrf(kv, false).expect("dag"));
+        let ghostdag = GhostDag::new(GhostDagParams::default(), dag.clone());
+        let mut chain = Vec::new();
+        let mut parent = Hash::default();
+        for h in 0..=N {
+            let b = mk(h, parent);
+            parent = b.header.block_hash;
+            dag.store_block(b.clone()).await.expect("dag");
+            ghostdag.add_block(&b).await.expect("admit");
+            storage.blocks.put_block(&b).expect("chain");
+            chain.push(b);
+        }
+        storage.blocks.put_applied_tip(&parent, N).expect("tip");
+        let tip_score = ghostdag.get_blue_score(&parent).await.expect("tip score");
+        assert_eq!(ghostdag.relation_count().await as u64, N + 1);
+
+        assert_eq!(prune_pass(&storage, &dag, &ghostdag, N, RETAIN).await, 700);
+        let floor = pruned_below(&dag).await;
+        assert_eq!(floor, 700);
+
+        let retained = dag.get_stats().await.total_blocks;
+        assert_eq!(retained as u64, N + 1 - floor);
+        assert_eq!(
+            ghostdag.relation_count().await,
+            retained,
+            "fork choice must hold exactly the blocks the DAG store retains"
+        );
+        for b in &chain[..floor as usize] {
+            assert_eq!(ghostdag.get_block_height(&b.header.block_hash).await, None);
+            assert!(dag.get_children(&b.header.block_hash).await.is_empty());
+        }
+        assert_eq!(ghostdag.get_blue_score(&parent).await.ok(), Some(tip_score));
+        assert_eq!(ghostdag.select_tip().await.ok(), Some(parent));
+
+        // A second pass with nothing new to prune keeps the bound and the tip.
+        assert_eq!(prune_pass(&storage, &dag, &ghostdag, N, RETAIN).await, 0);
+        assert_eq!(ghostdag.relation_count().await, retained);
+        assert_eq!(ghostdag.select_tip().await.ok(), Some(parent));
+    }
 
     /// A producer restarted on a pruned store must not reload the pruned range.
     ///
