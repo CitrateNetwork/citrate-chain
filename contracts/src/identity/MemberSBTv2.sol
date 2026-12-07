@@ -125,6 +125,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     error BadStatus(uint256 tokenId, uint8 status);
     error NotCeremonyDeployer(address caller);
     error GovernanceAlreadyBound();
+    error GovernanceIsCeremonyDeployer(address governance);
     error BindMissing();
     error Sealed();
     error NotSealed();
@@ -289,6 +290,8 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     function bindGovernor(address governance_) external {
         _onlyCeremonyUnsealed();
         if (governance_ == address(0)) revert ZeroAddress();
+        InitialAdmin.check(governance_); // not the CREATE2 factory, like every block-0 bind
+        if (governance_ == ceremonyDeployer) revert GovernanceIsCeremonyDeployer(governance_);
         if (governance != address(0)) revert GovernanceAlreadyBound();
         governance = governance_;
         emit GovernanceBound(governance_);
