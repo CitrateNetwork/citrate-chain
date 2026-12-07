@@ -172,6 +172,19 @@ What the chain does **not** check, and the replay does: that each participant's 
 the one the device signed, that devices are on the roster, that the merged adapter is start plus
 aggregate, and that the config's rules equal the cluster's.
 
+**Privacy trade-off (SEC6-08, recorded 2026-11-30; design note, no change in 0.6.0).** Every
+challenge takes one chunk's whole `0x0110` input as calldata: every participant's raw values for
+that chunk, and for `challengeRow` / `challengeOrder` the workers' addresses. Calldata stays in a
+block even when the call reverts, so a party that holds the inputs (the coordinator, or whoever
+logged the aggregation node's requests) can put chunk after chunk on chain with challenges that
+fail on purpose. Each reveals one chunk; nothing bounds how many. Two things limit it today: the
+coordinator aggregates only through its own loopback node (FL_ROUND_V2 section 3), so no
+third-party node log holds the rows, and each member's update is clipped (FL_ROUND_V2 section 2).
+The other side of the same fact is a verifiability gap: nothing publishes the inputs, so only a
+party that already holds the deltas can challenge. Once update-level protection beyond clipping
+lands (noise or secure aggregation, planned after 0.6.0), challenges should run over masked or
+noised rows only, and this section is revisited with the chain lane.
+
 ## 8. Settlement
 
 `settlement-core::fl_gate::settle_allowed` allows settlement only when the record's status is
