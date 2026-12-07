@@ -57,7 +57,8 @@
     },
     "genesis": {
       "chain_id": 40204,
-      "nonce_floor_margin": 1000
+      "nonce_floor_margin": 1000,
+      "slot_seconds": 1
     },
     "governance": {
       "delegation_cap_bps_of_live_sbts": 10,
@@ -287,5 +288,5 @@
       "unit": "seconds"
     }
   },
-  "source_sha256": "7232c288276dc4dff86e598834128c0df7b39cee372fe52489e4bd8976b660d8"
+  "source_sha256": "7631f69713773674a1c7f3984f3a18946dda8c6d8ee3f64c03cde03c90b0ec37"
 }

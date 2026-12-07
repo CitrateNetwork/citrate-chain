@@ -164,6 +164,10 @@ def validate_owner_values(cfg: dict) -> None:
     if 3 * _req_int(c, "quorum_bps", "committee", 1) <= 2 * BPS or c["quorum_bps"] > BPS:
         raise EconError("committee.quorum_bps must be above 2/3 and at most 10,000 (INV-C2)")
     _req_int(c, "checkpoint_step_seconds", "committee", 1)
+    slot = _req_int(cfg["genesis"], "slot_seconds", "genesis", 1)
+    if c["evidence_window_seconds"] % slot:
+        raise EconError("committee.evidence_window_seconds must be a multiple of genesis.slot_seconds "
+                        "(the window converts to whole blocks, INV-C3)")
     if _req_int(cfg["emission"], "clock_median_window", "emission", 1) % 2 == 0:
         raise EconError("emission.clock_median_window must be odd (a median needs one) (INV-E1)")
     for k in ("timelock_seconds", "voting_period_seconds", "reveal_period_seconds",
@@ -421,6 +425,7 @@ def emit_tla(cfg: dict, src: str) -> str:
         ("CommitteeSize", c["committee_size"], "INV-C1"),
         ("CommitteeQuorumBps", c["quorum_bps"], "INV-C2: STRICT, signed * 10000 > expected * this"),
         ("CheckpointStepSeconds", c["checkpoint_step_seconds"], "INV-C1, INV-C6"),
+        ("SlotSeconds", cfg["genesis"]["slot_seconds"], "node slot (O2); evidence window in blocks, INV-C3"),
         ("DelegationCapBps", g["delegation_cap_bps_of_live_sbts"], "INV-V4"),
         ("DelegationCapFloor", g["delegation_cap_floor"], "INV-V4"),
         ("DelegationExpiryMonths", g["delegation_expiry_months"], "INV-V4"),

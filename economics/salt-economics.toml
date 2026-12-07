@@ -192,6 +192,7 @@ governance_share_cap_bps = 3_300   # INV-I8: above governance.quorum_bps, below 
 [genesis]
 chain_id = 40_204                  # INV-S4: shared with earlier genesis; replay closed by the nonce floor
 nonce_floor_margin = 1_000         # INV-S4 (02 s6)
+slot_seconds = 1                   # node slot, core/consensus/src/slots.rs SLOT_DURATION_SECS (owner O2 2026-11-09); one block per slot, so contracts age evidence in blocks (#548 option A)
 
 # TLA+ model units. TLC integers are 32-bit, so the specs count SALT in units of
 # supply_unit_salt; every amount above must be an exact multiple (the generator checks).

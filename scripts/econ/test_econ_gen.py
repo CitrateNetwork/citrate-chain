@@ -178,7 +178,7 @@ class EconConfig(unittest.TestCase):
         self.assertEqual(self.cfg["committee"]["evidence_window_seconds"] % self.cfg["genesis"]["slot_seconds"], 0)
         self.bad(lambda c: c["genesis"].update(slot_seconds=0), "genesis.slot_seconds: must be >= 1")
         self.bad(lambda c: c["genesis"].pop("slot_seconds"), "genesis.slot_seconds: missing")
-        self.bad(lambda c: c["genesis"].update(slot_seconds=7), "multiple of genesis.slot_seconds")
+        self.bad(lambda c: c["genesis"].update(slot_seconds=11), "multiple of genesis.slot_seconds")
 
     def test_owner_value_relations_bite(self):
         cases = [
