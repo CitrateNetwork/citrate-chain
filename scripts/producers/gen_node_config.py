@@ -170,12 +170,17 @@ ExecStart={binary} --config {out_dir}/node.toml
 Restart=always
 RestartSec=5s
 LimitNOFILE=65536
-# Memory backstop sized for an 8 GB host: throttle reclaim at 6 GiB, kill at
-# 6.5 GiB (Restart=always brings the node back), and bound swap so a growing
-# node is restarted instead of thrashing the box.
-MemoryHigh=6G
+# Memory backstop sized for an 8 GB host: ONE hard limit and no throttle. At
+# MemoryMax the kernel first drops the node's page cache, then OOM-kills it, and
+# Restart=always brings it back after RestartSec. There is deliberately no
+# MemoryHigh below MemoryMax: a node that grows past MemoryHigh is held in the
+# reclaim throttle (memory.pressure near 100%) without ever reaching MemoryMax,
+# so it is never killed and never restarted: a livelock, not a recovery. No
+# swap for the node either: swapping a growing node is the same slow livelock.
+MemoryHigh=infinity
 MemoryMax=6656M
-MemorySwapMax=1G
+MemorySwapMax=0
+OOMPolicy=stop
 # Two glibc malloc arenas: with the default (8 per core) the node's RSS kept
 # creeping under sustained load from arena fragmentation; capped, it is flat.
 Environment=MALLOC_ARENA_MAX=2
