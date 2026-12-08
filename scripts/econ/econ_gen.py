@@ -220,6 +220,9 @@ def validate_owner_values(cfg: dict) -> None:
     if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
             or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
         raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    # X20: block-0 marketplace amounts are grains and never round to zero (SALT SUPPLY SCALE).
+    for k in ("model_registration_fee_grains", "inference_provider_min_stake_grains"):
+        _req_int(f, k, "fees", 1)
     o = cfg["oracle"]
     _req_int(o, "min_venues", "oracle", 1)
     for k in ("staleness_seconds", "max_move_bps_per_update"):
@@ -282,6 +285,27 @@ def validate_open(cfg: dict) -> None:
             raise EconError(f"{where}: name must start with a section name and '_'")
         if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
             raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
+    validate_treasury(cfg)
+
+
+# The treasury delay is governance.timelock_seconds (lead decision 2026-11-30): the controller IS
+# the governance timelock. A name match alone would let a delay through under another name
+# (spend_wait, cooldown, ...), so every [treasury] scalar and every treasury_* open key must be
+# on these allowlists; adding a treasury constant is a reviewed change to this file.
+TREASURY_SCALAR_ALLOWLIST: frozenset[str] = frozenset()
+TREASURY_OPEN_KEY_ALLOWLIST: frozenset[str] = frozenset()
+_TREASURY_REFUSAL = ("is not on the treasury allowlist in econ_gen.py; no separate treasury delay "
+                     "(it is governance.timelock_seconds)")
+
+
+def validate_treasury(cfg: dict) -> None:
+    for k in open_keys(cfg):
+        if k.startswith("treasury_") and (k not in TREASURY_OPEN_KEY_ALLOWLIST
+                                          or "timelock" in k or "delay" in k):
+            raise EconError(f"open.key.{k}: {_TREASURY_REFUSAL}")
+    for k in cfg.get("treasury", {}):
+        if k not in TREASURY_SCALAR_ALLOWLIST or "timelock" in k or "delay" in k:
+            raise EconError(f"treasury.{k}: {_TREASURY_REFUSAL}")
 
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
