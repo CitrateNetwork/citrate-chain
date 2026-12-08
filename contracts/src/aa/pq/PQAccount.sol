@@ -81,6 +81,10 @@ contract PQAccount {
 
     uint256 public constant MAX_SIGNERS = 16;
     uint256 public constant MAX_GUARDIANS = 16;
+    /// `InvalidConfig` code: two guardians share one classical co-signer.
+    uint256 public constant CFG_DUPLICATE_GUARDIAN_COSIGNER = 16;
+    /// `InvalidConfig` code: one classical key is both a signer and a guardian co-signer.
+    uint256 public constant CFG_COSIGNER_IN_BOTH_SETS = 17;
     /// Owner round 5: at least 14 days, so the current keys always have two weeks to
     /// cancel a recovery (including one co-signed by the opt-in Citrate recovery guardian).
     uint32 public constant MIN_RECOVERY_DELAY = 14 days;
@@ -453,7 +457,9 @@ contract PQAccount {
     ///  6 guardian count, 7 guardian order/zero, 8 guardian threshold,
     ///  9 recovery delay, 10 a key is both signer and guardian,
     ///  11 guardian co-signer count differs from guardian count, 12 zero guardian co-signer,
-    ///  13 zero signer co-signer, 14 guardian threshold below 2, 15 two signers share a classical key.
+    ///  13 zero signer co-signer, 14 guardian threshold below 2, 15 two signers share a classical key,
+    ///  16 two guardians share a classical key (`CFG_DUPLICATE_GUARDIAN_COSIGNER`),
+    ///  17 a classical key is both a signer and a guardian co-signer (`CFG_COSIGNER_IN_BOTH_SETS`).
     function _validateConfig(Config calldata cfg) internal pure {
         uint256 ns = cfg.signers.length;
         if (ns == 0 || ns > MAX_SIGNERS) revert InvalidConfig(1);
@@ -487,6 +493,25 @@ contract PQAccount {
         if (cfg.guardianCosigners.length != ng) revert InvalidConfig(11);
         for (uint256 i = 0; i < ng; ++i) {
             if (cfg.guardianCosigners[i] == address(0)) revert InvalidConfig(12);
+        }
+        // Each hybrid guardian is its own ML-DSA + classical pair: two guardians sharing a
+        // classical key would let one key supply the classical half of a multi-guardian
+        // approval.
+        for (uint256 i = 1; i < ng; ++i) {
+            for (uint256 j = 0; j < i; ++j) {
+                if (cfg.guardianCosigners[i] == cfg.guardianCosigners[j]) {
+                    revert InvalidConfig(CFG_DUPLICATE_GUARDIAN_COSIGNER);
+                }
+            }
+        }
+        // Classical analogue of rule 10: signer and guardian roles use disjoint keys.
+        uint256 nsc = cfg.signerCosigners.length;
+        for (uint256 i = 0; i < ng; ++i) {
+            for (uint256 j = 0; j < nsc; ++j) {
+                if (cfg.guardianCosigners[i] == cfg.signerCosigners[j]) {
+                    revert InvalidConfig(CFG_COSIGNER_IN_BOTH_SETS);
+                }
+            }
         }
         if (ng == 0) {
             if (cfg.guardianThreshold != 0) revert InvalidConfig(8);

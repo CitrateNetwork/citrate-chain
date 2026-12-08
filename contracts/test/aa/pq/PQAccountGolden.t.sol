@@ -6,6 +6,7 @@ import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
 import {PackedUserOperation as AaUserOp} from "@account-abstraction/interfaces/PackedUserOperation.sol";
 import {LibClone} from "../../../lib/kernel/lib/solady/src/utils/LibClone.sol";
 import {PQAccount} from "../../../src/aa/pq/PQAccount.sol";
+import {PQAccountFactory} from "../../../src/aa/pq/PQAccountFactory.sol";
 
 /// Cross-implementation goldens: wallet-core (`wallet-core/tests/pq_account_golden.rs`)
 /// asserts the same constants, so the contract and the wallet cannot drift on the
@@ -79,6 +80,41 @@ contract PQAccountGoldenTest is Test {
         assertEq(uoh, GOLDEN_USEROP, "getUserOpHash");
         assertEq(keccak256(enc), GOLDEN_SIG_ENC, "signature encoding");
     }
+
+    /// Storage layout golden: the words `initialize(cfg)` leaves in a factory clone. wallet-core
+    /// `expected_genesis_storage` (used by the TOK1B genesis holder check) asserts the same words,
+    /// so a layout change in PQAccount cannot pass the block-0 check unnoticed.
+    function test_storage_layout_golden() public {
+        PQAccount impl = new PQAccount(address(0xE9));
+        PQAccountFactory f = new PQAccountFactory(impl);
+        PQAccount.Config memory c = _cfg();
+        address a = address(f.createAccount(c, USER_SALT));
+        // Dynamic arrays: length at the slot, elements at keccak256(slot) + i.
+        bytes32[4] memory bases = [bytes32(uint256(0)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4))];
+        for (uint256 k = 0; k < 4; ++k) {
+            assertEq(vm.load(a, bases[k]), bytes32(uint256(2)), "array length");
+        }
+        bytes32 e0 = keccak256(abi.encode(uint256(0)));
+        bytes32 e2 = keccak256(abi.encode(uint256(2)));
+        bytes32 e3 = keccak256(abi.encode(uint256(3)));
+        bytes32 e4 = keccak256(abi.encode(uint256(4)));
+        for (uint256 i = 0; i < 2; ++i) {
+            assertEq(vm.load(a, bytes32(uint256(e0) + i)), c.signers[i], "signer");
+            assertEq(vm.load(a, bytes32(uint256(e2) + i)), bytes32(uint256(uint160(c.signerCosigners[i]))), "signer co");
+            assertEq(vm.load(a, bytes32(uint256(e3) + i)), c.guardians[i], "guardian");
+            assertEq(vm.load(a, bytes32(uint256(e4) + i)), bytes32(uint256(uint160(c.guardianCosigners[i]))), "guardian co");
+        }
+        assertEq(vm.load(a, bytes32(uint256(1))), GOLDEN_SLOT1, "slot 1: threshold | mode");
+        assertEq(vm.load(a, bytes32(uint256(5))), GOLDEN_SLOT5, "slot 5: gThreshold | delay | nonce | init");
+        assertEq(vm.load(a, bytes32(uint256(6))), bytes32(0), "pendingRecoveryHash");
+        assertEq(vm.load(a, bytes32(uint256(7))), bytes32(0), "recoveryExecuteAfter");
+    }
+
+    /// threshold 2 (byte 0) | mode HYBRID (byte 1).
+    bytes32 internal constant GOLDEN_SLOT1 = bytes32(uint256(0x0102));
+    /// guardianThreshold 2 (byte 0) | recoveryDelay 14 d (bytes 1..5) | configNonce 1 (bytes 5..13)
+    /// | _initialized (byte 13).
+    bytes32 internal constant GOLDEN_SLOT5 = bytes32(uint256(0x100000000000000010012750002));
 
     // wallet-core asserts the same values (wallet-core/tests/pq_account_golden.rs).
     bytes32 internal constant GOLDEN_CONFIG_HASH = 0x99815600fe3815718a957b2c2ca12d8af08ef684cc9322a4c152cb2540975c8b;
