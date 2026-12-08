@@ -14,7 +14,12 @@
 //!   submission whose client cannot be identified is refused (fail closed). A
 //!   simulated revert backs off both the source and the sender exponentially, from
 //!   `backoff_base` up to `backoff_max`; strikes decay after `4 x backoff_max` of quiet. A
-//!   source refusal spends no sender token. Both tables are bounded (`max_entries`): idle
+//!   source refusal spends no sender token. A revert strikes only an RPC client or a sender
+//!   whose reverts in the current `revert_window` reach `revert_min_samples` and exceed
+//!   `revert_ratio_permille` of its submissions, so a bundler that loses an occasional race
+//!   (state moved after it simulated) is not muted; a relaying P2P peer is never backed off
+//!   (it did not author the call, and another node's later state can make an honest relay
+//!   revert here), only rate- and range-limited. Both tables are bounded (`max_entries`): idle
 //!   entries go first, then the least recently seen, so a flood of fresh senders or peers
 //!   cannot grow memory, and an evicted entry only comes back as a fresh (full) bucket.
 //! * **Simulation cap.** At most `max_concurrent_simulations` run at once (the mempool holds a
@@ -149,6 +154,12 @@ pub struct GuardConfig {
     pub range_refill: Duration,
     /// Most simulations running at once across the node (enforced by the mempool).
     pub max_concurrent_simulations: usize,
+    /// The window over which an RPC client's or a sender's submissions and reverts are counted.
+    pub revert_window: Duration,
+    /// Reverts in the window before a strike is possible.
+    pub revert_min_samples: u32,
+    /// A strike needs reverts above this share (per mille) of the window's submissions.
+    pub revert_ratio_permille: u32,
 }
 
 impl Default for GuardConfig {
@@ -164,6 +175,9 @@ impl Default for GuardConfig {
             range_burst: 256,
             range_refill: Duration::from_millis(12),
             max_concurrent_simulations: 8,
+            revert_window: Duration::from_secs(60),
+            revert_min_samples: 4,
+            revert_ratio_permille: 500,
         }
     }
 }
@@ -195,6 +209,9 @@ struct Bucket {
     last_strike: Option<Instant>,
     cooldown_until: Option<Instant>,
     last_seen: Instant,
+    window_start: Instant,
+    attempts: u32,
+    reverts: u32,
 }
 
 impl Bucket {
@@ -206,7 +223,41 @@ impl Bucket {
             last_strike: None,
             cooldown_until: None,
             last_seen: now,
+            window_start: now,
+            attempts: 0,
+            reverts: 0,
         }
+    }
+
+    fn roll_window(&mut self, window: Duration, now: Instant) {
+        if now.saturating_duration_since(self.window_start) >= window {
+            self.window_start = now;
+            self.attempts = 0;
+            self.reverts = 0;
+        }
+    }
+
+    /// One admitted submission in the current window.
+    fn note_attempt(&mut self, window: Duration, now: Instant) {
+        self.roll_window(window, now);
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    /// One simulated revert; true when the window's reverts now warrant a strike (at least
+    /// `min` of them, and more than `ratio_permille` of the window's submissions).
+    fn note_revert(
+        &mut self,
+        window: Duration,
+        min: u32,
+        ratio_permille: u32,
+        now: Instant,
+    ) -> bool {
+        self.roll_window(window, now);
+        self.reverts = self.reverts.saturating_add(1);
+        self.attempts = self.attempts.max(self.reverts);
+        let lhs = u64::from(self.reverts).saturating_mul(1000);
+        let rhs = u64::from(self.attempts).saturating_mul(u64::from(ratio_permille));
+        self.reverts >= min && lhs > rhs
     }
 
     fn refill(&mut self, burst: u32, interval: Duration, now: Instant) {
@@ -246,7 +297,7 @@ impl Bucket {
     }
 
     fn idle(&self, burst: u32, now: Instant) -> bool {
-        self.tokens >= burst && self.strikes == 0 && !self.cooling(now)
+        self.tokens >= burst && self.strikes == 0 && self.reverts == 0 && !self.cooling(now)
     }
 
     fn strike(&mut self, base: Duration, max: Duration, now: Instant) {
@@ -349,7 +400,7 @@ impl FeeExemptGuard {
     ) -> Result<(), GuardRefusal> {
         let client = source.key()?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let max = g.cfg.backoff_max;
+        let (max, window) = (g.cfg.backoff_max, g.cfg.revert_window);
         let range = client.as_ref().map(|(_, ip)| range_of(*ip));
         if let Some((key, _)) = &client {
             let b = g.sources.get(key, max, now);
@@ -377,6 +428,7 @@ impl FeeExemptGuard {
             return Err(GuardRefusal::SenderRate);
         }
         s.tokens = s.tokens.saturating_sub(1);
+        s.note_attempt(window, now);
         if let Some(r) = &range {
             let b = g.ranges.get(r, max, now);
             b.tokens = b.tokens.saturating_sub(1);
@@ -384,19 +436,35 @@ impl FeeExemptGuard {
         if let Some((key, _)) = &client {
             let b = g.sources.get(key, max, now);
             b.tokens = b.tokens.saturating_sub(1);
+            b.note_attempt(window, now);
         }
         Ok(())
     }
 
-    /// A submission from `source` by `sender` simulated as a revert: back both off (the range
-    /// is only rate-limited, so one client cannot get its neighbours backed off).
+    /// A submission from `source` by `sender` simulated as a revert. The sender, and an RPC
+    /// source, back off once their reverts in the window pass the ratio (one lost race does
+    /// not mute a bundler). A P2P peer only relayed the call, and it may have passed
+    /// simulation on the peer's state, so a peer is never backed off for it (it stays rate-
+    /// and range-limited). The range is only rate-limited, so one client cannot get its
+    /// neighbours backed off.
     pub fn record_revert(&self, source: &TxSource, sender: &PublicKey, now: Instant) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (base, max) = (g.cfg.backoff_base, g.cfg.backoff_max);
-        if let Ok(Some((key, _))) = source.key() {
-            g.sources.get(&key, max, now).strike(base, max, now);
+        let (window, min, ratio) = (
+            g.cfg.revert_window,
+            g.cfg.revert_min_samples,
+            g.cfg.revert_ratio_permille,
+        );
+        if let (TxSource::Rpc(_), Ok(Some((key, _)))) = (source, source.key()) {
+            let b = g.sources.get(&key, max, now);
+            if b.note_revert(window, min, ratio, now) {
+                b.strike(base, max, now);
+            }
         }
-        g.senders.get(sender, max, now).strike(base, max, now);
+        let s = g.senders.get(sender, max, now);
+        if s.note_revert(window, min, ratio, now) {
+            s.strike(base, max, now);
+        }
     }
 
     /// (sources, senders) currently tracked.

@@ -498,7 +498,8 @@ impl Mempool {
 
     /// TOK1B zero-fee class admission (owner R6.8, ADR 5.3): the per-source and per-sender
     /// rate limits and backoff, then the outer-call simulation; a simulated revert is dropped
-    /// and backs off both. A no-op on every other genesis.
+    /// and counts toward the sender's (and an RPC client's) backoff ratio. A no-op on every
+    /// other genesis.
     async fn fee_exempt_admission(
         &self,
         tx: &Transaction,
@@ -514,15 +515,16 @@ impl Mempool {
                     .into(),
             ));
         };
-        self.fee_exempt_guard
-            .admit(source, &tx.from, std::time::Instant::now())
-            .map_err(MempoolError::FeeExemptGuard)?;
-        // Held for the whole simulation; refused (not queued) when every slot is busy.
+        // Held for the whole simulation; refused (not queued) when every slot is busy. Taken
+        // before the rate limits, so a busy refusal spends none of the caller's tokens.
         let Ok(_permit) = self.fee_exempt_sims.clone().try_acquire_owned() else {
             return Err(MempoolError::FeeExemptGuard(
                 crate::fee_exempt_guard::GuardRefusal::SimulationsBusy,
             ));
         };
+        self.fee_exempt_guard
+            .admit(source, &tx.from, std::time::Instant::now())
+            .map_err(MempoolError::FeeExemptGuard)?;
         match sim(tx.clone()).await {
             SimVerdict::Succeeds => Ok(()),
             SimVerdict::Reverts(why) => {
@@ -2071,8 +2073,8 @@ mod tests {
     }
 
     /// The fee-exempt spam guard (owner R6.8, ADR 5.3) at admission on TOK1B:
-    /// a zero-fee call that the simulator says reverts is dropped and backs
-    /// off its source and sender; one that succeeds is admitted; no simulator
+    /// a zero-fee call that the simulator says reverts is dropped (a relaying
+    /// peer is not backed off for it); one that succeeds is admitted; no simulator
     /// means no zero-fee admission (fail closed); every other genesis never
     /// simulates.
     #[tokio::test]
@@ -2126,12 +2128,11 @@ mod tests {
             matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("simulation") && m.contains("AA23")),
             "{err:?}"
         );
-        // The revert backed off peer-a: its next clean call waits.
-        let err = pool
-            .add_transaction_from(call(0x63, 3, 0x01), TxClass::Standard, src)
+        // A relaying peer is never backed off for a revert (the call may have passed
+        // simulation on the peer's state; REVIEWER-W2 on #636): its next clean call gets in.
+        pool.add_transaction_from(call(0x63, 3, 0x01), TxClass::Standard, src)
             .await
-            .expect_err("peer-a is backing off");
-        assert!(matches!(&err, MempoolError::FeeExemptGuard(_)), "{err:?}");
+            .expect("peer-a is not backed off");
         // Another peer is unaffected.
         pool.add_transaction_from(
             call(0x64, 3, 0x01),
@@ -2142,7 +2143,7 @@ mod tests {
             },
         )
         .await
-        .expect("peer-b is not backing off");
+        .expect("peer-b is admitted");
 
         // TOK1B without a simulator: no zero-fee admission (fail closed).
         let closed = pba_pool().with_eoa_policy(policy);
