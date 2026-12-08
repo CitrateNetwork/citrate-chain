@@ -57,7 +57,7 @@
 //! hour `L` expires at `(L + 1) * 3600 + W <= T + 3600 + W`. A token that carries weight in
 //! a snapshot taken before its exit finalizes has `T < T_exit`, so its evidence expires
 //! before `T_exit + 3600 + W`, and its self-stake unlocks at `T_exit + U`. The rule
-//! `U >= W + VOTE_EPOCH_SECONDS` therefore keeps every such equivocation slashable until
+//! `U >= W + VOTE_EPOCH_SECONDS` (required strictly, `>`, in code) keeps every such equivocation slashable until
 //! its evidence expires (21 d >= 14 d + 1 h on the TOK1B schedule). TLA+:
 //! `specs/tla/tok1b/ClockEpochEvidence.tla`.
 
