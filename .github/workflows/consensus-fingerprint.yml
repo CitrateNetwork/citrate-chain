@@ -1,0 +1,113 @@
+name: consensus-fingerprint
+
+# TOK1B-FP: refuse any UNDECLARED change to consensus-relevant state. The declaration is
+# consensus/FINGERPRINT.toml (one digest per component, plus the lines it is computed from):
+#   genesis.<profile>  block 0 of every compiled genesis profile (shared genesis code, cargo test)
+#   params             chain params, hardening activations, finality / checkpoint / committee consts
+#   vote_layout        the canonical_vote_message byte layout (the 173-byte vote message v2)
+#   source             the consensus-critical sources, from git objects (LQ-WP06 idea)
+# A PR that changes a component regenerates the file in the same PR
+# (`python3 scripts/ci/consensus_fingerprint.py write --run-cargo` on a build host); this job
+# prints which component changed and fails otherwise. It builds one integration test of
+# citrate-economics; it never builds or runs the node or app binary, and it changes no build
+# setting (X11). Required-check status is the owner's decision; it runs on every PR.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: consensus-fingerprint-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  # Seconds, no toolchain: the checker against a synthetic repo (seeded undeclared changes of
+  # every input class fail, the same changes declared pass, forged or reformatted declarations
+  # fail, unplaceable includes fail closed).
+  self-test:
+    name: consensus-fingerprint / self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Self-test
+        run: python3 -I scripts/ci/consensus_fingerprint.py --self-test
+
+  fingerprint:
+    name: consensus-fingerprint / check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The base commit is read to name the changed consensus sources and the declared
+          # components of this PR.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev cmake libssl-dev pkg-config
+      - name: Show toolchain
+        run: rustc -Vv && cargo -V
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-ci-${{ runner.os }}-
+      # One step: the checks read the components the cargo runs render, so they never run where
+      # the render did not (a runner or a local replay that skips cargo).
+      # Trusted run first (TOK-REV-6): on a PR, the BASE revision's checker and component test
+      # decide, so a PR cannot weaken the gate that checks it. When the PR changes the tooling,
+      # the base checker refuses it unless no consensus source outside the tooling changed.
+      - name: Render the components, run the trusted (base) and head checks, run the seeded pair
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          COMPONENTS: ${{ runner.temp }}/consensus-fp-components
+          TRUSTED: ${{ runner.temp }}/consensus-fp-components-base-test
+          BASE_FP: ${{ runner.temp }}/base-fp
+        run: |
+          set -euo pipefail
+          rm -rf "${COMPONENTS:?}" "${TRUSTED:?}" "${BASE_FP:?}"
+          test_rs=core/economics/tests/consensus_fingerprint.rs
+          if [ -n "${BASE:-}" ] && git cat-file -e "$BASE:scripts/ci/consensus_fingerprint.py" 2>/dev/null; then
+            mkdir -p "$BASE_FP"
+            git show "$BASE:scripts/ci/consensus_fingerprint.py" > "$BASE_FP/consensus_fingerprint.py"
+            git show "$BASE:$test_rs" > "$test_rs"
+            CONSENSUS_FP_OUT="$TRUSTED" cargo test --locked -p citrate-economics \
+              --test consensus_fingerprint -- --test-threads=1
+            git checkout -- "$test_rs"
+            python3 -I "$BASE_FP/consensus_fingerprint.py" trusted --chain "$GITHUB_WORKSPACE" \
+              --base "$BASE" --components "$TRUSTED"
+          else
+            echo "the base has no consensus fingerprint checker: this PR introduces it (head checker only)"
+          fi
+          CONSENSUS_FP_OUT="$COMPONENTS" cargo test --locked -p citrate-economics \
+            --test consensus_fingerprint -- --test-threads=1
+          args=(check --components "$COMPONENTS")
+          if [ -n "${BASE:-}" ]; then args+=(--base "$BASE"); fi
+          python3 -I scripts/ci/consensus_fingerprint.py "${args[@]}"
+          python3 -I scripts/ci/consensus_fingerprint.py --live-self-test --components "$COMPONENTS"

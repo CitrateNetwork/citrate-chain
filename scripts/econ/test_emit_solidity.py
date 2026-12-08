@@ -69,12 +69,18 @@ class EmitSolidity(unittest.TestCase):
         self.assertEqual(names, list(self.cfg["allocation"]))
 
     def test_open_items_absent(self):
-        # Derived from the current [open] keys: #550 gave values to items the first list named
-        # (timelock, staleness, loyalty, ...), which are now real constants.
-        keys = self.cfg["open"]["key"]
+        # Every named [open] key stays out of the library, so a consumer that needs one cannot
+        # compile against a guess. The words this test used to list (TIMELOCK, STALENESS, ...)
+        # were set by the owner at 06:45Z (#550) and are now real constants; check those are
+        # present so the absence check is not vacuous.
+        keys = eg.open_keys(self.cfg)
         self.assertTrue(keys)
-        for k in keys:
-            self.assertNotIn(f" {k.upper()} =", self.sol, k)
+        for key in keys:
+            self.assertNotIn(key.upper(), self.sol)
+        for name in ("GOVERNANCE_TIMELOCK_SECONDS", "ORACLE_STALENESS_SECONDS",
+                     "ORACLE_MAX_MOVE_BPS_PER_UPDATE", "STAKING_LOYALTY_MULTIPLIER_BPS",
+                     "ATTESTOR_MINT_CAP_PER_EPOCH", "COMMITTEE_QUORUM_BPS"):
+            self.assertIn(f"uint256 internal constant {name} = ", self.sol)
 
     def test_table_getters_cover_every_row_and_revert_past_the_end(self):
         tiers = self.cfg["staking"]["tier"]

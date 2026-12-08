@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
+import {IPausable} from "../governance/IPausable.sol";
+import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
+import {IAttestorRegistry} from "./IAttestorRegistry.sol";
+import {IMembershipRootSource} from "./zk/IMembershipRootSource.sol";
+
+/// @notice SbtGovernor's execution surface (chain#514): true only while it executes a passed
+///         proposal of `class_` (ProposalClass: 0 General, 1 Parameter, 2 Attestor).
+interface IAttestorClassGovernor {
+    function isExecuting(uint8 class_) external view returns (bool);
+}
+
+/// @notice PrivilegedSunset (chain#519): the guardian may act only while this is true.
+interface IGuardianSunset {
+    function privilegedActive() external view returns (bool);
+}
+
+/// @title AttestorRegistry: governed attestors, their commitment roots, nullifiers and mint caps
+/// @notice TOK1B ID-S2 I2-2. Spec: specs/tla/tok1b/AttestorRegistry.tla (SPEC-S2 T2-3); planset
+///         02 section 2.2; BDD 04 F2. Proof model: Semaphore v4 reused unchanged (TOK-ZK, I3-1,
+///         chain#525): a revocation zeroes the leaf in the attestor's Lean incremental Merkle tree
+///         and posts the new commitment root, so membership against a root is also
+///         non-revocation as of the moment that root stopped being current. The verifier reads
+///         this registry through IMembershipRootSource.
+///         Invariants enforced here:
+///         - INV-I1: storage holds only hiding commitments (Semaphore identity commitments),
+///           roots, nullifiers, counters and attestor parameters. No identity attribute,
+///           document, biometric or hash of one is ever written (tripwire I3-7).
+///         - INV-I2 / INV-I3: a nullifier, once consumed in a scope, is never accepted again.
+///         - INV-I4: an attestor commits, revokes and backs mints only while governed in and
+///           only within its scope bitmap; removal freezes its roots.
+///         - INV-I5 (mint half): mints per attestor per epoch <= its cap.
+///
+///         Trust model. The registry cannot recompute Poseidon roots; the attestor posts them.
+///         Two rules bound what a wrong or malicious attestor key can do: (1) a root can be
+///         posted ONCE, so no earlier (pre-revocation) root can ever become current again; (2)
+///         a removed attestor is frozen. A freshly fabricated root that re-includes a revoked
+///         leaf is not detectable on chain; it is provable off chain, because every added and
+///         every revoked commitment is logged in order (`CommitmentsAdded`, `CommitmentsRevoked`,
+///         and the keccak chains `commitmentLog` / `revocationLog`), so anyone can rebuild the
+///         tree and compare each posted root. Attestor monitoring for that check is an AUD-S1
+///         item. Nullifier uniqueness does not depend on roots.
+///
+///         Governance. Every setter (add, remove, scopes, caps, minter, unfreeze) runs only inside a
+///         passed ATTESTOR-class SbtGovernor proposal (sealed ballot, timelock;
+///         `governor.isExecuting(ATTESTOR_CLASS)`, as GovernedParameters does): a General
+///         open-ballot proposal cannot reach them (internal audit A2C-06). The block-0 attestors
+///         are seeded by the constructor, because no vote can pass at genesis.
+///
+///         Block-0 deploy method (lead decision 2026-11-30 ~09:00Z). SbtGovernor, PrivilegedSunset
+///         and MemberSBT v2 all depend (directly or not) on this contract, so none of them is a
+///         constructor argument. The immutable `ceremonyDeployer` binds each once (`bindGovernor`,
+///         `bindSunset`, `bindMinter`, `bindPause`), then calls `seal()`, after which it has no
+///         power at all. Nothing governed (setters, freeze) and no commit works before the seal.
+///
+///         Named pause (A2C-08, IPausable): `commit` is this contract's named function; while the
+///         EmergencyPause holds it (at most 72 h, auto-expiring, ends at the sunset) no new
+///         commitments land. Revocations and mints are not paused.
+///
+///         Guardian (A2C-07). Until the PrivilegedSunset expiry the guardian may FREEZE an
+///         attestor at once: no commits, no mints, and its roots stop verifying (hasScope false).
+///         Only an Attestor-class proposal unfreezes (or removes) it. A frozen or removed
+///         attestor's key cannot revoke (its roots already stop verifying); an Attestor-class
+///         proposal revokes on its behalf with `revokeFor` (TOK1B lead decision 2026-11-30).
+contract AttestorRegistry is IAttestorRegistry {
+    using Checkpoints for Checkpoints.Trace208;
+    // ── scopes (single bits of the scope bitmap) ───────────────────────
+
+    uint8 public constant SCOPE_KYC_INDIVIDUAL = 1;
+    uint8 public constant SCOPE_KYB_ORG = 2;
+    uint8 public constant SCOPE_DEVICE = 4;
+    uint8 internal constant ALL_SCOPES = 7;
+
+    /// @notice SbtGovernor.ProposalClass.Attestor.
+    uint8 public constant ATTESTOR_CLASS = 2;
+
+    /// @notice BN254 scalar field order; every commitment, root and nullifier is a field element.
+    uint256 public constant SNARK_SCALAR_FIELD =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+
+    uint16 internal constant BPS = 10_000;
+
+    // ── storage (INV-I1: no identity data) ─────────────────────────────
+
+    struct Attestor {
+        bool active;
+        uint8 scopes;
+        uint32 mintCap; // mints per epoch
+        uint16 govCapBps; // INV-I8 cap for attestor-governance votes
+        bool known; // ever added (keeps parameters readable after removal)
+        bool frozen; // guardian freeze (A2C-07)
+    }
+
+    /// @notice Construction inputs (genesis builder; owner 2026-11-30 06:45Z bounds).
+    struct Bounds {
+        address guardian; // the transitional guardian (G.7), freeze power only
+        uint64 mintEpochSeconds; // owner 06:45Z: 3,600
+        uint32 maxMintCap; // owner 06:45Z: 500
+        uint16 maxGovCapBps; // owner 06:45Z: 3,300
+    }
+
+    /// @notice A block-0 attestor seeded by the constructor.
+    struct InitialAttestor {
+        address attestor;
+        uint8 scopes;
+        uint32 mintCap;
+        uint16 govCapBps;
+    }
+
+    struct Tree {
+        uint256 root; // current commitment root (0 = none posted)
+        uint256 count; // commitments posted
+        bytes32 log; // keccak chain over every added commitment, in order
+        uint256 revoked; // commitments revoked
+        bytes32 revLog; // keccak chain over every revoked commitment, in order
+        uint64 lastRevocationAt;
+    }
+
+    struct RootState {
+        bool known; // ever posted
+        uint64 supersededAt; // 0 while current; else when a later root replaced it
+    }
+
+    struct Leaf {
+        bool added;
+        bool revoked;
+    }
+
+    /// @notice Length of a mint-cap epoch in seconds. Owner 2026-11-30 06:45Z: 3,600 s.
+    uint64 public immutable mintEpochSeconds;
+    /// @notice Upper bound on any attestor's mints per epoch. Owner 2026-11-30 06:45Z: 500.
+    uint32 public immutable maxMintCap;
+    /// @notice Upper bound on any attestor's governance share cap (INV-I8), basis points of the
+    ///         live electorate. Owner 2026-11-30 06:45Z: 3,300 (the attestor-class quorum sits
+    ///         below it).
+    uint16 public immutable maxGovCapBps;
+    /// @notice The ceremony key: binds the cyclic peers once, then seals; no other power.
+    address public immutable ceremonyDeployer;
+    /// @notice May freeze an attestor while `sunset.privilegedActive()`.
+    address public immutable guardian;
+    /// @notice The only caller of the setters, and only inside an Attestor-class execution.
+    ///         Bound once by the ceremonyDeployer.
+    IAttestorClassGovernor public governor;
+    /// @notice PrivilegedSunset, bound once by the ceremonyDeployer.
+    IGuardianSunset public sunset;
+    /// @notice EmergencyPause (IPausable), bound once by the ceremonyDeployer.
+    IPausable public pause;
+    /// @notice True once every bind is done; nothing can be bound after.
+    bool public isSealed;
+    /// INV-I8 cap per attestor over time (govCapBpsAt), for countedForAttestorVoteAt (#567).
+    mapping(address => Checkpoints.Trace208) private _govCapHistory;
+
+    mapping(address => Attestor) private _attestors;
+    mapping(address => mapping(uint8 => Tree)) private _trees;
+    mapping(address => mapping(uint8 => mapping(uint256 => RootState))) private _rootState;
+    mapping(address => mapping(uint8 => mapping(uint256 => Leaf))) private _leaves;
+    mapping(uint8 => mapping(uint256 => bool)) private _nullifierUsed;
+    mapping(address => mapping(uint256 => uint32)) private _mintsInEpoch;
+
+    /// @notice The contract allowed to consume mints in each scope.
+    mapping(uint8 => address) public minterOf;
+
+    // ── errors ─────────────────────────────────────────────────────────
+
+    error ZeroAddress();
+    error InvalidScope();
+    error InvalidMintCap();
+    error InvalidGovCap();
+    error InvalidEpoch();
+    error InvalidFieldElement();
+    error EmptyBatch();
+    error AttestorActive(address attestor);
+    error UnknownAttestor(address attestor);
+    error NotActiveAttestor(address attestor);
+    error OutOfScope(address attestor, uint8 scope);
+    error AlreadyCommitted(uint256 commitment);
+    error UnknownCommitment(uint256 commitment);
+    error AlreadyRevoked(uint256 commitment);
+    error RootAlreadyUsed(uint256 root);
+    error NonzeroEmptyRoot(uint256 root);
+    error NotMinter(address caller);
+    error NullifierUsed(uint256 nullifier);
+    error MintCapReached(address attestor);
+    error NotAttestorClass(address caller);
+    error NotGuardian(address caller);
+    error GuardianExpired();
+    error AttestorFrozen(address attestor);
+    error NotCeremonyDeployer(address caller);
+    error AlreadyBound();
+    error BindMissing();
+    error Sealed();
+    error NotSealed();
+
+    // ── events (public log; no identity data) ──────────────────────────
+
+    event AttestorAdded(address indexed attestor, uint8 scopes, uint32 mintCap, uint16 govCapBps);
+    event AttestorRemoved(address indexed attestor);
+    event ScopesSet(address indexed attestor, uint8 scopes);
+    event MintCapSet(address indexed attestor, uint32 mintCap);
+    event GovCapSet(address indexed attestor, uint16 govCapBps);
+    /// The gov-cap checkpoint written for `attestor` (previous and new value, from Checkpoints.push).
+    event GovCapCheckpointed(address indexed attestor, uint256 previousBps, uint256 currentBps);
+    event MinterSet(uint8 indexed scope, address indexed minter);
+    event AttestorFrozenByGuardian(address indexed attestor);
+    event AttestorUnfrozen(address indexed attestor);
+    event GovernorBound(address indexed governor);
+    event SunsetBound(address indexed sunset);
+    event RegistrySealed();
+    event PauseBound(address indexed pause);
+    event CommitmentsAdded(
+        address indexed attestor,
+        uint8 indexed scope,
+        uint256 firstIndex,
+        uint256[] commitments,
+        uint256 newRoot,
+        bytes32 log
+    );
+    event CommitmentsRevoked(
+        address indexed attestor, uint8 indexed scope, uint256[] commitments, uint256 newRoot, bytes32 revLog
+    );
+    event MintConsumed(address indexed attestor, uint8 indexed scope, uint256 indexed nullifier, uint256 epoch);
+
+    // ── construction ───────────────────────────────────────────────────
+
+    /// Bounds are constructor inputs until TOK-ECON-B's generated constants land (salt-economics
+    /// keys attestor_mint_epoch_seconds, attestor_mint_cap_per_epoch, attestor gov share cap);
+    /// the genesis builder passes the owner's 06:45Z values: 3600, 500, 3300.
+    /// @param ceremonyDeployer_ the ceremony key (explicit: under CREATE2 msg.sender is the factory)
+    /// @param bnd               guardian and the bounds
+    /// @param initial           block-0 attestors, each within the bounds
+    constructor(address ceremonyDeployer_, Bounds memory bnd, InitialAttestor[] memory initial) {
+        if (ceremonyDeployer_ == address(0) || bnd.guardian == address(0)) revert ZeroAddress();
+        ceremonyDeployer = InitialAdmin.check(ceremonyDeployer_);
+        guardian = InitialAdmin.check(bnd.guardian);
+        if (bnd.mintEpochSeconds == 0) revert InvalidEpoch();
+        if (bnd.maxMintCap == 0) revert InvalidMintCap();
+        if (bnd.maxGovCapBps > BPS) revert InvalidGovCap();
+        mintEpochSeconds = bnd.mintEpochSeconds;
+        maxMintCap = bnd.maxMintCap;
+        maxGovCapBps = bnd.maxGovCapBps;
+        for (uint256 i; i < initial.length; ++i) {
+            InitialAttestor memory x = initial[i];
+            _addAttestor(x.attestor, x.scopes, x.mintCap, x.govCapBps);
+        }
+    }
+
+    // ── block-0 binds (ceremonyDeployer only, each once, then seal) ────
+
+    modifier onlyCeremonyUnsealed() {
+        if (msg.sender != ceremonyDeployer) revert NotCeremonyDeployer(msg.sender);
+        if (isSealed) revert Sealed();
+        _;
+    }
+
+    function bindGovernor(address governor_) external onlyCeremonyUnsealed {
+        if (governor_ == address(0)) revert ZeroAddress();
+        if (address(governor) != address(0)) revert AlreadyBound();
+        governor = IAttestorClassGovernor(governor_);
+        emit GovernorBound(governor_);
+    }
+
+    function bindSunset(address sunset_) external onlyCeremonyUnsealed {
+        if (sunset_ == address(0)) revert ZeroAddress();
+        if (address(sunset) != address(0)) revert AlreadyBound();
+        sunset = IGuardianSunset(sunset_);
+        emit SunsetBound(sunset_);
+    }
+
+    /// @notice Binds MemberSBT v2 as the KYC-individual minter (later changes: Attestor class).
+    function bindMinter(address kycMinter) external onlyCeremonyUnsealed {
+        if (kycMinter == address(0)) revert ZeroAddress();
+        if (minterOf[SCOPE_KYC_INDIVIDUAL] != address(0)) revert AlreadyBound();
+        _setMinter(SCOPE_KYC_INDIVIDUAL, kycMinter);
+    }
+
+    /// @notice Binds the EmergencyPause (IPausable) that may hold `commit`.
+    function bindPause(IPausable pause_) external onlyCeremonyUnsealed {
+        if (address(pause_) == address(0)) revert ZeroAddress();
+        if (address(pause) != address(0)) revert AlreadyBound();
+        pause = pause_;
+        emit PauseBound(address(pause_));
+    }
+
+    /// @notice Ends the ceremony: every bind must be done; the deployer keeps no power.
+    function seal() external onlyCeremonyUnsealed {
+        if (
+            address(governor) == address(0) || address(sunset) == address(0)
+                || minterOf[SCOPE_KYC_INDIVIDUAL] == address(0) || address(pause) == address(0)
+        ) revert BindMissing();
+        isSealed = true;
+        emit RegistrySealed();
+    }
+
+    /// @dev Only SbtGovernor, only while it executes a passed Attestor-class proposal (A2C-06).
+    modifier onlyAttestorClass() {
+        if (!isSealed) revert NotSealed();
+        if (msg.sender != address(governor) || !governor.isExecuting(ATTESTOR_CLASS)) {
+            revert NotAttestorClass(msg.sender);
+        }
+        _;
+    }
+
+    // ── governance ─────────────────────────────────────────────────────
+
+    /// @notice Governs in a new attestor, or re-adds a removed one with fresh parameters.
+    function addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) external onlyAttestorClass {
+        _addAttestor(attestor, scopes, cap, govCap);
+    }
+
+    function _addAttestor(address attestor, uint8 scopes, uint32 cap, uint16 govCap) internal {
+        if (attestor == address(0)) revert ZeroAddress();
+        _requireScopes(scopes);
+        if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
+        if (govCap > maxGovCapBps) revert InvalidGovCap();
+        Attestor storage a = _attestors[attestor];
+        if (a.active) revert AttestorActive(attestor);
+        a.active = true;
+        a.known = true;
+        a.frozen = false;
+        a.scopes = scopes;
+        a.mintCap = cap;
+        a.govCapBps = govCap;
+        _recordGovCap(attestor, govCap);
+        emit AttestorAdded(attestor, scopes, cap, govCap);
+    }
+
+    /// @notice Removes an attestor: its roots freeze; no commits, revocations or mints by its key.
+    function removeAttestor(address attestor) external onlyAttestorClass {
+        Attestor storage a = _attestors[attestor];
+        if (!a.active) revert NotActiveAttestor(attestor);
+        a.active = false;
+        emit AttestorRemoved(attestor);
+    }
+
+    function setScopes(address attestor, uint8 scopes) external onlyAttestorClass {
+        _requireScopes(scopes);
+        _requireKnown(attestor).scopes = scopes;
+        emit ScopesSet(attestor, scopes);
+    }
+
+    function setMintCap(address attestor, uint32 cap) external onlyAttestorClass {
+        if (cap == 0 || cap > maxMintCap) revert InvalidMintCap();
+        _requireKnown(attestor).mintCap = cap;
+        emit MintCapSet(attestor, cap);
+    }
+
+    function setGovCapBps(address attestor, uint16 govCap) external onlyAttestorClass {
+        if (govCap > maxGovCapBps) revert InvalidGovCap();
+        _requireKnown(attestor).govCapBps = govCap;
+        _recordGovCap(attestor, govCap);
+        emit GovCapSet(attestor, govCap);
+    }
+
+    /// @notice Names the contract that may consume mints in `scope`. Nullifiers live here, so a
+    ///         new minter can never re-use one consumed through the old minter.
+    function setMinter(uint8 scope, address minter) external onlyAttestorClass {
+        _setMinter(scope, minter);
+    }
+
+    function _setMinter(uint8 scope, address minter) internal {
+        _requireSingleScope(scope);
+        if (minter == address(0)) revert ZeroAddress();
+        minterOf[scope] = minter;
+        emit MinterSet(scope, minter);
+    }
+
+    /// @notice Lifts a guardian freeze (Attestor-class proposal only).
+    function unfreezeAttestor(address attestor) external onlyAttestorClass {
+        _requireKnown(attestor).frozen = false;
+        emit AttestorUnfrozen(attestor);
+    }
+
+    // ── guardian (A2C-07) ──────────────────────────────────────────────
+
+    /// @notice Freezes `attestor` at once (no commits, no mints, roots stop verifying). Guardian
+    ///         only, and only until the PrivilegedSunset expiry. Its key cannot revoke while frozen (revokeFor).
+    function freezeAttestor(address attestor) external {
+        if (msg.sender != guardian) revert NotGuardian(msg.sender);
+        if (!isSealed) revert NotSealed();
+        if (!sunset.privilegedActive()) revert GuardianExpired();
+        _requireKnown(attestor).frozen = true;
+        emit AttestorFrozenByGuardian(attestor);
+    }
+
+    function isFrozen(address attestor) external view returns (bool) {
+        return _attestors[attestor].frozen;
+    }
+
+    // ── attestor actions ───────────────────────────────────────────────
+
+    /// @notice Appends a batch of identity commitments to the caller's tree for `scope` and posts
+    ///         the tree's new root. INV-I4: caller must be active and hold `scope`.
+    function commit(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
+        if (!isSealed) revert NotSealed();
+        if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
+        _requireActiveInScope(msg.sender, scope);
+        uint256 n = commitments.length;
+        if (n == 0) revert EmptyBatch();
+
+        Tree storage t = _trees[msg.sender][scope];
+        mapping(uint256 => Leaf) storage leaves = _leaves[msg.sender][scope];
+        bytes32 h = t.log;
+        for (uint256 i; i < n; ++i) {
+            uint256 c = commitments[i];
+            _requireField(c);
+            if (leaves[c].added) revert AlreadyCommitted(c);
+            leaves[c].added = true;
+            h = keccak256(abi.encode(h, c));
+        }
+        uint256 first = t.count;
+        t.count = first + n;
+        t.log = h;
+        _postRoot(msg.sender, scope, t, newRoot);
+        emit CommitmentsAdded(msg.sender, scope, first, commitments, newRoot, h);
+    }
+
+    /// @notice Revokes the caller's own commitments in `scope` (their leaves are zeroed in the
+    ///         off-chain tree) and posts the tree's new root. Only an active, unfrozen attestor:
+    ///         removal and freezing answer a compromised key, which must not be able to zero every
+    ///         leaf or reset every member's payout clock (TOK-REV-6/9 on #521; TOK1B lead decision
+    ///         2026-11-30). Its roots already stop verifying; revocations for it go through
+    ///         `revokeFor` (Attestor-class proposal). Revoking the last live leaf posts root 0, the
+    ///         empty tree, which is never a known root (A2K-06).
+    function revoke(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
+        _requireSingleScope(scope);
+        Attestor storage a = _attestors[msg.sender];
+        if (!a.active) revert NotActiveAttestor(msg.sender);
+        if (a.frozen) revert AttestorFrozen(msg.sender);
+        _revoke(msg.sender, scope, commitments, newRoot);
+    }
+
+    /// @notice Revokes `attestor`'s commitments in `scope` on its behalf (a removed or frozen
+    ///         attestor, or a sanctions revocation). Attestor-class proposal only.
+    function revokeFor(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot)
+        external
+        onlyAttestorClass
+    {
+        _requireSingleScope(scope);
+        _requireKnown(attestor);
+        _revoke(attestor, scope, commitments, newRoot);
+    }
+
+    function _revoke(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot) internal {
+        uint256 n = commitments.length;
+        if (n == 0) revert EmptyBatch();
+
+        Tree storage t = _trees[attestor][scope];
+        mapping(uint256 => Leaf) storage leaves = _leaves[attestor][scope];
+        bytes32 h = t.revLog;
+        for (uint256 i; i < n; ++i) {
+            uint256 c = commitments[i];
+            Leaf storage leaf = leaves[c];
+            if (!leaf.added) revert UnknownCommitment(c);
+            if (leaf.revoked) revert AlreadyRevoked(c);
+            leaf.revoked = true;
+            h = keccak256(abi.encode(h, c));
+        }
+        t.revoked += n;
+        t.revLog = h;
+        t.lastRevocationAt = uint64(block.timestamp);
+        if (t.count <= t.revoked) {
+            // revoked never exceeds count: the tree is empty
+            if (newRoot != 0) revert NonzeroEmptyRoot(newRoot);
+            _postEmptyRoot(attestor, scope, t);
+        } else {
+            _postRoot(attestor, scope, t, newRoot);
+        }
+        emit CommitmentsRevoked(attestor, scope, commitments, newRoot, h);
+    }
+
+    // ── minter ─────────────────────────────────────────────────────────
+
+    /// @inheritdoc IAttestorRegistry
+    function consumeMint(uint8 scope, address attestor, uint256 nullifier) external {
+        if (msg.sender != minterOf[scope] || msg.sender == address(0)) revert NotMinter(msg.sender);
+        _requireActiveInScope(attestor, scope);
+        _requireField(nullifier);
+        if (_nullifierUsed[scope][nullifier]) revert NullifierUsed(nullifier);
+
+        uint256 epoch = block.timestamp / mintEpochSeconds;
+        uint32 minted = _mintsInEpoch[attestor][epoch];
+        if (minted >= _attestors[attestor].mintCap) revert MintCapReached(attestor);
+
+        _nullifierUsed[scope][nullifier] = true;
+        _mintsInEpoch[attestor][epoch] = minted + 1;
+        emit MintConsumed(attestor, scope, nullifier, epoch);
+    }
+
+    // ── IMembershipRootSource ──────────────────────────────────────────
+
+    /// @inheritdoc IMembershipRootSource
+    function rootStatus(address attestor, uint8 credScope, uint256 root)
+        external
+        view
+        returns (bool known, uint64 supersededAt)
+    {
+        RootState storage r = _rootState[attestor][credScope][root];
+        return (r.known, r.supersededAt);
+    }
+
+    /// @inheritdoc IMembershipRootSource
+    function hasScope(address attestor, uint8 scope) public view returns (bool) {
+        Attestor storage a = _attestors[attestor];
+        return a.active && !a.frozen && _isSingleScope(scope) && (a.scopes & scope) != 0;
+    }
+
+    /// @inheritdoc IMembershipRootSource
+    function lastRevocationAt(address attestor, uint8 credScope) external view returns (uint64) {
+        return _trees[attestor][credScope].lastRevocationAt;
+    }
+
+    // ── other views ────────────────────────────────────────────────────
+
+    function isActive(address attestor) external view returns (bool) {
+        return _attestors[attestor].active;
+    }
+
+    function scopesOf(address attestor) external view returns (uint8) {
+        return _attestors[attestor].scopes;
+    }
+
+    function mintCap(address attestor) external view returns (uint32) {
+        return _attestors[attestor].mintCap;
+    }
+
+    /// @inheritdoc IAttestorRegistry
+    function govCapBps(address attestor) external view returns (uint16) {
+        return _attestors[attestor].govCapBps;
+    }
+
+    /// @inheritdoc IAttestorRegistry
+    function govCapBpsAt(address attestor, uint64 t) external view returns (uint16) {
+        uint48 k = t > type(uint48).max ? type(uint48).max : uint48(t);
+        return uint16(_govCapHistory[attestor].upperLookup(k));
+    }
+
+    function commitmentRoot(address attestor, uint8 scope) external view returns (uint256) {
+        return _trees[attestor][scope].root;
+    }
+
+    function commitmentCount(address attestor, uint8 scope) external view returns (uint256) {
+        return _trees[attestor][scope].count;
+    }
+
+    function commitmentLog(address attestor, uint8 scope) external view returns (bytes32) {
+        return _trees[attestor][scope].log;
+    }
+
+    function revocationCount(address attestor, uint8 scope) external view returns (uint256) {
+        return _trees[attestor][scope].revoked;
+    }
+
+    function revocationLog(address attestor, uint8 scope) external view returns (bytes32) {
+        return _trees[attestor][scope].revLog;
+    }
+
+    function commitmentInfo(address attestor, uint8 scope, uint256 commitment)
+        external
+        view
+        returns (address committedBy, uint8 inScope, bool revoked)
+    {
+        Leaf storage leaf = _leaves[attestor][scope][commitment];
+        if (!leaf.added) return (address(0), 0, false);
+        return (attestor, scope, leaf.revoked);
+    }
+
+    function isNullifierUsed(uint8 scope, uint256 nullifier) external view returns (bool) {
+        return _nullifierUsed[scope][nullifier];
+    }
+
+    function currentEpoch() public view returns (uint256) {
+        return block.timestamp / mintEpochSeconds;
+    }
+
+    function mintsThisEpoch(address attestor) external view returns (uint32) {
+        return _mintsInEpoch[attestor][currentEpoch()];
+    }
+
+    // ── internals ──────────────────────────────────────────────────────
+
+    /// @dev A root is posted once; the previous current root is stamped superseded now.
+    function _postRoot(address attestor, uint8 scope, Tree storage t, uint256 newRoot) internal {
+        _requireField(newRoot);
+        mapping(uint256 => RootState) storage st = _rootState[attestor][scope];
+        if (st[newRoot].known) revert RootAlreadyUsed(newRoot);
+        uint256 old = t.root;
+        if (old != 0) st[old].supersededAt = uint64(block.timestamp);
+        st[newRoot].known = true;
+        t.root = newRoot;
+    }
+
+    /// Every leaf is revoked: the tree is empty. The last root is superseded and the root is 0,
+    /// which is never marked known, so no proof can name it (A2K-06).
+    function _postEmptyRoot(address attestor, uint8 scope, Tree storage t) internal {
+        uint256 old = t.root;
+        if (old != 0) _rootState[attestor][scope][old].supersededAt = uint64(block.timestamp);
+        t.root = 0;
+    }
+
+    function _requireActiveInScope(address attestor, uint8 scope) internal view {
+        _requireSingleScope(scope);
+        Attestor storage a = _attestors[attestor];
+        if (!a.active) revert NotActiveAttestor(attestor);
+        if (a.frozen) revert AttestorFrozen(attestor);
+        if ((a.scopes & scope) == 0) revert OutOfScope(attestor, scope);
+    }
+
+    function _requireKnown(address attestor) internal view returns (Attestor storage a) {
+        a = _attestors[attestor];
+        if (!a.known) revert UnknownAttestor(attestor);
+    }
+
+    function _isSingleScope(uint8 scope) internal pure returns (bool) {
+        return scope != 0 && (scope & ~ALL_SCOPES) == 0 && (scope & (scope - 1)) == 0;
+    }
+
+    function _requireSingleScope(uint8 scope) internal pure {
+        if (!_isSingleScope(scope)) revert InvalidScope();
+    }
+
+    function _requireScopes(uint8 scopes) internal pure {
+        if (scopes == 0 || (scopes & ~ALL_SCOPES) != 0) revert InvalidScope();
+    }
+
+    /// Writes the cap checkpoint and emits both values Checkpoints.push returns, so none is
+    /// dropped (TOK-REV-9 P1 on #521: fixed, not triaged).
+    function _recordGovCap(address attestor, uint16 govCap) internal {
+        (uint208 previous, uint208 current) = _govCapHistory[attestor].push(uint48(block.timestamp), govCap);
+        emit GovCapCheckpointed(attestor, previous, current);
+    }
+
+    function _requireField(uint256 x) internal pure {
+        if (x == 0 || x >= SNARK_SCALAR_FIELD) revert InvalidFieldElement();
+    }
+}
