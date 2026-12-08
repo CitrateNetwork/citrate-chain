@@ -18,10 +18,13 @@ licence = "MIT OR Apache-2.0"
 #     { git = "file://<abs>/Plonky3", rev = "<rev>" }
 #   cargo vendor --versioned-dirs vendor
 #   python3 scripts/ci/plonky3_vendor.py normalize vendor third_party/plonky3
+#   python3 scripts/ci/plonky3_vendor.py verify-patches vendor   (proves: copy == upstream + patches)
 # normalize keeps src/, testdata/ (p3-keccak's NIST vectors, read by a cfg(test) module),
 # README.md, CHANGELOG.md and the manifest; it drops tests/, benches/, examples/ and every
-# dev-dependency / test / bench / example target (the dev-dependencies are where p3-bn254 appears upstream). No source file
-# is edited. MANIFEST.sha256 records every vendored byte.
+# dev-dependency / test / bench / example target (the dev-dependencies are where p3-bn254 appears upstream). It then
+# applies the reviewed patches in patches/ (listed with their sha256 in patches/SERIES, each with a
+# [patches] entry below), strictly: exact context, no fuzz. MANIFEST.sha256 records every vendored
+# byte after patching. No file is ever edited in place.
 direct = [
   "air", "challenger", "commit", "dft", "field", "fri", "keccak", "koala-bear",
   "matrix", "maybe-rayon", "merkle-tree", "poseidon2", "poseidon2-air", "security",
@@ -36,7 +39,16 @@ transitive = ["mds", "monty-31", "poseidon1", "util"]
 # Hiding mode (HidingFriPcs, MerkleTreeHidingMmcs) postdates the only upstream audit
 # (Least Authority, 2024); it is in scope of the B21 M7 independent review.
 # Updating the pin: a reviewed PR that re-runs the steps above at the new rev, with
-# the upstream diff summarised in the PR body. Never edit a vendored file in place.
+# the upstream diff summarised in the PR body, and re-bases every patch (a patch that no
+# longer applies fails normalize). Never edit a vendored file in place: a change is a new
+# patch in patches/ with a SERIES line, a [patches] entry, an independent class-C review,
+# and a place in the external audit scope.
+
+[patches]
+# One entry per file in patches/SERIES, in apply order. Every patch is in the external
+# (pre-genesis) audit scope of the STARK circuit + 0x0131 (owner decision R3.10).
+"0001-fri-independent-batching-coefficients.patch" = { crates = ["fri"], audit = "external, pre-genesis", why = "Lead decision 1 (2026-12-08): proven soundness may not count grinding. Upstream TwoAdicFriPcs batches every (function, opening point) pair with the powers of ONE challenge alpha, a degree-(k-1) curve whose proximity-gap error carries a factor (k-1); for the membership AIR that capped the batch-combination term at 193.5 bits without the 10-bit batch PoW (quantum 96.8 < 100). The patch draws k-1 independent extension-field coefficients (c_0 = 1) as one fixed-length transcript step after the claims and the batch grind, and every pair uses its own coefficient (one global ladder across heights). Prover (open), verifier (open_inputs, verify_fri), and the PCS transcript description change; proofs are not compatible with upstream. Derivation: docs/precompiles/STARK_SOUNDNESS.md." }
+"0002-security-independent-batching-term.patch" = { crates = ["security"], audit = "external, pre-genesis", why = "The p3-security calculator charges the batch-combination term with the curve factor (k-1). Adds BatchCoefficients::{Powers, Independent} and proven/conjectured_security_report_with_batching; Independent evaluates the same proximity-gap formula at the line value (factor one, BCI+20 Theorem 1.6). The existing entry points keep Powers (conservative). Calculator only: never on the verifier path." }
 
 [advisories]
 # Published advisories reviewed against this rev (GHSA ids of Plonky3/Plonky3, RustSec ids
@@ -46,7 +58,7 @@ reviewed = [
   # 2026-12-08 STARK-CHAIN, against rev 0d803737 (v0.8.0+224, 2026-10-26):
   "GHSA-vj64-rjf3-w3v7",  # p3-challenger MultiField32Challenger, vuln < 0.4.3 / < 0.5.3; pin is 0.8.0, and we use SerializingChallenger32 (not MultiField32)
   "GHSA-3g92-f9ch-qjcm",  # sponge construction, vuln < 0.6; pin is 0.8.0
-  "GHSA-f69f-5fx9-w9r9",  # FRI final polynomial degree check, vuln <= ad4fd24c (2025-05-21); ad4fd24c is an ancestor of the pin, fix is in
+  "GHSA-f69f-5fx9-w9r9",  # FRI final polynomial degree check + unrandomized roll-in, vuln <= ad4fd24c (2025-05-21); fixed by e784f449 (2025-06-03, the advisory's patch commit), which is an ancestor of the pin (pin is 1208 commits ahead, 0 behind; GitHub compare API 2026-12-08)
   "GHSA-m23j-cj9m-ppg9",  # FRI size checks, fixed in 367f7613 (2025-03-28), an ancestor of the pin
   "GHSA-vrmm-4mm5-38vm",  # opened values not in transcript, fixed in b5ec4d96 (2025-01-27), an ancestor of the pin
 ]
