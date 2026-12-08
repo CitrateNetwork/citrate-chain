@@ -245,6 +245,19 @@ fn config_validation_mirrors_contract_codes() {
     let mut c = ok.clone();
     c.guardian_cosigners = vec![c.signer_cosigners[0], c.signer_cosigners[0]];
     assert_eq!(code(&c), 16);
+    // The contract checks signers and guardians one index at a time, so with several broken
+    // rules the first failing index decides (sharp-edges pass, 2026-12-08).
+    let mut c = ok.clone();
+    c.signers = vec![[0x11; 32], [0x22; 32], [0x23; 32]];
+    c.signer_cosigners = vec![[0xa1; 20], [0xa1; 20], [0; 20]];
+    assert_eq!(code(&c), 15, "duplicate at index 1 before zero at index 2");
+    let mut c = ok.clone();
+    c.guardians = vec![[0x22; 32], [0x21; 32]];
+    assert_eq!(
+        code(&c),
+        10,
+        "guardian 0 is a signer before guardian 1 is out of order"
+    );
 }
 
 /// `PQAccountGolden.t.sol::test_storage_layout_golden` asserts the same words against the
