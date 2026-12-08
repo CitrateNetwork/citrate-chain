@@ -15,11 +15,12 @@ pragma solidity ^0.8.26;
 ///         weight within the revocation time limit d (INV-W1, INV-I7).
 interface IMembershipRootSource {
     /// @notice Status of a root in `attestor`'s tree for credential scope `credScope`.
-    /// @param root The root's key: keccak256 of its canonical 48-byte encoding (12 x uint32 BE).
+    /// @param root The root's canonical 48-byte encoding (12 x uint32 BE, each limb < p). Any
+    ///        other value (another length, the zero digest) was never posted and reads unknown.
     /// @return known True iff the attestor ever posted that root for `credScope`.
     /// @return supersededAt 0 while `root` is the attestor's current root for `credScope`;
     ///         otherwise the block timestamp at which a later root replaced it.
-    function rootStatus(address attestor, uint8 credScope, bytes32 root)
+    function rootStatus(address attestor, uint8 credScope, bytes calldata root)
         external
         view
         returns (bool known, uint64 supersededAt);
