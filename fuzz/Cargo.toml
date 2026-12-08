@@ -141,3 +141,8 @@ doc = false
 name = "fuzz_ecvrf_soundness"
 path = "fuzz_targets/fuzz_ecvrf_soundness.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_fragment_reassembly"
+path = "fuzz_targets/fuzz_fragment_reassembly.rs"
+doc = false
