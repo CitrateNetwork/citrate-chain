@@ -7,7 +7,7 @@
 // the contract, the precompile and the FIPS 204 contexts fit together.
 //
 // Bytecode: `tests/fixtures/pq_account/*.creation.hex` is `forge inspect ...
-// bytecode` (forge 1.8.3, repo foundry.toml: solc 0.8.36, via-IR, 200 runs,
+// bytecode` (forge 1.9.0, repo foundry.toml settings: solc 0.8.36, via-IR, 200 runs,
 // cancun, no metadata). `sources_match_the_compiled_fixture` refuses a source
 // change that did not regenerate the fixture (SHA-256 of each .sol below).
 //
@@ -33,7 +33,7 @@ const ENTRY_POINT: [u8; 20] = [0xE9; 20];
 const DEPLOYER: [u8; 20] = [0xD0; 20];
 const SINK: [u8; 20] = [0x51; 20];
 
-/// SHA-256 of the sources the fixture was compiled from (chain#618 @9cbfd79e).
+/// SHA-256 of the sources the fixture was compiled from (chain#618 @235bcd71).
 const SOURCES: [(&str, &str); 3] = [
     (
         "MLDSA65.sol",
@@ -41,7 +41,7 @@ const SOURCES: [(&str, &str); 3] = [
     ),
     (
         "PQAccount.sol",
-        "3e14a2384c2130bce161af971d9066ee5cd72813331d0173087cbd037d7b4e6e",
+        "10775688620ec7d205cacb94ad4379d0ce85d153b63dd25283df457006d364e1",
     ),
     (
         "PQAccountFactory.sol",
