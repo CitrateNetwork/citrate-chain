@@ -5,6 +5,9 @@
 // then run the application Hello/HelloAck over the encrypted channel.
 
 use crate::fragment::{self, Reassembler};
+// Inbound handshakes in flight are bounded globally, per address and per
+// IPv4 /24 / IPv6 /48; a slot is held only for the handshake.
+use crate::handshake_slots::{HandshakeSlot, HandshakeSlots};
 use crate::noise::{self, HandshakeMode, NoiseKeypair, NoiseSession};
 use crate::peer::{Direction, Peer, PeerId, PeerInfo, PeerManager};
 use crate::protocol::{NetworkMessage, ProtocolVersion};
@@ -137,10 +140,6 @@ const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// peer that stops after message 1 held its task and buffers indefinitely.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Inbound handshakes in flight at once, across all source addresses. The
-/// per-IP accept limiter bounds one address; this bounds many addresses (an
-/// IPv6 prefix supplies plenty). A permit is held only for the handshake.
-const MAX_INBOUND_HANDSHAKES: usize = 64;
 
 /// Can `msg` (serialized to `len` bytes) go out as one Noise message?
 ///
@@ -348,7 +347,7 @@ impl NetworkTransport {
         let mode = self.handshake_mode.clone();
         let allowed = self.allowed_peers.clone();
         refuse_plaintext_when_hybrid(&mode, noise_kp.is_some())?;
-        let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_HANDSHAKES));
+        let handshake_slots = HandshakeSlots::default();
 
         // CHAIN-B-A007 / NET-M7: per-IP inbound accept rate limiter. The PT-11
         // at-capacity check below stops a flood only once the peer table is
@@ -393,14 +392,17 @@ impl NetworkTransport {
                         let pm = pm.clone();
                         let local_id = local_id.clone();
                         let params = params.clone();
-                        // Global cap on inbound handshakes in flight.
-                        let Ok(handshake_slot) = handshake_slots.clone().try_acquire_owned() else {
-                            debug!(
-                                "Rejecting inbound from {} — {} handshakes already in flight",
-                                remote, MAX_INBOUND_HANDSHAKES
-                            );
-                            drop(stream);
-                            continue;
+                        // In-flight handshake limits: global, per address, per prefix.
+                        let handshake_slot = match handshake_slots.try_acquire(remote.ip()) {
+                            Ok(slot) => slot,
+                            Err(limit) => {
+                                debug!(
+                                    "Rejecting inbound from {} — handshake slots exhausted ({:?} limit)",
+                                    remote, limit
+                                );
+                                drop(stream);
+                                continue;
+                            }
                         };
 
                         let noise_kp = noise_kp.clone();
@@ -531,7 +533,7 @@ async fn handle_inbound(
     params: HandshakeParams,
     noise_keypair: Option<Arc<NoiseKeypair>>,
     mode: HandshakeMode,
-    handshake_slot: tokio::sync::OwnedSemaphorePermit,
+    handshake_slot: HandshakeSlot,
     allowed_peers: Arc<HashSet<String>>,
 ) -> Result<(), NetworkError> {
     // Noise handshake (if enabled; always, and hybrid, on a TOK1B genesis),
@@ -1422,7 +1424,7 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(MAX_INBOUND_HANDSHAKES, 64);
+        assert_eq!(crate::handshake_slots::MAX_INFLIGHT, 64);
     }
 
     #[tokio::test]

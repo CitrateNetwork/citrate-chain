@@ -74,6 +74,7 @@ pub mod bootnode;
 pub mod discovery;
 pub mod fragment;
 pub mod gossip;
+pub mod handshake_slots;
 pub mod inbound;
 pub mod learning_messages;
 pub mod nat;
