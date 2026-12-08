@@ -334,7 +334,8 @@ impl Default for GenesisConfig {
         ];
 
         Self {
-            chain_id: 40204, // Testnet beta
+            // A devnet: the TOK1B chain id builds only the TOK1B genesis (crosswalk X19).
+            chain_id: DEVNET_CHAIN_ID,
             accounts: test_accounts,
             treasury_address: treasury,
             team_allocations: HashMap::new(), // No team allocations for testnet
@@ -345,8 +346,18 @@ impl Default for GenesisConfig {
 }
 
 impl GenesisConfig {
-    /// Create mainnet genesis configuration
-    pub fn mainnet() -> Self {
+    /// The legacy `mainnet` profile: refused by a build with the TOK1B cap (crosswalk X19,
+    /// chain#541 review), like r1006 and r1007; the layout stays readable through
+    /// [`Self::mainnet_layout`] (the RELEASE_GENESIS reproduction test).
+    pub fn mainnet() -> Result<Self, GenesisError> {
+        if let Some(why) = retired_profile("mainnet") {
+            return Err(GenesisError::Retired(why));
+        }
+        Ok(Self::mainnet_layout())
+    }
+
+    /// The legacy mainnet layout (key-held treasury and ecosystem buckets), as a record.
+    pub fn mainnet_layout() -> Self {
         // 0x1111…1111 / 0x2222…2222 written as the byte arrays they parse to: no
         // runtime parse, so no panic path (PANIC-S1). Pinned by test_mainnet_config.
         let treasury = Address([0x11; 20]);
@@ -438,7 +449,8 @@ impl GenesisConfig {
         }
     }
 
-    /// Create team testnet genesis configuration (chain_id = 40204).
+    /// Create team testnet genesis configuration (a devnet chain id, [`DEVNET_CHAIN_ID`]:
+    /// the TOK1B chain id builds only the TOK1B genesis, crosswalk X19).
     ///
     /// Pre-funds 10 team validator addresses with 100,000 SALT each for staking
     /// and operations, plus a faucet (10M SALT) and treasury (100M SALT).
@@ -527,7 +539,7 @@ impl GenesisConfig {
         accounts.push(arachnid_deterministic_deployer_account());
 
         Self {
-            chain_id: 40204,
+            chain_id: DEVNET_CHAIN_ID,
             accounts,
             treasury_address: treasury,
             team_allocations: HashMap::new(),
@@ -546,10 +558,17 @@ impl GenesisConfig {
             .try_fold(U256::zero(), |acc, b| acc.checked_add(b))
     }
 
-    /// Validate genesis configuration
+    /// Validate genesis configuration against the compiled cap ([`crate::TOTAL_SUPPLY`]).
     pub fn validate(&self) -> Result<(), GenesisError> {
+        self.validate_with_cap(crate::TOTAL_SUPPLY)
+    }
+
+    /// Validate against the supply cap `cap_salt` (whole SALT). Only the prior (1T-era)
+    /// layouts use another cap than the compiled one ([`R1T_SUPPLY_SALT`]); a node builds
+    /// block 0 only through [`initialize_shared_genesis_state`], which uses [`Self::validate`].
+    pub fn validate_with_cap(&self, cap_salt: u128) -> Result<(), GenesisError> {
         // Check total allocation doesn't exceed supply
-        let total_supply = U256::from(crate::TOTAL_SUPPLY)
+        let total_supply = U256::from(cap_salt)
             .checked_mul(crate::wei_per_salt())
             .ok_or(GenesisError::ExceedsSupply)?;
         // Overflow anywhere in the sum is, by definition, more than the supply cap.
@@ -583,6 +602,83 @@ pub enum GenesisError {
 
     #[error("Invalid configuration: {0}")]
     Invalid(String),
+
+    #[error("Retired genesis profile: {0}")]
+    Retired(&'static str),
+}
+
+/// The supply cap (whole SALT) the 1T-era 40204 profiles were laid out for: testnet_beta
+/// (r1005), r1006 and r1007 all allocate against it.
+pub const R1T_SUPPLY_SALT: u128 = 1_000_000_000_000;
+
+/// The profiles a build with the TOK1B cap refuses on every chain id, and why (crosswalk
+/// X4/X19): the 1T-era profiles, and the legacy `mainnet` layout the TOK1B distribution
+/// supersedes.
+pub const RETIRED_PROFILES: [(&str, &str); 4] = [
+    (
+        "testnet_beta",
+        "testnet_beta (r1005) allocates 1T SALT; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+    (
+        "r1006",
+        "r1006 allocates 1T SALT; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+    (
+        "r1007",
+        "r1007 is the 1T SALT rehearsal genesis; this build carries the TOK1B 1B SALT cap \
+         (economics/salt-economics.toml) and runs only the TOK1B genesis",
+    ),
+    (
+        "mainnet",
+        "mainnet is the legacy layout (key-held treasury and ecosystem buckets), superseded \
+         by the TOK1B distribution; this build runs only the TOK1B genesis",
+    ),
+];
+
+/// Why this build refuses the genesis profile `name` on every chain id, or `None`. A
+/// retired profile is refused whenever the compiled cap is not the 1T the 1T-era profiles
+/// were laid out for, so a node never runs r1007's state under the 1B cap (the cap is also
+/// `TokenConfig`'s runtime supply).
+pub fn retired_profile(name: &str) -> Option<&'static str> {
+    if crate::TOTAL_SUPPLY == R1T_SUPPLY_SALT {
+        return None;
+    }
+    RETIRED_PROFILES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, why)| *why)
+}
+
+/// Chain id of local dev chains (the node's `DEV_CHAIN_ID`, `devnet.toml`). Never a release
+/// network's id.
+pub const DEVNET_CHAIN_ID: u64 = 1337;
+
+/// Why this build refuses to build the genesis profile `profile` (`None`: the chain-id
+/// default) for a node on `chain_id`, or `None` when it may build it (crosswalk X4/X19,
+/// lead decision 2026-11-30 on chain#541). A retired profile is refused on every chain id.
+/// On the TOK1B chain id ([`crate::generated::GENESIS_CHAIN_ID`]) only the TOK1B profile
+/// ([`crate::tok1b::PROFILE`]) may build, so one release has exactly one buildable block 0
+/// on that chain id; `default` and `team_testnet` run on a devnet chain id
+/// ([`DEVNET_CHAIN_ID`]).
+pub fn profile_refusal(chain_id: u64, profile: Option<&str>) -> Option<String> {
+    if crate::TOTAL_SUPPLY == R1T_SUPPLY_SALT {
+        return None;
+    }
+    if let Some(why) = profile.and_then(retired_profile) {
+        return Some(why.to_string());
+    }
+    let tok1b_chain = u128::from(chain_id) == crate::generated::GENESIS_CHAIN_ID;
+    if tok1b_chain && profile != Some(crate::tok1b::PROFILE) {
+        return Some(format!(
+            "chain {chain_id} is the TOK1B network: this build builds only the `{}` genesis \
+             profile on it (got {profile:?}); default and team_testnet run on a devnet chain \
+             id such as {DEVNET_CHAIN_ID}",
+            crate::tok1b::PROFILE
+        ));
+    }
+    None
 }
 
 // Helper function to create Address from hex string (test-only since PANIC-S1:
@@ -684,7 +780,42 @@ pub fn initialize_shared_genesis_state(
     config: &GenesisConfig,
 ) -> Result<[u8; 32], GenesisError> {
     config.validate()?;
+    // chain#541 review (TOK-REV-6): every caller of this one function (node, GUI, light
+    // node) is refused a block 0 on the TOK1B chain id that is not the generated TOK1B
+    // distribution (crosswalk X19); the node's profile switch refuses it earlier too.
+    if crate::TOTAL_SUPPLY != R1T_SUPPLY_SALT
+        && u128::from(config.chain_id) == crate::generated::GENESIS_CHAIN_ID
+        && !crate::tok1b::is_generated_distribution(config)
+    {
+        return Err(GenesisError::Retired(
+            "on the TOK1B chain id the shared genesis function builds only the generated TOK1B \
+             distribution (citrate_economics::tok1b::config_from_alloc)",
+        ));
+    }
+    seed_genesis_state(executor, config)
+}
 
+/// TEST-ONLY fixture (chain#541 review, finding 3): seeds a PRIOR (1T-era) 40204 layout
+/// exactly as the shared genesis function seeded it before the TOK1B cap, so the pinned
+/// prior genesis hashes (`R1006_GENESIS`, `R1007_GENESIS`, r1005's `RELEASE_GENESIS` row)
+/// stay tied to the layouts the TOK1B builder and the N1-7 nonce floor read. Compiled only
+/// into this crate's own unit tests (`#[cfg(test)]`), never into a node build, which builds
+/// block 0 only through [`initialize_shared_genesis_state`] (the compiled cap).
+#[cfg(test)]
+pub(crate) fn initialize_prior_genesis_state(
+    executor: &Arc<Executor>,
+    config: &GenesisConfig,
+) -> Result<[u8; 32], GenesisError> {
+    config.validate_with_cap(R1T_SUPPLY_SALT)?;
+    seed_genesis_state(executor, config)
+}
+
+/// The shared seeding step after validation: the r1007 MPT-rule guard, the accounts, the
+/// genesis model, the state root.
+fn seed_genesis_state(
+    executor: &Arc<Executor>,
+    config: &GenesisConfig,
+) -> Result<[u8; 32], GenesisError> {
     // r1007 (S3-6, CV-14): block 0 is rooted under the MPT state root rule. A caller that
     // has not published the rule from 0 (a GUI or light node building the profile
     // directly) would build a different block 0 under the legacy root, so it is refused.
@@ -781,9 +912,139 @@ mod tests {
         }
     }
 
+    /// Crosswalk X4/X19 (lead decision 2026-11-30 on chain#541, TOK-REV-5 finding 1): on
+    /// the TOK1B chain id this build builds the `tok1b` profile and nothing else, so one
+    /// release has exactly one buildable 40204 block 0. The legacy `mainnet` layout and the
+    /// 1T-era profiles are refused on every chain id; `default` and `team_testnet` (and the
+    /// chain-id default) build on a devnet chain id only.
+    #[test]
+    fn only_the_tok1b_profile_may_build_on_the_tok1b_chain_id() {
+        let tok1b_chain =
+            u64::try_from(crate::generated::GENESIS_CHAIN_ID).expect("chain id fits u64");
+        for p in [
+            None,
+            Some("default"),
+            Some("team_testnet"),
+            Some("mainnet"),
+            Some("testnet_beta"),
+            Some("r1006"),
+            Some("r1007"),
+        ] {
+            let why = profile_refusal(tok1b_chain, p)
+                .unwrap_or_else(|| panic!("{p:?} must be refused on {tok1b_chain}"));
+            assert!(why.contains("TOK1B"), "{p:?}: {why}");
+        }
+        assert_eq!(
+            profile_refusal(tok1b_chain, Some(crate::tok1b::PROFILE)),
+            None
+        );
+        for p in [None, Some("default"), Some("team_testnet")] {
+            assert_eq!(profile_refusal(DEVNET_CHAIN_ID, p), None, "{p:?}");
+        }
+        for p in ["mainnet", "testnet_beta", "r1006", "r1007"] {
+            assert!(
+                profile_refusal(DEVNET_CHAIN_ID, Some(p)).is_some(),
+                "{p} must be refused on every chain id"
+            );
+            assert!(retired_profile(p).is_some(), "{p}");
+        }
+    }
+
+    /// The dev profiles carry the devnet chain id, never the TOK1B one (X19).
+    #[test]
+    fn dev_profiles_carry_the_devnet_chain_id() {
+        assert_ne!(
+            u128::from(DEVNET_CHAIN_ID),
+            crate::generated::GENESIS_CHAIN_ID
+        );
+        assert_eq!(GenesisConfig::default().chain_id, DEVNET_CHAIN_ID);
+        assert_eq!(
+            GenesisConfig::team_testnet_genesis().chain_id,
+            DEVNET_CHAIN_ID
+        );
+    }
+
+    /// The prior 40204 rows of `RELEASE_GENESIS` that are not ceremony geneses (r1005's
+    /// testnet_beta, team_testnet, the legacy mainnet layout) are still reproduced from
+    /// their layouts: testnet_beta through the TEST-ONLY prior fixture (it allocates 1T),
+    /// team_testnet and mainnet through the shared genesis function (they fit 1B). The
+    /// r1006 and r1007 rows are reproduced in their own modules.
+    #[test]
+    fn prior_release_genesis_rows_are_reproduced_from_their_layouts() {
+        use citrate_consensus::hardening::RELEASE_GENESIS;
+        let at = CANONICAL_GENESIS_TIMESTAMP;
+        let beta = crate::r1006::prior_genesis_block_at(&GenesisConfig::testnet_beta(), at)
+            .expect("prior fixture");
+        assert_eq!(
+            *beta.header.block_hash.as_bytes(),
+            RELEASE_GENESIS[0].1,
+            "r1005"
+        );
+        let shared = |cfg: &GenesisConfig| {
+            *crate::r1006::genesis_block_at(cfg, at)
+                .expect("builds under the 1B cap")
+                .header
+                .block_hash
+                .as_bytes()
+        };
+        assert_eq!(
+            shared(&GenesisConfig::team_testnet_genesis()),
+            RELEASE_GENESIS[1].1,
+            "team_testnet"
+        );
+        assert_eq!(
+            shared(&GenesisConfig::mainnet_layout()),
+            RELEASE_GENESIS[4].1,
+            "legacy mainnet"
+        );
+    }
+
+    /// chain#541 review (TOK-REV-6): the shared genesis function itself refuses a block 0 on
+    /// the TOK1B chain id that is not the generated TOK1B distribution, whatever the caller.
+    #[test]
+    fn the_shared_function_refuses_a_non_tok1b_block_0_on_the_tok1b_chain_id() {
+        use citrate_execution::state::state_db::StateDB;
+        let tok1b_chain = u64::try_from(crate::generated::GENESIS_CHAIN_ID).expect("fits");
+        for cfg in [
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::default()
+            },
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::team_testnet_genesis()
+            },
+            GenesisConfig {
+                chain_id: tok1b_chain,
+                ..GenesisConfig::mainnet_layout()
+            },
+        ] {
+            let ex = Arc::new(Executor::with_chain_id(
+                Arc::new(StateDB::new()),
+                tok1b_chain,
+            ));
+            assert!(matches!(
+                initialize_shared_genesis_state(&ex, &cfg),
+                Err(GenesisError::Retired(_))
+            ));
+            let first = cfg.accounts.first().expect("an account");
+            assert!(ex.get_balance(&first.address).is_zero(), "nothing seeded");
+        }
+        // The same layouts on the devnet chain id still build.
+        let ex = Arc::new(Executor::with_chain_id(
+            Arc::new(StateDB::new()),
+            DEVNET_CHAIN_ID,
+        ));
+        initialize_shared_genesis_state(&ex, &GenesisConfig::default()).expect("devnet builds");
+    }
+
     #[test]
     fn test_mainnet_genesis_valid() {
-        let config = GenesisConfig::mainnet();
+        assert!(matches!(
+            GenesisConfig::mainnet(),
+            Err(GenesisError::Retired(_))
+        ));
+        let config = GenesisConfig::mainnet_layout();
         assert!(config.validate().is_ok());
         assert_eq!(config.chain_id, 1);
     }
@@ -797,7 +1058,7 @@ mod tests {
     fn test_arachnid_deployer_predeployed_in_every_preset() {
         for (label, config) in [
             ("default", GenesisConfig::default()),
-            ("mainnet", GenesisConfig::mainnet()),
+            ("mainnet", GenesisConfig::mainnet_layout()),
             ("testnet_beta", GenesisConfig::testnet_beta()),
             (
                 "team_testnet_genesis",
@@ -850,8 +1111,15 @@ mod tests {
 
     #[test]
     fn test_testnet_beta_genesis_valid() {
+        // The r1005 layout is valid under the 1T cap it was laid out for, and refused
+        // under the TOK1B cap (E0-5).
         let config = GenesisConfig::testnet_beta();
-        assert!(config.validate().is_ok());
+        assert!(config.validate_with_cap(R1T_SUPPLY_SALT).is_ok());
+        assert!(matches!(
+            config.validate(),
+            Err(GenesisError::ExceedsSupply)
+        ));
+        assert!(retired_profile("testnet_beta").is_some());
         assert_eq!(config.chain_id, 40204);
         // 6 funded accounts (incl. the deterministic faucet signer) + 4 VALIDATOR-S1
         // stakers (WS-5) + the Arachnid deterministic CREATE2 deployer.
@@ -939,7 +1207,7 @@ mod tests {
     fn test_team_testnet_genesis_valid() {
         let config = GenesisConfig::team_testnet_genesis();
         assert!(config.validate().is_ok());
-        assert_eq!(config.chain_id, 40204);
+        assert_eq!(config.chain_id, DEVNET_CHAIN_ID);
 
         // 3 system + 10 validators + 1 dev deployer + 1 Larry deployer + 1 faucet
         // signing key + 1 Arachnid CREATE2 deployer = 17 total.
@@ -1114,7 +1382,7 @@ mod tests {
         value[0] = 0xAB;
         value[31] = 0x01;
         let with = |storage: Vec<([u8; 32], [u8; 32])>| GenesisConfig {
-            chain_id: 40204,
+            chain_id: DEVNET_CHAIN_ID,
             accounts: vec![GenesisAccount {
                 address: contract,
                 balance: U256::zero(),
@@ -1163,7 +1431,7 @@ mod tests {
 
         let only_declared = Address([0xAB; 20]);
         let config = GenesisConfig {
-            chain_id: 40204,
+            chain_id: DEVNET_CHAIN_ID,
             accounts: vec![account(only_declared, 123)],
             treasury_address: TESTNET_TREASURY_ADDRESS,
             team_allocations: HashMap::new(),
@@ -1241,7 +1509,7 @@ mod tests {
     fn panic_s1_mainnet_constant_addresses_equal_their_hex_literals() {
         // mainnet() used to parse these strings at runtime (with a panic path);
         // the byte arrays that replaced them must be identical.
-        let cfg = GenesisConfig::mainnet();
+        let cfg = GenesisConfig::mainnet_layout();
         assert_eq!(
             address_from_hex("0x2222222222222222222222222222222222222222").unwrap(),
             cfg.ecosystem_fund
@@ -1254,7 +1522,7 @@ mod tests {
 
     #[test]
     fn panic_s1_validate_rejects_overflowing_allocation_instead_of_panicking() {
-        let mut cfg = GenesisConfig::mainnet();
+        let mut cfg = GenesisConfig::mainnet_layout();
         cfg.accounts.push(GenesisAccount {
             address: Address([0xAB; 20]),
             balance: U256::MAX,
@@ -1315,14 +1583,42 @@ mod tests {
     fn test_p4_3_testnet_beta_declared_equals_initialized() {
         use citrate_execution::state::state_db::StateDB;
 
+        // Under the TOK1B cap (E0-5) the shared genesis function refuses testnet_beta
+        // outright and seeds nothing; the declared-equals-initialized property is checked
+        // on the r1005 layout by initializing it account by account below, and on the
+        // TOK1B profile in tok1b::tests.
         let config = GenesisConfig::testnet_beta();
         config
-            .validate()
-            .expect("testnet_beta config must validate");
+            .validate_with_cap(R1T_SUPPLY_SALT)
+            .expect("testnet_beta config must validate under its 1T cap");
 
         let state_db = Arc::new(StateDB::new());
         let executor = Arc::new(Executor::with_chain_id(state_db, config.chain_id));
-        let _root = initialize_shared_genesis_state(&executor, &config).expect("valid genesis");
+        assert!(matches!(
+            initialize_shared_genesis_state(&executor, &config),
+            Err(GenesisError::ExceedsSupply)
+        ));
+        for account in &config.accounts {
+            assert!(
+                executor.get_balance(&account.address).is_zero(),
+                "a refused genesis seeds no balance"
+            );
+        }
+        let probe = GenesisConfig {
+            chain_id: DEVNET_CHAIN_ID,
+            mining_pool_max: U256::zero(),
+            accounts: config
+                .accounts
+                .iter()
+                .map(|a| GenesisAccount {
+                    balance: a.balance / U256::from(1000u32),
+                    ..a.clone()
+                })
+                .collect(),
+            ..config.clone()
+        };
+        let _root = initialize_shared_genesis_state(&executor, &probe).expect("valid genesis");
+        let config = probe;
 
         let mut total_observed = U256::zero();
         for account in &config.accounts {

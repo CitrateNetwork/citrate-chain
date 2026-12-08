@@ -280,18 +280,34 @@ impl GenesisConfig {
     /// ([`R1007_ALLOC_JSON`], the r1006 block-0 state with the D-K3 fresh role keys), the
     /// shared producer set, and the r1007 note in place of the r1006 note. Fail closed: it
     /// refuses if any rotated r1006 key is still named ([`rotated_key_locations`]).
+    ///
+    /// Refused by a build with the TOK1B cap ([`crate::genesis::retired_profile`]); the
+    /// layout itself stays readable through [`prior_layout`].
     pub fn r1007() -> Result<Self, GenesisError> {
-        let cfg = with_r1007_note(r1006::config_from_alloc(R1007_ALLOC_JSON, "r1007")?)?;
-        let found = rotated_key_locations(&cfg);
-        if !found.is_empty() {
-            let roles: Vec<&str> = found.iter().map(|l| l.role).collect();
-            return Err(GenesisError::Invalid(format!(
-                "r1007: the r1007 alloc still names rotated r1006 keys (D-K3): {}",
-                roles.join(", ")
-            )));
+        if let Some(why) = crate::genesis::retired_profile("r1007") {
+            return Err(GenesisError::Retired(why));
         }
-        Ok(cfg)
+        prior_layout()
     }
+}
+
+/// The r1007 block-0 layout as it was built for the 1T SALT cap
+/// ([`crate::genesis::R1T_SUPPLY_SALT`]): a record of the prior 40204 genesis, read by the
+/// TOK1B genesis builder for the carry-over snapshot and the nonce floor of every earlier
+/// signer (GEN-S1 N1-1, N1-7). Never a node genesis under the TOK1B cap: the node refuses
+/// the r1007 profile, and the shared genesis function refuses this layout (it exceeds the
+/// compiled cap). Fail closed: it refuses if any rotated r1006 key is still named.
+pub fn prior_layout() -> Result<GenesisConfig, GenesisError> {
+    let cfg = with_r1007_note(r1006::config_from_alloc(R1007_ALLOC_JSON, "r1007")?)?;
+    let found = rotated_key_locations(&cfg);
+    if !found.is_empty() {
+        let roles: Vec<&str> = found.iter().map(|l| l.role).collect();
+        return Err(GenesisError::Invalid(format!(
+            "r1007: the r1007 alloc still names rotated r1006 keys (D-K3): {}",
+            roles.join(", ")
+        )));
+    }
+    Ok(cfg)
 }
 
 /// The r1007 layout over r1006's role keys: the r1006 genesis configuration with the
@@ -302,7 +318,7 @@ impl GenesisConfig {
 /// `R1007_GENESIS` today, kept so the genesis-keyed tables stay testable and so the
 /// fresh-keys alloc can be diffed against it.
 pub fn candidate_layout_with_r1006_role_keys() -> Result<GenesisConfig, GenesisError> {
-    with_r1007_note(GenesisConfig::r1006()?)
+    with_r1007_note(r1006::prior_layout()?)
 }
 
 /// `base` with the r1006 note replaced by the r1007 note (balances, nonces, code and
@@ -326,7 +342,7 @@ fn with_r1007_note(base: GenesisConfig) -> Result<GenesisConfig, GenesisError> {
         storage: r1006::solidity_string_slots(GENESIS_NOTE),
     });
     let cfg = GenesisConfig { accounts, ..base };
-    cfg.validate()?;
+    cfg.validate_with_cap(crate::genesis::R1T_SUPPLY_SALT)?;
     Ok(cfg)
 }
 
@@ -361,4 +377,76 @@ pub fn genesis_block(cfg: &GenesisConfig) -> Result<citrate_consensus::types::Bl
 pub fn compute_genesis_hash_for_ceremony() -> Result<[u8; 32], GenesisError> {
     citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
     genesis_block_hash(&GenesisConfig::r1007()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The child-process switch: the r1007 block 0 is rooted under the MPT state root rule,
+    /// which is process-wide, so its reproduction runs in a child of this test binary.
+    const PRIOR_CHILD_ENV: &str = "CITRATE_ECON_R1007_PRIOR_CHILD";
+
+    /// The r1007 pin is still reproduced from [`prior_layout`] (the layout the TOK1B builder
+    /// and the N1-7 nonce floor read; chain#541 review, finding 3), at the r1007 ceremony
+    /// timestamp and under the MPT rule from 0, through the TEST-ONLY prior fixture. The
+    /// node path refuses r1007 (`GenesisConfig::r1007`, the shared genesis function).
+    #[test]
+    fn r1007_genesis_hash_is_pinned_and_reproducible_from_the_prior_layout() {
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "r1007::tests::r1007_prior_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PRIOR_CHILD_ENV, "1")
+            .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the r1007 prior-genesis reproduction failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn r1007_prior_child() {
+        if std::env::var(PRIOR_CHILD_ENV).is_err() {
+            return;
+        }
+        citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
+        let cfg = prior_layout().expect("r1007 layout");
+        let a = r1006::prior_genesis_block_at(&cfg, GENESIS_TIMESTAMP).expect("prior fixture");
+        let b = r1006::prior_genesis_block_at(&prior_layout().expect("r1007"), GENESIS_TIMESTAMP)
+            .expect("prior fixture");
+        assert_eq!(
+            a.header.block_hash, b.header.block_hash,
+            "two builds differ"
+        );
+        assert_eq!(
+            a.header.timestamp, GENESIS_TIMESTAMP,
+            "stamped at the ceremony"
+        );
+        assert_eq!(
+            *a.header.block_hash.as_bytes(),
+            citrate_consensus::hardening::R1007_GENESIS,
+            "R1007_GENESIS no longer matches its layout: the prior layout builds 0x{}",
+            hex::encode(a.header.block_hash.as_bytes())
+        );
+        // The ceremony timestamp is in the hash, and the D-K3 fresh keys move block 0.
+        let later = r1006::prior_genesis_block_at(&cfg, GENESIS_TIMESTAMP + 1).expect("later");
+        assert_ne!(later.header.block_hash, a.header.block_hash);
+        let old_keys = r1006::prior_genesis_block_at(
+            &candidate_layout_with_r1006_role_keys().expect("r1006-keys layout"),
+            GENESIS_TIMESTAMP,
+        )
+        .expect("candidate");
+        assert_ne!(old_keys.header.block_hash, a.header.block_hash);
+        // The node path still refuses it under the TOK1B cap.
+        assert!(genesis_block_hash(&cfg).is_err());
+    }
 }
