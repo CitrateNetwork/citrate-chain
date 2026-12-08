@@ -36,3 +36,36 @@ status: active
   alone. Tests here read the cheatcode clock (`vm.getBlockTimestamp()`) instead.
 - Slither on the Mac compiles through crytic-compile, which runs `forge build` locally. The swarm
   rule keeps forge on the build hosts; run slither on a host, or force the solc framework.
+
+## G1-5 delegation limits and sealed ballots
+
+- The 0.1% cap read literally gave no delegation below 1,000 live tokens. Flagged to the owner,
+  who decided (2026-11-30, paper G.7 in citrate-compliance#13): cap = max(5, floor(0.1% x live
+  tokens)), the floor a named constant in salt-economics.toml.
+- A lapsed delegation stops counting at its expiry time with no transaction; the target's
+  delegator count is corrected by a permissionless `prune` or on the delegator's next
+  delegation. The stale count only ever over-states, so it can block a delegation but never let
+  one past the cap.
+- Four mutants (no cap, no expiry, no age, open ballots on sealed classes) each fail a test.
+- `vm.prank` is consumed by the first external call, including one inside an argument
+  expression (`commitVote(id, k, gov.ballotHash(...))`); compute the argument first.
+
+## G1-2 bounded parameters
+
+- A parameter write must come from a sealed ballot, but the governor can execute any call. The
+  governor now exposes `isExecuting(class)` during execution and `GovernedParameters.set` checks
+  it, so a General proposal (open ballot) cannot reach a parameter. Same pattern fits the
+  attestor registry (Attestor class).
+- Only the marketplace fee bound is fixed by the sources (start 10%, max 15%); the contract
+  enforces those two values from SaltEconomics and takes every other bound and step from the
+  genesis builder.
+
+## G1-3 emergency roles and their sunset
+
+- The emergency multisig got the narrowest power that matches "roll back a parameter within
+  its bounds": restore the value before the last governed change. It cannot pick a value.
+- "Pause" stayed out: no source says what is paused or for how long, and an unbounded pause is
+  a standing veto. Owner question in the ADR.
+- A first version of the "just before expiry" test failed because the queued proposal had
+  already passed its 7-day execution window a year later; the guardian can only cancel what is
+  still Queued. The test now queues just before the expiry.
