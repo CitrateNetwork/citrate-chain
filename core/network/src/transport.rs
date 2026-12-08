@@ -11,6 +11,7 @@ use crate::NetworkError;
 use bincode;
 use bytes::BytesMut;
 use citrate_consensus::types::Hash;
+use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -325,8 +326,33 @@ impl NetworkTransport {
 // Inbound connection handler
 // ---------------------------------------------------------------------------
 
+type FramedTcp = Framed<TcpStream, LengthDelimitedCodec>;
+
+/// A connection that finished the pre-registration stage, ready to register.
+struct InboundStaged {
+    sink: SplitSink<FramedTcp, bytes::Bytes>,
+    stream_rx: SplitStream<FramedTcp>,
+    noise_session: Option<Arc<noise::NoiseSession>>,
+    remote_id: PeerId,
+    remote_head_height: u64,
+    remote_head_hash: Hash,
+    version: ProtocolVersion,
+}
+
+/// The error for a connection that ran out of `PRE_REGISTRATION_TIMEOUT`.
+fn pre_registration_timed_out(direction: &str, addr: SocketAddr) -> NetworkError {
+    debug!(
+        "{} {}: pre-registration stage exceeded {:?}; dropping",
+        direction, addr, PRE_REGISTRATION_TIMEOUT
+    );
+    NetworkError::TransportError(format!(
+        "{} pre-registration exceeded {:?}",
+        direction, PRE_REGISTRATION_TIMEOUT
+    ))
+}
+
 async fn handle_inbound(
-    mut stream: TcpStream,
+    stream: TcpStream,
     addr: SocketAddr,
     peer_manager: Arc<PeerManager>,
     local_id: PeerId,
@@ -334,123 +360,30 @@ async fn handle_inbound(
     noise_keypair: Option<Arc<NoiseKeypair>>,
     allowed_peers: Arc<HashSet<String>>,
 ) -> Result<(), NetworkError> {
-    // Noise handshake (if enabled)
-    let noise_session = if let Some(ref kp) = noise_keypair {
-        Some(noise::handshake_responder(&mut stream, kp).await?)
-    } else {
-        None
-    };
-
-    // Sprint 03: Peer whitelist check — reject non-whitelisted peers after Noise handshake.
-    if !allowed_peers.is_empty() {
-        if let Some(ref ns) = noise_session {
-            let remote_hex = hex::encode(ns.remote_public_key());
-            if !allowed_peers.contains(&remote_hex) {
-                warn!(
-                    "PEER_WHITELIST_REJECTED inbound from {} (noise_key={}...)",
-                    addr,
-                    remote_hex.get(..16).unwrap_or(&remote_hex)
-                );
-                return Err(NetworkError::ProtocolError(
-                    "peer not in allowed_peers whitelist".into(),
-                ));
-            }
-            debug!(
-                "Peer whitelist check passed for {}",
-                remote_hex.get(..16).unwrap_or(&remote_hex)
-            );
-        } else {
-            warn!(
-                "Peer whitelist configured but Noise is disabled — rejecting {}",
-                addr
-            );
-            return Err(NetworkError::ProtocolError(
-                "peer whitelist requires Noise encryption".into(),
-            ));
-        }
-    }
-
-    let noise_session = noise_session.map(Arc::new);
-
-    let codec = LengthDelimitedCodec::builder()
-        .max_frame_length(MAX_FRAME_LEN)
-        .new_codec();
-    let framed = Framed::new(stream, codec);
-    let (mut sink, mut stream_rx) = framed.split();
-
-    // Expect Hello from remote (decrypt if noise enabled)
-    let hello_bytes = match stream_rx.next().await {
-        Some(Ok(bytes)) => {
-            if let Some(ref ns) = noise_session {
-                BytesMut::from(ns.decrypt(&bytes)?.as_slice())
-            } else {
-                bytes
-            }
-        }
-        Some(Err(e)) => return Err(NetworkError::TransportError(format!("read: {}", e))),
-        None => return Err(NetworkError::TransportError("eof".into())),
-    };
-
-    let hello = NetworkMessage::decode_inbound(&hello_bytes)
-        .map_err(|e| NetworkError::ProtocolError(format!("decode: {}", e)))?;
-
-    let (remote_id, remote_head_height, remote_head_hash, version) = match hello {
-        NetworkMessage::Hello {
-            version,
-            network_id,
-            genesis_hash,
-            head_height,
-            head_hash,
-            peer_id,
-        } => {
-            if !version.is_compatible(&ProtocolVersion::CURRENT) {
-                return Err(NetworkError::ProtocolError("incompatible version".into()));
-            }
-            if network_id != params.network_id || genesis_hash != params.genesis_hash {
-                return Err(NetworkError::ProtocolError("network mismatch".into()));
-            }
-            // WP-H.1: Verify claimed peer_id matches Noise static key identity.
-            // Without this check, an attacker can claim any peer_id in their Hello
-            // message while the Noise handshake proves a completely different key.
-            let verified_id = if let Some(ref ns) = noise_session {
-                let expected = ns.expected_remote_peer_id();
-                let claimed = PeerId::new(peer_id);
-                if claimed != expected {
-                    warn!(
-                        "IDENTITY_MISMATCH from {}: claimed={}, noise_key={}",
-                        addr, claimed, expected
-                    );
-                    return Err(NetworkError::ProtocolError(
-                        "peer_id does not match Noise static key".into(),
-                    ));
-                }
-                expected
-            } else {
-                PeerId::new(peer_id)
-            };
-            (verified_id, head_height, head_hash, version)
-        }
-        _ => return Err(NetworkError::ProtocolError("expected Hello".into())),
-    };
-
-    // Send HelloAck (encrypt if noise enabled) — advertise our LIVE head.
-    let (adv_height, adv_hash) = params.current_head().await;
-    let ack = NetworkMessage::HelloAck {
-        version: ProtocolVersion::CURRENT,
-        head_height: adv_height,
-        head_hash: adv_hash,
-        peer_id: local_id.0.clone(),
-    };
-    let ser = bincode::serialize(&ack)
-        .map_err(|e| NetworkError::ProtocolError(format!("encode: {}", e)))?;
-    let payload = if let Some(ref ns) = noise_session {
-        ns.encrypt(&ser)?
-    } else {
-        ser
-    };
-    sink.send(bytes::Bytes::from(payload))
-        .await
-        .map_err(|e| NetworkError::TransportError(format!("write: {}", e)))?;
+    // Hardening: the Noise handshake, the Hello read and the HelloAck write all
+    // run under one deadline. A peer that stops anywhere in this stage is
+    // dropped when it expires, which releases this task and its socket.
+    let InboundStaged {
+        mut sink,
+        mut stream_rx,
+        noise_session,
+        remote_id,
+        remote_head_height,
+        remote_head_hash,
+        version,
+    } = tokio::time::timeout(
+        PRE_REGISTRATION_TIMEOUT,
+        inbound_pre_registration(
+            stream,
+            addr,
+            &local_id,
+            &params,
+            noise_keypair,
+            &allowed_peers,
+        ),
+    )
+    .await
+    .map_err(|_| pre_registration_timed_out("inbound", addr))??;
 
     // Create peer channels
     let (to_wire_tx, mut to_wire_rx) = mpsc::channel::<NetworkMessage>(256);
@@ -653,21 +586,170 @@ async fn handle_inbound(
     Ok(())
 }
 
+/// Inbound pre-registration stage: Noise (if enabled), whitelist, Hello read
+/// and checks, HelloAck write. Always run under `PRE_REGISTRATION_TIMEOUT`.
+async fn inbound_pre_registration(
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    local_id: &PeerId,
+    params: &HandshakeParams,
+    noise_keypair: Option<Arc<NoiseKeypair>>,
+    allowed_peers: &HashSet<String>,
+) -> Result<InboundStaged, NetworkError> {
+    // Noise handshake (if enabled)
+    let noise_session = if let Some(ref kp) = noise_keypair {
+        Some(noise::handshake_responder(&mut stream, kp).await?)
+    } else {
+        None
+    };
+
+    // Sprint 03: Peer whitelist check — reject non-whitelisted peers after Noise handshake.
+    if !allowed_peers.is_empty() {
+        if let Some(ref ns) = noise_session {
+            let remote_hex = hex::encode(ns.remote_public_key());
+            if !allowed_peers.contains(&remote_hex) {
+                warn!(
+                    "PEER_WHITELIST_REJECTED inbound from {} (noise_key={}...)",
+                    addr,
+                    remote_hex.get(..16).unwrap_or(&remote_hex)
+                );
+                return Err(NetworkError::ProtocolError(
+                    "peer not in allowed_peers whitelist".into(),
+                ));
+            }
+            debug!(
+                "Peer whitelist check passed for {}",
+                remote_hex.get(..16).unwrap_or(&remote_hex)
+            );
+        } else {
+            warn!(
+                "Peer whitelist configured but Noise is disabled — rejecting {}",
+                addr
+            );
+            return Err(NetworkError::ProtocolError(
+                "peer whitelist requires Noise encryption".into(),
+            ));
+        }
+    }
+
+    let noise_session = noise_session.map(Arc::new);
+
+    let codec = LengthDelimitedCodec::builder()
+        .max_frame_length(MAX_FRAME_LEN)
+        .new_codec();
+    let framed = Framed::new(stream, codec);
+    let (mut sink, mut stream_rx) = framed.split();
+
+    // Expect Hello from remote (decrypt if noise enabled)
+    let hello_bytes = match stream_rx.next().await {
+        Some(Ok(bytes)) => {
+            if let Some(ref ns) = noise_session {
+                BytesMut::from(ns.decrypt(&bytes)?.as_slice())
+            } else {
+                bytes
+            }
+        }
+        Some(Err(e)) => return Err(NetworkError::TransportError(format!("read: {}", e))),
+        None => return Err(NetworkError::TransportError("eof".into())),
+    };
+
+    let hello = NetworkMessage::decode_inbound(&hello_bytes)
+        .map_err(|e| NetworkError::ProtocolError(format!("decode: {}", e)))?;
+
+    let (remote_id, remote_head_height, remote_head_hash, version) = match hello {
+        NetworkMessage::Hello {
+            version,
+            network_id,
+            genesis_hash,
+            head_height,
+            head_hash,
+            peer_id,
+        } => {
+            if !version.is_compatible(&ProtocolVersion::CURRENT) {
+                return Err(NetworkError::ProtocolError("incompatible version".into()));
+            }
+            if network_id != params.network_id || genesis_hash != params.genesis_hash {
+                return Err(NetworkError::ProtocolError("network mismatch".into()));
+            }
+            // WP-H.1: Verify claimed peer_id matches Noise static key identity.
+            // Without this check, an attacker can claim any peer_id in their Hello
+            // message while the Noise handshake proves a completely different key.
+            let verified_id = if let Some(ref ns) = noise_session {
+                let expected = ns.expected_remote_peer_id();
+                let claimed = PeerId::new(peer_id);
+                if claimed != expected {
+                    warn!(
+                        "IDENTITY_MISMATCH from {}: claimed={}, noise_key={}",
+                        addr, claimed, expected
+                    );
+                    return Err(NetworkError::ProtocolError(
+                        "peer_id does not match Noise static key".into(),
+                    ));
+                }
+                expected
+            } else {
+                PeerId::new(peer_id)
+            };
+            (verified_id, head_height, head_hash, version)
+        }
+        _ => return Err(NetworkError::ProtocolError("expected Hello".into())),
+    };
+
+    // Send HelloAck (encrypt if noise enabled) — advertise our LIVE head.
+    let (adv_height, adv_hash) = params.current_head().await;
+    let ack = NetworkMessage::HelloAck {
+        version: ProtocolVersion::CURRENT,
+        head_height: adv_height,
+        head_hash: adv_hash,
+        peer_id: local_id.0.clone(),
+    };
+    let ser = bincode::serialize(&ack)
+        .map_err(|e| NetworkError::ProtocolError(format!("encode: {}", e)))?;
+    let payload = if let Some(ref ns) = noise_session {
+        ns.encrypt(&ser)?
+    } else {
+        ser
+    };
+    sink.send(bytes::Bytes::from(payload))
+        .await
+        .map_err(|e| NetworkError::TransportError(format!("write: {}", e)))?;
+
+    Ok(InboundStaged {
+        sink,
+        stream_rx,
+        noise_session,
+        remote_id,
+        remote_head_height,
+        remote_head_hash,
+        version,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Outbound connection handler
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_outbound(
+/// A dialled connection that finished Noise and read the peer's reply to our
+/// Hello, ready for the HelloAck checks and registration.
+struct OutboundStaged {
+    sink: SplitSink<FramedTcp, bytes::Bytes>,
+    stream_rx: SplitStream<FramedTcp>,
+    noise_session: Option<Arc<noise::NoiseSession>>,
+    ack: NetworkMessage,
+}
+
+/// Outbound pre-registration stage: Noise (if enabled), whitelist and trust
+/// root checks, Hello write, reply read. Always run under
+/// `PRE_REGISTRATION_TIMEOUT`.
+async fn outbound_pre_registration(
     mut stream: TcpStream,
     addr: SocketAddr,
-    peer_manager: Arc<PeerManager>,
-    local_id: PeerId,
-    params: HandshakeParams,
+    local_id: &PeerId,
+    params: &HandshakeParams,
     noise_keypair: Option<Arc<NoiseKeypair>>,
     expected_id: Option<PeerId>,
-    allowed_peers: Arc<HashSet<String>>,
-) -> Result<(), NetworkError> {
+    allowed_peers: &HashSet<String>,
+) -> Result<OutboundStaged, NetworkError> {
     // Noise handshake (if enabled)
     let noise_session = if let Some(ref kp) = noise_keypair {
         Some(noise::handshake_initiator(&mut stream, kp).await?)
@@ -761,6 +843,48 @@ async fn handle_outbound(
 
     let ack = NetworkMessage::decode_inbound(&ack_bytes)
         .map_err(|e| NetworkError::ProtocolError(format!("decode: {}", e)))?;
+
+    Ok(OutboundStaged {
+        sink,
+        stream_rx,
+        noise_session,
+        ack,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_outbound(
+    stream: TcpStream,
+    addr: SocketAddr,
+    peer_manager: Arc<PeerManager>,
+    local_id: PeerId,
+    params: HandshakeParams,
+    noise_keypair: Option<Arc<NoiseKeypair>>,
+    expected_id: Option<PeerId>,
+    allowed_peers: Arc<HashSet<String>>,
+) -> Result<(), NetworkError> {
+    // Hardening: the Noise handshake, our Hello and the HelloAck read run
+    // under the same deadline as inbound, so a dialled peer that stops
+    // part-way cannot hold this task and its socket.
+    let OutboundStaged {
+        mut sink,
+        mut stream_rx,
+        noise_session,
+        ack,
+    } = tokio::time::timeout(
+        PRE_REGISTRATION_TIMEOUT,
+        outbound_pre_registration(
+            stream,
+            addr,
+            &local_id,
+            &params,
+            noise_keypair,
+            expected_id,
+            &allowed_peers,
+        ),
+    )
+    .await
+    .map_err(|_| pre_registration_timed_out("outbound", addr))??;
 
     if let NetworkMessage::HelloAck {
         version,
