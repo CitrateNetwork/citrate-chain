@@ -176,6 +176,10 @@ impl Executor {
             }
         }
 
+        // TOK1B launch requirement: record ValidatorRegistryV2's genesis hash in blocks
+        // 1..=256 (a no-op off TOK1B and after the first success).
+        self.record_genesis_hash(header);
+
         self.settle_accepting_block(header, members, &executed, &receipts, emission)
             .await?;
 
@@ -191,6 +195,64 @@ impl Executor {
             receipt_root: receipt_commitment,
             state_root,
         })
+    }
+
+    /// TOK1B launch requirement (lead decision 2026-12-08, REVIEWER-3 on chain#626/#548):
+    /// at the end of every block at heights 1..=`GENESIS_HASH_RECORD_LAST_HEIGHT` (256), after
+    /// its transactions and before settlement, call `recordGenesisHash()` on the
+    /// ValidatorRegistryV2 this genesis lists (`tok1b_hardening::TOK1B_GENESIS_HASH_RECORDERS`),
+    /// from [`GENESIS_RECORD_CALLER`], value 0, gas price 0, under
+    /// [`crate::block_rewards::SYSTEM_CALL_GAS_LIMIT`], with the block's own NUMBER and
+    /// TIMESTAMP and the BLOCKHASH context already set for the block (which answers height 0
+    /// up to height 256). The registry records once (`genesisHash = blockhash(0)`,
+    /// `genesisHashSetAt = block.timestamp`) and refuses every later call; a refusal reverts
+    /// with no state change. Every node runs the same call on the same state, so the outcome
+    /// is deterministic. Off TOK1B (no recorder) nothing happens. A panic in the call is
+    /// contained (the call is dropped), as for the reward system call.
+    ///
+    /// Returns whether the call succeeded (it recorded the hash in this block).
+    pub(crate) fn record_genesis_hash(&self, header: &BlockHeader) -> bool {
+        let Some(registry) = self.genesis_hash_recorder else {
+            return false;
+        };
+        let height = header.height;
+        if height == 0
+            || height > citrate_consensus::tok1b_hardening::GENESIS_HASH_RECORD_LAST_HEIGHT
+        {
+            return false;
+        }
+        let value_semantics = crate::executor::value_semantics_at(height);
+        let block_ctx = self.get_block_context();
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::revm_adapter::execute_contract_call_with_context(
+                self.state_db.clone(),
+                Address(GENESIS_RECORD_CALLER),
+                Address(registry),
+                RECORD_GENESIS_HASH_SELECTOR.to_vec(),
+                U256::zero(),
+                crate::block_rewards::SYSTEM_CALL_GAS_LIMIT,
+                U256::zero(),
+                self.chain_id,
+                height,
+                header.timestamp,
+                block_ctx,
+                None,
+                None,
+                self.state_store.clone(),
+                value_semantics,
+            )
+        }));
+        match call {
+            Ok(Ok(_)) => {
+                tracing::info!("TOK1B: recorded the genesis hash at height {height}");
+                true
+            }
+            Ok(Err(_)) => false,
+            Err(_) => {
+                warn!("TOK1B: recordGenesisHash system call panicked at height {height}; dropped");
+                false
+            }
+        }
     }
 
     /// The class-B (and leftover stateless) checks made before a tx runs
@@ -512,6 +574,16 @@ impl Executor {
     }
 }
 
+/// `recordGenesisHash()` (ValidatorRegistryV2): `cast sig` == 0x31e0c6e5.
+pub(crate) const RECORD_GENESIS_HASH_SELECTOR: [u8; 4] = [0x31, 0xe0, 0xc6, 0xe5];
+
+/// The caller of the TOK1B genesis-hash system call (EIP-4788 style system address). The
+/// registry's `recordGenesisHash` is permissionless, so the caller carries no authority.
+pub(crate) const GENESIS_RECORD_CALLER: [u8; 20] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xfe,
+];
+
 /// keccak256 of the empty byte string: the code hash some paths store for an
 /// account deployed with empty code. Such an account has no code (EIP-3607).
 fn empty_code_hash() -> Hash {
@@ -622,7 +694,6 @@ mod tests {
         let loop_end = body.find("occurrences.push(Occurrence {").expect("tx loop");
         assert!(loop_end < rec && rec < settle);
     }
-
 
     #[test]
     fn split_gives_the_remainder_to_the_first_share_and_sums_to_total() {
