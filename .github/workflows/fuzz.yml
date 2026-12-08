@@ -38,6 +38,7 @@ jobs:
           - fuzz_config_toml
           - fuzz_dag_operations
           - fuzz_ecvrf_soundness
+          - fuzz_fragment_reassembly
           - fuzz_gossip_validation
           - fuzz_json_rpc
           - fuzz_mempool_admission
