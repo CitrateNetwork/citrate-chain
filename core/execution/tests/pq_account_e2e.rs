@@ -33,7 +33,7 @@ const ENTRY_POINT: [u8; 20] = [0xE9; 20];
 const DEPLOYER: [u8; 20] = [0xD0; 20];
 const SINK: [u8; 20] = [0x51; 20];
 
-/// SHA-256 of the sources the fixture was compiled from (chain#618 @50dafc3b).
+/// SHA-256 of the sources the fixture was compiled from (chain#618 @9cbfd79e).
 const SOURCES: [(&str, &str); 3] = [
     (
         "MLDSA65.sol",
@@ -41,7 +41,7 @@ const SOURCES: [(&str, &str); 3] = [
     ),
     (
         "PQAccount.sol",
-        "cac3927d7a999b354f36cd1090fe290298527a90eae302631e64d0ffd11533da",
+        "3e14a2384c2130bce161af971d9066ee5cd72813331d0173087cbd037d7b4e6e",
     ),
     (
         "PQAccountFactory.sol",
@@ -170,51 +170,65 @@ struct Deployed {
     key: MLDSA65KeyPair,
 }
 
-/// A PQAccount.Config, encoded as the 8-field tuple the contract takes.
+/// A PQAccount.Config (V2), encoded as the 8-field tuple the contract takes.
 struct Cfg {
     signers: Vec<[u8; 32]>,
+    signer_cosigners: Vec<[u8; 20]>,
     threshold: u64,
     hybrid: bool,
-    cosigner: [u8; 20],
     guardians: Vec<[u8; 32]>,
+    guardian_cosigners: Vec<[u8; 20]>,
     guardian_threshold: u64,
     recovery_delay: u64,
-    guardian_cosigners: Vec<[u8; 20]>,
 }
 
 impl Cfg {
-    /// ABI tuple body (head of 8 words + the three dynamic tails), no outer offset.
+    /// ABI tuple body (8 head words + the four dynamic tails), no outer offset.
     fn tuple(&self) -> Vec<u8> {
-        let head = 8 * 32u64;
-        let s_tail = 32 * (1 + self.signers.len() as u64);
-        let g_tail = 32 * (1 + self.guardians.len() as u64);
+        let b32 = |v: &[[u8; 32]]| {
+            let mut t = word_u(v.len() as u64).to_vec();
+            for x in v {
+                t.extend_from_slice(x);
+            }
+            t
+        };
+        let addr = |v: &[[u8; 20]]| {
+            let mut t = word_u(v.len() as u64).to_vec();
+            for x in v {
+                t.extend_from_slice(&word_a(x));
+            }
+            t
+        };
+        let tails = [
+            b32(&self.signers),
+            addr(&self.signer_cosigners),
+            b32(&self.guardians),
+            addr(&self.guardian_cosigners),
+        ];
+        let mut offs = Vec::new();
+        let mut off = 8 * 32u64;
+        for t in &tails {
+            offs.push(off);
+            off += t.len() as u64;
+        }
         let mut out = Vec::new();
-        out.extend_from_slice(&word_u(head));
+        out.extend_from_slice(&word_u(offs[0]));
+        out.extend_from_slice(&word_u(offs[1]));
         out.extend_from_slice(&word_u(self.threshold));
         out.extend_from_slice(&word_u(u64::from(self.hybrid)));
-        out.extend_from_slice(&word_a(&self.cosigner));
-        out.extend_from_slice(&word_u(head + s_tail));
+        out.extend_from_slice(&word_u(offs[2]));
+        out.extend_from_slice(&word_u(offs[3]));
         out.extend_from_slice(&word_u(self.guardian_threshold));
         out.extend_from_slice(&word_u(self.recovery_delay));
-        out.extend_from_slice(&word_u(head + s_tail + g_tail));
-        out.extend_from_slice(&word_u(self.signers.len() as u64));
-        for x in &self.signers {
-            out.extend_from_slice(x);
-        }
-        out.extend_from_slice(&word_u(self.guardians.len() as u64));
-        for x in &self.guardians {
-            out.extend_from_slice(x);
-        }
-        out.extend_from_slice(&word_u(self.guardian_cosigners.len() as u64));
-        for x in &self.guardian_cosigners {
-            out.extend_from_slice(&word_a(x));
+        for t in &tails {
+            out.extend_from_slice(t);
         }
         out
     }
 }
 
 const SIG_CREATE: &str =
-    "createAccount((bytes32[],uint8,uint8,address,bytes32[],uint8,uint32,address[]),bytes32)";
+    "createAccount((bytes32[],address[],uint8,uint8,bytes32[],address[],uint8,uint32),bytes32)";
 
 /// Implementation + factory + an account for `cfg` created through the factory,
 /// funded with 5 SALT. Also checks the account code is the Solady clone.
@@ -263,9 +277,9 @@ fn deploy() -> Deployed {
     let key = generate_key_pair([0x31; 32]);
     let cfg = Cfg {
         signers: vec![keccak(key.verification_key.as_ref())],
+        signer_cosigners: vec![],
         threshold: 1,
         hybrid: false,
-        cosigner: [0u8; 20],
         guardians: vec![],
         guardian_threshold: 0,
         recovery_delay: 0,
@@ -305,13 +319,13 @@ fn mldsa_sign(key: &MLDSA65KeyPair, ctx: &[u8], digest: &[u8; 32]) -> Vec<u8> {
         .to_vec()
 }
 
-/// abi.encode(PQSig[] [ (0, pk, sig) ], bytes ecdsa = "")
+/// abi.encode(PQSig[] [ (0, pk, sig) ], bytes[] = []) (PQ_ONLY)
 fn account_signature(pk: &[u8], sig: &[u8]) -> Vec<u8> {
-    hybrid_signature(pk, sig, &[])
+    hybrid_signature(pk, sig, None)
 }
 
-/// abi.encode(PQSig[] [ (0, pk, sig) ], bytes ecdsa)
-fn hybrid_signature(pk: &[u8], sig: &[u8], ecdsa: &[u8]) -> Vec<u8> {
+/// abi.encode(PQSig[] [ (0, pk, sig) ], bytes[] [ecdsa]) (signer 0's own classical half)
+fn hybrid_signature(pk: &[u8], sig: &[u8], ecdsa: Option<&[u8]>) -> Vec<u8> {
     let pk_enc = enc_bytes(pk);
     let sig_enc = enc_bytes(sig);
     let mut elem = word_u(0).to_vec();
@@ -325,7 +339,14 @@ fn hybrid_signature(pk: &[u8], sig: &[u8], ecdsa: &[u8]) -> Vec<u8> {
     let mut out = word_u(64).to_vec();
     out.extend_from_slice(&word_u((64 + arr.len()) as u64));
     out.extend_from_slice(&arr);
-    out.extend_from_slice(&enc_bytes(ecdsa));
+    match ecdsa {
+        None => out.extend_from_slice(&word_u(0)),
+        Some(e) => {
+            out.extend_from_slice(&word_u(1));
+            out.extend_from_slice(&word_u(32));
+            out.extend_from_slice(&enc_bytes(e));
+        }
+    }
     out
 }
 
@@ -468,9 +489,9 @@ fn hybrid_needs_both_real_halves() {
     let co = SigningKey::from_slice(&[0x42; 32]).expect("secp key");
     let cfg = Cfg {
         signers: vec![keccak(key.verification_key.as_ref())],
+        signer_cosigners: vec![eth_address(&co)],
         threshold: 1,
         hybrid: true,
-        cosigner: eth_address(&co),
         guardians: vec![],
         guardian_threshold: 0,
         recovery_delay: 0,
@@ -487,18 +508,18 @@ fn hybrid_needs_both_real_halves() {
             .0
     };
     assert_eq!(
-        run(hybrid_signature(&pk, &pq, &ec)),
+        run(hybrid_signature(&pk, &pq, Some(&ec))),
         word_u(0).to_vec(),
         "both halves"
     );
     assert_eq!(
-        run(hybrid_signature(&pk, &pq, &[])),
+        run(hybrid_signature(&pk, &pq, None)),
         word_u(1).to_vec(),
         "ML-DSA alone"
     );
     let wrong = SigningKey::from_slice(&[0x43; 32]).expect("secp key");
     assert_eq!(
-        run(hybrid_signature(&pk, &pq, &eip191_sign(&wrong, &h))),
+        run(hybrid_signature(&pk, &pq, Some(&eip191_sign(&wrong, &h)))),
         word_u(1).to_vec(),
         "wrong co-signer"
     );
@@ -508,7 +529,7 @@ fn hybrid_needs_both_real_halves() {
         run(hybrid_signature(
             other.verification_key.as_ref(),
             &pq_other,
-            &ec
+            Some(&ec)
         )),
         word_u(1).to_vec(),
         "co-signer + foreign ML-DSA"
@@ -531,15 +552,15 @@ fn hybrid_guardian_recovery_with_real_signatures() {
     gs.sort_by_key(|(k, _)| keccak(k.verification_key.as_ref()));
     let cfg = Cfg {
         signers: vec![keccak(owner.verification_key.as_ref())],
+        signer_cosigners: vec![eth_address(&co)],
         threshold: 1,
         hybrid: true,
-        cosigner: eth_address(&co),
         guardians: gs
             .iter()
             .map(|(k, _)| keccak(k.verification_key.as_ref()))
             .collect(),
         guardian_threshold: 2,
-        recovery_delay: 2 * 86_400,
+        recovery_delay: 14 * 86_400,
         guardian_cosigners: gs.iter().map(|(_, e)| eth_address(e)).collect(),
     };
     let (chain, account) = deploy_with(&cfg);
@@ -548,16 +569,16 @@ fn hybrid_guardian_recovery_with_real_signatures() {
     let new_owner = generate_key_pair([0x53; 32]);
     let new_cfg = Cfg {
         signers: vec![keccak(new_owner.verification_key.as_ref())],
+        signer_cosigners: vec![eth_address(&co)],
         threshold: 1,
         hybrid: true,
-        cosigner: eth_address(&co),
         guardians: vec![],
         guardian_threshold: 0,
         recovery_delay: 0,
         guardian_cosigners: vec![],
     };
     // configHash and recoveryDigest straight from the account (eth_call).
-    let sig_cfg = "(bytes32[],uint8,uint8,address,bytes32[],uint8,uint32,address[])";
+    let sig_cfg = "(bytes32[],address[],uint8,uint8,bytes32[],address[],uint8,uint32)";
     let mut cd = selector(&format!("configHash({sig_cfg})")).to_vec();
     cd.extend_from_slice(&word_u(0x20));
     cd.extend_from_slice(&new_cfg.tuple());
