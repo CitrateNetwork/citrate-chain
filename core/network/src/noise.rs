@@ -59,15 +59,26 @@ pub enum HandshakeMode {
     /// `Noise_XX_25519_ChaChaPoly_SHA256` (every genesis except TOK1B).
     Classical,
     /// `Noise_XXpsk3_25519_ChaChaPoly_SHA256` with an X-Wing PSK, bound to the
-    /// network by its prologue (TOK1B).
-    Hybrid { prologue: Vec<u8> },
+    /// network by its prologue (TOK1B). Built only by [`HandshakeMode::hybrid`].
+    Hybrid(HybridPrologue),
+}
+
+/// The hybrid prologue: `"citrate-p2p-hybrid/v1" || network id (u32 LE) ||
+/// genesis hash`. Private, so a hybrid mode always binds a network.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HybridPrologue(Vec<u8>);
+
+impl HybridPrologue {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for HandshakeMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Classical => f.write_str("Classical"),
-            Self::Hybrid { .. } => f.write_str("Hybrid(X-Wing psk3)"),
+            Self::Hybrid(_) => f.write_str("Hybrid(X-Wing psk3)"),
         }
     }
 }
@@ -79,18 +90,21 @@ impl HandshakeMode {
         prologue.extend_from_slice(HYBRID_PROLOGUE_TAG);
         prologue.extend_from_slice(&network_id.to_le_bytes());
         prologue.extend_from_slice(genesis_hash);
-        Self::Hybrid { prologue }
+        Self::Hybrid(HybridPrologue(prologue))
     }
 
-    /// The mode the genesis requires: hybrid on a TOK1B genesis
+    /// The mode the genesis requires: hybrid on a TOK1B genesis, classical
+    /// everywhere else. Hybrid when EITHER the process flag
     /// (`tok1b_hardening::active()`, published at start-up before the
-    /// transport is built), classical everywhere else.
+    /// transport is built) OR the compiled table says this (network, genesis)
+    /// is TOK1B, so a disagreement can only make the transport stricter.
     pub fn for_genesis(network_id: u32, genesis_hash: &[u8; 32]) -> Self {
-        Self::select(
-            citrate_consensus::tok1b_hardening::active(),
-            network_id,
-            genesis_hash,
-        )
+        let tok1b = citrate_consensus::tok1b_hardening::active()
+            || citrate_consensus::tok1b_hardening::is_tok1b_genesis(
+                u64::from(network_id),
+                Some(genesis_hash),
+            );
+        Self::select(tok1b, network_id, genesis_hash)
     }
 
     /// [`Self::for_genesis`] with the TOK1B flag given by the caller.
@@ -103,7 +117,7 @@ impl HandshakeMode {
     }
 
     pub fn is_hybrid(&self) -> bool {
-        matches!(self, Self::Hybrid { .. })
+        matches!(self, Self::Hybrid(_))
     }
 }
 const MAX_NOISE_MSG_LEN: usize = 65535;
@@ -249,12 +263,15 @@ impl NoiseSession {
 }
 
 /// Perform the classical Noise_XX handshake as **initiator** (outbound connection).
+/// Test-only: transports call [`handshake_initiator_with`] with their mode, so
+/// nothing outside this crate can pick the classical handshake by name.
 ///
 /// Message flow:
 ///   → e          (initiator sends ephemeral key)
 ///   ← e, ee, s, es  (responder replies with ephemeral + static)
 ///   → s, se      (initiator reveals static key)
-pub async fn handshake_initiator<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+#[cfg(test)]
+pub(crate) async fn handshake_initiator<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     keypair: &NoiseKeypair,
 ) -> Result<NoiseSession, NetworkError> {
@@ -262,7 +279,9 @@ pub async fn handshake_initiator<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 /// Perform the classical Noise_XX handshake as **responder** (inbound connection).
-pub async fn handshake_responder<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+/// Test-only, as [`handshake_initiator`].
+#[cfg(test)]
+pub(crate) async fn handshake_responder<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     keypair: &NoiseKeypair,
 ) -> Result<NoiseSession, NetworkError> {
@@ -280,7 +299,7 @@ fn build_handshake(
 ) -> Result<HandshakeState, NetworkError> {
     let (pattern, prologue): (&str, &[u8]) = match mode {
         HandshakeMode::Classical => (NOISE_PATTERN, &[]),
-        HandshakeMode::Hybrid { prologue } => (HYBRID_NOISE_PATTERN, prologue.as_slice()),
+        HandshakeMode::Hybrid(prologue) => (HYBRID_NOISE_PATTERN, prologue.as_bytes()),
     };
     let builder = Builder::new(
         pattern
@@ -394,9 +413,11 @@ pub async fn handshake_initiator_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         .map_err(|e| transport_err("noise msg2", e))?;
     let m2_payload = buf.get(..n).unwrap_or_default();
     // Classical: unchanged (the message-2 payload is ignored, as before).
-    if let Some((sk, _)) = &kem_pair {
+    // Hybrid: the X-Wing secret key is consumed here and wiped (ZeroizeOnDrop)
+    // at the end of this block, before message 3 is sent.
+    if let Some((sk, _pk)) = kem_pair {
         let ct = parse_hybrid_m2_payload(m2_payload)?;
-        let ss = kem::decapsulate(sk, &ct).map_err(|e| transport_err("hybrid kem", e))?;
+        let ss = kem::decapsulate(&sk, &ct).map_err(|e| transport_err("hybrid kem", e))?;
         hs.set_psk(HYBRID_PSK_LOCATION, ss.as_bytes())
             .map_err(|e| transport_err("hybrid psk", e))?;
     }
@@ -685,9 +706,10 @@ mod tests {
             HandshakeMode::select(false, NET, &GENESIS),
             HandshakeMode::Classical
         );
-        let HandshakeMode::Hybrid { prologue } = HandshakeMode::select(true, NET, &GENESIS) else {
+        let HandshakeMode::Hybrid(prologue) = HandshakeMode::select(true, NET, &GENESIS) else {
             panic!("TOK1B must select the hybrid handshake");
         };
+        let prologue = prologue.as_bytes().to_vec();
         let mut expected = HYBRID_PROLOGUE_TAG.to_vec();
         expected.extend_from_slice(&NET.to_le_bytes());
         expected.extend_from_slice(&GENESIS);

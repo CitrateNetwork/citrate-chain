@@ -132,6 +132,16 @@ const MAX_FRAME_LEN: usize = 1024 * 1024; // 1MB
 /// that times out describe the same dead peer instead of disagreeing.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Longest a Noise handshake (either direction) may take before the connection
+/// is dropped. An honest handshake is three small messages; without a bound a
+/// peer that stops after message 1 held its task and buffers indefinitely.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Inbound handshakes in flight at once, across all source addresses. The
+/// per-IP accept limiter bounds one address; this bounds many addresses (an
+/// IPv6 prefix supplies plenty). A permit is held only for the handshake.
+const MAX_INBOUND_HANDSHAKES: usize = 64;
+
 /// Can `msg` (serialized to `len` bytes) go out as one Noise message?
 ///
 /// r1007 cold-sync wedge (2026-11-14): Noise refuses a plaintext over
@@ -338,6 +348,7 @@ impl NetworkTransport {
         let mode = self.handshake_mode.clone();
         let allowed = self.allowed_peers.clone();
         refuse_plaintext_when_hybrid(&mode, noise_kp.is_some())?;
+        let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_HANDSHAKES));
 
         // CHAIN-B-A007 / NET-M7: per-IP inbound accept rate limiter. The PT-11
         // at-capacity check below stops a flood only once the peer table is
@@ -382,12 +393,30 @@ impl NetworkTransport {
                         let pm = pm.clone();
                         let local_id = local_id.clone();
                         let params = params.clone();
+                        // Global cap on inbound handshakes in flight.
+                        let Ok(handshake_slot) = handshake_slots.clone().try_acquire_owned() else {
+                            debug!(
+                                "Rejecting inbound from {} — {} handshakes already in flight",
+                                remote, MAX_INBOUND_HANDSHAKES
+                            );
+                            drop(stream);
+                            continue;
+                        };
+
                         let noise_kp = noise_kp.clone();
                         let mode = mode.clone();
                         let allowed = allowed.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_inbound(
-                                stream, remote, pm, local_id, params, noise_kp, mode, allowed,
+                                stream,
+                                remote,
+                                pm,
+                                local_id,
+                                params,
+                                noise_kp,
+                                mode,
+                                handshake_slot,
+                                allowed,
                             )
                             .await
                             {
@@ -460,6 +489,22 @@ impl NetworkTransport {
     }
 }
 
+/// Run a Noise handshake with [`HANDSHAKE_TIMEOUT`].
+async fn bounded_handshake(
+    hs: impl std::future::Future<Output = Result<NoiseSession, NetworkError>>,
+) -> Result<NoiseSession, NetworkError> {
+    bounded_handshake_within(HANDSHAKE_TIMEOUT, hs).await
+}
+
+async fn bounded_handshake_within(
+    limit: Duration,
+    hs: impl std::future::Future<Output = Result<NoiseSession, NetworkError>>,
+) -> Result<NoiseSession, NetworkError> {
+    tokio::time::timeout(limit, hs)
+        .await
+        .map_err(|_| NetworkError::TransportError("noise handshake timed out".into()))?
+}
+
 /// A TOK1B (hybrid) transport never runs without Noise: there is no
 /// plaintext peer path on that network.
 fn refuse_plaintext_when_hybrid(mode: &HandshakeMode, has_noise: bool) -> Result<(), NetworkError> {
@@ -486,15 +531,18 @@ async fn handle_inbound(
     params: HandshakeParams,
     noise_keypair: Option<Arc<NoiseKeypair>>,
     mode: HandshakeMode,
+    handshake_slot: tokio::sync::OwnedSemaphorePermit,
     allowed_peers: Arc<HashSet<String>>,
 ) -> Result<(), NetworkError> {
-    // Noise handshake (if enabled; always, and hybrid, on a TOK1B genesis)
+    // Noise handshake (if enabled; always, and hybrid, on a TOK1B genesis),
+    // bounded in time; the in-flight slot is released as soon as it ends.
     refuse_plaintext_when_hybrid(&mode, noise_keypair.is_some())?;
     let noise_session = if let Some(ref kp) = noise_keypair {
-        Some(noise::handshake_responder_with(&mut stream, kp, &mode).await?)
+        Some(bounded_handshake(noise::handshake_responder_with(&mut stream, kp, &mode)).await?)
     } else {
         None
     };
+    drop(handshake_slot);
 
     // Sprint 03: Peer whitelist check — reject non-whitelisted peers after Noise handshake.
     if !allowed_peers.is_empty() {
@@ -818,7 +866,7 @@ async fn handle_outbound(
     // Noise handshake (if enabled; always, and hybrid, on a TOK1B genesis)
     refuse_plaintext_when_hybrid(&mode, noise_keypair.is_some())?;
     let noise_session = if let Some(ref kp) = noise_keypair {
-        Some(noise::handshake_initiator_with(&mut stream, kp, &mode).await?)
+        Some(bounded_handshake(noise::handshake_initiator_with(&mut stream, kp, &mode)).await?)
     } else {
         None
     };
@@ -1354,6 +1402,27 @@ mod tests {
         let other = [0x43; 32];
         let b = node(HandshakeMode::hybrid(NET, &other), other, true).await;
         assert!(!connects(&a, &b, Duration::from_secs(2)).await);
+    }
+
+    /// A peer that opens a connection and never finishes the handshake is
+    /// dropped when the bound expires instead of holding its task forever.
+    #[tokio::test]
+    async fn a_stalled_handshake_times_out() {
+        let kp = NoiseKeypair::generate().expect("keygen");
+        let (_silent_peer, mut ours) = tokio::io::duplex(1 << 16);
+        let mode = HandshakeMode::hybrid(NET, &GENESIS);
+        let started = std::time::Instant::now();
+        let err = bounded_handshake_within(
+            Duration::from_millis(100),
+            noise::handshake_responder_with(&mut ours, &kp, &mode),
+        )
+        .await
+        .err()
+        .expect("a silent peer must not complete");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(MAX_INBOUND_HANDSHAKES, 64);
     }
 
     #[tokio::test]
