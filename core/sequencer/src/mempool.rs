@@ -39,6 +39,10 @@ pub enum MempoolError {
     #[error("Mempool is full")]
     Full,
 
+    /// TOK1B zero-fee class: a rate limit or a revert backoff refused it.
+    #[error("TOK1B fee-exempt guard: {0}")]
+    FeeExemptGuard(crate::fee_exempt_guard::GuardRefusal),
+
     #[error("Transaction already exists: {0}")]
     DuplicateTransaction(Hash),
 
@@ -420,6 +424,11 @@ pub struct Mempool {
     /// from the genesis at construction; the block-import rule applies the same
     /// predicate, so a producer never selects what import would refuse.
     eoa_policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+
+    /// TOK1B zero-fee class (owner R6.8, ADR 5.3): per-source / per-sender rate limits with
+    /// revert backoff, and the outer-call simulator (none = no zero-fee admission).
+    fee_exempt_guard: Arc<crate::fee_exempt_guard::FeeExemptGuard>,
+    fee_exempt_simulator: Option<crate::fee_exempt_guard::FeeExemptSimulator>,
 }
 
 /// PBA-L1a-004: most senders held in the temporary ban list.
@@ -452,6 +461,60 @@ impl Mempool {
             native_sig: None,
             native_sig_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             eoa_policy: citrate_consensus::tok1b_eoa::process_policy(),
+            fee_exempt_guard: Arc::new(crate::fee_exempt_guard::FeeExemptGuard::new(
+                crate::fee_exempt_guard::GuardConfig::default(),
+            )),
+            fee_exempt_simulator: None,
+        }
+    }
+
+    /// TOK1B zero-fee class: the simulator that runs a transaction's outer call against the
+    /// latest state (the node wires the executor's isolated `simulate_transaction`). Without
+    /// one, a TOK1B pool admits no zero-fee transaction.
+    pub fn with_fee_exempt_simulator(
+        mut self,
+        simulator: crate::fee_exempt_guard::FeeExemptSimulator,
+    ) -> Self {
+        self.fee_exempt_simulator = Some(simulator);
+        self
+    }
+
+    /// TOK1B zero-fee class: replace the default rate limits and backoff.
+    pub fn with_fee_exempt_guard(mut self, cfg: crate::fee_exempt_guard::GuardConfig) -> Self {
+        self.fee_exempt_guard = Arc::new(crate::fee_exempt_guard::FeeExemptGuard::new(cfg));
+        self
+    }
+
+    /// TOK1B zero-fee class admission (owner R6.8, ADR 5.3): the per-source and per-sender
+    /// rate limits and backoff, then the outer-call simulation; a simulated revert is dropped
+    /// and backs off both. A no-op on every other genesis.
+    async fn fee_exempt_admission(
+        &self,
+        tx: &Transaction,
+        source: &crate::fee_exempt_guard::TxSource,
+    ) -> Result<(), MempoolError> {
+        use crate::fee_exempt_guard::SimVerdict;
+        if !citrate_consensus::tok1b_eoa::fee_exempt(self.eoa_policy) {
+            return Ok(());
+        }
+        let Some(sim) = self.fee_exempt_simulator.clone() else {
+            return Err(MempoolError::InvalidTransaction(
+                "TOK1B fee-exempt guard: no simulator wired, zero-fee transactions are not admitted"
+                    .into(),
+            ));
+        };
+        self.fee_exempt_guard
+            .admit(source, &tx.from, std::time::Instant::now())
+            .map_err(MempoolError::FeeExemptGuard)?;
+        match sim(tx.clone()).await {
+            SimVerdict::Succeeds => Ok(()),
+            SimVerdict::Reverts(why) => {
+                self.fee_exempt_guard
+                    .record_revert(source, &tx.from, std::time::Instant::now());
+                Err(MempoolError::InvalidTransaction(format!(
+                    "TOK1B fee-exempt guard: the call reverts in simulation ({why})"
+                )))
+            }
         }
     }
 
@@ -628,11 +691,24 @@ impl Mempool {
             .saturating_add(tx.value)
     }
 
-    /// Add a transaction to the mempool
+    /// Add a transaction to the mempool (local or RPC ingress).
     pub async fn add_transaction(
+        &self,
+        tx: Transaction,
+        class: TxClass,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_from(tx, class, crate::fee_exempt_guard::TxSource::Local)
+            .await
+    }
+
+    /// Add a transaction that entered through `source` (a P2P peer, or local/RPC). On a TOK1B
+    /// genesis the zero-fee class is rate-limited per source and per sender and simulated
+    /// before admission (`fee_exempt_guard`).
+    pub async fn add_transaction_from(
         &self,
         mut tx: Transaction,
         mut class: TxClass,
+        source: crate::fee_exempt_guard::TxSource,
     ) -> Result<(), MempoolError> {
         self.sweep_if_v1_window_closed().await;
 
@@ -681,6 +757,9 @@ impl Mempool {
         if self.evicted.read().await.contains(&tx_hash) {
             return Err(MempoolError::DuplicateTransaction(tx_hash));
         }
+
+        // TOK1B zero-fee class: rate limits first (cheap), then the simulation.
+        self.fee_exempt_admission(&tx, &source).await?;
 
         // Check sender limit
         let sender_txs = self.by_sender.read().await;
@@ -1812,6 +1891,14 @@ mod tests {
         }
     }
 
+    /// A simulator under which every call succeeds (the admission tests of the
+    /// TOK1B rule are about the rule, not the simulation).
+    fn ok_sim() -> crate::fee_exempt_guard::FeeExemptSimulator {
+        Arc::new(|_tx: Transaction| {
+            Box::pin(async { crate::fee_exempt_guard::SimVerdict::Succeeds })
+        })
+    }
+
     fn pba_pool() -> Mempool {
         Mempool::new(MempoolConfig {
             require_valid_signature: false,
@@ -1835,7 +1922,9 @@ mod tests {
             k[..20].copy_from_slice(&addr);
             Some(PublicKey::new(k))
         };
-        let pool = pba_pool().with_eoa_policy(policy);
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(ok_sim());
         // Each sender is fresh and the pool has no state reader, so any
         // first nonce is admissible: draw it at run time (no fixed value).
         // E-4: every TOK1B transaction carries a zero fee (the fixture's
@@ -1916,7 +2005,9 @@ mod tests {
             t.to = to(target);
             t
         };
-        let pool = pba_pool().with_eoa_policy(policy);
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(ok_sim());
         assert!(pool.config.min_gas_price > 0);
         pool.add_transaction(free(0x51, 0, factory), TxClass::Standard)
             .await

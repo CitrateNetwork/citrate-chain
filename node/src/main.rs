@@ -514,6 +514,47 @@ fn main() -> Result<()> {
         .block_on(node_main())
 }
 
+/// TOK1B zero-fee class: the mempool's outer-call simulator over `executor`'s isolated
+/// `simulate_transaction` at the next height, bounded to 2 s (a timeout counts as a revert).
+fn fee_exempt_simulator(
+    executor: Arc<Executor>,
+    storage: Arc<StorageManager>,
+) -> citrate_sequencer::fee_exempt_guard::FeeExemptSimulator {
+    use citrate_sequencer::fee_exempt_guard::SimVerdict;
+    Arc::new(move |tx: citrate_consensus::types::Transaction| {
+        let executor = executor.clone();
+        let storage = storage.clone();
+        Box::pin(async move {
+            let height = storage
+                .blocks
+                .get_latest_height()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let blk = citrate_consensus::types::BlockBuilder::new()
+                .height(height)
+                .timestamp(timestamp)
+                .build_unhashed();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                executor.simulate_transaction(&blk, &tx),
+            )
+            .await
+            {
+                Ok(Ok(r)) if r.status => SimVerdict::Succeeds,
+                Ok(Ok(r)) => {
+                    SimVerdict::Reverts(r.revert_reason.unwrap_or_else(|| "reverted".into()))
+                }
+                Ok(Err(e)) => SimVerdict::Reverts(e.to_string()),
+                Err(_) => SimVerdict::Reverts("simulation timed out".into()),
+            }
+        })
+    })
+}
+
 async fn node_main() -> Result<()> {
     // Initialize structured logging
     // Uses LOG_FORMAT env var (json, pretty, compact) and RUST_LOG for levels
@@ -2338,6 +2379,10 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                 (if bal > cap { cap } else { bal }).low_u128()
             })
         })
+        // TOK1B zero-fee class (owner R6.8, ADR 5.3): drop a call that reverts
+        // against the latest state, on the executor's isolated simulation (no
+        // shared state touched), bounded in time. Never called off TOK1B.
+        .with_fee_exempt_simulator(fee_exempt_simulator(executor.clone(), storage.clone()))
         // Native signatures: from tip H - 1 the pool admits only the chain-bound
         // (v2) digest and evicts legacy ones (`citrate_consensus::native_sig`).
         .with_native_sig_policy(
@@ -4229,8 +4274,15 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         {
                             Ok(()) => {
                                 if !mempool_for_handler.contains(&hash).await {
+                                    // TOK1B zero-fee class: rate-limited per peer.
                                     let _ = mempool_for_handler
-                                        .add_transaction(transaction, TxClass::Standard)
+                                        .add_transaction_from(
+                                            transaction,
+                                            TxClass::Standard,
+                                            citrate_sequencer::fee_exempt_guard::TxSource::Peer(
+                                                pid.to_string(),
+                                            ),
+                                        )
                                         .await;
                                 }
                             }
@@ -4916,7 +4968,13 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         for tx in transactions.into_iter().take(MAX_UNSOLICITED_TXS_PER_BATCH) {
                             if let Ok(tx) = gossip_for_rx.prevalidate_transaction(tx, &pid).await {
                                 let _ = mempool_for_handler
-                                    .add_transaction(tx, TxClass::Standard)
+                                    .add_transaction_from(
+                                        tx,
+                                        TxClass::Standard,
+                                        citrate_sequencer::fee_exempt_guard::TxSource::Peer(
+                                            pid.to_string(),
+                                        ),
+                                    )
                                     .await;
                             }
                         }

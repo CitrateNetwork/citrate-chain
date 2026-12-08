@@ -1,3 +1,302 @@
+//! TOK1B fee-exempt spam guard (owner decision round 6 item 8; ADR_CONSENSUS_PQ section 5.3).
+//!
+//! On a TOK1B genesis every transaction is zero-fee (`tok1b_eoa` E-4), so a transaction that
+//! reverts costs its sender nothing and a fresh EOA costs nothing to make. Admission of this
+//! class therefore needs two guards the fee market used to provide:
+//!
+//! * **Simulation.** The mempool runs the outer call against the latest state through a
+//!   [`FeeExemptSimulator`] (the node wires the executor's isolated `simulate_transaction`)
+//!   and drops a call that would revert. Without a simulator the pool admits no zero-fee
+//!   transaction (fail closed).
+//! * **Rate limits with backoff** ([`FeeExemptGuard`]). A token bucket per ingress source (a
+//!   P2P peer; RPC ingress is bounded per IP by the JSON-RPC limiter) and per sender. A
+//!   simulated revert backs off both the source and the sender exponentially, from
+//!   `backoff_base` up to `backoff_max`; strikes decay after `4 x backoff_max` of quiet. A
+//!   source refusal spends no sender token. Both tables are bounded (`max_entries`): idle
+//!   entries go first, then the least recently seen, so a flood of fresh senders or peers
+//!   cannot grow memory, and an evicted entry only comes back as a fresh (full) bucket.
+//!
+//! Policy only: none of this is a block-validity rule, so it changes no consensus outcome.
+
+use citrate_consensus::types::{PublicKey, Transaction};
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where a transaction entered this node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TxSource {
+    /// Local or RPC submission (bounded per client IP by the JSON-RPC rate limiter).
+    Local,
+    /// A P2P peer, by its peer id.
+    Peer(String),
+}
+
+/// What the simulator says about the outer call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimVerdict {
+    /// The call would succeed against the latest state.
+    Succeeds,
+    /// The call would revert or fail (the reason, for the log and the error).
+    Reverts(String),
+}
+
+/// Runs a transaction's outer call against the latest state without committing anything.
+pub type FeeExemptSimulator =
+    Arc<dyn Fn(Transaction) -> Pin<Box<dyn Future<Output = SimVerdict> + Send>> + Send + Sync>;
+
+/// Rates and bounds of the guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardConfig {
+    /// Zero-fee transactions one source may submit at once.
+    pub source_burst: u32,
+    /// One more source token per this interval.
+    pub source_refill: Duration,
+    /// Zero-fee transactions one sender may submit at once.
+    pub sender_burst: u32,
+    /// One more sender token per this interval.
+    pub sender_refill: Duration,
+    /// Backoff after the first simulated revert; doubles per strike.
+    pub backoff_base: Duration,
+    /// Longest backoff.
+    pub backoff_max: Duration,
+    /// Most entries per table (sources, senders).
+    pub max_entries: usize,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            source_burst: 64,
+            source_refill: Duration::from_millis(50),
+            sender_burst: 4,
+            sender_refill: Duration::from_secs(10),
+            backoff_base: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(900),
+            max_entries: 16_384,
+        }
+    }
+}
+
+/// Why the guard refused a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GuardRefusal {
+    #[error("zero-fee rate limit for this peer")]
+    SourceRate,
+    #[error("zero-fee rate limit for this sender")]
+    SenderRate,
+    #[error("this peer is backing off after a reverting zero-fee transaction")]
+    SourceBackoff,
+    #[error("this sender is backing off after a reverting zero-fee transaction")]
+    SenderBackoff,
+}
+
+#[derive(Debug, Clone)]
+struct Bucket {
+    tokens: u32,
+    refilled_at: Instant,
+    strikes: u32,
+    last_strike: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl Bucket {
+    fn new(burst: u32, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            refilled_at: now,
+            strikes: 0,
+            last_strike: None,
+            cooldown_until: None,
+            last_seen: now,
+        }
+    }
+
+    fn refill(&mut self, burst: u32, interval: Duration, now: Instant) {
+        let step = interval.as_nanos().max(1);
+        let elapsed = now.saturating_duration_since(self.refilled_at).as_nanos();
+        let n = elapsed.checked_div(step).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        let add = u32::try_from(n).unwrap_or(u32::MAX);
+        self.tokens = self.tokens.saturating_add(add).min(burst);
+        self.refilled_at = if self.tokens >= burst {
+            now
+        } else {
+            // Keep the fraction: advance by exactly n intervals.
+            u32::try_from(n)
+                .ok()
+                .and_then(|k| interval.checked_mul(k))
+                .and_then(|d| self.refilled_at.checked_add(d))
+                .unwrap_or(now)
+        };
+    }
+
+    fn decay(&mut self, backoff_max: Duration, now: Instant) {
+        let quiet = backoff_max.saturating_mul(4);
+        if self
+            .last_strike
+            .is_some_and(|t| now.saturating_duration_since(t) >= quiet)
+        {
+            self.strikes = 0;
+            self.last_strike = None;
+        }
+    }
+
+    fn cooling(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|u| now < u)
+    }
+
+    fn idle(&self, burst: u32, now: Instant) -> bool {
+        self.tokens >= burst && self.strikes == 0 && !self.cooling(now)
+    }
+
+    fn strike(&mut self, base: Duration, max: Duration, now: Instant) {
+        self.strikes = self.strikes.saturating_add(1).min(32);
+        self.last_strike = Some(now);
+        let shift = self.strikes.saturating_sub(1).min(31);
+        let backoff = base
+            .checked_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
+            .unwrap_or(max)
+            .min(max);
+        self.cooldown_until = now.checked_add(backoff);
+        self.last_seen = now;
+    }
+}
+
+#[derive(Debug)]
+struct Table<K> {
+    burst: u32,
+    refill: Duration,
+    max: usize,
+    map: HashMap<K, Bucket>,
+}
+
+impl<K: Eq + Hash + Clone> Table<K> {
+    fn new(burst: u32, refill: Duration, max: usize) -> Self {
+        Self {
+            burst,
+            refill,
+            max: max.max(1),
+            map: HashMap::new(),
+        }
+    }
+
+    /// The bucket for `k`, refilled to `now`, making room (idle entries first, then the least
+    /// recently seen) when the table is full.
+    fn get(&mut self, k: &K, backoff_max: Duration, now: Instant) -> &mut Bucket {
+        if !self.map.contains_key(k) && self.map.len() >= self.max {
+            let (burst, refill) = (self.burst, self.refill);
+            self.map.retain(|_, b| {
+                b.refill(burst, refill, now);
+                b.decay(backoff_max, now);
+                !b.idle(burst, now)
+            });
+            if self.map.len() >= self.max {
+                if let Some(oldest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_seen)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+        let (burst, refill) = (self.burst, self.refill);
+        let b = self
+            .map
+            .entry(k.clone())
+            .or_insert_with(|| Bucket::new(burst, now));
+        b.refill(burst, refill, now);
+        b.decay(backoff_max, now);
+        b
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    cfg: GuardConfig,
+    sources: Table<String>,
+    senders: Table<PublicKey>,
+}
+
+/// Per-source and per-sender token buckets with revert backoff for the zero-fee class.
+#[derive(Debug)]
+pub struct FeeExemptGuard {
+    inner: Mutex<Inner>,
+}
+
+impl FeeExemptGuard {
+    pub fn new(cfg: GuardConfig) -> Self {
+        let inner = Inner {
+            sources: Table::new(cfg.source_burst, cfg.source_refill, cfg.max_entries),
+            senders: Table::new(cfg.sender_burst, cfg.sender_refill, cfg.max_entries),
+            cfg,
+        };
+        Self {
+            inner: Mutex::new(inner),
+        }
+    }
+
+    /// Admit one zero-fee submission from `source` by `sender` at `now`, spending one token of
+    /// each, or refuse it without spending either.
+    pub fn admit(
+        &self,
+        source: &TxSource,
+        sender: &PublicKey,
+        now: Instant,
+    ) -> Result<(), GuardRefusal> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let max = g.cfg.backoff_max;
+        if let TxSource::Peer(p) = source {
+            let b = g.sources.get(p, max, now);
+            b.last_seen = now;
+            if b.cooling(now) {
+                return Err(GuardRefusal::SourceBackoff);
+            }
+            if b.tokens == 0 {
+                return Err(GuardRefusal::SourceRate);
+            }
+        }
+        let s = g.senders.get(sender, max, now);
+        s.last_seen = now;
+        if s.cooling(now) {
+            return Err(GuardRefusal::SenderBackoff);
+        }
+        if s.tokens == 0 {
+            return Err(GuardRefusal::SenderRate);
+        }
+        s.tokens = s.tokens.saturating_sub(1);
+        if let TxSource::Peer(p) = source {
+            let b = g.sources.get(p, max, now);
+            b.tokens = b.tokens.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// A submission from `source` by `sender` simulated as a revert: back both off.
+    pub fn record_revert(&self, source: &TxSource, sender: &PublicKey, now: Instant) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, max) = (g.cfg.backoff_base, g.cfg.backoff_max);
+        if let TxSource::Peer(p) = source {
+            g.sources.get(p, max, now).strike(base, max, now);
+        }
+        g.senders.get(sender, max, now).strike(base, max, now);
+    }
+
+    /// (sources, senders) currently tracked.
+    pub fn entries(&self) -> (usize, usize) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.sources.map.len(), g.senders.map.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
