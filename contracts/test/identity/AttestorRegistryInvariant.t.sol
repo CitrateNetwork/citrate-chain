@@ -43,15 +43,20 @@ contract AttestorRegistryHandler is Test {
         return atts[i % 2];
     }
 
+    /// 12-limb test digest of id `x` (48 bytes, canonical for x < p).
+    function d(uint256 x) public pure returns (bytes memory) {
+        return bytes.concat(bytes16(0), bytes32(x));
+    }
+
     function commit(uint256 ai, uint8 scopePick, uint256 root) external {
         address a = _att(ai);
         uint8 scope = scopePick % 2 == 0 ? KYC : KYB;
         root = bound(root, 1, 1000);
-        uint256[] memory b = new uint256[](1);
-        b[0] = nextC;
+        bytes[] memory b = new bytes[](1);
+        b[0] = d(nextC);
         bool inScope = reg.hasScope(a, scope);
         vm.prank(a);
-        try reg.commit(scope, b, root) {
+        try reg.commit(scope, b, d(root)) {
             if (!inScope) badCommit = true;
             committed.push(nextC);
             cAtt[nextC] = a;
@@ -64,10 +69,10 @@ contract AttestorRegistryHandler is Test {
         if (committed.length == 0) return;
         uint256 c = committed[ci % committed.length];
         address a = cAtt[c];
-        uint256[] memory b = new uint256[](1);
-        b[0] = c;
+        bytes[] memory b = new bytes[](1);
+        b[0] = d(c);
         vm.prank(a);
-        try reg.revoke(cScope[c], b, bound(newRoot, 1, 1000)) {} catch {}
+        try reg.revoke(cScope[c], b, d(bound(newRoot, 1, 1000))) {} catch {}
     }
 
     function mint(uint256 ai, uint256 nullifier) external {
@@ -75,7 +80,7 @@ contract AttestorRegistryHandler is Test {
         nullifier = bound(nullifier, 1, 20); // small space so reuse is attempted often
         bool ok = reg.hasScope(a, KYC);
         vm.prank(minter);
-        try reg.consumeMint(KYC, a, nullifier) {
+        try reg.consumeMint(KYC, a, d(nullifier)) {
             if (!ok) badMint = true;
             if (consumedCount[nullifier] == 0) consumed.push(nullifier);
             consumedCount[nullifier]++;
@@ -144,7 +149,7 @@ contract AttestorRegistryInvariantTest is Test {
         for (uint256 i; i < n; ++i) {
             uint256 x = h.consumed(i);
             assertEq(h.consumedCount(x), 1);
-            assertTrue(reg.isNullifierUsed(1, x));
+            assertTrue(reg.isNullifierUsed(1, keccak256(h.d(x))));
         }
     }
 

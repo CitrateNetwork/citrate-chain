@@ -20,10 +20,13 @@ interface IGuardianSunset {
 
 /// @title AttestorRegistry: governed attestors, their commitment roots, nullifiers and mint caps
 /// @notice TOK1B ID-S2 I2-2. Spec: specs/tla/tok1b/AttestorRegistry.tla (SPEC-S2 T2-3); planset
-///         02 section 2.2; BDD 04 F2. Proof model: AIR_MEMBERSHIP_V1, a hash-based STARK verified
-///         by precompile 0x0131 (crates/citrate-stark): commitments, roots and nullifiers are
-///         Poseidon2-KoalaBear digests (8 limbs, packed big-endian into one word, limb 0 in the
-///         top 32 bits). A revocation zeroes the leaf in the attestor's depth-20 Merkle tree and
+///         02 section 2.2; BDD 04 F2. Proof model: AIR_MEMBERSHIP_V2 (AIR id 2), a hash-based STARK
+///         verified by precompile 0x0131 (crates/citrate-stark): commitments, roots and nullifiers
+///         are 12-limb Poseidon2-KoalaBear sponge digests (about 372 bits). A digest crosses this
+///         ABI as 48 bytes (12 x uint32 big-endian, each limb < p, `member::digest_to_bytes`) and is
+///         stored under its key `keccak256(those 48 bytes)` (`member::digest_key`), computed only
+///         after the canonical check, so the key is injective over canonical digests up to a
+///         keccak collision (a 12-limb digest does not fit one word). A revocation zeroes the leaf in the attestor's depth-20 Merkle tree and
 ///         posts the new commitment root, so membership against a root is also non-revocation as
 ///         of the moment that root stopped being current. The verifier reads this registry
 ///         through IMembershipRootSource.
@@ -80,10 +83,12 @@ contract AttestorRegistry is IAttestorRegistry {
     uint8 public constant ATTESTOR_CLASS = 2;
 
     /// @notice KoalaBear prime p = 2^31 - 2^24 + 1. Every commitment, root and nullifier is a
-    ///         Poseidon2-KoalaBear digest: 8 limbs packed big-endian into one word, each < p.
+    ///         12-limb Poseidon2-KoalaBear digest, each limb < p.
     uint256 public constant KOALABEAR_P = 2130706433;
-    /// @notice Limbs per packed digest.
-    uint256 public constant DIGEST_LIMBS = 8;
+    /// @notice Limbs per digest (AIR_MEMBERSHIP_V2).
+    uint256 public constant DIGEST_LIMBS = 12;
+    /// @notice Bytes per digest on this ABI: 12 x uint32 big-endian.
+    uint256 public constant DIGEST_BYTES = 48;
 
     uint16 internal constant BPS = 10_000;
 
@@ -115,7 +120,7 @@ contract AttestorRegistry is IAttestorRegistry {
     }
 
     struct Tree {
-        uint256 root; // current commitment root (0 = none posted)
+        bytes32 root; // key of the current commitment root (0 = none posted, or the empty tree)
         uint256 count; // commitments posted
         bytes32 log; // keccak chain over every added commitment, in order
         uint256 revoked; // commitments revoked
@@ -159,9 +164,10 @@ contract AttestorRegistry is IAttestorRegistry {
 
     mapping(address => Attestor) private _attestors;
     mapping(address => mapping(uint8 => Tree)) private _trees;
-    mapping(address => mapping(uint8 => mapping(uint256 => RootState))) private _rootState;
-    mapping(address => mapping(uint8 => mapping(uint256 => Leaf))) private _leaves;
-    mapping(uint8 => mapping(uint256 => bool)) private _nullifierUsed;
+    /// Root, leaf and nullifier maps are keyed by digest key (`_digestKey`).
+    mapping(address => mapping(uint8 => mapping(bytes32 => RootState))) private _rootState;
+    mapping(address => mapping(uint8 => mapping(bytes32 => Leaf))) private _leaves;
+    mapping(uint8 => mapping(bytes32 => bool)) private _nullifierUsed;
     mapping(address => mapping(uint256 => uint32)) private _mintsInEpoch;
 
     /// @notice The contract allowed to consume mints in each scope.
@@ -180,13 +186,13 @@ contract AttestorRegistry is IAttestorRegistry {
     error UnknownAttestor(address attestor);
     error NotActiveAttestor(address attestor);
     error OutOfScope(address attestor, uint8 scope);
-    error AlreadyCommitted(uint256 commitment);
-    error UnknownCommitment(uint256 commitment);
-    error AlreadyRevoked(uint256 commitment);
-    error RootAlreadyUsed(uint256 root);
-    error NonzeroEmptyRoot(uint256 root);
+    error AlreadyCommitted(bytes32 commitmentKey);
+    error UnknownCommitment(bytes32 commitmentKey);
+    error AlreadyRevoked(bytes32 commitmentKey);
+    error RootAlreadyUsed(bytes32 rootKey);
+    error NonzeroEmptyRoot(bytes32 rootKey);
     error NotMinter(address caller);
-    error NullifierUsed(uint256 nullifier);
+    error NullifierUsed(bytes32 nullifierKey);
     error MintCapReached(address attestor);
     error NotAttestorClass(address caller);
     error NotGuardian(address caller);
@@ -214,18 +220,14 @@ contract AttestorRegistry is IAttestorRegistry {
     event SunsetBound(address indexed sunset);
     event RegistrySealed();
     event PauseBound(address indexed pause);
+    /// Full 48-byte digests, so anyone can rebuild the tree from the log.
     event CommitmentsAdded(
-        address indexed attestor,
-        uint8 indexed scope,
-        uint256 firstIndex,
-        uint256[] commitments,
-        uint256 newRoot,
-        bytes32 log
+        address indexed attestor, uint8 indexed scope, uint256 firstIndex, bytes[] commitments, bytes newRoot, bytes32 log
     );
     event CommitmentsRevoked(
-        address indexed attestor, uint8 indexed scope, uint256[] commitments, uint256 newRoot, bytes32 revLog
+        address indexed attestor, uint8 indexed scope, bytes[] commitments, bytes newRoot, bytes32 revLog
     );
-    event MintConsumed(address indexed attestor, uint8 indexed scope, uint256 indexed nullifier, uint256 epoch);
+    event MintConsumed(address indexed attestor, uint8 indexed scope, bytes32 indexed nullifierKey, uint256 epoch);
 
     // ── construction ───────────────────────────────────────────────────
 
@@ -397,7 +399,7 @@ contract AttestorRegistry is IAttestorRegistry {
 
     /// @notice Appends a batch of identity commitments to the caller's tree for `scope` and posts
     ///         the tree's new root. INV-I4: caller must be active and hold `scope`.
-    function commit(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
+    function commit(uint8 scope, bytes[] calldata commitments, bytes calldata newRoot) external {
         if (!isSealed) revert NotSealed();
         if (pause.isPaused(address(this))) revert IPausable.ContractPaused(address(this));
         _requireActiveInScope(msg.sender, scope);
@@ -405,11 +407,10 @@ contract AttestorRegistry is IAttestorRegistry {
         if (n == 0) revert EmptyBatch();
 
         Tree storage t = _trees[msg.sender][scope];
-        mapping(uint256 => Leaf) storage leaves = _leaves[msg.sender][scope];
+        mapping(bytes32 => Leaf) storage leaves = _leaves[msg.sender][scope];
         bytes32 h = t.log;
         for (uint256 i; i < n; ++i) {
-            uint256 c = commitments[i];
-            _requireField(c);
+            bytes32 c = _digestKey(commitments[i]);
             if (leaves[c].added) revert AlreadyCommitted(c);
             leaves[c].added = true;
             h = keccak256(abi.encode(h, c));
@@ -426,9 +427,9 @@ contract AttestorRegistry is IAttestorRegistry {
     ///         removal and freezing answer a compromised key, which must not be able to zero every
     ///         leaf or reset every member's payout clock (TOK-REV-6/9 on #521; TOK1B lead decision
     ///         2026-11-30). Its roots already stop verifying; revocations for it go through
-    ///         `revokeFor` (Attestor-class proposal). Revoking the last live leaf posts root 0, the
-    ///         empty tree, which is never a known root (A2K-06).
-    function revoke(uint8 scope, uint256[] calldata commitments, uint256 newRoot) external {
+    ///         `revokeFor` (Attestor-class proposal). Revoking the last live leaf posts the zero
+    ///         digest (48 zero bytes), the empty tree, which is never a known root (A2K-06).
+    function revoke(uint8 scope, bytes[] calldata commitments, bytes calldata newRoot) external {
         _requireSingleScope(scope);
         Attestor storage a = _attestors[msg.sender];
         if (!a.active) revert NotActiveAttestor(msg.sender);
@@ -438,7 +439,7 @@ contract AttestorRegistry is IAttestorRegistry {
 
     /// @notice Revokes `attestor`'s commitments in `scope` on its behalf (a removed or frozen
     ///         attestor, or a sanctions revocation). Attestor-class proposal only.
-    function revokeFor(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot)
+    function revokeFor(address attestor, uint8 scope, bytes[] calldata commitments, bytes calldata newRoot)
         external
         onlyAttestorClass
     {
@@ -447,15 +448,15 @@ contract AttestorRegistry is IAttestorRegistry {
         _revoke(attestor, scope, commitments, newRoot);
     }
 
-    function _revoke(address attestor, uint8 scope, uint256[] calldata commitments, uint256 newRoot) internal {
+    function _revoke(address attestor, uint8 scope, bytes[] calldata commitments, bytes calldata newRoot) internal {
         uint256 n = commitments.length;
         if (n == 0) revert EmptyBatch();
 
         Tree storage t = _trees[attestor][scope];
-        mapping(uint256 => Leaf) storage leaves = _leaves[attestor][scope];
+        mapping(bytes32 => Leaf) storage leaves = _leaves[attestor][scope];
         bytes32 h = t.revLog;
         for (uint256 i; i < n; ++i) {
-            uint256 c = commitments[i];
+            bytes32 c = _digestKey(commitments[i]);
             Leaf storage leaf = leaves[c];
             if (!leaf.added) revert UnknownCommitment(c);
             if (leaf.revoked) revert AlreadyRevoked(c);
@@ -467,7 +468,7 @@ contract AttestorRegistry is IAttestorRegistry {
         t.lastRevocationAt = uint64(block.timestamp);
         if (t.count <= t.revoked) {
             // revoked never exceeds count: the tree is empty
-            if (newRoot != 0) revert NonzeroEmptyRoot(newRoot);
+            if (!_isZeroDigest(newRoot)) revert NonzeroEmptyRoot(keccak256(newRoot));
             _postEmptyRoot(attestor, scope, t);
         } else {
             _postRoot(attestor, scope, t, newRoot);
@@ -478,10 +479,10 @@ contract AttestorRegistry is IAttestorRegistry {
     // ── minter ─────────────────────────────────────────────────────────
 
     /// @inheritdoc IAttestorRegistry
-    function consumeMint(uint8 scope, address attestor, uint256 nullifier) external {
+    function consumeMint(uint8 scope, address attestor, bytes calldata nullifierDigest) external {
         if (msg.sender != minterOf[scope] || msg.sender == address(0)) revert NotMinter(msg.sender);
         _requireActiveInScope(attestor, scope);
-        _requireField(nullifier);
+        bytes32 nullifier = _digestKey(nullifierDigest);
         if (_nullifierUsed[scope][nullifier]) revert NullifierUsed(nullifier);
 
         uint256 epoch = block.timestamp / mintEpochSeconds;
@@ -496,7 +497,7 @@ contract AttestorRegistry is IAttestorRegistry {
     // ── IMembershipRootSource ──────────────────────────────────────────
 
     /// @inheritdoc IMembershipRootSource
-    function rootStatus(address attestor, uint8 credScope, uint256 root)
+    function rootStatus(address attestor, uint8 credScope, bytes32 root)
         external
         view
         returns (bool known, uint64 supersededAt)
@@ -541,7 +542,8 @@ contract AttestorRegistry is IAttestorRegistry {
         return uint16(_govCapHistory[attestor].upperLookup(k));
     }
 
-    function commitmentRoot(address attestor, uint8 scope) external view returns (uint256) {
+    /// @notice Key of the current root (0 when none is posted or the tree is empty).
+    function commitmentRoot(address attestor, uint8 scope) external view returns (bytes32) {
         return _trees[attestor][scope].root;
     }
 
@@ -561,7 +563,7 @@ contract AttestorRegistry is IAttestorRegistry {
         return _trees[attestor][scope].revLog;
     }
 
-    function commitmentInfo(address attestor, uint8 scope, uint256 commitment)
+    function commitmentInfo(address attestor, uint8 scope, bytes32 commitment)
         external
         view
         returns (address committedBy, uint8 inScope, bool revoked)
@@ -571,7 +573,7 @@ contract AttestorRegistry is IAttestorRegistry {
         return (attestor, scope, leaf.revoked);
     }
 
-    function isNullifierUsed(uint8 scope, uint256 nullifier) external view returns (bool) {
+    function isNullifierUsed(uint8 scope, bytes32 nullifier) external view returns (bool) {
         return _nullifierUsed[scope][nullifier];
     }
 
@@ -586,20 +588,20 @@ contract AttestorRegistry is IAttestorRegistry {
     // ── internals ──────────────────────────────────────────────────────
 
     /// @dev A root is posted once; the previous current root is stamped superseded now.
-    function _postRoot(address attestor, uint8 scope, Tree storage t, uint256 newRoot) internal {
-        _requireField(newRoot);
-        mapping(uint256 => RootState) storage st = _rootState[attestor][scope];
+    function _postRoot(address attestor, uint8 scope, Tree storage t, bytes calldata newRootDigest) internal {
+        bytes32 newRoot = _digestKey(newRootDigest);
+        mapping(bytes32 => RootState) storage st = _rootState[attestor][scope];
         if (st[newRoot].known) revert RootAlreadyUsed(newRoot);
-        uint256 old = t.root;
+        bytes32 old = t.root;
         if (old != 0) st[old].supersededAt = uint64(block.timestamp);
         st[newRoot].known = true;
         t.root = newRoot;
     }
 
-    /// Every leaf is revoked: the tree is empty. The last root is superseded and the root is 0,
-    /// which is never marked known, so no proof can name it (A2K-06).
+    /// Every leaf is revoked: the tree is empty. The last root is superseded and the root key is
+    /// 0, which is never marked known, so no proof can name it (A2K-06).
     function _postEmptyRoot(address attestor, uint8 scope, Tree storage t) internal {
-        uint256 old = t.root;
+        bytes32 old = t.root;
         if (old != 0) _rootState[attestor][scope][old].supersededAt = uint64(block.timestamp);
         t.root = 0;
     }
@@ -636,13 +638,21 @@ contract AttestorRegistry is IAttestorRegistry {
         emit GovCapCheckpointed(attestor, previous, current);
     }
 
-    /// @dev A packed digest is non-zero (zero is the empty/revoked leaf) and each of its 8
-    ///      32-bit limbs is a canonical KoalaBear element (< p), so one digest has exactly one
-    ///      word encoding (0x0131 rejects a non-canonical limb too).
-    function _requireField(uint256 x) internal pure {
-        if (x == 0) revert InvalidFieldElement();
+    /// @dev The key of a 48-byte digest, after the canonical check: exactly 48 bytes, not the zero
+    ///      digest (the empty/revoked leaf), and each of its 12 big-endian uint32 limbs a canonical
+    ///      KoalaBear element (< p). One digest therefore has one encoding (0x0131 rejects a
+    ///      non-canonical limb too) and one key, `keccak256` of the 48 bytes (`member::digest_key`).
+    function _digestKey(bytes calldata d) internal pure returns (bytes32) {
+        if (d.length != DIGEST_BYTES || _isZeroDigest(d)) revert InvalidFieldElement();
         for (uint256 i; i < DIGEST_LIMBS; ++i) {
-            if ((x >> (32 * i)) & 0xffffffff >= KOALABEAR_P) revert InvalidFieldElement();
+            if (uint32(bytes4(d[4 * i:4 * i + 4])) >= KOALABEAR_P) revert InvalidFieldElement();
         }
+        return keccak256(d);
+    }
+
+    /// @dev True for the 48-byte zero digest (the empty tree / revoked leaf).
+    function _isZeroDigest(bytes calldata d) internal pure returns (bool) {
+        if (d.length != DIGEST_BYTES) return false;
+        return bytes32(d[0:32]) == bytes32(0) && bytes16(d[32:48]) == bytes16(0);
     }
 }
