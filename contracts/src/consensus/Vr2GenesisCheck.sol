@@ -27,6 +27,10 @@ library Vr2GenesisCheck {
     /// `genesisHash` (bytes32) and `genesisHashSetAt` (uint64, low-order bytes of its slot).
     uint256 internal constant GENESIS_HASH_SLOT = 11;
     uint256 internal constant GENESIS_HASH_SET_AT_SLOT = 12;
+    /// `_keys` (mapping(uint256 tokenId => KeySet)); a KeySet (no BLS fields, owner round 6 item 7)
+    /// is nodeId +0, edKey +1, vrfX +2, vrfY +3, bindSeq (uint64) | live (bool, offset 8) +4,
+    /// mldsaPkHash +5.
+    uint256 internal constant KEYS_SLOT = 13;
     /// `_mldsaPkOf` (mapping(bytes32 edKey => bytes)): the full ML-DSA-65 key of a bound key set.
     uint256 internal constant MLDSA_PK_SLOT = 37;
 

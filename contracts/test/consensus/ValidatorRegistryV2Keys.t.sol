@@ -204,7 +204,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(9)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(9)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(9)), bytes32(uint256(6)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
+        // (the blsKeyHash field is gone: owner round 6 item 7)
         assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 1));
         assertTrue(
             d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(9)), 0),
