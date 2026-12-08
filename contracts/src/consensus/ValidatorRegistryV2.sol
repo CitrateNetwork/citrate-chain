@@ -57,6 +57,10 @@ interface INodeGrantPool is IValidatorStake {
     function registry() external view returns (address);
     function release(uint256 tokenId) external;
     function slash(uint256 tokenId, bytes32 evidence) external;
+    /// @dev Self-stake unbonding time after release (NodeGrantPool immutable, builder input).
+    function unbondingSeconds() external view returns (uint64);
+    /// @dev How long the pool keeps the grant slashable after release (NodeGrantPool immutable).
+    function evidenceWindowSeconds() external view returns (uint64);
 }
 
 /// @notice AttestorRegistry (TOK1B I2-2, interface X5).
@@ -83,7 +87,8 @@ interface IAttestorScopes {
 ///      applies WeightMath.capAndScale exactly as computeWeights does here; computeWeights is the
 ///      reference for the conformance test (gate g4-registry). Its gas grows with the number of
 ///      tokens, staff and owners, so a large network reads it page by page instead.
-///      Consensus keys (validator, VRF, BLS with proof of possession) bind in C1-3, which also
+///      Consensus keys (validator Ed25519, VRF, ML-DSA-65 with proof of possession) bind in C1-3,
+///      which also
 ///      decides the key that casts an owner's institution weight (never a staff member's key).
 contract ValidatorRegistryV2 {
     uint8 public constant SCOPE_KYB_ORG = 2; // AttestorRegistry scope bit for institutions
@@ -93,14 +98,18 @@ contract ValidatorRegistryV2 {
             "RegisterNode(uint256 chainId,address registry,uint256 tokenId,bytes32 instId,bytes32 nodeKey,uint8 nodeClass)"
         );
 
+    /// @dev V2 typehashes (B22 PR-V): the digest also binds mldsaPkHash, so the Ed25519, VRF and
+    ///      ML-DSA-65 keys all sign ONE digest that names every key of the set.
     bytes32 public constant BIND_KEYS_TYPEHASH = keccak256(
-        "BindKeys(uint256 chainId,address registry,uint256 tokenId,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 blsKeyHash,uint256 nonce)"
+        "BindKeys(uint256 chainId,address registry,uint256 tokenId,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 mldsaPkHash,uint256 nonce)"
     );
     bytes32 public constant BIND_INSTITUTION_KEYS_TYPEHASH = keccak256(
-        "BindInstitutionKeys(uint256 chainId,address registry,bytes32 ownerGroup,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 blsKeyHash,uint256 nonce)"
+        "BindInstitutionKeys(uint256 chainId,address registry,bytes32 ownerGroup,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 mldsaPkHash,uint256 nonce)"
     );
-    uint256 public constant BLS_PUBKEY_LEN = 48; // BLS12-381 min-pk, G1 compressed
-    uint256 public constant BLS_POP_LEN = 96; // G2 compressed, IETF BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    uint256 public constant MLDSA_PUBKEY_LEN = 1952; // ML-DSA-65 public key (FIPS 204 Table 2)
+    uint256 public constant MLDSA_SIG_LEN = 3309; // ML-DSA-65 signature
+    /// @notice FIPS 204 context of the ML-DSA-65 proof of possession over the bind digest (ADR 3.5).
+    bytes public constant PQ_POP_CONTEXT = "citrate-validator-pq-pop/v1";
 
     /// @notice The 0x0120 ed25519-verify precompile: input pubkey(32) || sig(64) || message, output 1 if valid.
     address public constant ED25519_VERIFY = address(0x0120);
@@ -164,11 +173,11 @@ contract ValidatorRegistryV2 {
         bytes32 edKey;   // validator ed25519 key
         uint256 vrfX;    // ECVRF-P256 key, uncompressed affine coordinates
         uint256 vrfY;
-        bytes blsKey;    // BLS12-381 aggregation key, 48 bytes
-        bytes blsPop;    // its proof of possession, 96 bytes; verified by every node (INV-C4)
-        uint64 bindSeq;  // global binding order: for one BLS key the node keeps the earliest
-                         // live set whose PoP verifies and gives every other set weight 0 (A2C-01)
+        // No BLS12-381 aggregation key on TOK1B (owner round 6 item 7): consensus signatures are
+        // Ed25519 + ML-DSA-65 only, both required.
+        uint64 bindSeq;  // global binding order across token and institution key sets
         bool live;
+        bytes32 mldsaPkHash; // keccak256 of the ML-DSA-65 key (full key: mldsaPubKeyOf(edKey))
     }
 
     uint64 private _bindSeq;
@@ -178,6 +187,9 @@ contract ValidatorRegistryV2 {
     mapping(bytes32 => bytes32) public institutionBarEvidence; // the evidence record that barred it
     mapping(bytes32 => bool) public usedEvidence;
     bytes32 public genesisHash;
+    /// When genesisHash was written (recordGenesisHash or the governance recovery); the evidence
+    /// window never closes before this time plus COMMITTEE_EVIDENCE_WINDOW_SECONDS.
+    uint64 public genesisHashSetAt;
 
     mapping(uint256 => KeySet) private _keys;
     mapping(bytes32 => bool) public consensusKeyUsed; // keccak256(kind, key): a key binds once, ever (INV-C5)
@@ -221,6 +233,12 @@ contract ValidatorRegistryV2 {
     // slither-disable-next-line uninitialized-state
     mapping(bytes32 => uint256[]) private _ownerStaff;   // tokens bound as staff of the owner's institutions
     mapping(uint256 => uint256) private _staffIndexPlusOne;
+    /// @notice The full 1952-byte ML-DSA-65 key of every Ed25519 key ever bound (B22 PR-V, lead
+    ///         decision: the registry stores the full key). Keyed by the Ed25519 key, never
+    ///         deleted, so evidence against a rotated-out key still finds it. Declared LAST: every
+    ///         earlier slot (isSealed slot 3 offset 20, genesisHash 11, genesisHashSetAt 12, which
+    ///         the genesis builder reads) is unchanged (Vr2GenesisCheck layout tripwire).
+    mapping(bytes32 => bytes) private _mldsaPkOf;
 
     event MemberSbtBound(address indexed sbt);
     event GrantPoolBound(address indexed pool);
@@ -235,11 +253,19 @@ contract ValidatorRegistryV2 {
     event StaffReleased(bytes32 indexed instId, uint256 indexed tokenId);
     event NodeRegistered(bytes32 indexed nodeId, uint256 indexed tokenId, bytes32 indexed instId, NodeClass nodeClass);
     event KeysBound(
-        uint256 indexed tokenId, bytes32 indexed nodeId, bytes32 edKey, bytes32 vrfKeyHash, bytes32 blsKeyHash
+        uint256 indexed tokenId,
+        bytes32 indexed nodeId,
+        bytes32 edKey,
+        bytes32 vrfKeyHash,
+        bytes32 mldsaPkHash
     );
     event KeysUnbound(uint256 indexed tokenId, bytes32 indexed nodeId);
     event InstitutionKeysBound(
-        bytes32 indexed ownerGroup, bytes32 indexed nodeId, bytes32 edKey, bytes32 vrfKeyHash, bytes32 blsKeyHash
+        bytes32 indexed ownerGroup,
+        bytes32 indexed nodeId,
+        bytes32 edKey,
+        bytes32 vrfKeyHash,
+        bytes32 mldsaPkHash
     );
     event InstitutionKeysUnbound(bytes32 indexed ownerGroup, bytes32 indexed nodeId);
     event GenesisHashRecorded(bytes32 genesisHash);
@@ -293,6 +319,8 @@ contract ValidatorRegistryV2 {
     error UnknownKey(bytes32 edKey);
     error EvidenceUsed(bytes32 evidenceId);
     error GenesisNotRecorded();
+    error UnlockBeforeEvidenceClock(uint256 tokenId, uint256 earliestFinalize);
+    error PoolTimingUnsafe(uint64 unbondingSeconds, uint64 evidenceWindowSeconds);
     error GenesisAlreadyRecorded();
     error GenesisHashUnavailable();
     error EvidenceTooOld(uint64 epoch, uint256 acceptedUntil);
@@ -358,6 +386,16 @@ contract ValidatorRegistryV2 {
         if (address(sbt) == address(0) || address(grantPool) == address(0) || address(governor) == address(0)) {
             revert BindMissing();
         }
+        // The bound pool's timing must keep every weighted vote's equivocation slashable for as
+        // long as this registry accepts its evidence: U > W + EPOCH (chain#626 clock-epoch label,
+        // TLA+ ClockEpochEvidence _unbond negative), and the pool's window is the registry's W.
+        INodeGrantPool pool = INodeGrantPool(address(grantPool));
+        uint64 u = pool.unbondingSeconds();
+        uint64 w = pool.evidenceWindowSeconds();
+        if (
+            uint256(u) <= E.COMMITTEE_EVIDENCE_WINDOW_SECONDS + E.COMMITTEE_EPOCH_SECONDS
+                || uint256(w) != E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
+        ) revert PoolTimingUnsafe(u, w);
         isSealed = true;
         emit RegistrySealed();
     }
@@ -377,13 +415,31 @@ contract ValidatorRegistryV2 {
 
     /// @notice Permissionless once exitEffectiveAt has passed: releases the bond to the pool's
     ///         unbonding clock (NodeGrantPool.release, INV-G2) when it is still active.
+    ///         Genesis gate (lead decision 2026-12-08, REVIEWER-3 on #626/#548): no exit finalizes
+    ///         while the genesis hash is unset (no evidence can land then), and a release never
+    ///         starts an unlock (now + unbondingSeconds) before genesisHashSetAt + W + EPOCH, the
+    ///         latest expiry of evidence for a vote cast before the hash was recorded (_requireFresh
+    ///         clamps its window start to genesisHashSetAt). So self-stake unlocks no earlier than
+    ///         max(T_exit + U, genesisHashSetAt + W + EPOCH). With the generated U > W + EPOCH the
+    ///         second term never binds once the hash is recorded (seal() refuses a pool with
+    ///         U <= W + EPOCH); the check is defense in depth. TLA+
+    ///         specs/tla/tok1b/ClockEpochEvidence.tla (_nogate negative). Launch requirement: the
+    ///         hash is recorded in blocks 1..256 (the TOK1B node does it by itself); if it is
+    ///         missed, exits wait for the governance recovery (setGenesisHash).
     function finalizeExit(uint256 tokenId) external {
         ExitRequest memory x = _exits[tokenId];
         if (!x.pending) revert NoExitPending(tokenId);
         if (block.timestamp < x.effectiveAt) revert ExitNotEffective(tokenId, x.effectiveAt);
-        delete _exits[tokenId];
+        if (genesisHash == bytes32(0)) revert GenesisNotRecorded();
         INodeGrantPool pool = _pool();
         bool released = pool.bondOf(tokenId) == BOND_ACTIVE;
+        if (released) {
+            uint256 clock = uint256(genesisHashSetAt) + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
+                + E.COMMITTEE_EPOCH_SECONDS;
+            uint256 u = pool.unbondingSeconds();
+            if (block.timestamp + u < clock) revert UnlockBeforeEvidenceClock(tokenId, clock - u);
+        }
+        delete _exits[tokenId];
         if (released) pool.release(tokenId);
         emit ExitFinalized(tokenId, released);
     }
@@ -577,20 +633,22 @@ contract ValidatorRegistryV2 {
     // ──────────────────────────── consensus keys (C1-3) ────────────────────────────
 
     /// @notice The holder binds the token's one live key set to one of its own live nodes. The
-    ///         ed25519 key and the VRF key each sign the BindKeys digest (checked here, through
-    ///         0x0120 and the P-256 verifier); the BLS proof of possession is stored and checked
-    ///         by every node in registry_sync, because the Citrate EVM has no BLS12-381
-    ///         precompile (a key set whose PoP fails carries no consensus weight, INV-C4).
-    ///         Every key binds once, ever, to one holder (INV-C5); institution key sets bind
-    ///         through bindInstitutionKeys.
+    ///         ed25519 key, the VRF key and the ML-DSA-65 key each sign the ONE BindKeys digest
+    ///         (checked here, through 0x0120, the P-256 verifier and 0x0123 with ctx
+    ///         PQ_POP_CONTEXT); the digest names every key of the set, so the classical keys sign
+    ///         the ML-DSA key hash and the ML-DSA key signs the classical keys (dual proof of
+    ///         possession, C-5). The ML-DSA key binds in the same call, so no key set is ever live
+    ///         without one (owner round 3 R3-2/R3-4: both signatures required from block 0). There
+    ///         is no BLS key (owner round 6 item 7). Every key binds once, ever, to one holder
+    ///         (INV-C5); institution key sets bind through bindInstitutionKeys.
     function bindKeys(
         uint256 tokenId,
         bytes32 nodeId,
         bytes32 edKey,
         bytes calldata edSig,
         uint256[4] calldata vrf, // x, y, r, s
-        bytes calldata blsKey,
-        bytes calldata blsPop
+        bytes calldata mldsaPk,
+        bytes calldata mldsaPop
     ) external {
         _onlyHolder(tokenId);
         if (!_sbt().isLive(tokenId)) revert TokenNotLive(tokenId);
@@ -599,13 +657,13 @@ contract ValidatorRegistryV2 {
         if (tokenSlashed[tokenId]) revert TokenSlashed(tokenId);
         KeySet storage ks = _keys[tokenId];
         if (ks.live) revert KeysAlreadyBound(tokenId);
-        (bytes32 vrfHash, bytes32 blsHash) = _keyHashes(vrf, blsKey, blsPop);
-        bytes32 digest = bindKeysDigest(tokenId, nodeId, edKey, vrfHash, blsHash, bindNonce[tokenId]);
-        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash);
+        (bytes32 vrfHash, bytes32 pqHash) = _keyHashes(vrf, mldsaPk, mldsaPop);
+        bytes32 digest = bindKeysDigest(tokenId, nodeId, edKey, vrfHash, pqHash, bindNonce[tokenId]);
+        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash, mldsaPk, mldsaPop, pqHash);
         bindNonce[tokenId] += 1;
         _keyHolder[edKey] = KeyHolder(KEY_TOKEN, tokenId, bytes32(0));
-        _store(ks, nodeId, edKey, vrf, blsKey, blsPop);
-        emit KeysBound(tokenId, nodeId, edKey, vrfHash, blsHash);
+        _store(ks, nodeId, edKey, vrf, mldsaPk, pqHash);
+        emit KeysBound(tokenId, nodeId, edKey, vrfHash, pqHash);
     }
 
     /// @notice The holder retires the live key set (rotation: bind a fresh set afterwards; the old
@@ -623,12 +681,20 @@ contract ValidatorRegistryV2 {
         bytes32 nodeId,
         bytes32 edKey,
         bytes32 vrfKeyHash,
-        bytes32 blsKeyHash,
+        bytes32 mldsaPkHash,
         uint256 nonce
     ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
-                BIND_KEYS_TYPEHASH, block.chainid, address(this), tokenId, nodeId, edKey, vrfKeyHash, blsKeyHash, nonce
+                BIND_KEYS_TYPEHASH,
+                block.chainid,
+                address(this),
+                tokenId,
+                nodeId,
+                edKey,
+                vrfKeyHash,
+                mldsaPkHash,
+                nonce
             )
         );
     }
@@ -637,9 +703,16 @@ contract ValidatorRegistryV2 {
         return _keys[tokenId];
     }
 
+    /// @notice The full ML-DSA-65 key bound with `edKey` (empty for a key never bound). The node's
+    ///         registry_sync reads keySetOf(t).edKey, then this, and checks keccak256 against
+    ///         keySetOf(t).mldsaPkHash (ADR_CONSENSUS_PQ 4.2).
+    function mldsaPubKeyOf(bytes32 edKey) external view returns (bytes memory) {
+        return _mldsaPkOf[edKey];
+    }
+
     /// @notice The admin of an active institution in ownerGroup binds the group's one institution
     ///         key set to a live node on that institution's hardware. Same rules as bindKeys: the
-    ///         ed25519 and VRF keys sign the digest, the BLS PoP is checked by every node (INV-C4),
+    ///         ed25519, VRF and ML-DSA-65 keys sign the digest,
     ///         every key binds once, ever, across token and institution key sets (INV-C5), so a staff
     ///         key can never cast institution weight and an institution key never individual weight.
     function bindInstitutionKeys(
@@ -648,8 +721,8 @@ contract ValidatorRegistryV2 {
         bytes32 edKey,
         bytes calldata edSig,
         uint256[4] calldata vrf, // x, y, r, s
-        bytes calldata blsKey,
-        bytes calldata blsPop
+        bytes calldata mldsaPk,
+        bytes calldata mldsaPop
     ) external {
         Node storage n = nodes[nodeId];
         if (!n.live || n.instId == bytes32(0)) revert NotSigningNode(nodeId);
@@ -659,15 +732,16 @@ contract ValidatorRegistryV2 {
         if (institutionSlashed[ownerGroup]) revert OwnerGroupSlashed(ownerGroup);
         KeySet storage ks = _instKeys[ownerGroup];
         if (ks.live) revert InstitutionKeysAlreadyBound(ownerGroup);
-        (bytes32 vrfHash, bytes32 blsHash) = _keyHashes(vrf, blsKey, blsPop);
-        bytes32 digest =
-            bindInstitutionKeysDigest(ownerGroup, nodeId, edKey, vrfHash, blsHash, institutionBindNonce[ownerGroup]);
-        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash);
+        (bytes32 vrfHash, bytes32 pqHash) = _keyHashes(vrf, mldsaPk, mldsaPop);
+        bytes32 digest = bindInstitutionKeysDigest(
+            ownerGroup, nodeId, edKey, vrfHash, pqHash, institutionBindNonce[ownerGroup]
+        );
+        _burnAndVerify(digest, edKey, edSig, vrf, vrfHash, mldsaPk, mldsaPop, pqHash);
         institutionBindNonce[ownerGroup] += 1;
         _keyHolder[edKey] = KeyHolder(KEY_INSTITUTION, 0, ownerGroup);
-        _store(ks, nodeId, edKey, vrf, blsKey, blsPop);
+        _store(ks, nodeId, edKey, vrf, mldsaPk, pqHash);
         _instKeyGroupOfNode[nodeId] = ownerGroup;
-        emit InstitutionKeysBound(ownerGroup, nodeId, edKey, vrfHash, blsHash);
+        emit InstitutionKeysBound(ownerGroup, nodeId, edKey, vrfHash, pqHash);
     }
 
     /// @notice Rotation by the admin of the institution that hosts the signing node, active or
@@ -694,11 +768,17 @@ contract ValidatorRegistryV2 {
         bytes32 h = blockhash(0);
         if (h == bytes32(0)) revert GenesisHashUnavailable();
         genesisHash = h;
+        genesisHashSetAt = uint64(block.timestamp);
         emit GenesisHashRecorded(h);
     }
 
     /// @notice Anyone submits two checkpoint votes by one bound validator key at one height for two
-    ///         blocks (EquivocationEvidence.verify). A token key: its key set is retired, the bond is
+    ///         blocks, each carrying BOTH signatures of the key set: Ed25519 (`sigA`/`sigB`) and
+    ///         ML-DSA-65 under the set's ML-DSA key (`pqSigA`/`pqSigB`, ctx
+    ///         "citrate-consensus/v1/vote", over the same 173-byte vote). Either one failing reverts
+    ///         BadSignature, so an attacker who breaks one scheme cannot frame and slash an honest
+    ///         validator (EquivocationEvidence.verifyDual, ADR_CONSENSUS_PQ 4.2; TLA+
+    ///         specs/tla/tok1b/DualEvidenceSeal.tla). A token key: its key set is retired, the bond is
     ///         slashed through NodeGrantPool.slash (self stake burned, grant back to the pool,
     ///         identity barred, INV-C3/G3/G5) and the SBT is suspended through MemberSBTv2.suspend.
     ///         An institution key: the group's key set is retired and the group may not bind again.
@@ -707,15 +787,18 @@ contract ValidatorRegistryV2 {
         bytes32 edKey,
         bytes calldata voteA,
         bytes calldata sigA,
+        bytes calldata pqSigA,
         bytes calldata voteB,
-        bytes calldata sigB
+        bytes calldata sigB,
+        bytes calldata pqSigB
     ) external {
         bytes32 gh = genesisHash;
         if (gh == bytes32(0)) revert GenesisNotRecorded();
         KeyHolder memory h = _keyHolder[edKey];
         if (h.kind == KEY_NONE) revert UnknownKey(edKey);
-        (uint64 height, bytes32 evidenceId) =
-            EquivocationEvidence.verify(edKey, voteA, sigA, voteB, sigB, block.chainid, gh);
+        (uint64 height, bytes32 evidenceId) = EquivocationEvidence.verifyDual(
+            edKey, _mldsaPkOf[edKey], voteA, sigA, pqSigA, voteB, sigB, pqSigB, block.chainid, gh
+        );
         _requireFresh(voteA, voteB);
         if (usedEvidence[evidenceId]) revert EvidenceUsed(evidenceId);
         usedEvidence[evidenceId] = true;
@@ -763,6 +846,7 @@ contract ValidatorRegistryV2 {
         if (genesisHash != bytes32(0)) revert GenesisAlreadyRecorded();
         if (h == bytes32(0)) revert ZeroId();
         genesisHash = h;
+        genesisHashSetAt = uint64(block.timestamp);
         emit GenesisHashSetByGovernance(h);
     }
 
@@ -784,15 +868,24 @@ contract ValidatorRegistryV2 {
         emit InstitutionBarLifted(ownerGroup, evidenceId);
     }
 
-    /// Evidence-age limit at the registry (defense in depth beside #547's verifier; overall lead's
-    /// decision 2026-11-30): a vote's epoch is floor(unix time / COMMITTEE_EPOCH_SECONDS), the
-    /// registry's epoch convention (X7); evidence is accepted until the end of the later vote's
-    /// epoch plus the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days).
+    /// Evidence-age limit at the registry (defense in depth beside #547's verifier).
+    /// Epoch convention (TOK1B lead decision, owner-confirmed 2026-11-30, TOK-REV-10 P1 on #548;
+    /// owner decision 2026-12-07 option B, chain#626): on the TOK1B profile a checkpoint vote's epoch
+    /// is floor(T / COMMITTEE_EPOCH_SECONDS), the one-hour epochs of the economics spec (H.3), where
+    /// T is the header timestamp of the block whose validator snapshot governs the vote's height
+    /// (the genesis block for the genesis set): at most one snapshot period before the vote, so the
+    /// window can close up to that period early. r1005-r1007 votes, which carry a snapshot height,
+    /// never reach this registry. Evidence is accepted until the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days)
+    /// after the LATER of the end of the later vote's epoch and genesisHashSetAt, so a late
+    /// governance recovery of the genesis hash leaves early equivocations slashable (TOK-REV-10 P2).
     function _requireFresh(bytes calldata voteA, bytes calldata voteB) private view {
         uint64 ea = EquivocationEvidence.parse(voteA).epoch;
         uint64 eb = EquivocationEvidence.parse(voteB).epoch;
         uint64 e = ea > eb ? ea : eb;
-        uint256 until = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        uint256 start = (uint256(e) + 1) * E.COMMITTEE_EPOCH_SECONDS;
+        uint256 setAt = genesisHashSetAt;
+        if (setAt > start) start = setAt;
+        uint256 until = start + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
         if (block.timestamp > until) revert EvidenceTooOld(e, until);
     }
 
@@ -801,7 +894,7 @@ contract ValidatorRegistryV2 {
         bytes32 nodeId,
         bytes32 edKey,
         bytes32 vrfKeyHash,
-        bytes32 blsKeyHash,
+        bytes32 mldsaPkHash,
         uint256 nonce
     ) public view returns (bytes32) {
         return keccak256(
@@ -813,7 +906,7 @@ contract ValidatorRegistryV2 {
                 nodeId,
                 edKey,
                 vrfKeyHash,
-                blsKeyHash,
+                mldsaPkHash,
                 nonce
             )
         );
@@ -939,8 +1032,7 @@ contract ValidatorRegistryV2 {
     }
 
     /// @notice Weight a token can cast (A2C-14): its individual weight while it has a live key set,
-    ///         else 0, so uncastable weight never enters W or the caps. The node additionally gives 0
-    ///         to a set whose BLS PoP fails or whose BLS key an earlier live set holds (A2C-01).
+    ///         else 0, so uncastable weight never enters W or the caps.
     function castableIndividualWeight(uint256 tokenId) public view returns (uint256) {
         return _keys[tokenId].live ? individualWeight(tokenId) : 0;
     }
@@ -1024,32 +1116,38 @@ contract ValidatorRegistryV2 {
         if (!_isHolder(tokenId)) revert NotTokenHolder(tokenId);
     }
 
-    function _keyHashes(uint256[4] calldata vrf, bytes calldata blsKey, bytes calldata blsPop)
+    function _keyHashes(uint256[4] calldata vrf, bytes calldata mldsaPk, bytes calldata mldsaPop)
         private
         pure
-        returns (bytes32 vrfHash, bytes32 blsHash)
+        returns (bytes32 vrfHash, bytes32 pqHash)
     {
-        if (blsKey.length != BLS_PUBKEY_LEN || blsPop.length != BLS_POP_LEN) revert BadKeyLength();
+        if (mldsaPk.length != MLDSA_PUBKEY_LEN || mldsaPop.length != MLDSA_SIG_LEN) revert BadKeyLength();
         vrfHash = keccak256(abi.encode(vrf[0], vrf[1]));
-        blsHash = keccak256(blsKey);
+        pqHash = keccak256(mldsaPk);
     }
 
-    /// One namespace for token and institution key sets: an ed25519 or VRF key binds once, ever,
-    /// to one holder. Both are proven on chain by their signatures before anything is kept. The
-    /// BLS key is NOT burned on chain (A2C-01): its PoP can only be checked by the node, so a burn
-    /// would let anyone squat a victim's public BLS key with a garbage PoP. The node keeps the
-    /// earliest live set (bindSeq) whose PoP verifies for each BLS key and gives the rest weight 0.
+    /// One namespace for token and institution key sets: an ed25519, VRF or ML-DSA-65 key binds
+    /// once, ever, to one holder. All three are proven on chain by their signatures over the one
+    /// digest before anything is kept (the ML-DSA key through 0x0123, so burning it cannot be
+    /// squatted).
     function _burnAndVerify(
         bytes32 digest,
         bytes32 edKey,
         bytes calldata edSig,
         uint256[4] calldata vrf,
-        bytes32 vrfHash
+        bytes32 vrfHash,
+        bytes calldata mldsaPk,
+        bytes calldata mldsaPop,
+        bytes32 pqHash
     ) private {
         _useKey(keccak256(abi.encode("ed25519", edKey)));
         _useKey(keccak256(abi.encode("vrf-p256", vrfHash)));
+        _useKey(keccak256(abi.encode("mldsa65", pqHash)));
         if (!_ed25519Verify(edKey, edSig, abi.encodePacked(digest))) revert BadKeySignature();
         if (!P256.verifySignature(digest, vrf[2], vrf[3], vrf[0], vrf[1])) revert BadKeySignature();
+        if (!EquivocationEvidence.mldsaVerify(mldsaPk, mldsaPop, PQ_POP_CONTEXT, abi.encodePacked(digest))) {
+            revert BadKeySignature();
+        }
     }
 
     function _store(
@@ -1057,17 +1155,17 @@ contract ValidatorRegistryV2 {
         bytes32 nodeId,
         bytes32 edKey,
         uint256[4] calldata vrf,
-        bytes calldata blsKey,
-        bytes calldata blsPop
+        bytes calldata mldsaPk,
+        bytes32 pqHash
     ) private {
         ks.nodeId = nodeId;
         ks.edKey = edKey;
         ks.vrfX = vrf[0];
         ks.vrfY = vrf[1];
-        ks.blsKey = blsKey;
-        ks.blsPop = blsPop;
         ks.bindSeq = ++_bindSeq;
         ks.live = true;
+        ks.mldsaPkHash = pqHash;
+        _mldsaPkOf[edKey] = mldsaPk;
     }
 
     function _instKeysCastable(bytes32 owner) private view returns (bool) {

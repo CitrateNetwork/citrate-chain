@@ -59,6 +59,22 @@ contract ValidatorRegistryV2KeysTest is Test {
         vm.clearMockedCalls();
         vm.mockCall(address(0x0120), bytes(""), abi.encode(uint256(ed ? 1 : 0)));
         vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(p256 ? 1 : 0)));
+        vm.mockCall(address(0x0123), bytes(""), abi.encode(uint256(1)));
+    }
+
+    /// ML-DSA-65 key material for the unit tests (the 0x0123 precompile is mocked valid here; the
+    /// adversarial suite ValidatorRegistryV2Pq.t.sol runs the real-framing signature oracles).
+    /// One distinct 1952-byte key per Ed25519 key, since an ML-DSA key binds once, ever.
+    function _pqPk(bytes32 seed) internal pure returns (bytes memory) {
+        return abi.encodePacked(keccak256(abi.encode("mldsa-pk", seed)), new bytes(1920));
+    }
+
+    function _pqPop() internal pure returns (bytes memory) {
+        return new bytes(3309);
+    }
+
+    function _pqSig() internal pure returns (bytes memory) {
+        return new bytes(3309);
     }
 
     function _vrf(uint256 x) internal pure returns (uint256[4] memory v) {
@@ -74,7 +90,7 @@ contract ValidatorRegistryV2KeysTest is Test {
 
     function _bind(address who, uint256 k, bytes32 node, bytes32 ed, uint256 vrfX, bytes32 bls) internal {
         vm.prank(who);
-        reg.bindKeys(k, node, ed, new bytes(64), _vrf(vrfX), _bls(bls), new bytes(96));
+        reg.bindKeys(k, node, ed, new bytes(64), _vrf(vrfX), _pqPk(ed), _pqPop());
     }
 
     function test_bindStoresOneKeySetOnOneNode() public {
@@ -85,12 +101,11 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertEq(ks.edKey, keccak256("ed-a"));
         assertEq(ks.vrfX, 100);
         assertEq(ks.vrfY, 101);
-        assertEq(ks.blsKey, _bls(keccak256("bls-a")), "BLS key stored verbatim for the node's PoP check");
-        assertEq(ks.blsPop.length, 96);
+        assertEq(ks.mldsaPkHash, keccak256(_pqPk(keccak256("ed-a"))), "the ML-DSA key hash in the set");
         assertEq(reg.bindNonce(ka), 1);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeysAlreadyBound.selector, ka));
-        reg.bindKeys(ka, nodeA2, keccak256("ed-a2"), new bytes(64), _vrf(200), _bls(keccak256("bls-a2")), new bytes(96));
+        reg.bindKeys(ka, nodeA2, keccak256("ed-a2"), new bytes(64), _vrf(200), _pqPk(keccak256("ed-a2")), _pqPop());
     }
 
     /// TRIPWIRE INV-C5 (CommitteeFinality_vrfkey.negative.cfg, CRY-M2): a validator or VRF key bound
@@ -100,11 +115,11 @@ contract ValidatorRegistryV2KeysTest is Test {
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-a")));
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindKeys(kb, nodeB, keccak256("ed-a"), new bytes(64), _vrf(300), _bls(keccak256("bls-b")), new bytes(96));
+        reg.bindKeys(kb, nodeB, keccak256("ed-a"), new bytes(64), _vrf(300), _pqPk(keccak256("ed-a")), _pqPop());
         h = keccak256(abi.encode("vrf-p256", keccak256(abi.encode(uint256(100), uint256(101)))));
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindKeys(kb, nodeB, keccak256("ed-b"), new bytes(64), _vrf(100), _bls(keccak256("bls-b")), new bytes(96));
+        reg.bindKeys(kb, nodeB, keccak256("ed-b"), new bytes(64), _vrf(100), _pqPk(keccak256("ed-b")), _pqPop());
         _bind(bob, kb, nodeB, keccak256("ed-b"), 300, keccak256("bls-b"));
         assertTrue(reg.keySetOf(kb).live);
     }
@@ -117,7 +132,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-a")));
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindKeys(ka, nodeA, keccak256("ed-a"), new bytes(64), _vrf(500), _bls(keccak256("bls-x")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("ed-a"), new bytes(64), _vrf(500), _pqPk(keccak256("ed-a")), _pqPop());
         _bind(alice, ka, nodeA2, keccak256("ed-a-2"), 500, keccak256("bls-x"));
         assertEq(reg.keySetOf(ka).nodeId, nodeA2);
         assertEq(reg.bindNonce(ka), 2, "fresh digest per binding");
@@ -137,41 +152,41 @@ contract ValidatorRegistryV2KeysTest is Test {
         // not the holder
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotTokenHolder.selector, ka));
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // someone else's node
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeB));
-        reg.bindKeys(ka, nodeB, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
-        // wrong BLS lengths (INV-C4 needs a well-formed key and PoP to check)
+        reg.bindKeys(ka, nodeB, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
+        // wrong ML-DSA-65 key / proof lengths (exactly 1952 / 3309 bytes)
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), new bytes(47), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), new bytes(1951), _pqPop());
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(95));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), new bytes(3308));
         // bad ed25519 signature
         _verifiers(false, true);
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // bad VRF (P-256) signature
         _verifiers(true, false);
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // malleable s is refused before the verifier
         _verifiers(true, true);
         uint256[4] memory v = _vrf(1);
         v[3] = type(uint256).max;
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), v, _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), v, _pqPk(keccak256("e")), _pqPop());
         // no verifier deployed: fails closed
         vm.clearMockedCalls();
         vm.mockCall(address(0x0120), bytes(""), abi.encode(uint256(1)));
         vm.prank(alice);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // revoked token
         _verifiers(true, true);
         vm.prank(alice);
@@ -180,17 +195,21 @@ contract ValidatorRegistryV2KeysTest is Test {
         sbt.setLive(ka, false);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotTokenHolder.selector, ka));
-        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindKeys(ka, nodeA, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
     }
 
     function test_bindKeysDigestBindsEveryField() public view {
-        bytes32 d = reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0);
-        assertTrue(d != reg.bindKeysDigest(9, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(9)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(9)), bytes32(uint256(4)), bytes32(uint256(5)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(9)), bytes32(uint256(5)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(9)), 0));
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 1));
+        bytes32 d = reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0);
+        assertTrue(d != reg.bindKeysDigest(9, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(9)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(9)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(9)), bytes32(uint256(6)), 0));
+        // (the blsKeyHash field is gone: owner round 6 item 7)
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 1));
+        assertTrue(
+            d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(9)), 0),
+            "binds the ML-DSA key hash (B22 PR-V)"
+        );
     }
     // ───────────── institution key sets (owner 2026-11-30 07:05Z) ─────────────
 
@@ -220,7 +239,7 @@ contract ValidatorRegistryV2KeysTest is Test {
 
     function _bindInst(bytes32 group, bytes32 node, bytes32 ed, uint256 vrfX, bytes32 bls) internal {
         vm.prank(instAdmin);
-        reg.bindInstitutionKeys(group, node, ed, new bytes(64), _vrf(vrfX), _bls(bls), new bytes(96));
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), _vrf(vrfX), _pqPk(ed), _pqPop());
     }
 
     function test_institutionKeySetBindsToTheOwnerGroupNotAPerson() public {
@@ -242,15 +261,15 @@ contract ValidatorRegistryV2KeysTest is Test {
     function test_staffKeyCannotCastInstitutionWeight() public {
         (uint256 kc, bytes32 nodeI, bytes32 nodeC) = _institutionSetup();
         vm.prank(carol);
-        reg.bindKeys(kc, nodeC, keccak256("ed-c"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+        reg.bindKeys(kc, nodeC, keccak256("ed-c"), new bytes(64), _vrf(700), _pqPk(keccak256("ed-c")), _pqPop());
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-c")));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-c"), new bytes(64), _vrf(900), _bls(keccak256("bls-i")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-c"), new bytes(64), _vrf(900), _pqPk(keccak256("ed-c")), _pqPop());
         h = keccak256(abi.encode("vrf-p256", keccak256(abi.encode(uint256(700), uint256(701)))));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(700), _bls(keccak256("bls-i")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(700), _pqPk(keccak256("ed-i")), _pqPop());
         ValidatorRegistryV2.KeyHolder memory k = reg.keyHolderOf(keccak256("ed-c"));
         assertEq(k.kind, reg.KEY_TOKEN());
         assertEq(k.tokenId, kc);
@@ -264,11 +283,11 @@ contract ValidatorRegistryV2KeysTest is Test {
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
         vm.prank(carol);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindKeys(kc, nodeC, keccak256("ed-i"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+        reg.bindKeys(kc, nodeC, keccak256("ed-i"), new bytes(64), _vrf(700), _pqPk(keccak256("ed-i")), _pqPop());
         // Nor can a staff member bind personal keys on the institution's node.
         vm.prank(carol);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
-        reg.bindKeys(kc, nodeI, keccak256("ed-c"), new bytes(64), _vrf(700), _bls(keccak256("bls-c")), new bytes(96));
+        reg.bindKeys(kc, nodeI, keccak256("ed-c"), new bytes(64), _vrf(700), _pqPk(keccak256("ed-c")), _pqPop());
     }
 
     function test_institutionKeyRefusals() public {
@@ -276,34 +295,34 @@ contract ValidatorRegistryV2KeysTest is Test {
         // not the admin (the staff operator included)
         vm.prank(carol);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotOwnerGroupAdmin.selector, OWNER));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // a node on own hardware
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeC));
-        reg.bindInstitutionKeys(OWNER, nodeC, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeC, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // a node of another owner group
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
-        reg.bindInstitutionKeys(OWNER2, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER2, nodeI, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         // same PoP rules: lengths
         vm.prank(instAdmin);
         vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(95));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), new bytes(3310));
         // bad signatures
         _verifiers(false, true);
         vm.prank(instAdmin);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         _verifiers(true, false);
         vm.prank(instAdmin);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _bls(keccak256("b")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e"), new bytes(64), _vrf(1), _pqPk(keccak256("e")), _pqPop());
         _verifiers(true, true);
         // one live set per group
         _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.InstitutionKeysAlreadyBound.selector, OWNER));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e2"), new bytes(64), _vrf(2), _bls(keccak256("b2")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e2"), new bytes(64), _vrf(2), _pqPk(keccak256("e2")), _pqPop());
         // a retired institution's node cannot sign
         vm.prank(instAdmin);
         reg.unbindInstitutionKeys(OWNER);
@@ -311,7 +330,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         reg.retireInstitution(INST);
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e3"), new bytes(64), _vrf(3), _bls(keccak256("b3")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("e3"), new bytes(64), _vrf(3), _pqPk(keccak256("e3")), _pqPop());
     }
 
     function test_institutionKeyRotationAndSigningNodeRemoval() public {
@@ -323,7 +342,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(901), _bls(keccak256("bls-j")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(901), _pqPk(keccak256("ed-i")), _pqPop());
         _bindInst(OWNER, nodeI, keccak256("ed-j"), 901, keccak256("bls-j"));
         assertEq(reg.institutionBindNonce(OWNER), 2);
         vm.prank(instAdmin);
@@ -334,34 +353,46 @@ contract ValidatorRegistryV2KeysTest is Test {
 
     function test_bindInstitutionKeysDigestDiffersFromTokenDigest() public view {
         bytes32 g = bytes32(uint256(1));
-        bytes32 d = reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0);
-        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0), "domain separated");
-        assertTrue(d != reg.bindInstitutionKeysDigest(bytes32(uint256(9)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 0));
-        assertTrue(d != reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5)), 1));
+        bytes32 d = reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0);
+        assertTrue(d != reg.bindKeysDigest(1, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0), "domain separated");
+        assertTrue(d != reg.bindInstitutionKeysDigest(bytes32(uint256(9)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 0));
+        assertTrue(d != reg.bindInstitutionKeysDigest(g, bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(6)), 1));
     }
-    // ───────────── A2C-01: no BLS squatting ─────────────
+    // ───────────── owner round 6 item 7: no BLS12-381 on TOK1B ─────────────
 
-    /// RED TEST (A2C-01): an attacker front-runs with the victim's BLS public key, fresh ed25519 and
-    /// VRF keys of its own and a garbage PoP, and repeats after unbindKeys. The victim's bind still
-    /// succeeds, and its later bindSeq lets the node keep it: the attacker's PoP fails, so the node
-    /// gives the attacker's set weight 0 and the earliest PoP-valid set for that BLS key is the victim's.
-    function test_A2C01_frontRunWithVictimsBlsKeyDoesNotBlockTheVictim() public {
-        bytes memory victimBls = _bls(keccak256("victim-bls"));
-        vm.prank(bob);
-        reg.bindKeys(kb, nodeB, keccak256("atk-ed-1"), new bytes(64), _vrf(4_000), victimBls, new bytes(96));
-        vm.prank(bob);
-        reg.unbindKeys(kb);
-        vm.prank(bob);
-        reg.bindKeys(kb, nodeB, keccak256("atk-ed-2"), new bytes(64), _vrf(4_100), victimBls, new bytes(96));
-        bytes memory pop = abi.encodePacked(keccak256("valid-pop-1"), keccak256("valid-pop-2"), keccak256("valid-pop-3"));
-        vm.prank(alice);
-        reg.bindKeys(ka, nodeA, keccak256("victim-ed"), new bytes(64), _vrf(4_200), victimBls, pop);
-        ValidatorRegistryV2.KeySet memory v = reg.keySetOf(ka);
-        ValidatorRegistryV2.KeySet memory a = reg.keySetOf(kb);
-        assertTrue(v.live, "victim bound");
-        assertEq(v.blsKey, victimBls);
-        assertEq(v.blsPop, pop, "victim's PoP stored for the node's check");
-        assertTrue(a.bindSeq < v.bindSeq, "the node resolves by bindSeq among PoP-valid sets only");
+    /// RED TEST: the TOK1B key set is Ed25519 + VRF + ML-DSA-65 only. The bind digest names no BLS
+    /// key, the old BLS-carrying bind entry points do not exist, and nothing BLS is stored.
+    function test_noBlsInTheTok1bKeySet() public {
+        assertEq(
+            reg.BIND_KEYS_TYPEHASH(),
+            keccak256(
+                "BindKeys(uint256 chainId,address registry,uint256 tokenId,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 mldsaPkHash,uint256 nonce)"
+            ),
+            "BindKeys digest without blsKeyHash"
+        );
+        assertEq(
+            reg.BIND_INSTITUTION_KEYS_TYPEHASH(),
+            keccak256(
+                "BindInstitutionKeys(uint256 chainId,address registry,bytes32 ownerGroup,bytes32 nodeId,bytes32 edKey,bytes32 vrfKeyHash,bytes32 mldsaPkHash,uint256 nonce)"
+            ),
+            "BindInstitutionKeys digest without blsKeyHash"
+        );
+        // the BLS-carrying selectors are gone (no fallback): a call to them reverts
+        bytes4[4] memory old = [
+            bytes4(keccak256("bindKeys(uint256,bytes32,bytes32,bytes,uint256[4],bytes,bytes,bytes,bytes)")),
+            bytes4(keccak256("bindKeys(uint256,bytes32,bytes32,bytes,uint256[4],bytes,bytes)")),
+            bytes4(keccak256("bindInstitutionKeys(bytes32,bytes32,bytes32,bytes,uint256[4],bytes,bytes,bytes,bytes)")),
+            bytes4(keccak256("BLS_PUBKEY_LEN()"))
+        ];
+        for (uint256 i; i < 4; ++i) {
+            (bool ok,) = address(reg).call(abi.encodePacked(old[i], new bytes(512)));
+            assertFalse(ok, "no BLS entry point");
+        }
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, bytes32(0));
+        // the stored set is exactly 7 ABI fields (nodeId, edKey, vrfX, vrfY, bindSeq, live, mldsaPkHash)
+        (bool ok2, bytes memory ret) = address(reg).staticcall(abi.encodeCall(ValidatorRegistryV2.keySetOf, (ka)));
+        assertTrue(ok2);
+        assertEq(ret.length, 7 * 32, "static 7-word KeySet: no dynamic BLS fields");
     }
 
     // ───────────── A2C-14: only castable weight counts ─────────────
@@ -461,22 +492,22 @@ contract ValidatorRegistryV2KeysTest is Test {
     function test_A2C03_tokenEquivocationSlashesBondAndSuspendsSbt() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         vm.expectRevert(ValidatorRegistryV2.GenesisNotRecorded.selector);
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         _recordGenesis();
         assertEq(reg.genesisHash(), GENESIS);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.UnknownKey.selector, keccak256("nobody")));
-        reg.submitEquivocation(keccak256("nobody"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("nobody"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         vm.prank(bob); // anyone may submit
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertTrue(reg.tokenSlashed(ka));
         assertTrue(stk.slashedWith(ka) != bytes32(0), "NodeGrantPool.slash called with the evidence id");
         assertTrue(sbt.suspended(ka), "MemberSBTv2.suspend called");
         assertFalse(reg.keySetOf(ka).live, "key set retired");
         assertEq(reg.castableIndividualWeight(ka), 0);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceUsed.selector, stk.slashedWith(ka)));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "y"), new bytes(64), _vote(5, "x"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "y"), new bytes(64), _pqSig(), _vote(5, "x"), new bytes(64), _pqSig());
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.TokenSlashed.selector, ka));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(6, "x"), new bytes(64), _vote(6, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(6, "x"), new bytes(64), _pqSig(), _vote(6, "y"), new bytes(64), _pqSig());
     }
 
     function test_A2C03_lateEvidenceAfterRotationStillSlashes() public {
@@ -485,25 +516,25 @@ contract ValidatorRegistryV2KeysTest is Test {
         reg.unbindKeys(ka);
         _bind(alice, ka, nodeA, keccak256("ed-a2"), 102, keccak256("bls-a2"));
         _recordGenesis();
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertTrue(reg.tokenSlashed(ka), "the old key is still attributed to its token");
         assertFalse(reg.keySetOf(ka).live, "the rotated set dies too");
         sbt.setLive(ka, true); // even if governance lifts the suspension
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.TokenSlashed.selector, ka));
-        reg.bindKeys(ka, nodeA2, keccak256("ed-a3"), new bytes(64), _vrf(104), _bls(keccak256("bls-a3")), new bytes(96));
+        reg.bindKeys(ka, nodeA2, keccak256("ed-a3"), new bytes(64), _vrf(104), _pqPk(keccak256("ed-a3")), _pqPop());
     }
 
     function test_A2C03_badEvidenceIsRefused() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         _recordGenesis();
         vm.expectRevert(abi.encodeWithSignature("SameBlock(bytes32)", bytes32("x")));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "x"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "x"), new bytes(64), _pqSig());
         vm.expectRevert(abi.encodeWithSignature("HeightMismatch(uint64,uint64)", uint64(5), uint64(6)));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(6, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(6, "y"), new bytes(64), _pqSig());
         _verifiers(false, true);
         vm.expectRevert(abi.encodeWithSignature("BadSignature()"));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertFalse(reg.tokenSlashed(ka));
     }
 
@@ -511,13 +542,13 @@ contract ValidatorRegistryV2KeysTest is Test {
         (, bytes32 nodeI,) = _institutionSetup();
         _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
         _recordGenesis();
-        reg.submitEquivocation(keccak256("ed-i"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-i"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertTrue(reg.institutionSlashed(OWNER));
         assertFalse(reg.institutionKeySetOf(OWNER).live);
         assertEq(reg.castableOwnerRaw(OWNER), 0);
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.OwnerGroupSlashed.selector, OWNER));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-j"), new bytes(64), _vrf(950), _bls(keccak256("bls-j")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-j"), new bytes(64), _vrf(950), _pqPk(keccak256("ed-j")), _pqPop());
     }
 
     function test_recordGenesisHashOnce() public {
@@ -544,10 +575,10 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertEq(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS, 14 days, "one generated constant");
         vm.warp(until + 1);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, uint64(e), until));
-        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), _pqSig(), vb, new bytes(64), _pqSig());
         assertFalse(reg.tokenSlashed(ka));
         vm.warp(until); // the last accepted second
-        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), vb, new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), _pqSig(), vb, new bytes(64), _pqSig());
         assertTrue(reg.tokenSlashed(ka));
     }
 
@@ -555,7 +586,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         (, nodeI,) = _institutionSetup();
         _bindInst(OWNER, nodeI, keccak256("ed-i"), 900, keccak256("bls-i"));
         _recordGenesis();
-        reg.submitEquivocation(keccak256("ed-i"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-i"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         evidenceId = reg.institutionBarEvidence(OWNER);
         assertTrue(evidenceId != bytes32(0));
         assertTrue(reg.institutionSlashed(OWNER));
@@ -584,7 +615,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertTrue(reg.institutionSlashed(OWNER), "no lift by time");
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.OwnerGroupSlashed.selector, OWNER));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-j"), new bytes(64), _vrf(950), _bls(keccak256("bls-j")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-j"), new bytes(64), _vrf(950), _pqPk(keccak256("ed-j")), _pqPop());
         // the proposal must cite the evidence record that barred the group
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.WrongEvidence.selector, OWNER, bytes32(uint256(1))));
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (OWNER, bytes32(uint256(1)))));
@@ -597,7 +628,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         bytes32 h = keccak256(abi.encode("ed25519", keccak256("ed-i")));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.KeyUsed.selector, h));
-        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(951), _bls(keccak256("bls-k")), new bytes(96));
+        reg.bindInstitutionKeys(OWNER, nodeI, keccak256("ed-i"), new bytes(64), _vrf(951), _pqPk(keccak256("ed-i")), _pqPop());
         _bindInst(OWNER, nodeI, keccak256("ed-new"), 952, keccak256("bls-new"));
         assertTrue(reg.institutionKeySetOf(OWNER).live, "a NEW key set after the lift");
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotBarred.selector, OWNER));
@@ -614,7 +645,7 @@ contract ValidatorRegistryV2KeysTest is Test {
     function test_tokenSlashHasNoLiftPath() public {
         _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
         _recordGenesis();
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         bytes32 g = bytes32(uint256(ka)); // even a lift naming the token id as a group does nothing
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotBarred.selector, g));
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.liftInstitutionBar, (g, bytes32(0))));
@@ -628,7 +659,7 @@ contract ValidatorRegistryV2KeysTest is Test {
         _recordGenesis();
         sbt.setLapsed(ka, true); // the holder let its attestation lapse
         assertEq(sbt.statusOf(ka), 3);
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertTrue(sbt.suspended(ka), "suspended from Lapsed");
         assertEq(sbt.statusOf(ka), 2);
         vm.expectRevert(bytes("suspended is sticky"));
@@ -664,7 +695,48 @@ contract ValidatorRegistryV2KeysTest is Test {
         assertEq(reg.genesisHash(), GENESIS);
         vm.expectRevert(ValidatorRegistryV2.GenesisAlreadyRecorded.selector);
         gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (keccak256("other"))));
-        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _vote(5, "y"), new bytes(64));
+        reg.submitEquivocation(keccak256("ed-a"), _vote(5, "x"), new bytes(64), _pqSig(), _vote(5, "y"), new bytes(64), _pqSig());
         assertTrue(reg.tokenSlashed(ka), "slashing works after the recovery");
+    }
+
+    /// RED TEST (TOK-REV-10 P2 on #548; TOK1B lead decision, owner-confirmed 2026-11-30): the 14-day
+    /// evidence window starts at the LATER of the end of the votes' epoch and the time the genesis
+    /// hash was set, so an equivocation from the first days stays slashable after a governance
+    /// recovery that takes longer than the window (7 d vote + 2 d reveal + 14 d timelock).
+    function test_earlyEquivocationSlashableAfterLateGenesisRecovery() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        bytes memory va = _vote(5, "x"); // signed in the first hour after genesis
+        bytes memory vb = _vote(5, "y");
+        vm.roll(300); // the 256-block window was missed
+        vm.warp(block.timestamp + 23 days); // governance recovery lands after the 14-day window
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
+        assertEq(reg.genesisHashSetAt(), block.timestamp);
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), _pqSig(), vb, new bytes(64), _pqSig());
+        assertTrue(reg.tokenSlashed(ka), "early evidence still lands after a late recovery");
+    }
+
+    /// The window still closes: 14 days after the hash was set, evidence from before is refused.
+    function test_evidenceWindowClosesFourteenDaysAfterLateRecovery() public {
+        _bind(alice, ka, nodeA, keccak256("ed-a"), 100, keccak256("bls-a"));
+        bytes memory va = _vote(5, "x");
+        bytes memory vb = _vote(5, "y");
+        // vm.getBlockTimestamp(): under via-IR a block.timestamp read may be re-evaluated after a later vm.warp.
+        uint64 e = uint64(vm.getBlockTimestamp() / E.COMMITTEE_EPOCH_SECONDS);
+        vm.roll(300);
+        vm.warp(vm.getBlockTimestamp() + 23 days);
+        gov.execute(1, address(reg), abi.encodeCall(ValidatorRegistryV2.setGenesisHash, (GENESIS)));
+        uint256 until = vm.getBlockTimestamp() + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        vm.warp(until + 1);
+        vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.EvidenceTooOld.selector, e, until));
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), _pqSig(), vb, new bytes(64), _pqSig());
+        vm.warp(until); // the last accepted second
+        reg.submitEquivocation(keccak256("ed-a"), va, new bytes(64), _pqSig(), vb, new bytes(64), _pqSig());
+        assertTrue(reg.tokenSlashed(ka));
+    }
+
+    /// recordGenesisHash also stamps the time, so the normal path is unchanged (window from epoch end).
+    function test_recordGenesisHashStampsTime() public {
+        _recordGenesis();
+        assertEq(reg.genesisHashSetAt(), block.timestamp);
     }
 }
