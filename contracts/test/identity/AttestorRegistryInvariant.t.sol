@@ -149,7 +149,7 @@ contract AttestorRegistryInvariantTest is Test {
         for (uint256 i; i < n; ++i) {
             uint256 x = h.consumed(i);
             assertEq(h.consumedCount(x), 1);
-            assertTrue(reg.isNullifierUsed(1, keccak256(h.d(x))));
+            assertTrue(reg.isNullifierUsed(1, h.d(x)));
         }
     }
 

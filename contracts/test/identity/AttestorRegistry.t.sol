@@ -12,7 +12,7 @@ import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarne
 ///         (T2-3) or the BDD scenario of planset 04 F2. Revocation model (AIR_MEMBERSHIP_V2, 0x0131):
 ///         a revoked leaf is zeroed off chain and the new commitment root is posted;
 ///         IMembershipRootSource is what the verifier reads. Digests are 48-byte, 12-limb values
-///         (`d(x)` below) keyed by keccak256.
+///         (`d(x)` below), stored in two-level maps keyed by the digest's own bytes (no hash).
 contract AttestorRegistryTest is PauseCheck {
     AttestorRegistry internal reg;
 
@@ -86,9 +86,15 @@ contract AttestorRegistryTest is PauseCheck {
         return bytes.concat(bytes16(0), bytes32(x));
     }
 
-    /// The registry key of test digest `x` (`member::digest_key`).
-    function k(uint256 x) internal pure returns (bytes32) {
-        return keccak256(d(x));
+    /// What the registry ABI names test digest `x` by: the canonical 48 bytes themselves. The
+    /// registry keeps no hash of a digest (INV-I1 tripwire I3-7 is absolute).
+    function k(uint256 x) internal pure returns (bytes memory) {
+        return d(x);
+    }
+
+    /// One step of the commitment / revocation log: keccak256(previous || the 48 digest bytes).
+    function _logStep(bytes32 h, uint256 x) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(h, d(x)));
     }
 
     function _one(uint256 c) internal pure returns (bytes[] memory a) {
@@ -274,9 +280,9 @@ contract AttestorRegistryTest is PauseCheck {
 
         assertEq(reg.commitmentRoot(kycA, KYC), k(100));
         assertEq(reg.commitmentCount(kycA, KYC), 3);
-        bytes32 h = keccak256(abi.encode(bytes32(0), k(7)));
-        h = keccak256(abi.encode(h, k(8)));
-        h = keccak256(abi.encode(h, k(9)));
+        bytes32 h = _logStep(bytes32(0), 7);
+        h = _logStep(h, 8);
+        h = _logStep(h, 9);
         assertEq(reg.commitmentLog(kycA, KYC), h);
     }
 
@@ -341,7 +347,7 @@ contract AttestorRegistryTest is PauseCheck {
         (,, bool revoked) = reg.commitmentInfo(kycA, KYC, k(7));
         assertTrue(revoked);
         assertEq(reg.revocationCount(kycA, KYC), 1);
-        assertEq(reg.revocationLog(kycA, KYC), keccak256(abi.encode(bytes32(0), k(7))));
+        assertEq(reg.revocationLog(kycA, KYC), _logStep(bytes32(0), 7));
     }
 
     function test_revoke_unknownOrDoubleOrWrongScope_reverts() public {
@@ -473,15 +479,58 @@ contract AttestorRegistryTest is PauseCheck {
         reg.consumeMint(KYC, kycA, bytes.concat(d(42), bytes1(0)));
     }
 
-    /// The stored key is keccak256 of the canonical 48 bytes (crates/citrate-stark member::digest_key).
-    function test_keys_areKeccakOfTheCanonicalDigest() public {
+    /// INV-I1 (tripwire I3-7, REVIEWER-3 on #622): digests are stored and looked up by their own
+    /// canonical 48 bytes, never by a hash of them. Views name a digest by those bytes.
+    function test_digestsAreStoredByTheirOwnBytes() public {
         _commit(kycA, KYC, 7, 99);
-        assertEq(reg.commitmentRoot(kycA, KYC), keccak256(d(99)));
-        (address att,,) = reg.commitmentInfo(kycA, KYC, keccak256(d(7)));
+        assertEq(reg.commitmentRoot(kycA, KYC), d(99));
+        (address att,,) = reg.commitmentInfo(kycA, KYC, d(7));
         assertEq(att, kycA);
         _mint(42);
-        assertTrue(reg.isNullifierUsed(KYC, keccak256(d(42))));
-        assertFalse(reg.isNullifierUsed(KYC, keccak256(d(43))));
+        assertTrue(reg.isNullifierUsed(KYC, d(42)));
+        assertFalse(reg.isNullifierUsed(KYC, d(43)));
+    }
+
+    /// The two-level key (first 32 bytes, last 16 bytes) is injective: digests that share
+    /// either half are still distinct leaves, roots and nullifiers.
+    function test_twoLevelKey_isInjective() public {
+        bytes memory a = bytes.concat(bytes32(uint256(5)), bytes16(uint128(1)));
+        bytes memory sameHi = bytes.concat(bytes32(uint256(5)), bytes16(uint128(2)));
+        bytes memory sameLo = bytes.concat(bytes32(uint256(6)), bytes16(uint128(1)));
+        vm.startPrank(kycA);
+        reg.commit(KYC, _oneRaw(a), d(99));
+        reg.commit(KYC, _oneRaw(sameHi), d(100));
+        reg.commit(KYC, _oneRaw(sameLo), d(101));
+        vm.stopPrank();
+        assertEq(reg.commitmentCount(kycA, KYC), 3);
+        (bool known,) = reg.rootStatus(kycA, KYC, d(99));
+        assertTrue(known);
+        (known,) = reg.rootStatus(kycA, KYC, bytes.concat(bytes32(uint256(99)), bytes16(0)));
+        assertFalse(known, "the same words in other limb positions are a different root");
+
+        vm.startPrank(minter);
+        reg.consumeMint(KYC, kycA, a);
+        reg.consumeMint(KYC, kycA, sameHi);
+        reg.consumeMint(KYC, kycA, sameLo);
+        vm.expectRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, sameHi));
+        reg.consumeMint(KYC, kycA, sameHi);
+        vm.stopPrank();
+    }
+
+    /// Views take any bytes and answer "unknown" for a value that is not a stored canonical
+    /// digest (wrong length, the zero digest), without reverting.
+    function test_views_nonCanonicalLookupsAreUnknown() public {
+        _commit(kycA, KYC, 7, 99);
+        _mint(42);
+        bytes memory short = bytes.concat(bytes32(uint256(99)));
+        (bool known, uint64 sup) = reg.rootStatus(kycA, KYC, short);
+        assertFalse(known);
+        assertEq(sup, 0);
+        (known,) = reg.rootStatus(kycA, KYC, bytes.concat(d(99), bytes1(0)));
+        assertFalse(known, "49 bytes");
+        (address att,,) = reg.commitmentInfo(kycA, KYC, bytes.concat(bytes32(0), bytes16(0)));
+        assertEq(att, address(0));
+        assertFalse(reg.isNullifierUsed(KYC, bytes.concat(bytes32(uint256(42)))));
     }
 
     /// Fuzz: the rule is exactly "48 bytes, not all zero, every limb < p".
@@ -780,7 +829,7 @@ contract AttestorRegistryTest is PauseCheck {
         _commit(kycA, KYC, 7, 99);
         vm.prank(kycA);
         reg.revoke(KYC, _one(7), d(0));
-        assertEq(reg.commitmentRoot(kycA, KYC), bytes32(0));
+        assertEq(reg.commitmentRoot(kycA, KYC), d(0), "the empty tree reads as the zero digest");
         (bool known0,) = reg.rootStatus(kycA, KYC, k(0));
         assertFalse(known0, "the empty root is never provable");
         (bool known99, uint64 sup) = reg.rootStatus(kycA, KYC, k(99));
