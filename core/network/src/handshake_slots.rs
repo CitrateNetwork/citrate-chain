@@ -169,7 +169,10 @@ mod tests {
         let held: Vec<_> = (0..MAX_PER_IP)
             .map(|_| s.try_acquire(v4(10, 0, 0, 1)).expect("slot"))
             .collect();
-        assert_eq!(s.try_acquire(v4(10, 0, 0, 1)).err(), Some(SlotRefusal::PerIp));
+        assert_eq!(
+            s.try_acquire(v4(10, 0, 0, 1)).err(),
+            Some(SlotRefusal::PerIp)
+        );
         drop(held);
         assert_eq!(s.in_flight(), 0);
         assert!(s.try_acquire(v4(10, 0, 0, 1)).is_ok());
@@ -182,7 +185,10 @@ mod tests {
         for host in 1..=u8::try_from(MAX_PER_PREFIX).expect("fits") {
             held.push(s.try_acquire(v4(10, 0, 0, host)).expect("slot"));
         }
-        assert_eq!(s.try_acquire(v4(10, 0, 0, 200)).err(), Some(SlotRefusal::PerPrefix));
+        assert_eq!(
+            s.try_acquire(v4(10, 0, 0, 200)).err(),
+            Some(SlotRefusal::PerPrefix)
+        );
         // Another /24 is unaffected.
         assert!(s.try_acquire(v4(10, 0, 1, 1)).is_ok());
     }
@@ -222,7 +228,10 @@ mod tests {
             }
         }
         assert_eq!(s.in_flight(), MAX_INFLIGHT);
-        assert_eq!(s.try_acquire(v4(203, 0, 113, 1)).err(), Some(SlotRefusal::Global));
+        assert_eq!(
+            s.try_acquire(v4(203, 0, 113, 1)).err(),
+            Some(SlotRefusal::Global)
+        );
     }
 
     /// Fairness: a flood from one /24 (any number of its addresses) and one
@@ -243,9 +252,12 @@ mod tests {
             }
         }
         assert_eq!(taken.len(), 2 * MAX_PER_PREFIX);
-        assert!(s.try_acquire(v4(203, 0, 113, 5)).is_ok(), "honest peer admitted");
+        assert!(
+            s.try_acquire(v4(203, 0, 113, 5)).is_ok(),
+            "honest peer admitted"
+        );
         // Enough room remains for many distinct honest prefixes.
-        assert!(MAX_INFLIGHT / MAX_PER_PREFIX >= 8);
+        const { assert!(MAX_INFLIGHT / MAX_PER_PREFIX >= 8) };
     }
 
     #[test]

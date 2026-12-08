@@ -143,7 +143,6 @@ const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// peer that stops after message 1 held its task and buffers indefinitely.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-
 /// Can `msg` (serialized to `len` bytes) go out as one Noise message?
 ///
 /// r1007 cold-sync wedge (2026-11-14): Noise refuses a plaintext over
