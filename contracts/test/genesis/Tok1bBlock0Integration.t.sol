@@ -4,7 +4,12 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
-import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
+import {CitrateMembershipVerifierV2} from "../../src/identity/zk/CitrateMembershipVerifierV2.sol";
+import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
+import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
+import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
+import {Vr2GenesisCheck} from "../../src/consensus/Vr2GenesisCheck.sol";
+import {Tok1bGenesisCheck} from "../../script/lib/Tok1bGenesisCheck.sol";
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
 import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
@@ -16,7 +21,7 @@ import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
-import {SignalBoundSemaphoreVerifier} from "../identity/fixtures/SignalBoundSemaphoreVerifier.sol";
+import {TestStarkProver as P} from "../identity/zk/fixtures/StarkMembershipOracle.sol";
 import {Tok1bCeremony} from "../../script/lib/Tok1bCeremony.sol";
 import {Tok1bBlock0Book} from "../../script/lib/Tok1bBlock0Book.sol";
 import {V060GenesisSpec} from "../../script/lib/V060GenesisSpec.sol";
@@ -45,10 +50,11 @@ import {DeployTok1bGenesis} from "../../script/DeployTok1bGenesis.s.sol";
 ///         not on the PR heads yet are reached by low-level calls, so this file compiles today
 ///         and goes green as the fixes land.
 ///
-///         Test-only parts: SignalBoundSemaphoreVerifier (the Groth16 pairing check under the
-///         REAL CitrateMembershipVerifier; the ceremony deploys the vendored SemaphoreVerifier,
-///         gated on C2-7), and mocks of the 0x0120 ed25519 precompile and the P-256 verifier
-///         (the Citrate EVM has them; Foundry's EVM does not).
+///         Test-only parts: a binding oracle at 0x0131 (StarkMembershipOracle: a proof is valid
+///         only for the exact public limbs the REAL CitrateMembershipVerifierV2 submits), and
+///         mocks of the 0x0120 ed25519 and 0x0123 ML-DSA-65 precompiles and the P-256 verifier
+///         (the Citrate EVM has them; Foundry's EVM does not). The dry run on a Citrate node
+///         devnet runs the real precompiles.
 contract Tok1bBlock0IntegrationTest is Test {
     // ── ceremony INPUTS for the harness. Owner-fixed values (governance periods and quorum,
     //    attestor bounds, grant size, unbonding, evidence window, revocation limit, the fee
@@ -61,12 +67,13 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// What a priced ceremony devnet gives the deployer for gas; the ceremony hands it back.
     uint256 internal constant GAS_BUDGET = 3 ether;
     uint256 internal constant ROOT = 99;
-    uint256 internal constant DEPTH = 20;
     address internal constant P256_VERIFIER = 0xc2b78104907F722DABAc4C69f826a522B2754De4;
     bytes32 internal constant ARACHNID_CODEHASH = keccak256(
         hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3"
     );
     address internal constant ED25519 = address(0x0120);
+    address internal constant MLDSA65 = address(0x0123);
+    uint64 internal constant VEST_START = T0;
     /// EIP-2935 history-storage predeploy (an anvil Prague dump carries it; TOK-CEREMONY F1).
     address internal constant EIP2935 = 0x0000F90827F1C53a10cb7A02335B175320002935;
 
@@ -83,8 +90,7 @@ contract Tok1bBlock0IntegrationTest is Test {
 
     PrivilegedSunset internal sunset;
     AttestorRegistry internal attestors;
-    SignalBoundSemaphoreVerifier internal sem;
-    CitrateMembershipVerifier internal ver;
+    CitrateMembershipVerifierV2 internal ver;
     ValidatorRegistryV2 internal vr;
     MemberSBTv2 internal sbt;
     Burner internal burner;
@@ -117,9 +123,45 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.initialAttestors[0] = AttestorRegistry.InitialAttestor(kycA, 1, 100, 3300);
         p.initialAttestors[1] = AttestorRegistry.InitialAttestor(kycB, 1, 100, 3300);
         p.initialAttestors[2] = AttestorRegistry.InitialAttestor(kycC, 1, 100, 3300);
-        p.semaphoreVerifier = address(sem);
         p.rootGrace = GRACE;
         p.stakingRewardPeriodSeconds = REWARD_PERIOD;
+        p.teamVestingStart = VEST_START;
+        string[4] memory labels = ["RESERVE_A", "RESERVE_B", "RESERVE_C", "beneficiary:TeamVesting"];
+        p.holders = new Tok1bCeremony.Holder[](4);
+        for (uint256 i; i < 4; ++i) {
+            p.holders[i] = Tok1bCeremony.Holder(labels[i], keccak256(bytes(labels[i])), _holderConfig(labels[i]));
+        }
+    }
+
+    /// The genesis-holder shape (owner round 3 + D1, lead 14:12Z): HYBRID 3-of-5, a hybrid pair
+    /// per signer, 3 hybrid guardians 2-of-3, 14-day recovery delay. Test key hashes only.
+    function _holderConfig(string memory label) internal pure returns (PQAccount.Config memory c) {
+        c.signers = _sorted(label, "signer", 5);
+        c.guardians = _sorted(label, "guardian", 3);
+        c.signerCosigners = new address[](5);
+        c.guardianCosigners = new address[](3);
+        for (uint256 i; i < 5; ++i) {
+            c.signerCosigners[i] = address(uint160(uint256(keccak256(abi.encode(label, "cosigner", i)))));
+        }
+        for (uint256 i; i < 3; ++i) {
+            c.guardianCosigners[i] = address(uint160(uint256(keccak256(abi.encode(label, "gcosigner", i)))));
+        }
+        c.threshold = 3;
+        c.mode = PQAccount.Mode.HYBRID;
+        c.guardianThreshold = 2;
+        c.recoveryDelay = 14 days;
+    }
+
+    function _sorted(string memory label, string memory kind, uint256 n) internal pure returns (bytes32[] memory a) {
+        a = new bytes32[](n);
+        for (uint256 i; i < n; ++i) {
+            a[i] = keccak256(abi.encode(label, kind, i));
+        }
+        for (uint256 i = 1; i < n; ++i) {
+            for (uint256 j = i; j > 0 && a[j - 1] > a[j]; --j) {
+                (a[j - 1], a[j]) = (a[j], a[j - 1]);
+            }
+        }
     }
 
     function setUp() public {
@@ -127,8 +169,9 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.roll(12); // the ceremony devnet has mined blocks before the dump (never block 0)
         vm.mockCall(ED25519, bytes(""), abi.encode(uint256(1)));
         vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(1)));
+        vm.mockCall(MLDSA65, bytes(""), abi.encode(uint256(1)));
+        vm.etch(P.STARK, P.oracleCode());
         assertEq(keccak256(Tok1bCeremony.ARACHNID.code), ARACHNID_CODEHASH, "the Arachnid factory runtime");
-        sem = new SignalBoundSemaphoreVerifier();
         // The deployer starts with gas money, as on a priced ceremony devnet; the ceremony must
         // hand back every grain, so "the deployer holds no SALT" is a real check.
         vm.deal(deployer, GAS_BUDGET);
@@ -140,7 +183,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         if (bytes(run.failure).length != 0) return;
         sunset = PrivilegedSunset(run.sunset);
         attestors = AttestorRegistry(run.attestors);
-        ver = CitrateMembershipVerifier(run.membershipVerifier);
+        ver = CitrateMembershipVerifierV2(run.membershipVerifier);
         vr = ValidatorRegistryV2(run.validatorRegistry);
         sbt = MemberSBTv2(run.memberSbt);
         gov = SbtGovernor(run.governor);
@@ -184,15 +227,16 @@ contract Tok1bBlock0IntegrationTest is Test {
         else ok = false;
     }
 
-    function _commit(address att, uint256 c, uint256 root) internal {
-        uint256[] memory a = new uint256[](1);
-        a[0] = c;
-        vm.prank(att);
-        attestors.commit(1, a, root);
+    /// The 48-byte digest standing for test label `x` (a root, commitment or nullifier).
+    function _d(uint256 x) internal pure returns (bytes memory) {
+        return P.digest(string(abi.encodePacked("label-", x)));
     }
 
-    function _h(uint256 x) internal pure returns (uint256) {
-        return uint256(keccak256(abi.encodePacked(x))) >> 8;
+    function _commit(address att, uint256 c, uint256 root) internal {
+        bytes[] memory a = new bytes[](1);
+        a[0] = _d(c);
+        vm.prank(att);
+        attestors.commit(1, a, _d(root));
     }
 
     function _mint(address to, uint256 nullifier) internal returns (uint256) {
@@ -200,13 +244,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     }
 
     function _mintBy(address att, uint256 root, address to, uint256 nullifier) internal returns (uint256) {
-        CitrateMembershipVerifier.MembershipProof memory p;
-        p.merkleTreeDepth = DEPTH;
-        p.merkleTreeRoot = root;
-        p.nullifier = nullifier;
-        p.scope = ver.sbtScope();
-        p.points[0] = sem.expected([root, nullifier, _h(ver.mintMessage(address(sbt), to)), _h(p.scope)], DEPTH);
-        return sbt.mint(att, p, to);
+        return sbt.mint(to, P.prove(ver, _d(root), _d(nullifier), ver.mintMessage(address(sbt), to)), att);
     }
 
     function _members() internal {
@@ -237,13 +275,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     }
 
     function _reprove(uint256 id, uint256 nullifier, uint256 root) internal {
-        CitrateMembershipVerifier.MembershipProof memory p;
-        p.merkleTreeDepth = DEPTH;
-        p.merkleTreeRoot = root;
-        p.nullifier = nullifier;
-        p.scope = ver.sbtScope();
-        p.points[0] = sem.expected([root, nullifier, _h(ver.reproofMessage(address(sbt), id, reproofs)), _h(p.scope)], DEPTH);
-        sbt.reprove(id, p);
+        sbt.reprove(id, P.prove(ver, _d(root), _d(nullifier), ver.reproofMessage(address(sbt), id, reproofs)));
     }
 
     function _bond(uint256 id, address holder) internal {
@@ -260,15 +292,21 @@ contract Tok1bBlock0IntegrationTest is Test {
         v = [x, x + 1, uint256(7), uint256(9)];
     }
 
-    function _bls(bytes32 seed) internal pure returns (bytes memory k) {
-        k = abi.encodePacked(seed, bytes16(seed)); // 48 bytes (BLS key; its PoP is checked by nodes)
+    /// A 1952-byte ML-DSA-65 public key stand-in, unique per seed (0x0123 is mocked here; the
+    /// builder re-verifies real PoPs and the dry run uses real keys).
+    function _mldsaPk(bytes32 seed) internal pure returns (bytes memory k) {
+        k = new bytes(1952);
+        for (uint256 i; i < 61; ++i) {
+            bytes32 w = keccak256(abi.encode(seed, i));
+            assembly {
+                mstore(add(add(k, 32), mul(i, 32)), w)
+            }
+        }
     }
 
     function _bindKeys(uint256 id, address holder, bytes32 nodeId, bytes32 edKey) internal {
         vm.prank(holder);
-        vr.bindKeys(
-            id, nodeId, edKey, new bytes(64), _vrf(uint256(edKey) >> 8), _bls(edKey), abi.encodePacked(edKey, edKey, edKey)
-        );
+        vr.bindKeys(id, nodeId, edKey, new bytes(64), _vrf(uint256(edKey) >> 8), _mldsaPk(edKey), new bytes(3309));
     }
 
     /// A General proposal by `tA`, voted FOR by the three members, queued and executed after
@@ -319,7 +357,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// The whole ceremony completes: deploy (CREATE2, real init codes), bind, seal.
     function test_00_ceremonyCompletes() public {
         if (!_ready()) return;
-        address[13] memory a = Tok1bCeremony.addresses(run);
+        address[17] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < a.length; ++i) {
             assertTrue(a[i] != address(0) && a[i].code.length != 0, Tok1bCeremony.names()[i]);
         }
@@ -431,12 +469,20 @@ contract Tok1bBlock0IntegrationTest is Test {
         _members();
         _bond(tA, alice);
         _node(tA, alice, keccak256("node-A"));
+        // #548/#629: no unlock while the genesis hash is unset; it is recorded in blocks 1..256.
+        vm.setBlockhash(0, keccak256("block-0"));
+        vm.roll(1);
+        vr.recordGenesisHash();
         vm.prank(alice);
         (bool ok,) = _step(address(vr), abi.encodeWithSignature("requestExit(uint256)", tA), "TOK-CONS (#524/#548): VR2.requestExit(tokenId) is missing (amendment 8 (2))");
         if (!ok) return;
         assertEq(uint8(_status(tA)), uint8(NodeGrantPool.Status.Active), "the token keeps its bond until exitEffective");
         (bool okAt, bytes memory at) = address(vr).staticcall(abi.encodeWithSignature("exitEffectiveAt(uint256)", tA));
         uint256 when = okAt && at.length == 32 ? abi.decode(at, (uint256)) : block.timestamp + 30 days;
+        // ...and no unlock before max(T_exit + U, setAt + W + EPOCH) (the evidence clock).
+        uint256 clock = uint256(vr.genesisHashSetAt()) + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS + E.COMMITTEE_EPOCH_SECONDS;
+        uint256 u = pool.unbondingSeconds();
+        if (when + u < clock) when = clock - u;
         vm.warp(when);
         (ok,) = _step(address(vr), abi.encodeWithSignature("finalizeExit(uint256)", tA), "TOK-CONS (#524/#548): VR2.finalizeExit(tokenId) is missing or does not call NodeGrantPool.release (amendment 8 (2))");
         if (!ok) return;
@@ -467,8 +513,10 @@ contract Tok1bBlock0IntegrationTest is Test {
         sb[0] = 0x02;
         (ok,) = _step(
             address(vr),
-            abi.encodeWithSignature("submitEquivocation(bytes32,bytes,bytes,bytes,bytes)", edKey, a, sa, b, sb),
-            "TOK-CONS (#524/#548): VR2.submitEquivocation(edKey, voteA, sigA, voteB, sigB) is missing (amendment 8 (2), #547 library)"
+            abi.encodeWithSignature(
+                "submitEquivocation(bytes32,bytes,bytes,bytes,bytes,bytes,bytes)", edKey, a, sa, new bytes(3309), b, sb, new bytes(3309)
+            ),
+            "TOK-CONS (#548): VR2.submitEquivocation(edKey, voteA, sigA, pqSigA, voteB, sigB, pqSigB) (dual Ed25519 + ML-DSA evidence)"
         );
         if (!ok) return;
         assertEq(
@@ -553,14 +601,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         for (uint256 i; i < 10; ++i) {
             uint256 aIdx = atts[i] == kycA ? 0 : atts[i] == kycB ? 1 : 2;
             uint256 root = ROOT + 1000 + aIdx;
-            CitrateMembershipVerifier.MembershipProof memory p;
-            p.merkleTreeDepth = DEPTH;
-            p.merkleTreeRoot = root;
-            p.nullifier = nulls[i];
-            p.scope = ver.sbtScope();
-            p.points[0] =
-                sem.expected([root, nulls[i], _h(ver.reproofMessage(address(sbt), ids[i], 0)), _h(p.scope)], DEPTH);
-            sbt.reprove(ids[i], p);
+            sbt.reprove(ids[i], P.prove(ver, _d(root), _d(nulls[i]), ver.reproofMessage(address(sbt), ids[i], 0)));
         }
         vm.warp(block.timestamp + gov.MIN_SBT_AGE() / 2 + 1);
         assertEq(sbt.liveByAttestor(kycA), 4, "kycA minted 4 of the 10 live tokens (40%)");
@@ -648,6 +689,12 @@ contract Tok1bBlock0IntegrationTest is Test {
         (bool okMi, bytes memory mi) = address(attestors).staticcall(abi.encodeWithSignature("minterOf(uint8)", uint8(1)));
         assertTrue(okMi && mi.length == 32 && abi.decode(mi, (address)) == address(sbt), "the KYC minter == MemberSBTv2");
         assertEq(treasury.controller(), address(gov), "Treasury.controller() == the governor (its timelock)");
+        // REVIEWER-2 (2026-12-07) GenesisCheck additions: the Treasury's delay IS the governance
+        // timelock (lead decision 07:39Z), the Treasury is a named pause target, and no genesis
+        // hash is written in the ceremony.
+        assertEq(uint256(treasury.delay()), E.GOVERNANCE_TIMELOCK_SECONDS, "Treasury delay == governance timelock");
+        assertTrue(pauser.named(address(treasury)), "EmergencyPause names the Treasury");
+        assertEq(vr.genesisHash(), bytes32(0), "genesisHash() == 0 in the block-0 state");
         assertEq(treasury.governance(), address(gov), "Treasury.governance() == the governor");
         assertEq(sunset.latestGm(), BACKSTOP, "the latest-mainnet backstop is 2027-12-31T23:59:59Z");
         assertEq(sunset.activator(), address(gov), "mainnet is recorded by a governance proposal");
@@ -668,6 +715,107 @@ contract Tok1bBlock0IntegrationTest is Test {
     }
 
     /// The "no SALT" check bites: a deployer left with one grain fails it.
+    /// Foundry's mocks of 0x0120/0x0123 leave code at those addresses; block 0 must have none
+    /// there (Vr2GenesisCheck F-1: the node's precompiles, never a contract). The GenesisCheck
+    /// tests read state only, so they drop the mocks first.
+    function _clearPrecompileMocks() internal {
+        vm.clearMockedCalls();
+        vm.etch(ED25519, "");
+        vm.etch(MLDSA65, "");
+    }
+
+    /// GenesisCheck, B21/B22 layer (2026-12-08): the registry is SEALED in block 0 with no
+    /// genesis hash (REGISTRY-V2's Vr2GenesisCheck over the book), membership runs on the STARK
+    /// verifier, every company holder is a factory PQAccount with exactly its committed config,
+    /// the implementation is locked, and the TEAM_VESTING wallet names the committed beneficiary
+    /// with the code-fixed 48-month vest and 12-month cliff.
+    function test_09d_genesisCheckSealedRegistryAndPqLayer() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Vr2GenesisCheck.assertBlock0(
+            vr,
+            Vr2GenesisCheck.Book({
+                registry: address(vr),
+                sbt: address(sbt),
+                grantPool: address(pool),
+                governor: address(gov),
+                attestors: address(attestors),
+                ceremonyDeployer: deployer
+            })
+        );
+        assertTrue(vr.isSealed(), "ValidatorRegistryV2 is sealed in block 0");
+        // Membership: the STARK verifier (0x0131), reading the AttestorRegistry; no BN254.
+        assertEq(address(sbt.membershipVerifier()), run.membershipVerifier, "MemberSBTv2 verifier == V2");
+        assertEq(address(ver.rootSource()), address(attestors), "V2 reads the AttestorRegistry");
+        assertEq(ver.STARK_VERIFY(), address(0x0131), "V2 verifies through 0x0131");
+        assertEq(ver.sbtScope(), uint256(keccak256(abi.encode("citrate-sbt/v1", block.chainid))), "per-chain scope");
+        assertEq(MemberSBTv2.mint.selector, bytes4(0x0c8e0e23), "the posted mint ABI");
+        // The PQ account layer.
+        PQAccountFactory f = PQAccountFactory(run.pqFactory);
+        PQAccount impl = PQAccount(payable(run.pqImplementation));
+        assertEq(impl.entryPoint(), run.entryPoint, "the implementation's EntryPoint is the block-0 EntryPoint");
+        assertEq(address(f.implementation()), run.pqImplementation, "the factory clones the block-0 implementation");
+        vm.expectRevert();
+        impl.initialize(_holderConfig("x"));
+        Tok1bCeremony.Params memory p = _params();
+        assertEq(run.holders.length, p.holders.length, "every committed holder was created");
+        for (uint256 i; i < p.holders.length; ++i) {
+            address h = run.holders[i];
+            assertEq(h, f.getAddress(p.holders[i].config, p.holders[i].userSalt), p.holders[i].label);
+            assertEq(
+                PQAccount(payable(h)).currentConfigHash(),
+                impl.configHash(p.holders[i].config),
+                "the holder's stored config == the committed config"
+            );
+            assertEq(h.balance, 0, "funding is the allocation step, never the ceremony");
+        }
+        Tok1bTeamVesting tv = Tok1bTeamVesting(payable(run.teamVesting));
+        assertEq(tv.owner(), run.holders[Tok1bCeremony.beneficiaryIndex(p.holders)], "the beneficiary is the committed PQAccount");
+        assertEq(uint256(tv.start()), VEST_START, "vesting start == the book");
+        assertEq(uint256(tv.duration()), tv.VEST_SECONDS(), "48-month vest fixed in code");
+        assertEq(uint256(tv.cliff()), uint256(VEST_START) + tv.CLIFF_SECONDS(), "12-month cliff fixed in code");
+    }
+
+    /// The ONE GenesisCheck the dry run and the ceremony run (script/Tok1bGenesisCheck.s.sol over a
+    /// node started from the allocation) passes on this ceremony once the allocation step has
+    /// placed every bucket, and names what it refuses.
+    function test_09e_theShippedGenesisCheckPassesAndNamesFailures() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        vm.deal(address(pool), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
+        vm.deal(address(treasury), E.ALLOCATION_TREASURY_GRAINS);
+        vm.deal(run.teamVesting, E.ALLOCATION_TEAM_VESTING_GRAINS);
+        vm.deal(0x000000000000000000000000000000c17a7eE001, E.ALLOCATION_EMISSION_POOL_GRAINS);
+        vm.deal(run.holders[0], E.ALLOCATION_RESERVE_A_GRAINS);
+        vm.deal(run.holders[1], E.ALLOCATION_RESERVE_B_GRAINS);
+        vm.deal(run.holders[2], E.ALLOCATION_RESERVE_C_GRAINS);
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: true
+        });
+        Tok1bGenesisCheck.Result memory r = c.run(i);
+        assertEq(r.failed, "", "no failing check");
+        assertEq(r.failures, 0);
+        assertGt(r.checks, 60, "the whole book is checked");
+        // A company bucket one grain short, and a beneficiary that is not the vesting owner.
+        vm.deal(run.holders[1], E.ALLOCATION_RESERVE_B_GRAINS - 1);
+        i.teamVestingStart = VEST_START + 1;
+        r = c.run(i);
+        assertEq(r.failures, 3, "balance + start + cliff");
+        assertTrue(vm.contains(r.failed, "holder.RESERVE_B.balance"), r.failed);
+        assertTrue(vm.contains(r.failed, "teamVesting.start"), r.failed);
+        // The registry unsealed is refused by name (REGISTRY-V2's check and the seal check).
+        vm.store(address(vr), bytes32(uint256(3)), bytes32(0));
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "vr2.assertBlock0") && vm.contains(r.failed, "vr2.sealed"), r.failed);
+    }
+
     function test_09b_aDeployerKeepingGasMoneyFailsTheCheck() public {
         if (!_ready()) return;
         assertEq(_deployerCheck(), "", "the real ceremony leaves the deployer powerless");
@@ -700,7 +848,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         DeployTok1bGenesis script = new DeployTok1bGenesis();
         Tok1bCeremony.Run memory empty;
         vm.expectRevert(bytes("book: AttestorRegistry is absent"));
-        script.bookJson(deployer, empty, address(sem));
+        script.bookJson(deployer, empty);
     }
 
     /// X22: never a zero address, never a contract off the keep list, never an address without code.
@@ -764,15 +912,15 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_10d_theCeremonyBookHasEveryPhaseContract() public {
         if (!_ready()) return;
         DeployTok1bGenesis script = new DeployTok1bGenesis();
-        string memory book = script.bookJson(deployer, run, address(sem));
+        string memory book = script.bookJson(deployer, run);
         assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
-        string[13] memory n = Tok1bCeremony.names();
-        address[13] memory a = Tok1bCeremony.addresses(run);
+        string[17] memory n = Tok1bCeremony.names();
+        address[17] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < n.length; ++i) {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
         }
-        assertEq(vm.parseJsonAddress(book, ".contracts.SemaphoreVerifier"), address(sem), "SemaphoreVerifier");
-        assertEq(vm.parseJsonKeys(book, ".contracts").length, 14, "exactly the TOK1B set");
+        assertFalse(vm.keyExistsJson(book, ".contracts.SemaphoreVerifier"), "no Semaphore verifier (ADR G1)");
+        assertEq(vm.parseJsonKeys(book, ".contracts").length, 17, "exactly the TOK1B set");
         _assertCoreShape(book);
     }
 
@@ -809,16 +957,17 @@ contract Tok1bBlock0IntegrationTest is Test {
         return string(out);
     }
 
-    /// Keep list = TOK1B (the ceremony phase + SemaphoreVerifier) + the V060GenesisSpec set +
+    /// Keep list = TOK1B (the ceremony phase, 17) + the V060GenesisSpec set +
     /// ModelRegistry + InferenceRouter (lead decision 08:04Z), read from the specs themselves.
     function test_11a_theKeepListIsTheLeadDecision() public pure {
         string[] memory k = Tok1bBlock0Book.keepList();
-        assertEq(k.length, 26, "14 TOK1B + 10 V060 + ModelRegistry + InferenceRouter");
-        string[13] memory phase = Tok1bCeremony.names();
+        assertEq(k.length, 29, "17 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
+        string[17] memory phase = Tok1bCeremony.names();
         for (uint256 i; i < phase.length; ++i) {
             assertTrue(Tok1bBlock0Book.isKept(phase[i]), phase[i]);
         }
-        assertTrue(Tok1bBlock0Book.isKept("SemaphoreVerifier"));
+        assertFalse(Tok1bBlock0Book.isKept("SemaphoreVerifier"), "ADR G1: no BN254 verifier in block 0");
+        assertFalse(Tok1bBlock0Book.isKept("CitrateMembershipVerifier"), "ADR G1: the V1 (Semaphore) verifier is out");
         string[10] memory v = [
             _strip(V060GenesisSpec.WORK_MARKET),
             _strip(V060GenesisSpec.FL_ROUND_VERIFIER),
@@ -920,13 +1069,12 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_11e_theCeremonyPhaseFitsTheKeepList() public {
         if (!_ready()) return;
         (string[] memory n, address[] memory a) = _fullSet();
-        string[13] memory phase = Tok1bCeremony.names();
-        address[13] memory pa = Tok1bCeremony.addresses(run);
+        string[17] memory phase = Tok1bCeremony.names();
+        address[17] memory pa = Tok1bCeremony.addresses(run);
         for (uint256 i; i < phase.length; ++i) {
             assertEq(n[i], phase[i], "the keep list starts with the ceremony phase, in order");
             a[i] = pa[i];
         }
-        a[13] = address(sem);
         assertEq(Tok1bBlock0Book.checkCodeSet(n, a), "");
     }
 }
