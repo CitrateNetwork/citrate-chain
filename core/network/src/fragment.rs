@@ -157,8 +157,9 @@ impl ReassemblyBudget {
         Self::with_caps(MAX_PEER_REASSEMBLY_BYTES, MAX_TOTAL_REASSEMBLY_BYTES)
     }
 
-    /// A budget with explicit caps.
-    pub fn with_caps(per_peer_cap: usize, total_cap: usize) -> Arc<Self> {
+    /// A budget with explicit caps. Crate-only: a cap below [`MAX_REASSEMBLED_BYTES`]
+    /// would penalise every honest peer that sends a fragmented message.
+    pub(crate) fn with_caps(per_peer_cap: usize, total_cap: usize) -> Arc<Self> {
         Arc::new(Self {
             per_peer_cap,
             total_cap,
@@ -389,7 +390,15 @@ impl Reassembler {
                         want: total,
                     });
                 }
-                Err(Refusal::Global) => (None, None),
+                Err(Refusal::Global) => {
+                    tracing::warn!(
+                        "reassembly budget full ({} bytes reserved node-wide): discarding a \
+                         {total}-byte message from {}",
+                        self.budget.reserved(),
+                        self.peer
+                    );
+                    (None, None)
+                }
             };
             self.cur = Some(Partial {
                 seq,
