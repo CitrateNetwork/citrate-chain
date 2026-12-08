@@ -31,6 +31,8 @@ pub mod native_sig;
 pub mod ordering;
 pub mod slots;
 pub mod tip_selection;
+pub mod tok1b_eoa;
+pub mod tok1b_hardening;
 pub mod tx_auth;
 pub mod types;
 pub mod vrf;

@@ -17,8 +17,12 @@ N1-3 and is merged by the owner.
 The white paper (v0.4, G.7) says governance is exercised by verified members, one live
 membership token one vote, and that SALT holdings and stake carry no votes (INV-V2, INV-F2).
 `contracts/src/TreasuryGovernor.sol` weighs votes by escrowed native SALT (`lockVotes`), and the
-0.6.0 governance spec (`contracts/script/lib/V060GovernanceSpec.sol`, chain#461) places it in
-block 0. The paper also limits the transitional privileged roles: an emergency multisig (3 of 5)
+existing deploy path deploys it (`contracts/script/DeployAll.s.sol`, the CREATE2 `TreasuryGovernor`
+entry). (Correction 2026-12-07: an earlier draft said the 0.6.0 governance spec
+`contracts/script/lib/V060GovernanceSpec.sol` places it in block 0; on main that library covers
+ProviderRegistry and GuardianCancellerV2, not TreasuryGovernor.) The TOK1B block-0 set is built by
+the genesis builder (GEN-S1); which contracts it deploys, with roles, addresses and bytecode
+proof, is an owner freeze decision. The paper also limits the transitional privileged roles: an emergency multisig (3 of 5)
 that may pause or roll back a parameter within its bounds, and a guardian (2 of 3) that may only
 cancel a queued governance action, both expiring 12 months after mainnet (INV-P5).
 

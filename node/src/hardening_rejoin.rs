@@ -1398,16 +1398,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// The release-network genesis table matches the genesis this binary
-    /// builds for each release profile, and every shipped dev profile runs on
-    /// its own chain id with a genesis that is not a release network's.
+    /// The release-network genesis table and the profiles this binary builds (crosswalk
+    /// X4/X19, chain#541). Every `RELEASE_GENESIS` row is a PRIOR 40204 genesis this TOK1B
+    /// build refuses to build: no profile, and no chain-id default, builds a 40204 block 0
+    /// (the `tok1b` profile joins with N1-3/N1-4, after X17). The rows stay tied to their
+    /// layouts by citrate-economics' reproduction fixtures
+    /// (`prior_release_genesis_rows_are_reproduced_from_their_layouts`, the r1006 and r1007
+    /// `..._reproducible_from_the_prior_layout` tests). Every shipped dev profile runs on its
+    /// own chain id with a genesis that is not a release network's.
     #[tokio::test]
     async fn release_genesis_table_and_dev_profiles() {
         use citrate_consensus::hardening::{
             check_genesis_chain, is_release_network, resolve_pba_hardening_for_chain,
             RELEASE_GENESIS,
         };
-        async fn build(chain_id: u64, profile: Option<&str>) -> [u8; 32] {
+        async fn build(chain_id: u64, profile: Option<&str>) -> anyhow::Result<[u8; 32]> {
             let dir = tempfile::tempdir().expect("dir");
             let st =
                 Arc::new(StorageManager::new(dir.path(), PruningConfig::default()).expect("st"));
@@ -1421,57 +1426,35 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             let h = crate::genesis::initialize_genesis_state_with_profile(st, ex, &cfg, profile)
-                .await
-                .expect("genesis");
-            *h.as_bytes()
+                .await?;
+            Ok(*h.as_bytes())
         }
-        let mut built = Vec::new();
         for profile in [
-            Some("testnet_beta"),
             None,
+            Some("testnet_beta"),
+            Some("default"),
             Some("team_testnet"),
             Some("mainnet"),
             Some("r1006"),
+            Some("r1007"),
+            Some(citrate_economics::tok1b::PROFILE),
         ] {
-            let g = build(40204, profile).await;
             assert!(
-                RELEASE_GENESIS.contains(&(40204, g)),
-                "{profile:?} genesis {} missing from RELEASE_GENESIS",
-                hex::encode(g)
-            );
-            built.push(g);
-        }
-        // r1007's block 0 is rooted under the MPT state root rule, which is process-wide, so
-        // the node builds it in a child process (genesis::tests, the same build path) and
-        // the child asserts it is exactly R1007_GENESIS.
-        {
-            let exe = std::env::current_exe().expect("exe");
-            let out = std::process::Command::new(exe)
-                .args([
-                    "genesis::tests::r1007_child_build_after_publication",
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(crate::genesis::R1007_CHILD_ENV, "1")
-                .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
-                .output()
-                .expect("spawn child");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "the r1007 genesis build failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            built.push(citrate_consensus::hardening::R1007_GENESIS);
-        }
-        for (_, g) in RELEASE_GENESIS {
-            assert!(
-                built.contains(g),
-                "stale RELEASE_GENESIS entry {}",
-                hex::encode(g)
+                build(40204, profile).await.is_err(),
+                "{profile:?} built a 40204 block 0 in the TOK1B build"
             );
         }
+        assert!(RELEASE_GENESIS.iter().all(|(id, _)| *id == 40204));
+        // team_testnet now runs on a devnet chain id, but its block 0 is still the prior
+        // 40204 team_testnet row, so the start-up chain check refuses it there. N1-4 replaces
+        // the 40204 rows with the TOK1B entry (consensus table, owner merge); until then a
+        // team_testnet devnet fails closed at start-up.
+        let dev = crate::config::DEV_CHAIN_ID;
+        let team = build(dev, Some("team_testnet"))
+            .await
+            .expect("team_testnet builds on the devnet chain id");
+        assert_eq!(team, RELEASE_GENESIS[1].1);
+        assert!(check_genesis_chain(dev, &team).is_err());
 
         let dev_profiles = [
             ("NodeConfig::devnet()", crate::config::NodeConfig::devnet()),
@@ -1495,7 +1478,9 @@ pub(crate) mod tests {
                 !is_release_network(c.chain.chain_id),
                 "{name} on a release chain id"
             );
-            let g = build(c.chain.chain_id, c.chain.genesis_profile.as_deref()).await;
+            let g = build(c.chain.chain_id, c.chain.genesis_profile.as_deref())
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(
                 RELEASE_GENESIS.iter().all(|(_, r)| *r != g),
                 "{name} builds a release network's genesis"

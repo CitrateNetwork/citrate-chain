@@ -170,10 +170,20 @@ Steps 4 and 5 above referred to the dispatch-only `slither` job in solidity-ci.y
 - Entries outside `lib/` (21 High, 104 Medium at generation) are accepted ONLY as pre-existing findings of main, pending the internal audit (AUD-S2); each High is triaged in the A1-4 remediation register (chain#522) before the TOK1B genesis freeze.
 - Entries for vendored code under `lib/` carry the file's sha256 and match only byte-identical audited code (owner rule 2026-11-30); the internal audit re-checks each.
 
+## TOK1B ECON-S2 E2-1/E2-2/E2-3/E2-5: grant pool, fee router, staking, treasury (2026-11-30)
+
+**Run**: slither 0.11.3, `slither . --exclude-informational --exclude-optimization`, on an isolated Foundry project holding only `src/econ/**` and the four `src/lib` files they import, with this repo's `[profile.default]` compiler settings (solc 0.8.36, via-IR, optimizer 200, cancun). Build host 2. (`slither .` on the whole repo stops with an SSA AssertionError elsewhere.) Result: 0 High, 3 Medium, Low `timestamp` only. The four `unused-return` Mediums the internal audit saw (`InitialAdmin.check`) are fixed by assigning the result; three `incorrect-equality` Mediums on zero checks were rewritten as `> 0`.
+
+### E1-E3. `divide-before-multiply` (Medium, 3) in `StakingTiers.notifyReward` and `StakingTiers._update`
+
+- **What Slither sees**: `rateScaled = total / rewardPeriodSeconds` then `rateScaled * rewardPeriodSeconds`; `inc = streamed / totalWeight` then `inc * totalWeight`.
+- **Disposition**: 🟢 **FALSE-POSITIVE / design**. Each multiply recomputes what the floored division actually distributes, so the remainder (`total - rateScaled * period`, `streamed - inc * totalWeight`) is carried into the next stream instead of being lost or overpaid. Evidence: `testFuzz_neverPaysMoreThanReceived` and `testFuzz_principalNeverReduced` (5,000 runs) and the solvency asserts in `test/econ/StakingTiers.t.sol`.
+
+### Low `timestamp`
+
+- NodeGrantPool (evidence window, unbonding), Treasury (delay, yearly caps), StakingTiers (locks, streaming): 🟢 **design**. The locks are timestamp-only by owner decision (2026-11-30 06:45Z; BlockDAG heights are not a clock); producer skew of seconds is negligible against windows of a day or more.
 ## TOK1B identity contracts (AttestorRegistry, chain#521): Medium triage (2026-11-30)
-
 TOK-ID2 base-vs-head run (lead SLITHER EVIDENCE rule): Slither 0.11.3, solc 0.8.36, host 2 venv, base origin/main vs the #521 head, closure of the changed contracts.
-
 | Id | Detector | Location | Disposition | Rationale |
 |---|---|---|---|---|
 | TOK1B-I2-2-UR | unused-return (x2) | `_addAttestor` and `setGovCapBps`: `_govCapHistory[attestor].push` (OZ `Checkpoints.Trace208.push`) | FALSE-POSITIVE (accepted) | `push` returns (previous value, new value). The new value is the cap just written and the previous one is not needed; the write happens whatever the return value. OZ Votes ignores them the same way. |

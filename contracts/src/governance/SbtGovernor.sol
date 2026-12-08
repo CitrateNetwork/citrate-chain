@@ -97,10 +97,9 @@ contract SbtGovernor {
     uint256 public constant DELEGATION_CAP_BPS = E.GOVERNANCE_DELEGATION_CAP_BPS_OF_LIVE_SBTS;
     uint256 public constant DELEGATION_CAP_FLOOR = E.GOVERNANCE_DELEGATION_CAP_FLOOR;
     /// @notice INV-I8: on an Attestor-class proposal the tokens one attestor minted count at most
-    ///         3,300 bps of the snapshot electorate (salt-economics.toml
-    ///         attestor.governance_share_cap_bps, owner 2026-11-30 06:45Z; becomes the generated
-    ///         SaltEconomics constant when the Solidity emitter re-runs over chain#550).
-    uint256 public constant ATTESTOR_SHARE_CAP_BPS = 3_300;
+    ///         attestor.governance_share_cap_bps of the snapshot electorate (salt-economics.toml,
+    ///         read from the generated SaltEconomics library).
+    uint256 public constant ATTESTOR_SHARE_CAP_BPS = E.ATTESTOR_GOVERNANCE_SHARE_CAP_BPS;
 
     ISbtElectorate public immutable electorate;
     uint64 public immutable votingPeriod;
