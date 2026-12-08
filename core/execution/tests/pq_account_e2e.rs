@@ -25,6 +25,8 @@ use libcrux_ml_dsa::ml_dsa_65::{generate_key_pair, sign, MLDSA65KeyPair};
 use primitive_types::U256;
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
+use k256::ecdsa::SigningKey;
+use k256::elliptic_curve::sec1::ToEncodedPoint;
 
 const CHAIN: u64 = 40204;
 const BLOCK: u64 = 10;
@@ -32,7 +34,7 @@ const ENTRY_POINT: [u8; 20] = [0xE9; 20];
 const DEPLOYER: [u8; 20] = [0xD0; 20];
 const SINK: [u8; 20] = [0x51; 20];
 
-/// SHA-256 of the sources the fixture was compiled from (commit 312d6233).
+/// SHA-256 of the sources the fixture was compiled from (chain#618 @50dafc3b).
 const SOURCES: [(&str, &str); 3] = [
     (
         "MLDSA65.sol",
@@ -40,7 +42,7 @@ const SOURCES: [(&str, &str); 3] = [
     ),
     (
         "PQAccount.sol",
-        "606415d60812e1950a38efad7f46addbb187ae5ed36c6ecd9d0da2c6fec2c4af",
+        "cac3927d7a999b354f36cd1090fe290298527a90eae302631e64d0ffd11533da",
     ),
     (
         "PQAccountFactory.sol",
@@ -169,9 +171,55 @@ struct Deployed {
     key: MLDSA65KeyPair,
 }
 
-/// Implementation + factory + a PQ_ONLY 1-of-1 account created through the
-/// factory, funded with 5 SALT.
-fn deploy() -> Deployed {
+/// A PQAccount.Config, encoded as the 8-field tuple the contract takes.
+struct Cfg {
+    signers: Vec<[u8; 32]>,
+    threshold: u64,
+    hybrid: bool,
+    cosigner: [u8; 20],
+    guardians: Vec<[u8; 32]>,
+    guardian_threshold: u64,
+    recovery_delay: u64,
+    guardian_cosigners: Vec<[u8; 20]>,
+}
+
+impl Cfg {
+    /// ABI tuple body (head of 8 words + the three dynamic tails), no outer offset.
+    fn tuple(&self) -> Vec<u8> {
+        let head = 8 * 32u64;
+        let s_tail = 32 * (1 + self.signers.len() as u64);
+        let g_tail = 32 * (1 + self.guardians.len() as u64);
+        let mut out = Vec::new();
+        out.extend_from_slice(&word_u(head));
+        out.extend_from_slice(&word_u(self.threshold));
+        out.extend_from_slice(&word_u(u64::from(self.hybrid)));
+        out.extend_from_slice(&word_a(&self.cosigner));
+        out.extend_from_slice(&word_u(head + s_tail));
+        out.extend_from_slice(&word_u(self.guardian_threshold));
+        out.extend_from_slice(&word_u(self.recovery_delay));
+        out.extend_from_slice(&word_u(head + s_tail + g_tail));
+        out.extend_from_slice(&word_u(self.signers.len() as u64));
+        for x in &self.signers {
+            out.extend_from_slice(x);
+        }
+        out.extend_from_slice(&word_u(self.guardians.len() as u64));
+        for x in &self.guardians {
+            out.extend_from_slice(x);
+        }
+        out.extend_from_slice(&word_u(self.guardian_cosigners.len() as u64));
+        for x in &self.guardian_cosigners {
+            out.extend_from_slice(&word_a(x));
+        }
+        out
+    }
+}
+
+const SIG_CREATE: &str =
+    "createAccount((bytes32[],uint8,uint8,address,bytes32[],uint8,uint32,address[]),bytes32)";
+
+/// Implementation + factory + an account for `cfg` created through the factory,
+/// funded with 5 SALT. Also checks the account code is the Solady clone.
+fn deploy_with(cfg: &Cfg) -> (Chain, [u8; 20]) {
     activate();
     let chain = Chain::new();
     let mut init = fixture("PQAccount.creation.hex");
@@ -181,40 +229,67 @@ fn deploy() -> Deployed {
     init.extend_from_slice(&word_a(&implementation));
     let factory = chain.create(init);
 
-    let key = generate_key_pair([0x31; 32]);
-    let pk_hash = keccak(key.verification_key.as_ref());
-
-    // createAccount((bytes32[],uint8,uint8,address,bytes32[],uint8,uint32),bytes32)
-    let mut cd =
-        selector("createAccount((bytes32[],uint8,uint8,address,bytes32[],uint8,uint32),bytes32)")
-            .to_vec();
+    let mut cd = selector(SIG_CREATE).to_vec();
     cd.extend_from_slice(&word_u(0x40)); // offset of the config tuple
     cd.extend_from_slice(&word_u(7)); // userSalt
-                                      // tuple head (7 words): signers off, threshold, mode, cosigner, guardians off, gT, delay
-    cd.extend_from_slice(&word_u(7 * 32));
-    cd.extend_from_slice(&word_u(1));
-    cd.extend_from_slice(&word_u(0)); // PQ_ONLY
-    cd.extend_from_slice(&word_a(&[0u8; 20]));
-    cd.extend_from_slice(&word_u(7 * 32 + 64)); // after signers (len + 1 item)
-    cd.extend_from_slice(&word_u(0));
-    cd.extend_from_slice(&word_u(0));
-    cd.extend_from_slice(&word_u(1));
-    cd.extend_from_slice(&pk_hash);
-    cd.extend_from_slice(&word_u(0)); // guardians: empty
+    cd.extend_from_slice(&cfg.tuple());
     let (out, _gas) = chain.call(DEPLOYER, factory, cd);
     assert_eq!(out.len(), 32, "createAccount returns the account");
     let mut account = [0u8; 20];
     account.copy_from_slice(&out[12..32]);
     assert!(account != [0u8; 20]);
+    // The deployed code is the Solady ERC-1167 clone of the implementation (what the
+    // genesis PQ-HOLDERS check expects).
+    let mut clone = hex::decode("3d3d3d3d363d3d37363d73").expect("hex");
+    clone.extend_from_slice(&implementation);
+    clone.extend_from_slice(&hex::decode("5af43d3d93803e602a57fd5bf3").expect("hex"));
+    let code_hash = chain.db.accounts.get_code_hash(&Address(account));
+    assert_eq!(chain.db.get_code(&code_hash).expect("account code"), clone);
     chain.db.accounts.set_balance(
         Address(account),
         U256::from(5u64) * U256::from(10u64).pow(U256::from(18u64)),
     );
+    (chain, account)
+}
+
+/// A PQ_ONLY 1-of-1 account.
+fn deploy() -> Deployed {
+    let key = generate_key_pair([0x31; 32]);
+    let cfg = Cfg {
+        signers: vec![keccak(key.verification_key.as_ref())],
+        threshold: 1,
+        hybrid: false,
+        cosigner: [0u8; 20],
+        guardians: vec![],
+        guardian_threshold: 0,
+        recovery_delay: 0,
+        guardian_cosigners: vec![],
+    };
+    let (chain, account) = deploy_with(&cfg);
     Deployed {
         chain,
         account,
         key,
     }
+}
+
+/// EIP-191 secp256k1 signature (r || s || v=27/28) over a 32-byte digest.
+fn eip191_sign(key: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
+    let mut pre = b"\x19Ethereum Signed Message:\n32".to_vec();
+    pre.extend_from_slice(digest);
+    let h = keccak(&pre);
+    let (sig, rec) = key.sign_prehash_recoverable(&h).expect("sign");
+    let mut out = sig.to_bytes().to_vec();
+    out.push(27 + rec.to_byte());
+    out
+}
+
+fn eth_address(key: &SigningKey) -> [u8; 20] {
+    let pt = key.verifying_key().to_encoded_point(false);
+    let h = keccak(&pt.as_bytes()[1..]);
+    let mut a = [0u8; 20];
+    a.copy_from_slice(&h[12..]);
+    a
 }
 
 fn mldsa_sign(key: &MLDSA65KeyPair, ctx: &[u8], digest: &[u8; 32]) -> Vec<u8> {
@@ -226,6 +301,11 @@ fn mldsa_sign(key: &MLDSA65KeyPair, ctx: &[u8], digest: &[u8; 32]) -> Vec<u8> {
 
 /// abi.encode(PQSig[] [ (0, pk, sig) ], bytes ecdsa = "")
 fn account_signature(pk: &[u8], sig: &[u8]) -> Vec<u8> {
+    hybrid_signature(pk, sig, &[])
+}
+
+/// abi.encode(PQSig[] [ (0, pk, sig) ], bytes ecdsa)
+fn hybrid_signature(pk: &[u8], sig: &[u8], ecdsa: &[u8]) -> Vec<u8> {
     let pk_enc = enc_bytes(pk);
     let sig_enc = enc_bytes(sig);
     let mut elem = word_u(0).to_vec();
@@ -239,7 +319,7 @@ fn account_signature(pk: &[u8], sig: &[u8]) -> Vec<u8> {
     let mut out = word_u(64).to_vec();
     out.extend_from_slice(&word_u((64 + arr.len()) as u64));
     out.extend_from_slice(&arr);
-    out.extend_from_slice(&enc_bytes(&[]));
+    out.extend_from_slice(&enc_bytes(ecdsa));
     out
 }
 
@@ -373,4 +453,134 @@ fn only_the_entry_point_moves_funds() {
         .expect_err("reverts");
     assert!(err.contains("0x0796d945"), "NotEntryPointOrSelf(): {err}");
     assert_eq!(d.chain.db.accounts.get_balance(&Address(SINK)), one);
+}
+
+/// HYBRID on the real precompile: ML-DSA-65 AND the secp256k1 co-signer, both required.
+#[test]
+fn hybrid_needs_both_real_halves() {
+    let key = generate_key_pair([0x41; 32]);
+    let co = SigningKey::from_slice(&[0x42; 32]).expect("secp key");
+    let cfg = Cfg {
+        signers: vec![keccak(key.verification_key.as_ref())],
+        threshold: 1,
+        hybrid: true,
+        cosigner: eth_address(&co),
+        guardians: vec![],
+        guardian_threshold: 0,
+        recovery_delay: 0,
+        guardian_cosigners: vec![],
+    };
+    let (chain, account) = deploy_with(&cfg);
+    let h = keccak(b"hybrid op");
+    let pk = key.verification_key.as_ref().to_vec();
+    let pq = mldsa_sign(&key, b"citrate-pq-account/v1/userop", &h);
+    let ec = eip191_sign(&co, &h);
+    let run = |sig: Vec<u8>| chain.call(ENTRY_POINT, account, validate_calldata(&account, &h, &sig)).0;
+    assert_eq!(run(hybrid_signature(&pk, &pq, &ec)), word_u(0).to_vec(), "both halves");
+    assert_eq!(run(hybrid_signature(&pk, &pq, &[])), word_u(1).to_vec(), "ML-DSA alone");
+    let wrong = SigningKey::from_slice(&[0x43; 32]).expect("secp key");
+    assert_eq!(run(hybrid_signature(&pk, &pq, &eip191_sign(&wrong, &h))), word_u(1).to_vec(), "wrong co-signer");
+    let other = generate_key_pair([0x44; 32]);
+    let pq_other = mldsa_sign(&other, b"citrate-pq-account/v1/userop", &h);
+    assert_eq!(run(hybrid_signature(other.verification_key.as_ref(), &pq_other, &ec)), word_u(1).to_vec(), "co-signer + foreign ML-DSA");
+}
+
+/// D1 on the real precompile: guardians approve a recovery only with ML-DSA AND classical halves.
+#[test]
+fn hybrid_guardian_recovery_with_real_signatures() {
+    let owner = generate_key_pair([0x51; 32]);
+    let co = SigningKey::from_slice(&[0x52; 32]).expect("secp key");
+    let mut gs: Vec<(MLDSA65KeyPair, SigningKey)> = (0..2u8)
+        .map(|i| (generate_key_pair([0x60 + i; 32]), SigningKey::from_slice(&[0x70 + i; 32]).expect("secp key")))
+        .collect();
+    gs.sort_by_key(|(k, _)| keccak(k.verification_key.as_ref()));
+    let cfg = Cfg {
+        signers: vec![keccak(owner.verification_key.as_ref())],
+        threshold: 1,
+        hybrid: true,
+        cosigner: eth_address(&co),
+        guardians: gs.iter().map(|(k, _)| keccak(k.verification_key.as_ref())).collect(),
+        guardian_threshold: 2,
+        recovery_delay: 2 * 86_400,
+        guardian_cosigners: gs.iter().map(|(_, e)| eth_address(e)).collect(),
+    };
+    let (chain, account) = deploy_with(&cfg);
+
+    // New config: a fresh HYBRID owner key, no guardians.
+    let new_owner = generate_key_pair([0x53; 32]);
+    let new_cfg = Cfg {
+        signers: vec![keccak(new_owner.verification_key.as_ref())],
+        threshold: 1,
+        hybrid: true,
+        cosigner: eth_address(&co),
+        guardians: vec![],
+        guardian_threshold: 0,
+        recovery_delay: 0,
+        guardian_cosigners: vec![],
+    };
+    // configHash and recoveryDigest straight from the account (eth_call).
+    let sig_cfg = "(bytes32[],uint8,uint8,address,bytes32[],uint8,uint32,address[])";
+    let mut cd = selector(&format!("configHash({sig_cfg})")).to_vec();
+    cd.extend_from_slice(&word_u(0x20));
+    cd.extend_from_slice(&new_cfg.tuple());
+    let (h, _) = chain.call(DEPLOYER, account, cd);
+    let mut cd = selector("recoveryDigest(bytes32)").to_vec();
+    cd.extend_from_slice(&h);
+    let (d, _) = chain.call(DEPLOYER, account, cd);
+    let d: [u8; 32] = d.as_slice().try_into().expect("32");
+
+    // initiateRecovery(Config, PQSig[], bytes[])
+    let encode = |with_classical: bool| {
+        let parts: Vec<Vec<u8>> = gs
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| {
+                let pk_enc = enc_bytes(k.verification_key.as_ref());
+                let sig_enc = enc_bytes(&mldsa_sign(k, b"citrate-pq-account/v1/recovery", &d));
+                let mut e = word_u(i as u64).to_vec();
+                e.extend_from_slice(&word_u(96));
+                e.extend_from_slice(&word_u((96 + pk_enc.len()) as u64));
+                e.extend_from_slice(&pk_enc);
+                e.extend_from_slice(&sig_enc);
+                e
+            })
+            .collect();
+        let mut arr = word_u(parts.len() as u64).to_vec();
+        let mut off = 32 * parts.len();
+        for p in &parts {
+            arr.extend_from_slice(&word_u(off as u64));
+            off += p.len();
+        }
+        for p in &parts {
+            arr.extend_from_slice(p);
+        }
+        let ecs: Vec<Vec<u8>> = gs
+            .iter()
+            .map(|(_, e)| if with_classical { enc_bytes(&eip191_sign(e, &d)) } else { enc_bytes(&[]) })
+            .collect();
+        let mut barr = word_u(ecs.len() as u64).to_vec();
+        let mut off = 32 * ecs.len();
+        for e in &ecs {
+            barr.extend_from_slice(&word_u(off as u64));
+            off += e.len();
+        }
+        for e in &ecs {
+            barr.extend_from_slice(e);
+        }
+        let tuple = new_cfg.tuple();
+        let mut cd = selector(&format!("initiateRecovery({sig_cfg},(uint8,bytes,bytes)[],bytes[])")).to_vec();
+        cd.extend_from_slice(&word_u(96));
+        cd.extend_from_slice(&word_u((96 + tuple.len()) as u64));
+        cd.extend_from_slice(&word_u((96 + tuple.len() + arr.len()) as u64));
+        cd.extend_from_slice(&tuple);
+        cd.extend_from_slice(&arr);
+        cd.extend_from_slice(&barr);
+        cd
+    };
+    // ML-DSA halves only: refused.
+    assert!(chain.try_call(DEPLOYER, account, encode(false)).is_err(), "guardians without classical halves");
+    // Both halves: the recovery is pending for exactly the new config.
+    chain.call(DEPLOYER, account, encode(true));
+    let (pending, _) = chain.call(DEPLOYER, account, selector("pendingRecoveryHash()").to_vec());
+    assert_eq!(pending, h, "pending recovery is the new config");
 }
