@@ -5,8 +5,8 @@
 //! `cargo test -p citrate-wallet-sdk --no-default-features --features wasm`.
 #![cfg(feature = "wasm")]
 
-use citrate_wallet_sdk::wasm::{mldsa65_public_key, mldsa65_sign_digest, mldsa65_verify_digest};
 use citrate_wallet_core::pq_account::{verify_digest, PqKey, CTX_1271, CTX_USEROP};
+use citrate_wallet_sdk::wasm::{mldsa65_public_key, mldsa65_sign_digest, mldsa65_verify_digest};
 
 #[test]
 fn public_key_matches_wallet_core_and_acvp_tc26() {
@@ -14,7 +14,10 @@ fn public_key_matches_wallet_core_and_acvp_tc26() {
         .expect("hex");
     let pk = mldsa65_public_key(&seed).expect("pk");
     let seed32: [u8; 32] = seed.as_slice().try_into().expect("32");
-    assert_eq!(pk.as_slice(), PqKey::from_seed(&seed32).public_key().as_slice());
+    assert_eq!(
+        pk.as_slice(),
+        PqKey::from_seed(&seed32).public_key().as_slice()
+    );
     assert_eq!(hex::encode(&pk[..16]), "36db0b5dce98bd190cb139e80b71b49c");
 }
 
@@ -25,11 +28,28 @@ fn signatures_cross_verify_with_wallet_core() {
     let d = [0x99u8; 32];
     let sig = mldsa65_sign_digest(&seed, CTX_USEROP, &d).expect("sign");
     assert_eq!(sig.len(), 3309);
-    assert!(verify_digest(&pk, CTX_USEROP, &d, &sig), "wallet-core accepts the wasm signature");
+    assert!(
+        verify_digest(&pk, CTX_USEROP, &d, &sig),
+        "wallet-core accepts the wasm signature"
+    );
     assert!(mldsa65_verify_digest(&pk, CTX_USEROP, &d, &sig));
-    assert!(!mldsa65_verify_digest(&pk, CTX_1271, &d, &sig), "context-bound");
-    let core_sig = PqKey::from_seed(&seed).sign_digest(CTX_1271, &d).expect("sign");
-    assert!(mldsa65_verify_digest(&pk, CTX_1271, &d, &core_sig), "wasm accepts wallet-core's");
-    assert!(!mldsa65_verify_digest(&pk[..100], CTX_1271, &d, &core_sig), "short key is false");
-    assert!(!mldsa65_verify_digest(&pk, CTX_1271, &d[..31], &core_sig), "short digest is false");
+    assert!(
+        !mldsa65_verify_digest(&pk, CTX_1271, &d, &sig),
+        "context-bound"
+    );
+    let core_sig = PqKey::from_seed(&seed)
+        .sign_digest(CTX_1271, &d)
+        .expect("sign");
+    assert!(
+        mldsa65_verify_digest(&pk, CTX_1271, &d, &core_sig),
+        "wasm accepts wallet-core's"
+    );
+    assert!(
+        !mldsa65_verify_digest(&pk[..100], CTX_1271, &d, &core_sig),
+        "short key is false"
+    );
+    assert!(
+        !mldsa65_verify_digest(&pk, CTX_1271, &d[..31], &core_sig),
+        "short digest is false"
+    );
 }
