@@ -112,10 +112,13 @@ impl ConsensusPqKey {
 
     /// The key a persisted seed file's bytes determine; any length but 32 is refused.
     pub fn from_seed_bytes(bytes: &[u8]) -> Result<Self, PqConsensusError> {
-        let seed: [u8; MLDSA65_SEED_LEN] = bytes
-            .try_into()
-            .map_err(|_| PqConsensusError::SeedLength(bytes.len()))?;
-        Ok(Self::from_seed(Zeroizing::new(seed)))
+        if bytes.len() != MLDSA65_SEED_LEN {
+            return Err(PqConsensusError::SeedLength(bytes.len()));
+        }
+        // Copy straight into the wiped buffer (no unwiped stack array in between).
+        let mut seed = Zeroizing::new([0u8; MLDSA65_SEED_LEN]);
+        seed.copy_from_slice(bytes);
+        Ok(Self::from_seed(seed))
     }
 
     /// The seed, for writing the 0600 key file only. Never log or print it.
