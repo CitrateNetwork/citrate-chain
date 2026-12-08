@@ -11,7 +11,7 @@ version = 1
 "genesis.team_testnet" = "0x99e7c6e018f5860ed105e961df3e09136befbdd2cf52d12ded6a8c43bc2b4f32"
 "genesis.testnet_beta" = "0x2ed61859599c5ff023e6ff4a147b912ead4ced751d1888cb131b0855e6fd6440"
 params = "0x3a765dab8a2356b51f37c352bd1f2a2dfe7933d3f69d37b9e665bc4710751f0a"
-source = "0xaa9d6b836285dec2d5679d77ea20710ae56dfc841eb43b27475f6ad1aa60fa9a"
+source = "0x898980be6638463657f05c844b8b3f8af536abedc04639c0f43d23c47e78377e"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -136,7 +136,7 @@ params = [
 ]
 source = [
   "crates=citrate-commd,citrate-commd-fold,citrate-commd-verify,citrate-consensus,citrate-economics,citrate-execution,citrate-network,citrate-sequencer,citrate-signing,citrate-storage",
-  "files=289",
+  "files=290",
   "lock=0x819110a13f696e9af670a4123cdc57c41c8fe34a02737836070efdcd5305bec1",
   "toolchain=1.96.0",
 ]
