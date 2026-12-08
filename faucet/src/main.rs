@@ -1605,6 +1605,82 @@ mod tests {
         );
     }
 
+    /// AUTH-HARDEN client-IP attribution: a proxy that APPENDS to X-Forwarded-For
+    /// (nginx `$proxy_add_x_forwarded_for`, most load balancers) forwards whatever the
+    /// client sent as the leading entries. Only the entries written by our own proxies
+    /// (the right-hand side) are trustworthy, so a fresh leading entry per request must
+    /// not mint a fresh per-IP cooldown bucket.
+    #[test]
+    fn test_client_ip_appending_proxy_keys_on_rightmost_untrusted_entry() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        for spoof in ["6.6.6.6", "6.6.6.7", "1.1.1.1", "not-an-ip"] {
+            let mut headers = HeaderMap::new();
+            let xff = format!("{spoof}, 203.0.113.9");
+            headers.insert("x-forwarded-for", xff.parse().expect("hv"));
+            assert_eq!(
+                extract_client_ip(&headers, peer, &trusted),
+                "203.0.113.9",
+                "client-supplied leading XFF entry {spoof} chose the cooldown key"
+            );
+        }
+    }
+
+    /// A chain of trusted proxies: skip every trusted hop from the right, then take the
+    /// first entry none of our proxies vouches for.
+    #[test]
+    fn test_client_ip_skips_trusted_hops_from_the_right() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> = ["10.0.0.1", "10.0.0.2"]
+            .into_iter()
+            .map(|s| s.parse().expect("ip"))
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "6.6.6.6, 203.0.113.9, 10.0.0.2".parse().expect("hv"),
+        );
+        assert_eq!(extract_client_ip(&headers, peer, &trusted), "203.0.113.9");
+    }
+
+    /// Split XFF header lines are one list in order; the last line is the proxy's.
+    #[test]
+    fn test_client_ip_multiple_xff_lines_are_one_list() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "6.6.6.6".parse().expect("hv"));
+        headers.append("x-forwarded-for", "203.0.113.9".parse().expect("hv"));
+        assert_eq!(extract_client_ip(&headers, peer, &trusted), "203.0.113.9");
+    }
+
+    /// A rightmost entry that is not an IP address (so not written by a proxy that
+    /// appends the peer address) fails closed onto the proxy's own bucket instead of
+    /// keying the cooldown on attacker text.
+    #[test]
+    fn test_client_ip_unparsable_entry_fails_closed_to_peer() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.9, garbage".parse().expect("hv"));
+        assert_eq!(extract_client_ip(&headers, peer, &trusted), "10.0.0.1");
+    }
+
+    /// One client, one key: an IPv4-mapped IPv6 spelling of the same address must not
+    /// open a second cooldown bucket.
+    #[test]
+    fn test_client_ip_is_canonical() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().expect("hv"));
+        assert_eq!(extract_client_ip(&headers, peer, &trusted), "203.0.113.9");
+    }
+
     #[test]
     fn test_validate_address_valid_with_prefix() {
         let addr = "0x1111111111111111111111111111111111111111";
