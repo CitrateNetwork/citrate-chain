@@ -2094,7 +2094,10 @@ mod tests {
         let pool = pba_pool()
             .with_eoa_policy(policy)
             .with_fee_exempt_simulator(sim.clone());
-        let src = TxSource::Peer("peer-a".into());
+        let src = TxSource::Peer {
+            id: "peer-a".into(),
+            ip: Some([192, 0, 2, 1].into()),
+        };
         pool.add_transaction_from(call(0x61, 3, 0x01), TxClass::Standard, src.clone())
             .await
             .expect("a call that simulates cleanly is admitted");
@@ -2116,7 +2119,10 @@ mod tests {
         pool.add_transaction_from(
             call(0x64, 3, 0x01),
             TxClass::Standard,
-            TxSource::Peer("peer-b".into()),
+            TxSource::Peer {
+                id: "peer-b".into(),
+                ip: Some([198, 51, 100, 1].into()),
+            },
         )
         .await
         .expect("peer-b is not backing off");
@@ -2169,7 +2175,10 @@ mod tests {
             t.to = Some(PublicKey::new(k));
             t
         };
-        let spam = TxSource::Peer("spammer".into());
+        let spam = TxSource::Peer {
+            id: "spammer".into(),
+            ip: Some([192, 0, 2, 1].into()),
+        };
         for seed in 0x70..0x73 {
             pool.add_transaction_from(call(seed), TxClass::Standard, spam.clone())
                 .await
@@ -2183,10 +2192,96 @@ mod tests {
         pool.add_transaction_from(
             call(0x74),
             TxClass::Standard,
-            TxSource::Peer("honest".into()),
+            TxSource::Peer {
+                id: "honest".into(),
+                ip: Some([198, 51, 100, 1].into()),
+            },
         )
         .await
         .expect("an honest peer still gets in");
+    }
+
+    /// REVIEWER-H on #636: simulations run under a global concurrency cap and
+    /// a submission past it is refused (a timeout cannot stop a running EVM
+    /// call); an RPC submission whose client cannot be identified is refused.
+    #[tokio::test]
+    async fn tok1b_simulations_are_capped_and_unknown_rpc_clients_refused() {
+        use crate::fee_exempt_guard::{GuardConfig, GuardRefusal, SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator = {
+            let (entered, release) = (entered.clone(), release.clone());
+            Arc::new(move |_tx: Transaction| {
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    SimVerdict::Succeeds
+                })
+            })
+        };
+        let pool = Arc::new(
+            pba_pool()
+                .with_eoa_policy(policy)
+                .with_fee_exempt_simulator(sim)
+                .with_fee_exempt_guard(GuardConfig {
+                    max_concurrent_simulations: 1,
+                    ..GuardConfig::default()
+                }),
+        );
+        let call = |seed: u8| {
+            let mut t = pba_native_tx(seed, 5, 0);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        let rpc = |last: u8| TxSource::Rpc(Some([198, 51, 100, last].into()));
+        let first = {
+            let pool = pool.clone();
+            let tx = call(0x80);
+            tokio::spawn(async move {
+                pool.add_transaction_from(tx, TxClass::Standard, rpc(1))
+                    .await
+            })
+        };
+        entered.notified().await;
+        let err = pool
+            .add_transaction_from(call(0x81), TxClass::Standard, rpc(2))
+            .await
+            .expect_err("the only simulation slot is taken");
+        assert!(
+            matches!(
+                err,
+                MempoolError::FeeExemptGuard(GuardRefusal::SimulationsBusy)
+            ),
+            "{err:?}"
+        );
+        release.notify_one();
+        first
+            .await
+            .expect("join")
+            .expect("the first call is admitted");
+
+        // An RPC client that cannot be identified: refused, never simulated.
+        let err = pool
+            .add_transaction_from(call(0x82), TxClass::Standard, TxSource::Rpc(None))
+            .await
+            .expect_err("unknown client");
+        assert!(
+            matches!(
+                err,
+                MempoolError::FeeExemptGuard(GuardRefusal::UnknownClient)
+            ),
+            "{err:?}"
+        );
     }
 
     /// PBA-L1a-017: a payload larger than any block could carry must not be

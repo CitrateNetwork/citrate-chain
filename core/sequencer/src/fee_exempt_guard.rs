@@ -311,6 +311,9 @@ mod tests {
             backoff_base: Duration::from_secs(2),
             backoff_max: Duration::from_secs(60),
             max_entries: 64,
+            range_burst: 16,
+            range_refill: Duration::from_millis(100),
+            max_concurrent_simulations: 4,
         }
     }
 
@@ -321,8 +324,100 @@ mod tests {
         PublicKey::new(k)
     }
 
+    /// A P2P peer with its own address: each name gets its own /24.
     fn peer(name: &str) -> TxSource {
-        TxSource::Peer(name.to_string())
+        let h = name
+            .bytes()
+            .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+        let [a, b, c, _] = h.to_be_bytes();
+        TxSource::Peer {
+            id: name.to_string(),
+            ip: Some(std::net::IpAddr::from([10 ^ (a & 0x3f), b, c, 1])),
+        }
+    }
+
+    fn peer_at(name: &str, ip: &str) -> TxSource {
+        TxSource::Peer {
+            id: name.to_string(),
+            ip: Some(ip.parse().expect("ip")),
+        }
+    }
+
+    // ── REVIEWER-H on #636: unknown clients, IP ranges ──
+
+    #[test]
+    fn an_unidentified_client_is_refused() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        assert_eq!(
+            g.admit(&TxSource::Rpc(None), &sender(1), t0),
+            Err(GuardRefusal::UnknownClient)
+        );
+        let p = TxSource::Peer {
+            id: "x".into(),
+            ip: None,
+        };
+        assert_eq!(
+            g.admit(&p, &sender(2), t0),
+            Err(GuardRefusal::UnknownClient)
+        );
+    }
+
+    #[test]
+    fn rpc_clients_are_rate_limited_per_address() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        let a = TxSource::Rpc(Some("198.51.100.7".parse().expect("ip")));
+        for i in 0..8 {
+            assert_eq!(g.admit(&a, &sender(i), t0), Ok(()), "{i}");
+        }
+        assert_eq!(g.admit(&a, &sender(99), t0), Err(GuardRefusal::SourceRate));
+        let b = TxSource::Rpc(Some("203.0.113.9".parse().expect("ip")));
+        assert_eq!(g.admit(&b, &sender(100), t0), Ok(()));
+    }
+
+    #[test]
+    fn free_peer_ids_in_one_ipv4_24_share_the_range_budget() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        // prefix_burst = 16: 16 fresh peer ids in 192.0.2.0/24 get in ...
+        for i in 0..16u32 {
+            let src = peer_at(&format!("sybil{i}"), &format!("192.0.2.{}", i + 1));
+            assert_eq!(g.admit(&src, &sender(i), t0), Ok(()), "{i}");
+        }
+        // ... the 17th, under yet another id and address in the range, does not.
+        assert_eq!(
+            g.admit(&peer_at("sybil99", "192.0.2.200"), &sender(500), t0),
+            Err(GuardRefusal::RangeRate)
+        );
+        // Another /24 is unaffected.
+        assert_eq!(
+            g.admit(&peer_at("other", "192.0.3.1"), &sender(501), t0),
+            Ok(())
+        );
+        // An IPv4-mapped IPv6 address is the IPv4 address (same /24).
+        assert_eq!(
+            g.admit(&peer_at("mapped", "::ffff:192.0.2.77"), &sender(502), t0),
+            Err(GuardRefusal::RangeRate)
+        );
+    }
+
+    #[test]
+    fn free_peer_ids_in_one_ipv6_48_share_the_range_budget() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        for i in 0..16u32 {
+            let src = peer_at(&format!("v6-{i}"), &format!("2001:db8:1:{i:x}::1"));
+            assert_eq!(g.admit(&src, &sender(i), t0), Ok(()), "{i}");
+        }
+        assert_eq!(
+            g.admit(&peer_at("v6-x", "2001:db8:1:ffff::9"), &sender(600), t0),
+            Err(GuardRefusal::RangeRate)
+        );
+        assert_eq!(
+            g.admit(&peer_at("v6-y", "2001:db8:2::1"), &sender(601), t0),
+            Ok(())
+        );
     }
 
     #[test]
