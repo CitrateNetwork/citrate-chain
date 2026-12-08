@@ -8,7 +8,7 @@ import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedParameters.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
-import {FixtureElectorate} from "./SbtGovernor.t.sol";
+import {FixtureElectorate, ballotHashOf} from "./SbtGovernor.t.sol";
 
 /// @title GovernedParametersTest: TOK1B GOV-S1 G1-2, INV-P1..P4, BDD 04 F5
 contract GovernedParametersTest is Test {
@@ -63,7 +63,7 @@ contract GovernedParametersTest is Test {
         vm.prank(bob);
         id = gov.propose(K1, uint8(SbtGovernor.ProposalClass.Parameter), address(params), 0, data);
         bytes32 salt = keccak256("s");
-        bytes32 h = gov.ballotHash(id, K1, 1, salt);
+        bytes32 h = ballotHashOf(address(gov), id, K1, 1, salt);
         vm.prank(bob);
         gov.commitVote(id, K1, h);
         _skip(VOTING + 1);
