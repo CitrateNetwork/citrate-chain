@@ -119,6 +119,10 @@ pub(crate) fn verify_block_body(
         block.header.base_fee_per_gas,
     )
     .map_err(|e| format!("body: {e} (class A)"))?;
+    // B21: on a TOK1B genesis the whole block fits one block message, so a block valid
+    // here always propagates (`citrate_consensus::tx_size::MAX_BLOCK_WIRE_BYTES`).
+    citrate_consensus::acceptance::block_wire_violation(block)
+        .map_err(|e| format!("body: {e} (block size)"))?;
     Ok(())
 }
 

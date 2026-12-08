@@ -143,6 +143,18 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
     )
 }
 
+/// B21: on a TOK1B genesis a block whose full serialization exceeds one block message
+/// ([`crate::tx_size::MAX_BLOCK_WIRE_BYTES`]) is invalid, so a block valid by consensus
+/// always propagates. Off TOK1B there is no such rule.
+pub fn block_wire_violation(block: &crate::types::Block) -> Result<(), String> {
+    block_wire_violation_at(block, crate::tok1b_hardening::active())
+}
+
+/// [`block_wire_violation`] with the TOK1B flag given explicitly (tests).
+pub fn block_wire_violation_at(block: &crate::types::Block, tok1b: bool) -> Result<(), String> {
+    crate::tx_size::block_wire_violation_at(block, tok1b)
+}
+
 /// [`class_a_violation`] with the TOK1B flag and mint contract given explicitly (tests).
 pub fn class_a_violation_at(
     txs: &[crate::types::Transaction],
@@ -231,6 +243,21 @@ mod tests {
         );
         // The process default (no TOK1B genesis published) keeps today's behaviour.
         assert!(class_a_violation(&txs, 10).is_ok());
+    }
+
+    /// B21: the whole-block size rule binds only on a TOK1B genesis.
+    #[test]
+    fn block_wire_rule_is_tok1b_only() {
+        let mut b = crate::types::BlockBuilder::new().height(1).build_unhashed();
+        assert!(block_wire_violation_at(&b, true).is_ok());
+        b.learning_embedding = Some(vec![0.0f32; crate::tx_size::MAX_BLOCK_WIRE_BYTES / 4]);
+        assert!(
+            block_wire_violation_at(&b, true).is_err(),
+            "TOK1B: a block over one message is invalid"
+        );
+        assert!(block_wire_violation_at(&b, false).is_ok(), "off TOK1B");
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
+        assert!(block_wire_violation(&b).is_ok());
     }
 
     #[test]

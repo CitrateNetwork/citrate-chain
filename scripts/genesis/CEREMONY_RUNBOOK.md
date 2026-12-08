@@ -151,6 +151,7 @@ Coordinate on the federation tracking issue with the MAC lane. Each step is anno
 - [ ] Rehearsal 2 passed end to end; `KEEP_LIST.genesis.tsv` committed.
 - [ ] Key ceremony done: 5 + 3 holder addresses, ≥ 4 operator staker addresses, the faucet signer address. All in the genesis profile and the ceremony env.
 - [ ] Offline dry run of `genesis_ceremony.sh` with the final env passes.
+- [ ] TOK1B genesis only: `TOK1B_MEMBERSHIP_MINT` in `core/consensus/src/tx_size.rs` is set to the block-0 MemberSBTv2 address from the final book (never guessed), and the genesis builder's GenesisCheck runs `tx_size::check_compiled_membership_mint` over the block-0 state it built: the address must have code in block 0. Until it is set only direct 0x0131 calls may carry large (up to 960 KiB) calldata, so every mint through the contract would fail. The constant is consensus source: re-declare `consensus/FINGERPRINT.toml` in the same PR as the TOK1B entry in `tok1b_hardening::TOK1B_HARDENED_GENESES`.
 
 ### 6.2 Reset the nodes
 

@@ -9,12 +9,19 @@
 //! genesis, through [`data_cap`], so a node never admits or builds what a TOK1B block
 //! would reject. Off TOK1B nothing about consensus changes.
 //!
-//! Propagation: a block of [`MAX_BLOCK_TX_BYTES`] of transactions plus its header fits
-//! the 1 MiB message a 1.4 peer reassembles from Noise fragments
-//! (`citrate_network::fragment`); without fragmentation (pre-1.4) no message over
-//! 65,519 bytes can be sent at all, which is why the large cap needs protocol 1.4.
+//! Propagation: a block must travel in the 1 MiB message a 1.4 peer reassembles from Noise
+//! fragments (`citrate_network::fragment`); without fragmentation (pre-1.4) no message over
+//! 65,519 bytes can be sent at all, which is why the large cap needs protocol 1.4. On a
+//! TOK1B genesis the whole serialized block (header, roots, transactions, sidecars and
+//! signatures) is therefore bounded by [`MAX_BLOCK_WIRE_BYTES`]
+//! ([`block_wire_violation_at`]), and the producer never seals a block over it, so a
+//! block that is valid by consensus always fits one block message.
+//!
+//! Genesis cut: [`TOK1B_MEMBERSHIP_MINT`] is set from the final book and checked against
+//! block 0 with [`check_compiled_membership_mint`] (an item on the genesis-cut checklist,
+//! `scripts/genesis/CEREMONY_RUNBOOK.md` §6.1).
 
-use crate::types::Transaction;
+use crate::types::{Block, Signature, Transaction};
 
 /// Data cap of every transaction (unchanged from before B21).
 pub const MAX_TX_DATA_BYTES: usize = 128 * 1024;
@@ -29,6 +36,25 @@ pub const MAX_LARGE_TX_DATA_BYTES: usize = 960 * 1024;
 /// Equals the producer's `MAX_BLOCK_BYTES`; with the header and sidecars the block message
 /// stays under the 1 MiB reassembly and decode caps.
 pub const MAX_BLOCK_TX_BYTES: usize = 1_000_000;
+
+/// The largest message a protocol 1.4 peer reassembles: 1 MiB, equal to
+/// `citrate_network::fragment::MAX_REASSEMBLED_BYTES` and the inbound decode cap. This
+/// crate cannot name the network crate; `core/network/tests/block_message_cap.rs` pins
+/// the two equal.
+pub const BLOCK_MESSAGE_CAP: usize = 1024 * 1024;
+
+/// Bytes a block message adds around one block: the `NewBlock` tag (4), or a one-block
+/// `Blocks` batch's tag and vector length (12). 64 leaves headroom; the network test
+/// checks both messages against it.
+pub const BLOCK_MESSAGE_ENVELOPE_BYTES: usize = 64;
+
+/// Most bytes one block may serialize to on a TOK1B genesis (bincode, as on the wire,
+/// counted by [`block_wire_size`]): the block message cap less its envelope.
+pub const MAX_BLOCK_WIRE_BYTES: usize = BLOCK_MESSAGE_CAP - BLOCK_MESSAGE_ENVELOPE_BYTES;
+
+// The transactions' cap plus room for the header, roots and sidecars of a produced block
+// fits the whole-block cap (checked at compile time).
+const _: () = assert!(MAX_BLOCK_TX_BYTES + 16 * 1024 <= MAX_BLOCK_WIRE_BYTES);
 
 /// 0x0131 STARK_VERIFY.
 pub const STARK_VERIFY: [u8; 20] = [
@@ -82,6 +108,75 @@ pub fn wire_size(tx: &Transaction) -> usize {
         .ok()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(usize::MAX)
+}
+
+/// Serialized (wire) size of `block`, counting the equivocation vote as present even when
+/// it is absent. The vote is a signature over the block hash, not inside it, so a relay
+/// can attach one to a block that had none; counting it always means that can never take
+/// a valid block over [`MAX_BLOCK_WIRE_BYTES`]. Every other field is fixed by the block
+/// hash on a hardened chain. `usize::MAX` if the block cannot be sized (never fits).
+pub fn block_wire_size(block: &Block) -> usize {
+    let size = |n: Result<u64, bincode::Error>| {
+        n.ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX)
+    };
+    let n = size(bincode::serialized_size(block));
+    if block.equivocation_vote.is_some() {
+        return n;
+    }
+    let with = size(bincode::serialized_size(&Some(Signature::new([0u8; 64]))));
+    let without = size(bincode::serialized_size(&None::<Signature>));
+    n.saturating_add(with.saturating_sub(without))
+}
+
+/// The TOK1B whole-block rule: the serialized block ([`block_wire_size`]) is at most
+/// [`MAX_BLOCK_WIRE_BYTES`]. Off TOK1B (`tok1b` false) there is no such rule. Block 0 is
+/// exempt: every node builds it locally from the genesis profile (it may embed models)
+/// and it is never needed as a block message.
+pub fn block_wire_violation_at(block: &Block, tok1b: bool) -> Result<(), String> {
+    if !tok1b || block.header.height == 0 {
+        return Ok(());
+    }
+    let n = block_wire_size(block);
+    if n > MAX_BLOCK_WIRE_BYTES {
+        return Err(format!(
+            "block {} serializes to {n} bytes; the cap is {MAX_BLOCK_WIRE_BYTES} (one block message)",
+            block.header.block_hash
+        ));
+    }
+    Ok(())
+}
+
+/// Genesis-cut check: on a TOK1B genesis the membership mint must be set and be a
+/// contract in block 0. `code_len_at` returns the code length of an address in the
+/// block-0 state (0 for an account without code). The genesis builder runs it over the
+/// state it built (GenesisCheck); [`check_compiled_membership_mint`] runs it on the
+/// compiled constant.
+pub fn check_membership_mint_in_genesis(
+    mint: Option<[u8; 20]>,
+    code_len_at: impl Fn(&[u8; 20]) -> usize,
+) -> Result<(), String> {
+    let Some(mint) = mint else {
+        return Err(
+            "TOK1B_MEMBERSHIP_MINT is unset; set it at the genesis cut from the final book"
+                .to_string(),
+        );
+    };
+    if code_len_at(&mint) == 0 {
+        return Err(format!(
+            "TOK1B_MEMBERSHIP_MINT 0x{} has no code in block 0",
+            hex::encode(mint)
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_membership_mint_in_genesis`] for the compiled [`TOK1B_MEMBERSHIP_MINT`].
+pub fn check_compiled_membership_mint(
+    code_len_at: impl Fn(&[u8; 20]) -> usize,
+) -> Result<(), String> {
+    check_membership_mint_in_genesis(TOK1B_MEMBERSHIP_MINT, code_len_at)
 }
 
 /// The TOK1B size rules over a block's transactions: each within its data cap, all
@@ -221,6 +316,128 @@ mod tests {
         let t = tx(9, Some(evm(MINT)), 1234);
         assert_eq!(wire_size(&t), bincode::serialize(&t).unwrap().len());
         assert!(wire_size(&t) > 1234);
+    }
+
+    // ---- Whole-block wire size (REVIEWER-3 on #627) ----
+
+    /// A block whose transactions sit at the block tx-bytes cap.
+    fn full_block() -> crate::types::Block {
+        let mut txs = vec![tx(1, Some(evm(STARK_VERIFY)), 900_000)];
+        let small = tx(2, Some(evm([0x22; 20])), 1_000);
+        let mut used: usize = wire_size(&txs[0]);
+        let mut i: u32 = 0;
+        while used + wire_size(&small) <= MAX_BLOCK_TX_BYTES {
+            let mut t = small.clone();
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            h[31] = 0xEE;
+            t.hash = Hash::new(h);
+            used += wire_size(&t);
+            txs.push(t);
+            i += 1;
+        }
+        assert!(block_size_violation(&txs, None).is_ok());
+        crate::types::BlockBuilder::new()
+            .height(1)
+            .transactions(txs)
+            .build_unhashed()
+    }
+
+    #[test]
+    fn a_block_at_the_tx_cap_with_canonical_fields_fits_the_message() {
+        let b = full_block();
+        assert!(block_wire_size(&b) <= MAX_BLOCK_WIRE_BYTES);
+        assert!(block_wire_violation_at(&b, true).is_ok());
+    }
+
+    #[test]
+    fn non_tx_fields_that_push_a_block_over_the_cap_are_rejected() {
+        let mut b = full_block();
+        // Valid transactions, but the sidecars take the block past one message.
+        let room = MAX_BLOCK_WIRE_BYTES - block_wire_size(&b);
+        let floats = room / 4 + 1;
+        b.learning_embedding = Some(vec![0.5f32; floats]);
+        assert!(block_size_violation(&b.transactions, None).is_ok());
+        assert!(block_wire_size(&b) > MAX_BLOCK_WIRE_BYTES);
+        let e = block_wire_violation_at(&b, true).unwrap_err();
+        assert!(e.contains("serializes"), "{e}");
+        // Off TOK1B nothing about consensus changes.
+        assert!(block_wire_violation_at(&b, false).is_ok());
+        // Block 0 is built locally from the profile and never sent: exempt.
+        let mut g = b.clone();
+        g.header.height = 0;
+        assert!(block_wire_violation_at(&g, true).is_ok());
+        // The same for header bytes (merge parents) and the other sidecar.
+        let mut b = full_block();
+        b.header.merge_parent_hashes = vec![Hash::new([7; 32]); room / 32 + 1];
+        assert!(block_wire_violation_at(&b, true).is_err());
+        let mut b = full_block();
+        b.learning_confidence = Some(vec![0.25f32; room / 4 + 1]);
+        assert!(block_wire_violation_at(&b, true).is_err());
+    }
+
+    #[test]
+    fn the_equivocation_vote_is_counted_even_when_absent() {
+        // The vote is a signature over the hash, so a relay can attach one; the rule
+        // counts it as present so that cannot take a valid block over the cap.
+        let mut b = full_block();
+        b.equivocation_vote = None;
+        let without = block_wire_size(&b);
+        b.equivocation_vote = Some(crate::types::Signature::new([9; 64]));
+        assert_eq!(block_wire_size(&b), without);
+        assert_eq!(
+            without,
+            usize::try_from(bincode::serialized_size(&b).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_block_cap_leaves_room_for_the_message_envelope() {
+        assert_eq!(BLOCK_MESSAGE_CAP, 1024 * 1024);
+        const { assert!(MAX_BLOCK_WIRE_BYTES + BLOCK_MESSAGE_ENVELOPE_BYTES <= BLOCK_MESSAGE_CAP) };
+        // Transactions at their cap plus a producer's header and roots fit.
+        const { assert!(MAX_BLOCK_TX_BYTES + 16 * 1024 <= MAX_BLOCK_WIRE_BYTES) };
+    }
+
+    // ---- Membership mint in block 0 (genesis-cut check) ----
+
+    fn genesis_code(
+        entries: &[([u8; 20], &[u8])],
+    ) -> std::collections::BTreeMap<[u8; 20], Vec<u8>> {
+        entries.iter().map(|(a, c)| (*a, c.to_vec())).collect()
+    }
+
+    #[test]
+    fn the_mint_must_have_code_in_block_0() {
+        let state = genesis_code(&[(MINT, &[0x60, 0x80, 0x60, 0x40]), ([0x33; 20], &[0x00])]);
+        let code_at = |a: &[u8; 20]| state.get(a).map(|c| c.len()).unwrap_or(0);
+        assert!(check_membership_mint_in_genesis(Some(MINT), code_at).is_ok());
+        // No code at the compiled address: the cut is wrong.
+        let e = check_membership_mint_in_genesis(Some([0x44; 20]), code_at).unwrap_err();
+        assert!(e.contains("no code"), "{e}");
+        // An empty account (code length 0) is not a contract.
+        let empty = genesis_code(&[(MINT, &[])]);
+        assert!(
+            check_membership_mint_in_genesis(Some(MINT), |a: &[u8; 20]| empty
+                .get(a)
+                .map(|c| c.len())
+                .unwrap_or(0))
+            .is_err()
+        );
+        // Unset: a TOK1B genesis cannot be cut.
+        let e = check_membership_mint_in_genesis(None, code_at).unwrap_err();
+        assert!(e.contains("unset"), "{e}");
+    }
+
+    #[test]
+    fn the_compiled_mint_is_checked_against_a_genesis() {
+        // Until the cut sets TOK1B_MEMBERSHIP_MINT, every TOK1B genesis fails the check.
+        let state = genesis_code(&[(MINT, &[0x60])]);
+        assert!(check_compiled_membership_mint(|a: &[u8; 20]| state
+            .get(a)
+            .map(|c| c.len())
+            .unwrap_or(0))
+        .is_err());
     }
 
     #[test]
