@@ -9,11 +9,13 @@
 //! | FRI | rate 1/8 (log_blowup 3), 140 queries, arity 2, final poly length 1 |
 //! | Grinding | 20-bit query PoW, 10-bit batch PoW (not counted toward the bits below) |
 //!
-//! Security (Plonky3's `p3-security` calculator, membership AIR at height 512): 192 bits
-//! classical in the proven (Johnson-bound) regime, capped by the 384-bit commitment
-//! collision term; about 101 bits against a quantum adversary under the conservative
-//! accounting of the spike. A different parameter set is a different domain tag, and the
-//! verifier accepts only this one.
+//! Security (Plonky3's `p3-security` calculator, membership AIR at height 512, grinding NOT
+//! counted): 192 bits classical in the proven (Johnson-bound) regime, capped by the 384-bit
+//! commitment collision term; 101.3 bits against a quantum adversary under the conservative
+//! accounting (terms halved, collision at 384/3). That figure needs the independent FRI
+//! batching coefficients of vendored patch 0001. Per-term numbers, both regimes, and the
+//! derivation: docs/precompiles/STARK_SOUNDNESS.md (asserted by tests/membership_security.rs).
+//! A different parameter set is a different domain tag, and the verifier accepts only this one.
 
 use p3_challenger::{HashChallenger, SerializingChallenger32};
 use p3_commit::ExtensionMmcs;
