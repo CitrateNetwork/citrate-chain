@@ -395,7 +395,10 @@ fn genesis_holder_check_pins_code_and_create2_address() {
     // The chain may store code padded with zero bytes: only the first 44 bytes are the clone.
     let mut padded = code.clone();
     padded.extend_from_slice(&[0u8; 33]);
-    let p = GenesisHolder { code: &padded, ..ok };
+    let p = GenesisHolder {
+        code: &padded,
+        ..ok
+    };
     check_genesis_holder(&factory, &implementation, &impl_code, &pin, &p).expect("zero padding");
     let mut tail = padded.clone();
     tail[50] = 0x5b;
@@ -404,13 +407,19 @@ fn genesis_holder_check_pins_code_and_create2_address() {
         check_genesis_holder(&factory, &implementation, &impl_code, &pin, &t).is_err(),
         "non-zero bytes after the clone"
     );
-    let short = GenesisHolder { code: &code[..43], ..ok };
+    let short = GenesisHolder {
+        code: &code[..43],
+        ..ok
+    };
     assert!(check_genesis_holder(&factory, &implementation, &impl_code, &pin, &short).is_err());
 
     // The block-0 stored config must be exactly what initialize(cfg) writes.
     let mut extra = storage.clone();
     extra.push(([0xee; 32], [1; 32]));
-    let x = GenesisHolder { storage: &extra, ..ok };
+    let x = GenesisHolder {
+        storage: &extra,
+        ..ok
+    };
     assert!(
         check_genesis_holder(&factory, &implementation, &impl_code, &pin, &x).is_err(),
         "extra storage slot"
@@ -418,17 +427,26 @@ fn genesis_holder_check_pins_code_and_create2_address() {
     let mut other = cfg.clone();
     other.signers[4] = [0x09; 32];
     let other_storage = expected_genesis_storage(&other);
-    let y = GenesisHolder { storage: &other_storage, ..ok };
+    let y = GenesisHolder {
+        storage: &other_storage,
+        ..ok
+    };
     assert!(
         check_genesis_holder(&factory, &implementation, &impl_code, &pin, &y).is_err(),
         "stored signers differ from the committed config"
     );
     let missing = &storage[1..];
-    let z = GenesisHolder { storage: missing, ..ok };
+    let z = GenesisHolder {
+        storage: missing,
+        ..ok
+    };
     assert!(check_genesis_holder(&factory, &implementation, &impl_code, &pin, &z).is_err());
     let mut zero_written = storage.clone();
     zero_written.push(([0xef; 32], [0; 32]));
-    let zw = GenesisHolder { storage: &zero_written, ..ok };
+    let zw = GenesisHolder {
+        storage: &zero_written,
+        ..ok
+    };
     check_genesis_holder(&factory, &implementation, &impl_code, &pin, &zw)
         .expect("an explicit zero word is the same as an absent slot");
 

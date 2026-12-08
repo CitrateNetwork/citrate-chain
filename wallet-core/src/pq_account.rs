@@ -347,6 +347,21 @@ impl AccountConfig {
         if self.guardian_cosigners.contains(&zero) {
             return bad(12);
         }
+        // Rule 16: each hybrid guardian has its own classical key.
+        let mut seen = self.guardian_cosigners.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        if seen.len() != ng {
+            return bad(16);
+        }
+        // Rule 17: signer and guardian roles use disjoint classical keys.
+        if self
+            .guardian_cosigners
+            .iter()
+            .any(|g| self.signer_cosigners.contains(g))
+        {
+            return bad(17);
+        }
         if ng == 0 {
             if self.guardian_threshold != 0 {
                 return bad(8);
@@ -771,12 +786,85 @@ pub fn clone_runtime_code(implementation: &[u8; 20]) -> Vec<u8> {
     code
 }
 
+/// Length of the Solady ERC-1167 clone runtime the factory deploys at every account.
+pub const CLONE_RUNTIME_LEN: usize = 44;
+
+/// `keccak256(base) + i`: the slot of element `i` of a dynamic array whose length is at
+/// `base` (wrapping, as the EVM does).
+fn array_slot(base: &[u8; 32], i: usize) -> [u8; 32] {
+    let mut w = keccak(base);
+    let mut carry = i as u128;
+    for b in w.iter_mut().rev() {
+        if carry == 0 {
+            break;
+        }
+        let sum = u128::from(*b).wrapping_add(carry & 0xff);
+        *b = (sum & 0xff) as u8;
+        carry = (carry >> 8).wrapping_add(sum >> 8);
+    }
+    w
+}
+
+/// The non-zero storage words `PQAccount.initialize(cfg)` leaves in a fresh clone, sorted by
+/// slot. Storage layout of `PQAccount` (chain#618, `forge inspect PQAccount storageLayout`;
+/// `PQAccountGolden.t.sol::test_storage_layout_golden` asserts the same words on the real
+/// contract). Byte n counts from the low-order end of the word, as Solidity packs:
+///
+/// | slot | contents |
+/// |---|---|
+/// | 0 | `_signers` length; elements at keccak256(0) + i |
+/// | 1 | `threshold` (byte 0), `mode` (byte 1) |
+/// | 2 | `_signerCosigners` length; elements at keccak256(2) + i |
+/// | 3 | `_guardians` length; elements at keccak256(3) + i |
+/// | 4 | `_guardianCosigners` length; elements at keccak256(4) + i |
+/// | 5 | `guardianThreshold` (byte 0), `recoveryDelay` (bytes 1..5), `configNonce` = 1 (bytes 5..13), `_initialized` = 1 (byte 13) |
+/// | 6, 7 | `pendingRecoveryHash`, `recoveryExecuteAfter`: zero |
+pub fn expected_genesis_storage(cfg: &AccountConfig) -> Vec<([u8; 32], [u8; 32])> {
+    let mut out: std::collections::BTreeMap<[u8; 32], [u8; 32]> = std::collections::BTreeMap::new();
+    let mut put = |k: [u8; 32], v: [u8; 32]| {
+        if v != [0u8; 32] {
+            out.insert(k, v);
+        }
+    };
+    let lists: [(u64, Vec<[u8; 32]>); 4] = [
+        (0, cfg.signers.clone()),
+        (2, cfg.signer_cosigners.iter().map(word_address).collect()),
+        (3, cfg.guardians.clone()),
+        (4, cfg.guardian_cosigners.iter().map(word_address).collect()),
+    ];
+    for (base, items) in &lists {
+        let b = word_u64(*base);
+        put(b, word_usize(items.len()));
+        for (i, item) in items.iter().enumerate() {
+            put(array_slot(&b, i), *item);
+        }
+    }
+    // Slot 1: threshold (byte 0) | mode (byte 1); byte n is word index 31 - n.
+    let mut w1 = [0u8; 32];
+    w1[31] = cfg.threshold;
+    w1[30] = cfg.mode as u8;
+    put(word_u64(1), w1);
+    // Slot 5: guardianThreshold | recoveryDelay | configNonce = 1 | _initialized = true.
+    let mut w5 = [0u8; 32];
+    w5[31] = cfg.guardian_threshold;
+    w5[27..31].copy_from_slice(&cfg.recovery_delay.to_be_bytes());
+    w5[19..27].copy_from_slice(&1u64.to_be_bytes());
+    w5[18] = 1;
+    put(word_u64(5), w5);
+    out.into_iter().collect()
+}
+
 /// One block-0 allocation holder as the genesis builder sees it.
+#[derive(Clone, Copy)]
 pub struct GenesisHolder<'a> {
     /// The funded address in the allocation book.
     pub address: [u8; 20],
-    /// The runtime code the builder placed at `address`.
+    /// The runtime code the builder placed at `address`, as the chain stores it (the
+    /// 44-byte clone, possibly followed by zero padding).
     pub code: &'a [u8],
+    /// The block-0 storage the builder placed at `address`, as (slot, value) words. A zero
+    /// value is the same as an absent slot; a slot listed twice is refused.
+    pub storage: &'a [([u8; 32], [u8; 32])],
     /// The committed account config and the CREATE2 user salt from the ceremony book.
     pub config: &'a AccountConfig,
     pub user_salt: [u8; 32],
@@ -784,9 +872,11 @@ pub struct GenesisHolder<'a> {
 
 /// GenesisCheck PQ-HOLDERS for one holder (owner round 3 + D1, REVIEWER-2 on #541):
 /// the implementation's runtime code hashes to the pinned value, the holder address is
-/// exactly the factory's CREATE2 address for its committed config and salt, the code at
-/// the holder is the clone of that implementation, and the config is the genesis shape.
-/// Fails closed with a reason.
+/// exactly the factory's CREATE2 address for its committed config and salt, the first 44
+/// bytes of the code at the holder are the clone of that implementation (zero padding only
+/// after them), the block-0 storage is exactly what `initialize(config)` writes
+/// ([`expected_genesis_storage`]), and the config is the genesis shape with distinct
+/// classical co-signers (rules 15, 16, 17). Fails closed with a reason.
 pub fn check_genesis_holder(
     factory: &[u8; 20],
     implementation: &[u8; 20],
@@ -807,9 +897,38 @@ pub fn check_genesis_holder(
             hex::encode(want)
         ));
     }
-    if holder.code != clone_runtime_code(implementation).as_slice() {
+    // Only the first 44 bytes are the clone; a chain that pads code appends zero bytes.
+    let clone_ok = holder
+        .code
+        .split_at_checked(CLONE_RUNTIME_LEN)
+        .is_some_and(|(head, tail)| {
+            head == clone_runtime_code(implementation).as_slice() && tail.iter().all(|b| *b == 0)
+        });
+    if !clone_ok {
         return bad(format!(
             "code at 0x{} is not the PQAccount clone",
+            hex::encode(holder.address)
+        ));
+    }
+    // The stored config is exactly what initialize(config) writes, and nothing else.
+    let mut got: std::collections::BTreeMap<[u8; 32], [u8; 32]> = std::collections::BTreeMap::new();
+    for (k, v) in holder.storage {
+        if got.insert(*k, *v).is_some() {
+            return bad(format!(
+                "storage at 0x{} lists slot 0x{} twice",
+                hex::encode(holder.address),
+                hex::encode(k)
+            ));
+        }
+    }
+    got.retain(|_, v| *v != [0u8; 32]);
+    let want: std::collections::BTreeMap<[u8; 32], [u8; 32]> =
+        expected_genesis_storage(holder.config)
+            .into_iter()
+            .collect();
+    if got != want {
+        return bad(format!(
+            "stored config at 0x{} is not the committed config",
             hex::encode(holder.address)
         ));
     }
