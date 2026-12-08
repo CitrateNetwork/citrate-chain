@@ -20,7 +20,6 @@
 //! Argon2id + AES-256-GCM path (`citrate_security::Aead`, AAD-bound to the
 //! account and key hash). The seed is the only secret; it is zeroized on drop.
 
-use libcrux_ml_dsa::ml_dsa_65::{generate_key_pair, sign, MLDSA65SigningKey};
 use sha3::{Digest, Keccak256};
 use zeroize::Zeroizing;
 
@@ -59,8 +58,47 @@ pub fn recovery_typehash() -> [u8; 32] {
 
 // ------------------------------------------------------------------ keys
 
+/// The only contexts an account key ever signs under (sharp-edges finding,
+/// 2026-12-08): a PQ account key can never produce a signature for the release
+/// dual-signature context or any other protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqContext {
+    /// ERC-4337 UserOperation hash ([`CTX_USEROP`]).
+    UserOp,
+    /// ERC-1271 digest ([`CTX_1271`]).
+    Erc1271,
+    /// Guardian recovery digest ([`CTX_RECOVERY`]).
+    Recovery,
+}
+
+impl PqContext {
+    /// The FIPS 204 context string.
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            PqContext::UserOp => CTX_USEROP,
+            PqContext::Erc1271 => CTX_1271,
+            PqContext::Recovery => CTX_RECOVERY,
+        }
+    }
+}
+
+/// Expanded ML-DSA-65 signing-key length (FIPS 204).
+const SIGNING_KEY_LEN: usize = 4032;
+
+/// Expand a seed into a zeroizing signing key and the public key
+/// (`KeyGen_internal`). The expanded key never lives in a non-wiping buffer
+/// (zeroize-audit finding, 2026-12-08).
+fn expand(seed: &[u8; 32]) -> (Zeroizing<[u8; SIGNING_KEY_LEN]>, [u8; PUBLIC_KEY_LEN]) {
+    let mut sk = Zeroizing::new([0u8; SIGNING_KEY_LEN]);
+    let mut pk = [0u8; PUBLIC_KEY_LEN];
+    // The seed is passed by value (libcrux API); that copy lives only in the
+    // callee's frame for the duration of key generation.
+    libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut sk, &mut pk);
+    (sk, pk)
+}
+
 /// An ML-DSA-65 key held as its 32-byte seed. The expanded signing key is
-/// rebuilt per signature and dropped right after.
+/// rebuilt per signature in a zeroizing buffer and wiped right after.
 pub struct PqKey {
     seed: Zeroizing<[u8; 32]>,
     public_key: [u8; PUBLIC_KEY_LEN],
@@ -76,10 +114,10 @@ impl PqKey {
 
     /// FIPS 204 `ML-DSA.KeyGen_internal(seed)`: deterministic for a seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let kp = generate_key_pair(*seed);
+        let (_sk, public_key) = expand(seed);
         Self {
             seed: Zeroizing::new(*seed),
-            public_key: *kp.verification_key.as_ref(),
+            public_key,
         }
     }
 
@@ -102,7 +140,7 @@ impl PqKey {
     /// randomness (FIPS 204 hedged mode).
     pub fn sign_digest(
         &self,
-        ctx: &[u8],
+        ctx: PqContext,
         digest: &[u8; 32],
     ) -> Result<[u8; SIGNATURE_LEN], WalletError> {
         let mut rnd = Zeroizing::new([0u8; 32]);
@@ -113,27 +151,22 @@ impl PqKey {
     /// [`Self::sign_digest`] with caller-supplied randomness (known-answer tests).
     pub fn sign_digest_with_randomness(
         &self,
-        ctx: &[u8],
+        ctx: PqContext,
         digest: &[u8; 32],
         rnd: &[u8; 32],
     ) -> Result<[u8; SIGNATURE_LEN], WalletError> {
-        if ctx.len() > 255 {
-            return Err(WalletError::SigningFailed(
-                "ML-DSA context over 255 bytes".into(),
-            ));
-        }
-        let kp = generate_key_pair(*self.seed);
-        let sk: MLDSA65SigningKey = kp.signing_key;
-        let sig = sign(&sk, digest, ctx, *rnd)
+        let (sk, _pk) = expand(&self.seed);
+        let mut sig = [0u8; SIGNATURE_LEN];
+        libcrux_ml_dsa::ml_dsa_65::portable::sign_mut(&sk, digest, ctx.bytes(), *rnd, &mut sig)
             .map_err(|e| WalletError::SigningFailed(format!("ML-DSA-65 sign: {e:?}")))?;
-        Ok(*sig.as_ref())
+        Ok(sig)
     }
 
     /// One `PQSig` entry for signer slot `index`.
     pub fn sign_part(
         &self,
         index: u8,
-        ctx: &[u8],
+        ctx: PqContext,
         digest: &[u8; 32],
     ) -> Result<PqSigPart, WalletError> {
         Ok(PqSigPart {
@@ -608,11 +641,13 @@ pub fn open_seed(sealed: &SealedPqSeed, password: &str) -> Result<PqKey, WalletE
         )
         .map_err(|_| WalletError::InvalidPassword)?,
     );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
-        pt.as_slice()
-            .try_into()
-            .map_err(|_| WalletError::Decryption("sealed seed must be 32 bytes".into()))?,
-    );
+    if pt.len() != 32 {
+        return Err(WalletError::Decryption(
+            "sealed seed must be 32 bytes".into(),
+        ));
+    }
+    let mut seed: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(pt.as_slice());
     let key = PqKey::from_seed(&seed);
     if hex::encode(key.public_key_hash()) != sealed.public_key_hash {
         return Err(WalletError::Decryption(

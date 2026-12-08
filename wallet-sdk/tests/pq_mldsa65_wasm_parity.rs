@@ -5,7 +5,7 @@
 //! `cargo test -p citrate-wallet-sdk --no-default-features --features wasm`.
 #![cfg(feature = "wasm")]
 
-use citrate_wallet_core::pq_account::{verify_digest, PqKey, CTX_1271, CTX_USEROP};
+use citrate_wallet_core::pq_account::{verify_digest, PqContext, PqKey, CTX_1271, CTX_USEROP};
 use citrate_wallet_sdk::wasm::{mldsa65_public_key, mldsa65_sign_digest, mldsa65_verify_digest};
 
 #[test]
@@ -38,7 +38,7 @@ fn signatures_cross_verify_with_wallet_core() {
         "context-bound"
     );
     let core_sig = PqKey::from_seed(&seed)
-        .sign_digest(CTX_1271, &d)
+        .sign_digest(PqContext::Erc1271, &d)
         .expect("sign");
     assert!(
         mldsa65_verify_digest(&pk, CTX_1271, &d, &core_sig),
@@ -52,4 +52,24 @@ fn signatures_cross_verify_with_wallet_core() {
         !mldsa65_verify_digest(&pk, CTX_1271, &d[..31], &core_sig),
         "short digest is false"
     );
+}
+
+#[test]
+fn only_the_account_contexts_can_be_signed() {
+    use citrate_wallet_sdk::wasm::mldsa65_is_account_context;
+    for ctx in [
+        CTX_USEROP,
+        CTX_1271,
+        citrate_wallet_core::pq_account::CTX_RECOVERY,
+    ] {
+        assert!(mldsa65_is_account_context(ctx));
+    }
+    // The release dual-signature context, an empty context and a prefix are refused.
+    for ctx in [
+        &b"citrate-pqc/dual-sig/v1"[..],
+        b"",
+        b"citrate-pq-account/v1/",
+    ] {
+        assert!(!mldsa65_is_account_context(ctx));
+    }
 }

@@ -7,8 +7,8 @@
 
 use citrate_wallet_core::pq_account::{
     encode_signature, erc1271_digest, pack_u128_pair, predict_account_address, recovery_digest,
-    user_op_hash, verify_digest, AccountConfig, Mode, PackedUserOp, PqKey, PqSigPart, CTX_1271,
-    CTX_RECOVERY, CTX_USEROP, PUBLIC_KEY_LEN, SIGNATURE_LEN,
+    user_op_hash, verify_digest, AccountConfig, Mode, PackedUserOp, PqContext, PqKey, PqSigPart,
+    CTX_1271, CTX_RECOVERY, CTX_USEROP, PUBLIC_KEY_LEN, SIGNATURE_LEN,
 };
 use sha3::{Digest, Keccak256};
 
@@ -146,7 +146,7 @@ fn keygen_matches_acvp_tc26() {
 fn sign_verifies_only_under_its_context_and_digest() {
     let key = PqKey::from_seed(&[7u8; 32]);
     let d = [0x42u8; 32];
-    let sig = key.sign_digest(CTX_USEROP, &d).expect("sign");
+    let sig = key.sign_digest(PqContext::UserOp, &d).expect("sign");
     assert_eq!(sig.len(), SIGNATURE_LEN);
     assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig));
     assert!(!verify_digest(key.public_key(), CTX_1271, &d, &sig));
@@ -160,13 +160,11 @@ fn sign_verifies_only_under_its_context_and_digest() {
     let other = PqKey::from_seed(&[8u8; 32]);
     assert!(!verify_digest(other.public_key(), CTX_USEROP, &d, &sig));
     // Hedged signing: two signatures differ, both verify.
-    let sig2 = key.sign_digest(CTX_USEROP, &d).expect("sign");
+    let sig2 = key.sign_digest(PqContext::UserOp, &d).expect("sign");
     assert_ne!(sig.to_vec(), sig2.to_vec());
     assert!(verify_digest(key.public_key(), CTX_USEROP, &d, &sig2));
-    assert!(
-        key.sign_digest(&[0u8; 256], &d).is_err(),
-        "context over 255 bytes"
-    );
+    // Only the three account contexts exist (PqContext); nothing else can be signed.
+    assert_eq!(PqContext::Recovery.bytes(), CTX_RECOVERY);
 }
 
 #[test]
