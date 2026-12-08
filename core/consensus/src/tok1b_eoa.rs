@@ -177,8 +177,8 @@ pub fn holder_rule_active(policy: EoaPolicy) -> bool {
 /// the precompile range 0x01..=0x01FF (a value transfer to a precompile is a burn, as on
 /// Ethereum). Nothing else; the reward minter is a system caller, never a holder.
 pub fn exempt_holder(addr: &[u8; 20]) -> bool {
-    let (high, low) = addr.split_at(18);
-    high.iter().all(|&b| b == 0) && u16::from_be_bytes([low[0], low[1]]) <= 0x01FF
+    let (high, low) = addr.split_last_chunk::<2>().unwrap_or((&[], &[0xff, 0xff]));
+    high.iter().all(|&b| b == 0) && u16::from_be_bytes(*low) <= 0x01FF
 }
 
 /// E-4: whether the base-fee rules (class A, the class-B precheck, the priority pool,
