@@ -18,9 +18,9 @@ licence = "MIT OR Apache-2.0"
 #     { git = "file://<abs>/Plonky3", rev = "<rev>" }
 #   cargo vendor --versioned-dirs vendor
 #   python3 scripts/ci/plonky3_vendor.py normalize vendor third_party/plonky3
-# normalize keeps src/, README.md, CHANGELOG.md and the manifest; it drops tests/,
-# benches/, examples/, testdata/ and every dev-dependency / test / bench / example
-# target (the dev-dependencies are where p3-bn254 appears upstream). No source file
+# normalize keeps src/, testdata/ (p3-keccak's NIST vectors, read by a cfg(test) module),
+# README.md, CHANGELOG.md and the manifest; it drops tests/, benches/, examples/ and every
+# dev-dependency / test / bench / example target (the dev-dependencies are where p3-bn254 appears upstream). No source file
 # is edited. MANIFEST.sha256 records every vendored byte.
 direct = [
   "air", "challenger", "commit", "dft", "field", "fri", "keccak", "koala-bear",
