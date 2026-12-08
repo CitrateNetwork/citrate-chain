@@ -257,7 +257,7 @@ impl AccountConfig {
             .zip(self.guardian_cosigners.iter().copied())
             .collect();
         if pairs.len() == self.guardians.len() && pairs.len() == self.guardian_cosigners.len() {
-            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            pairs.sort_unstable_by_key(|p| p.0);
             self.guardians = pairs.iter().map(|p| p.0).collect();
             self.guardian_cosigners = pairs.iter().map(|p| p.1).collect();
         } else {
@@ -271,7 +271,11 @@ impl AccountConfig {
     /// 14-day recovery timelock. Also runs [`Self::validate`].
     pub fn validate_genesis_holder(&self) -> Result<(), WalletError> {
         self.validate()?;
-        let bad = |what: &str| Err(WalletError::KeyGeneration(format!("not a genesis holder config: {what}")));
+        let bad = |what: &str| {
+            Err(WalletError::KeyGeneration(format!(
+                "not a genesis holder config: {what}"
+            )))
+        };
         if self.mode != Mode::Hybrid {
             return bad("mode must be HYBRID");
         }

@@ -227,13 +227,18 @@ fn genesis_holder_shape_is_enforced() {
         recovery_delay: 14 * 86_400,
         guardian_cosigners: vec![[0x61; 20], [0x62; 20], [0x63; 20]],
     };
-    holder.validate_genesis_holder().expect("owner round 3 shape");
+    holder
+        .validate_genesis_holder()
+        .expect("owner round 3 shape");
     let mut c = holder.clone();
     c.guardians.clear();
     c.guardian_cosigners.clear();
     c.guardian_threshold = 0;
     c.recovery_delay = 0;
-    assert!(c.validate_genesis_holder().is_err(), "guardian-less holder refused (PQB-12)");
+    assert!(
+        c.validate_genesis_holder().is_err(),
+        "guardian-less holder refused (PQB-12)"
+    );
     let mut c = holder.clone();
     c.recovery_delay = 7 * 86_400;
     assert!(c.validate_genesis_holder().is_err(), "14-day timelock");
@@ -241,7 +246,9 @@ fn genesis_holder_shape_is_enforced() {
     c.threshold = 2;
     assert!(c.validate_genesis_holder().is_err(), "3-of-5");
     let single = AccountConfig::single([1; 32], Mode::Hybrid, [0xc0; 20]);
-    single.validate().expect("a user account may have no guardians");
+    single
+        .validate()
+        .expect("a user account may have no guardians");
     assert!(single.validate_genesis_holder().is_err());
 }
 
