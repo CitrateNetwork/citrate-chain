@@ -27,6 +27,8 @@ pub const MAX_INFLIGHT: usize = 64;
 pub const MAX_PER_IP: usize = 4;
 /// Handshakes in flight from one IPv4 /24 or IPv6 /48.
 pub const MAX_PER_PREFIX: usize = 8;
+/// Handshakes in flight from one IPv4 /16 or IPv6 /32.
+pub const MAX_PER_AGGREGATE: usize = 16;
 
 /// The aggregation prefix of an address: IPv4 /24, IPv6 /48. An IPv4-mapped
 /// IPv6 address is treated as the IPv4 address it carries.
@@ -80,6 +82,7 @@ pub enum SlotRefusal {
     Global,
     PerIp,
     PerPrefix,
+    PerAggregate,
 }
 
 /// The shared limiter. Cheap to clone (an `Arc`).
@@ -146,6 +149,21 @@ pub struct HandshakeSlot {
     prefix: IpAddr,
 }
 
+impl HandshakeSlot {
+    /// RED: inert until implemented.
+    pub fn message_1_received(&self) {}
+
+    /// RED: inert until implemented.
+    pub async fn evicted(&self) {
+        std::future::pending::<()>().await
+    }
+
+    /// RED: inert until implemented.
+    pub fn is_evicted(&self) -> bool {
+        false
+    }
+}
+
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
         let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,6 +179,13 @@ mod tests {
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn the_limits_nest_and_a_full_cap_needs_four_aggregates() {
+        const { assert!(MAX_PER_IP <= MAX_PER_PREFIX) };
+        const { assert!(MAX_PER_PREFIX <= MAX_PER_AGGREGATE) };
+        const { assert!(MAX_INFLIGHT / MAX_PER_AGGREGATE >= 4) };
     }
 
     #[test]
@@ -215,23 +240,35 @@ mod tests {
         assert_eq!(s.try_acquire(mapped).err(), Some(SlotRefusal::PerIp));
     }
 
-    #[test]
-    fn the_global_cap_holds() {
-        let s = HandshakeSlots::default();
+    /// Fill the global cap from `MAX_INFLIGHT / MAX_PER_IP` addresses, each in
+    /// its own /16, and mark every slot past message 1 if `past_message_1`.
+    fn fill(s: &HandshakeSlots, past_message_1: bool) -> Vec<HandshakeSlot> {
         let mut held = Vec::new();
         'outer: for a in 1u8..=255 {
             for host in 1..=u8::try_from(MAX_PER_IP).expect("fits") {
                 if held.len() == MAX_INFLIGHT {
                     break 'outer;
                 }
-                held.push(s.try_acquire(v4(a, 0, 0, host)).expect("slot"));
+                let slot = s.try_acquire(v4(a, 0, 0, host)).expect("slot");
+                if past_message_1 {
+                    slot.message_1_received();
+                }
+                held.push(slot);
             }
         }
         assert_eq!(s.in_flight(), MAX_INFLIGHT);
+        held
+    }
+
+    #[test]
+    fn the_global_cap_holds_once_every_slot_is_past_message_1() {
+        let s = HandshakeSlots::default();
+        let _held = fill(&s, true);
         assert_eq!(
             s.try_acquire(v4(203, 0, 113, 1)).err(),
             Some(SlotRefusal::Global)
         );
+        assert_eq!(s.in_flight(), MAX_INFLIGHT);
     }
 
     /// Fairness: a flood from one /24 (any number of its addresses) and one
@@ -258,6 +295,89 @@ mod tests {
         );
         // Enough room remains for many distinct honest prefixes.
         const { assert!(MAX_INFLIGHT / MAX_PER_PREFIX >= 8) };
+    }
+
+    /// Eight /24s inside ONE /16 (or eight /48s inside one /32) used to fill
+    /// all 64 slots; the per-aggregate cap stops them at MAX_PER_AGGREGATE.
+    #[test]
+    fn prefixes_inside_one_aggregate_cannot_fill_the_global_cap() {
+        let s = HandshakeSlots::default();
+        let mut taken = Vec::new();
+        let mut refused_by_aggregate = 0usize;
+        for c in 0..=255u8 {
+            for host in 1..=u8::try_from(MAX_PER_PREFIX).expect("fits") {
+                match s.try_acquire(v4(198, 51, c, host)) {
+                    Ok(slot) => {
+                        slot.message_1_received();
+                        taken.push(slot);
+                    }
+                    Err(SlotRefusal::PerAggregate) => refused_by_aggregate += 1,
+                    Err(other) => panic!("unexpected refusal {other:?}"),
+                }
+            }
+            for i in 0..u16::from(c % 16) {
+                let ip: IpAddr = format!("2001:db8:{c}:{i}::1").parse().expect("v6");
+                if let Ok(slot) = s.try_acquire(ip) {
+                    slot.message_1_received();
+                    taken.push(slot);
+                }
+            }
+        }
+        assert!(refused_by_aggregate > 0);
+        let v4_held = taken.len();
+        assert!(
+            v4_held <= MAX_PER_AGGREGATE * 2,
+            "one /16 and one /32 hold at most 2 * MAX_PER_AGGREGATE, held {v4_held}"
+        );
+        assert!(
+            s.try_acquire(v4(203, 0, 113, 5)).is_ok(),
+            "an honest peer elsewhere still gets a slot"
+        );
+    }
+
+    /// At the global cap, a newcomer evicts the OLDEST slot still waiting for
+    /// message 1, which is told through `evicted()`.
+    #[tokio::test]
+    async fn at_the_cap_the_oldest_slot_awaiting_message_1_is_evicted() {
+        let s = HandshakeSlots::default();
+        let mut held = fill(&s, false);
+        // The oldest slot has sent message 1, so the second-oldest is the victim.
+        held.first().expect("held").message_1_received();
+
+        let newcomer = s
+            .try_acquire(v4(203, 0, 113, 1))
+            .expect("admitted by eviction");
+        assert_eq!(s.in_flight(), MAX_INFLIGHT, "the cap still holds");
+
+        let victim = held.get(1).expect("victim");
+        assert!(victim.is_evicted());
+        tokio::time::timeout(std::time::Duration::from_secs(1), victim.evicted())
+            .await
+            .expect("the evicted slot is told");
+        assert!(!held.first().expect("oldest").is_evicted());
+        assert!(!newcomer.is_evicted());
+
+        // Dropping the evicted slot does not release a second time.
+        let victim = held.remove(1);
+        drop(victim);
+        assert_eq!(s.in_flight(), MAX_INFLIGHT);
+        drop(held);
+        assert_eq!(s.in_flight(), 1);
+        drop(newcomer);
+        assert_eq!(s.in_flight(), 0);
+    }
+
+    /// A source already at its own share never evicts anyone.
+    #[test]
+    fn a_source_at_its_share_cannot_evict() {
+        let s = HandshakeSlots::default();
+        let held = fill(&s, false);
+        // 1.0.0.1 already holds MAX_PER_IP slots.
+        assert_eq!(
+            s.try_acquire(v4(1, 0, 0, 1)).err(),
+            Some(SlotRefusal::PerIp)
+        );
+        assert!(held.iter().all(|slot| !slot.is_evicted()));
     }
 
     #[test]

@@ -597,9 +597,30 @@ async fn handle_inbound(
 ) -> Result<(), NetworkError> {
     // Noise handshake (if enabled; always, and hybrid, on a TOK1B genesis),
     // bounded in time; the in-flight slot is released as soon as it ends.
+    // Message 1 has its own, shorter deadline; until it arrives the slot may
+    // be evicted to admit a newer handshake when every slot is taken.
     refuse_plaintext_when_hybrid(&mode, noise_keypair.is_some())?;
     let noise_session = if let Some(ref kp) = noise_keypair {
-        Some(bounded_handshake(noise::handshake_responder_with(&mut stream, kp, &mode)).await?)
+        let slot = &handshake_slot;
+        let handshake = bounded_handshake(noise::handshake_responder_staged(
+            &mut stream,
+            kp,
+            &mode,
+            noise::MESSAGE_1_TIMEOUT,
+            || slot.message_1_received(),
+        ));
+        tokio::select! {
+            r = handshake => Some(r?),
+            _ = slot.evicted() => {
+                debug!(
+                    "inbound {}: handshake slot evicted before message 1; dropping",
+                    addr
+                );
+                return Err(NetworkError::TransportError(
+                    "handshake slot evicted before message 1".into(),
+                ));
+            }
+        }
     } else {
         None
     };
@@ -1562,6 +1583,99 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
         assert_eq!(crate::handshake_slots::MAX_INFLIGHT, 64);
+        assert!(noise::MESSAGE_1_TIMEOUT < HANDSHAKE_TIMEOUT);
+    }
+
+    /// Hardening: with every handshake slot held by connections that never
+    /// sent message 1, an honest peer from elsewhere still completes its
+    /// handshake (it evicts the oldest idle slot), and the evicted idle
+    /// connections are closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_connections_holding_every_slot_cannot_lock_out_an_honest_peer() {
+        use crate::handshake_slots::{HandshakeSlots, MAX_INFLIGHT};
+        use tokio::io::AsyncReadExt;
+
+        let slots = HandshakeSlots::default();
+        let kp = Arc::new(NoiseKeypair::generate().expect("keygen"));
+        let mode = HandshakeMode::Classical;
+
+        // Fill every slot with an idle in-memory connection (distinct /16s).
+        let mut idle_peers = Vec::new();
+        let mut tasks = Vec::new();
+        for i in 0..MAX_INFLIGHT {
+            let ip: std::net::IpAddr = format!("10.{}.0.{}", i / 4, 1 + i % 4).parse().expect("ip");
+            let slot = slots.try_acquire(ip).expect("slot");
+            let (peer, mut ours) = tokio::io::duplex(1 << 16);
+            idle_peers.push(peer);
+            let kp = kp.clone();
+            let mode = mode.clone();
+            tasks.push(tokio::spawn(async move {
+                let handshake = noise::handshake_responder_staged(
+                    &mut ours,
+                    &kp,
+                    &mode,
+                    noise::MESSAGE_1_TIMEOUT,
+                    || slot.message_1_received(),
+                );
+                tokio::select! {
+                    r = handshake => r.map(|_| ()),
+                    _ = slot.evicted() => Err(NetworkError::TransportError("evicted".into())),
+                }
+            }));
+        }
+        assert_eq!(slots.in_flight(), MAX_INFLIGHT);
+
+        // An honest peer from another /16 gets a slot and completes.
+        let honest_slot = slots
+            .try_acquire("203.0.113.7".parse().expect("ip"))
+            .expect("an honest newcomer is admitted");
+        assert_eq!(slots.in_flight(), MAX_INFLIGHT);
+        let (mut theirs, mut ours) = tokio::io::duplex(1 << 16);
+        let ikp = NoiseKeypair::generate().expect("keygen");
+        let rkp = kp.clone();
+        let responder = tokio::spawn(async move {
+            noise::handshake_responder_staged(
+                &mut ours,
+                &rkp,
+                &HandshakeMode::Classical,
+                noise::MESSAGE_1_TIMEOUT,
+                || honest_slot.message_1_received(),
+            )
+            .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            noise::handshake_initiator(&mut theirs, &ikp),
+        )
+        .await
+        .expect("honest initiator in time")
+        .expect("honest initiator completes");
+        tokio::time::timeout(Duration::from_secs(5), responder)
+            .await
+            .expect("honest responder in time")
+            .expect("join")
+            .expect("honest responder completes");
+
+        // The oldest idle connection was evicted and its task has ended,
+        // closing its stream.
+        let first = tasks.remove(0);
+        let r = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("the evicted task ends promptly")
+            .expect("join");
+        assert!(r.is_err());
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(
+            Duration::from_secs(2),
+            idle_peers.first_mut().expect("idle peer").read(&mut buf),
+        )
+        .await
+        .expect("the evicted connection is closed")
+        .unwrap_or(0);
+        assert_eq!(n, 0);
+        for t in tasks {
+            t.abort();
+        }
     }
 
     #[tokio::test]
