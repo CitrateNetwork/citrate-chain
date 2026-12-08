@@ -45,7 +45,9 @@ contract PQAttacker is Test {
             uint256 seed = 1000 + (foreignSeed % 1000);
             pq[0] = PQAccount.PQSig(0, PQTestKeys.pk(seed), PQTestKeys.sign(seed, "citrate-pq-account/v1/userop", h));
         }
-        op.signature = abi.encode(pq, abi.encodePacked(r, s, v));
+        bytes[] memory ec = new bytes[](pq.length == 0 ? 1 : pq.length);
+        ec[0] = abi.encodePacked(r, s, v);
+        op.signature = abi.encode(pq, ec);
         AaUserOp[] memory ops = new AaUserOp[](1);
         ops[0] = op;
         vm.prank(address(this), address(this));
@@ -69,7 +71,8 @@ contract PQAttacker is Test {
         n.signers[0] = PQTestKeys.pkHash(5000 + (newSeed % 1000));
         n.threshold = 1;
         n.mode = PQAccount.Mode.HYBRID;
-        n.ecdsaCosigner = address(this);
+        n.signerCosigners = new address[](1);
+        n.signerCosigners[0] = address(this);
         bytes32 d = acct.recoveryDigest(acct.configHash(n));
         PQAccount.PQSig[] memory g = new PQAccount.PQSig[](1);
         g[0] = PQAccount.PQSig(
@@ -101,7 +104,9 @@ contract PQAttacker is Test {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(k, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h)));
         PQAccount.PQSig[] memory pq = new PQAccount.PQSig[](1);
         pq[0] = PQAccount.PQSig(0, PQTestKeys.pk(1), PQTestKeys.sign(1, "citrate-pq-account/v1/userop", h));
-        op.signature = abi.encode(pq, abi.encodePacked(r, s, v));
+        bytes[] memory ec = new bytes[](pq.length == 0 ? 1 : pq.length);
+        ec[0] = abi.encodePacked(r, s, v);
+        op.signature = abi.encode(pq, ec);
         AaUserOp[] memory ops = new AaUserOp[](1);
         ops[0] = op;
         vm.prank(address(this), address(this));
@@ -115,7 +120,8 @@ contract PQAttacker is Test {
         n.signers[0] = PQTestKeys.pkHash(5000 + (newSeed % 1000));
         n.threshold = 1;
         n.mode = PQAccount.Mode.HYBRID;
-        n.ecdsaCosigner = address(this);
+        n.signerCosigners = new address[](1);
+        n.signerCosigners[0] = address(this);
         bytes32 d = acct.recoveryDigest(acct.configHash(n));
         bytes32[] memory gs = acct.guardians();
         PQAccount.PQSig[] memory g = new PQAccount.PQSig[](2);
@@ -164,13 +170,14 @@ contract PQAccountInvariantTest is Test {
         c.signers[0] = PQTestKeys.pkHash(1);
         c.threshold = 1;
         c.mode = PQAccount.Mode.HYBRID;
-        c.ecdsaCosigner = vm.addr(cosignerPk);
+        c.signerCosigners = new address[](1);
+        c.signerCosigners[0] = vm.addr(cosignerPk);
         bytes32 g1 = PQTestKeys.pkHash(21);
         bytes32 g2 = PQTestKeys.pkHash(22);
         c.guardians = new bytes32[](2);
         (c.guardians[0], c.guardians[1]) = g1 < g2 ? (g1, g2) : (g2, g1);
         c.guardianThreshold = 2;
-        c.recoveryDelay = 7 days;
+        c.recoveryDelay = 14 days;
         c.guardianCosigners = new address[](2);
         (c.guardianCosigners[0], c.guardianCosigners[1]) = (vm.addr(0x6A1), vm.addr(0x6A2));
 

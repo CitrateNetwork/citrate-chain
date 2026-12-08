@@ -97,9 +97,12 @@ contract PQAccountTest is Test {
         (c.guardians, gOrder) = _sorted(gs);
         c.threshold = t;
         c.mode = m;
-        c.ecdsaCosigner = m == PQAccount.Mode.HYBRID ? cosigner : address(0);
+        c.signerCosigners = new address[](m == PQAccount.Mode.HYBRID ? sOrder.length : 0);
+        for (uint256 i = 0; i < c.signerCosigners.length; ++i) {
+            c.signerCosigners[i] = vm.addr(_signerEcdsaKey(sOrder[i]));
+        }
         c.guardianThreshold = gt;
-        c.recoveryDelay = gs.length == 0 ? 0 : 7 days;
+        c.recoveryDelay = gs.length == 0 ? 0 : 14 days;
         c.guardianCosigners = new address[](gOrder.length);
         for (uint256 i = 0; i < gOrder.length; ++i) {
             c.guardianCosigners[i] = vm.addr(_guardianEcdsaKey(gOrder[i]));
@@ -138,6 +141,29 @@ contract PQAccountTest is Test {
     function _idx(uint256 a, uint256 b) internal pure returns (uint256[] memory r) {
         r = new uint256[](2);
         (r[0], r[1]) = (a, b);
+    }
+
+    /// The classical half of signer `seed` (lead 2026-12-08: a hybrid pair per signer).
+    function _signerEcdsaKey(uint256 seed) internal pure returns (uint256) {
+        return uint256(keccak256(abi.encode("pq-signer-ecdsa", seed))) % (SECP256K1_N - 1) + 1;
+    }
+
+    /// Per-signer EIP-191 co-signatures for the signers at `idx` (same order as `_pq`).
+    function _ecdsas(uint256[] memory order, uint256[] memory idx, bytes32 d)
+        internal
+        pure
+        returns (bytes[] memory out)
+    {
+        out = new bytes[](idx.length);
+        for (uint256 i = 0; i < idx.length; ++i) {
+            (uint8 v, bytes32 r, bytes32 s_) = vm.sign(_signerEcdsaKey(order[idx[i]]), d.toEthSignedMessageHash());
+            out[i] = abi.encodePacked(r, s_, v);
+        }
+    }
+
+    function _one(bytes memory b) internal pure returns (bytes[] memory out) {
+        out = new bytes[](1);
+        out[0] = b;
     }
 
     function _ecdsa(bytes32 d) internal pure returns (bytes memory) {
@@ -242,10 +268,24 @@ contract PQAccountTest is Test {
         _expectInvalid(b, 3);
         b = _copy(c);
         b.mode = PQAccount.Mode.HYBRID;
-        _expectInvalid(b, 4);
+        _expectInvalid(b, 4); // HYBRID without per-signer classical keys
         b = _copy(c);
-        b.ecdsaCosigner = cosigner;
-        _expectInvalid(b, 5);
+        b.signerCosigners = new address[](1);
+        b.signerCosigners[0] = cosigner;
+        _expectInvalid(b, 5); // PQ_ONLY must not name classical keys
+        b = _copy(c);
+        b.mode = PQAccount.Mode.HYBRID;
+        b.signerCosigners = new address[](3);
+        (b.signerCosigners[0], b.signerCosigners[1], b.signerCosigners[2]) = (cosigner, address(0), address(0xB2));
+        _expectInvalid(b, 13); // zero signer co-signer
+        b.signerCosigners[1] = cosigner;
+        _expectInvalid(b, 15); // two signers sharing one classical key
+        b = _copy(c);
+        b.guardianThreshold = 1;
+        _expectInvalid(b, 14); // a single guardian (e.g. the recovery service) is never enough
+        b = _copy(c);
+        b.recoveryDelay = 14 days - 1;
+        _expectInvalid(b, 9); // 14-day minimum
         b = _copy(c);
         b.guardianThreshold = 0;
         _expectInvalid(b, 8);
@@ -273,7 +313,10 @@ contract PQAccountTest is Test {
     function _copy(PQAccount.Config memory c) internal pure returns (PQAccount.Config memory b) {
         b.threshold = c.threshold;
         b.mode = c.mode;
-        b.ecdsaCosigner = c.ecdsaCosigner;
+        b.signerCosigners = new address[](c.signerCosigners.length);
+        for (uint256 i = 0; i < c.signerCosigners.length; ++i) {
+            b.signerCosigners[i] = c.signerCosigners[i];
+        }
         b.guardianThreshold = c.guardianThreshold;
         b.recoveryDelay = c.recoveryDelay;
         b.signers = new bytes32[](c.signers.length);
@@ -301,7 +344,7 @@ contract PQAccountTest is Test {
         (PQAccount.Config memory c, uint256[] memory so,) = _cfg(_seeds(1), 1, PQAccount.Mode.PQ_ONLY, _none(), 0);
         PQAccount a = _deploy(c, 0);
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), new bytes[](0));
         _handle(op);
         assertEq(sink.balance, 1 ether);
     }
@@ -315,27 +358,27 @@ contract PQAccountTest is Test {
         // Signed by a key that is not a signer.
         PQAccount.PQSig[] memory s = new PQAccount.PQSig[](1);
         s[0] = PQAccount.PQSig(0, PQTestKeys.pk(99), PQTestKeys.sign(99, CTX_USEROP, h));
-        op.signature = abi.encode(s, bytes(""));
+        op.signature = abi.encode(s, new bytes[](0));
         assertEq(_validate(a, op), 1, "foreign key");
 
         // Right key, 1271 context.
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_1271, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_1271, h), new bytes[](0));
         assertEq(_validate(a, op), 1, "wrong context");
 
         // Right key and context, other hash.
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, keccak256("other")), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, keccak256("other")), new bytes[](0));
         assertEq(_validate(a, op), 1, "wrong digest");
 
         // Right key, signature bytes from another signer (pk/sig mismatch).
         s[0] = PQAccount.PQSig(0, PQTestKeys.pk(1), PQTestKeys.sign(99, CTX_USEROP, h));
-        op.signature = abi.encode(s, bytes(""));
+        op.signature = abi.encode(s, new bytes[](0));
         assertEq(_validate(a, op), 1, "pk/sig mismatch");
 
         // No signatures.
-        op.signature = abi.encode(new PQAccount.PQSig[](0), bytes(""));
+        op.signature = abi.encode(new PQAccount.PQSig[](0), new bytes[](0));
         assertEq(_validate(a, op), 1, "empty");
 
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 0, "control");
     }
 
@@ -345,19 +388,19 @@ contract PQAccountTest is Test {
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
         bytes32 h = _hash(op);
 
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 1, "PQ alone");
 
         // Forged-ECDSA-only: the co-signer's valid signature, no PQ signature.
-        op.signature = abi.encode(new PQAccount.PQSig[](0), _ecdsa(h));
+        op.signature = abi.encode(new PQAccount.PQSig[](0), _ecdsas(so, _idx(0), h));
         assertEq(_validate(a, op), 1, "ECDSA alone");
 
         // ECDSA by someone else.
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xBAD, h.toEthSignedMessageHash());
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), abi.encodePacked(r, s, v));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _one(abi.encodePacked(r, s, v)));
         assertEq(_validate(a, op), 1, "wrong co-signer");
 
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsas(so, _idx(0), h));
         assertEq(_validate(a, op), 0, "both");
         _handle(op);
         assertEq(sink.balance, 1 ether);
@@ -370,28 +413,28 @@ contract PQAccountTest is Test {
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
         bytes32 h = _hash(op);
 
-        op.signature = abi.encode(_pq(so, _idx(1), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(1), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 1, "one of three");
 
-        op.signature = abi.encode(_pq(so, _idx(1, 1), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(1, 1), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 1, "same signer twice");
 
-        op.signature = abi.encode(_pq(so, _idx(2, 0), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(2, 0), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 1, "unsorted");
 
         PQAccount.PQSig[] memory three = _pq(so, _idx(0, 1), CTX_USEROP, h);
         PQAccount.PQSig[] memory withBad = new PQAccount.PQSig[](3);
         (withBad[0], withBad[1]) = (three[0], three[1]);
         withBad[2] = PQAccount.PQSig(2, PQTestKeys.pk(so[2]), PQTestKeys.sign(so[2], CTX_USEROP, bytes32(0)));
-        op.signature = abi.encode(withBad, bytes(""));
+        op.signature = abi.encode(withBad, new bytes[](0));
         assertEq(_validate(a, op), 1, "a bad extra signature fails the whole check");
 
         PQAccount.PQSig[] memory outOfRange = _pq(so, _idx(0, 1), CTX_USEROP, h);
         outOfRange[1].index = 7;
-        op.signature = abi.encode(outOfRange, bytes(""));
+        op.signature = abi.encode(outOfRange, new bytes[](0));
         assertEq(_validate(a, op), 1, "index out of range");
 
-        op.signature = abi.encode(_pq(so, _idx(0, 2), CTX_USEROP, h), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0, 2), CTX_USEROP, h), new bytes[](0));
         assertEq(_validate(a, op), 0, "two of three");
     }
 
@@ -399,7 +442,7 @@ contract PQAccountTest is Test {
         (PQAccount.Config memory c, uint256[] memory so,) = _cfg(_seeds(1), 1, PQAccount.Mode.PQ_ONLY, _none(), 0);
         PQAccount a = _deploy(c, 0);
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), new bytes[](0));
         vm.etch(MLDSA65.PRECOMPILE, "");
         assertEq(_validate(a, op), 1, "empty account at 0x0123");
         vm.etch(MLDSA65.PRECOMPILE, hex"5f5ffd"); // always reverts
@@ -427,12 +470,12 @@ contract PQAccountTest is Test {
         PQAccount a = _deploy(c, 0);
         PQAccount b = _deploy(c, bytes32(uint256(1))); // same keys, other account
         bytes32 m = keccak256("login challenge");
-        bytes memory sig = abi.encode(_pq(so, _idx(0), CTX_1271, a.erc1271Digest(m)), bytes(""));
+        bytes memory sig = abi.encode(_pq(so, _idx(0), CTX_1271, a.erc1271Digest(m)), new bytes[](0));
         assertEq(a.isValidSignature(m, sig), bytes4(0x1626ba7e));
         assertEq(b.isValidSignature(m, sig), bytes4(0xffffffff), "cross-account replay");
-        bytes memory raw = abi.encode(_pq(so, _idx(0), CTX_1271, m), bytes(""));
+        bytes memory raw = abi.encode(_pq(so, _idx(0), CTX_1271, m), new bytes[](0));
         assertEq(a.isValidSignature(m, raw), bytes4(0xffffffff), "unwrapped hash");
-        bytes memory userop = abi.encode(_pq(so, _idx(0), CTX_USEROP, a.erc1271Digest(m)), bytes(""));
+        bytes memory userop = abi.encode(_pq(so, _idx(0), CTX_USEROP, a.erc1271Digest(m)), new bytes[](0));
         assertEq(a.isValidSignature(m, userop), bytes4(0xffffffff), "UserOp context");
     }
 
@@ -470,6 +513,49 @@ contract PQAccountTest is Test {
         assertFalse(a.supportsInterface(0xffffffff));
     }
 
+    /// Lead decision 2026-12-08 / owner round 3: genesis shape, 3-of-5 signers, each a hybrid
+    /// PAIR (ML-DSA + its own classical key, both required per counted signer).
+    function test_three_of_five_per_signer_pairs() public {
+        uint256[] memory five = new uint256[](5);
+        for (uint256 i = 0; i < 5; ++i) {
+            five[i] = 101 + i;
+        }
+        uint256[] memory three = new uint256[](3);
+        (three[0], three[1], three[2]) = (201, 202, 203);
+        (PQAccount.Config memory c, uint256[] memory so,) = _cfg(five, 3, PQAccount.Mode.HYBRID, three, 2);
+        PQAccount a = _deploy(c, 0);
+        PackedUserOperation memory op = _op(a, _transfer(1 ether));
+        bytes32 h = _hash(op);
+        uint256[] memory idx = new uint256[](3);
+        (idx[0], idx[1], idx[2]) = (0, 2, 4);
+
+        op.signature = abi.encode(_pq(so, idx, CTX_USEROP, h), _ecdsas(so, idx, h));
+        assertEq(_validate(a, op), 0, "3 complete pairs");
+
+        bytes[] memory ec = _ecdsas(so, idx, h);
+        ec[1] = ec[0]; // signer 2's classical half replaced by signer 0's
+        op.signature = abi.encode(_pq(so, idx, CTX_USEROP, h), ec);
+        assertEq(_validate(a, op), 1, "classical half from another signer");
+
+        uint256[] memory two = _idx(0, 2);
+        op.signature = abi.encode(_pq(so, idx, CTX_USEROP, h), _ecdsas(so, two, h));
+        assertEq(_validate(a, op), 1, "missing classical half");
+
+        op.signature = abi.encode(_pq(so, two, CTX_USEROP, h), _ecdsas(so, two, h));
+        assertEq(_validate(a, op), 1, "only 2 of 5");
+        _handle(_withSig(op, abi.encode(_pq(so, idx, CTX_USEROP, h), _ecdsas(so, idx, h))));
+        assertEq(sink.balance, 1 ether);
+    }
+
+    function _withSig(PackedUserOperation memory op, bytes memory sig)
+        internal
+        pure
+        returns (PackedUserOperation memory)
+    {
+        op.signature = sig;
+        return op;
+    }
+
     // ------------------------------------------------------------ rotation
 
     function test_rotation_through_userop() public {
@@ -479,16 +565,16 @@ contract PQAccountTest is Test {
 
         PackedUserOperation memory op =
             _op(a, abi.encodeCall(PQAccount.execute, (address(a), 0, abi.encodeCall(PQAccount.rotate, (n)))));
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), new bytes[](0));
         _handle(op);
         assertEq(a.currentConfigHash(), impl.configHash(n));
         assertEq(uint8(a.mode()), uint8(PQAccount.Mode.HYBRID));
 
         op = _op(a, _transfer(1 ether));
         bytes32 h = _hash(op);
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsas(so, _idx(0), h));
         assertEq(_validate(a, op), 1, "old key no longer signs");
-        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, h), _ecdsas(no, _idx(0), h));
         assertEq(_validate(a, op), 0, "new key + co-signer");
     }
 
@@ -532,7 +618,7 @@ contract PQAccountTest is Test {
         vm.expectRevert(PQAccount.RecoveryPending.selector);
         a.initiateRecovery(n, enough, enoughEc);
 
-        vm.warp(block.timestamp + 7 days - 1);
+        vm.warp(block.timestamp + 14 days - 1);
         vm.expectRevert();
         a.finalizeRecovery(n);
 
@@ -544,7 +630,7 @@ contract PQAccountTest is Test {
 
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
         bytes32 h = _hash(op);
-        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, h), _ecdsas(no, _idx(0), h));
         _handle(op);
         assertEq(sink.balance, 1 ether);
     }
@@ -605,7 +691,7 @@ contract PQAccountTest is Test {
         PackedUserOperation memory op =
             _op(a, abi.encodeCall(PQAccount.execute, (address(a), 0, abi.encodeCall(PQAccount.cancelRecovery, ()))));
         bytes32 h = _hash(op);
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsas(so, _idx(0), h));
         _handle(op);
         assertEq(a.pendingRecoveryHash(), bytes32(0));
 
@@ -616,7 +702,7 @@ contract PQAccountTest is Test {
         a.initiateRecovery(n, g2, g2Ec);
         op = _op(a, abi.encodeCall(PQAccount.execute, (address(a), 0, abi.encodeCall(PQAccount.rotate, (c)))));
         h = _hash(op);
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsas(so, _idx(0), h));
         _handle(op);
         assertEq(a.pendingRecoveryHash(), bytes32(0), "rotation cancels a pending recovery");
         vm.warp(block.timestamp + 30 days);

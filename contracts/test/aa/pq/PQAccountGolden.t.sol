@@ -18,13 +18,17 @@ contract PQAccountGoldenTest is Test {
         c.signers[1] = bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222));
         c.threshold = 2;
         c.mode = PQAccount.Mode.HYBRID;
-        c.ecdsaCosigner = address(0x000000000000000000000000000000000000c051);
-        c.guardians = new bytes32[](1);
+        c.signerCosigners = new address[](2);
+        c.signerCosigners[0] = address(0x000000000000000000000000000000000000c051);
+        c.signerCosigners[1] = address(0x000000000000000000000000000000000000c052);
+        c.guardians = new bytes32[](2);
         c.guardians[0] = bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333));
-        c.guardianCosigners = new address[](1);
+        c.guardians[1] = bytes32(uint256(0x4444444444444444444444444444444444444444444444444444444444444444));
+        c.guardianCosigners = new address[](2);
         c.guardianCosigners[0] = address(0x0000000000000000000000000000000000006A01);
-        c.guardianThreshold = 1;
-        c.recoveryDelay = 7 days;
+        c.guardianCosigners[1] = address(0x0000000000000000000000000000000000006A02);
+        c.guardianThreshold = 2;
+        c.recoveryDelay = 14 days;
     }
 
     address internal constant IMPL = 0x1111111111111111111111111111111111111111;
@@ -63,9 +67,11 @@ contract PQAccountGoldenTest is Test {
         PQAccount.PQSig[] memory parts = new PQAccount.PQSig[](2);
         parts[0] = PQAccount.PQSig(0, hex"01020304", hex"0a0b");
         parts[1] = PQAccount.PQSig(1, new bytes(33), hex"ff");
-        bytes memory enc = abi.encode(parts, hex"c0c0c0");
+        bytes[] memory ecs = new bytes[](2);
+        (ecs[0], ecs[1]) = (hex"c0c0c0", hex"d1");
+        bytes memory enc = abi.encode(parts, ecs);
 
-        assertEq(enc.length, 704, "signature encoding length");
+        assertEq(enc.length, 864, "signature encoding length");
         assertEq(ch, GOLDEN_CONFIG_HASH, "configHash");
         assertEq(predicted, GOLDEN_ADDRESS, "factory address");
         assertEq(d1271, GOLDEN_1271, "erc1271Digest");
@@ -75,10 +81,10 @@ contract PQAccountGoldenTest is Test {
     }
 
     // wallet-core asserts the same values (wallet-core/tests/pq_account_golden.rs).
-    bytes32 internal constant GOLDEN_CONFIG_HASH = 0x59deabf2d9a1fdb41a4e17742e58c44f668246f848202517b19117baa9d695c9;
-    address internal constant GOLDEN_ADDRESS = 0xA9789F261025ca13198b32B7876B23c1E1854870;
+    bytes32 internal constant GOLDEN_CONFIG_HASH = 0x99815600fe3815718a957b2c2ca12d8af08ef684cc9322a4c152cb2540975c8b;
+    address internal constant GOLDEN_ADDRESS = 0x5aD411c52aF440461aDC66C13078aFb6801Ba843;
     bytes32 internal constant GOLDEN_1271 = 0xa3665ec1bc9b62c7b0fe5e71dcf84cf95bbf694131ce0a3ba0efc0e5348da15b;
-    bytes32 internal constant GOLDEN_RECOVERY = 0x7db74047ac6c5299be0c53a51961db5bf0e8b2716b067f05c0f93037d03db20e;
+    bytes32 internal constant GOLDEN_RECOVERY = 0xe27001220f184c8a2ea08d07d7c0680513d4d44cf0056e9dab927c7dbab5beed;
     bytes32 internal constant GOLDEN_USEROP = 0xe5b26d710d79216df9dbbebb6ab998c262432cffe76fc12d494fbfd270973fdf;
-    bytes32 internal constant GOLDEN_SIG_ENC = 0x9ee0663199a1362dfda0ea321a6520d1c2b86ffbe77452460b6927375a6dab38;
+    bytes32 internal constant GOLDEN_SIG_ENC = 0x79d6a00a1d619335a5c2984b2ec29989b1faa198199df4c03edc78f6c33b4f5d;
 }
