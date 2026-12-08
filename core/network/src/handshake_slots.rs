@@ -5,21 +5,34 @@
 // An inbound handshake costs the responder CPU (X25519, and on a TOK1B genesis
 // an X-Wing encapsulation) and holds a task and buffers until it completes or
 // times out (`transport::HANDSHAKE_TIMEOUT`). A slot is held only for that
-// handshake. Three limits apply at once:
+// handshake. Four limits apply at once:
 //
 //   * global: at most `MAX_INFLIGHT` handshakes in flight;
 //   * per address: at most `MAX_PER_IP` from one IP address;
-//   * per prefix: at most `MAX_PER_PREFIX` from one IPv4 /24 or IPv6 /48.
+//   * per prefix: at most `MAX_PER_PREFIX` from one IPv4 /24 or IPv6 /48;
+//   * per aggregate: at most `MAX_PER_AGGREGATE` from one IPv4 /16 or IPv6 /32.
 //
-// Fairness: because one prefix can hold at most MAX_PER_PREFIX of the
-// MAX_INFLIGHT slots, an attacker with addresses in k prefixes holds at most
-// k * MAX_PER_PREFIX slots, and any other prefix finds a free slot whenever
-// k < MAX_INFLIGHT / MAX_PER_PREFIX. Slots are released by `Drop`, so an error
-// or a timeout path cannot leak one.
+// Fairness: one aggregate holds at most MAX_PER_AGGREGATE of the MAX_INFLIGHT
+// slots, so filling the global cap takes addresses in at least
+// MAX_INFLIGHT / MAX_PER_AGGREGATE distinct aggregates (and twice as many
+// /24 or /48 prefixes).
+//
+// Eviction: a slot whose peer has not yet sent Noise message 1 costs the
+// attacker one idle TCP connect. When the global cap is full, a newcomer that
+// passes its own per-address, per-prefix and per-aggregate limits evicts the
+// OLDEST slot still waiting for message 1 instead of being refused. The
+// evicted handshake is told through `HandshakeSlot::evicted` and drops its
+// connection. A slot whose peer has sent message 1 (`message_1_received`) is
+// never evicted; it is bounded by the handshake deadline instead.
+//
+// Slots are released by `Drop` (or at eviction), exactly once, so an error, a
+// timeout or a panic path cannot leak one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 /// Handshakes in flight at once, across all source addresses.
 pub const MAX_INFLIGHT: usize = 64;
@@ -33,23 +46,38 @@ pub const MAX_PER_AGGREGATE: usize = 16;
 /// The aggregation prefix of an address: IPv4 /24, IPv6 /48. An IPv4-mapped
 /// IPv6 address is treated as the IPv4 address it carries.
 fn prefix_of(ip: IpAddr) -> IpAddr {
-    match ip {
+    match canonical(ip) {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();
             IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, 0))
         }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => prefix_of(IpAddr::V4(v4)),
-            None => {
-                let s = v6.segments();
-                let (a, b, c) = (
-                    s.first().copied().unwrap_or(0),
-                    s.get(1).copied().unwrap_or(0),
-                    s.get(2).copied().unwrap_or(0),
-                );
-                IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
-            }
-        },
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let (a, b, c) = (
+                s.first().copied().unwrap_or(0),
+                s.get(1).copied().unwrap_or(0),
+                s.get(2).copied().unwrap_or(0),
+            );
+            IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
+        }
+    }
+}
+
+/// The wider aggregate of an address: IPv4 /16, IPv6 /32.
+fn aggregate_of(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            IpAddr::V4(std::net::Ipv4Addr::new(a, b, 0, 0))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let (a, b) = (
+                s.first().copied().unwrap_or(0),
+                s.get(1).copied().unwrap_or(0),
+            );
+            IpAddr::V6(std::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0))
+        }
     }
 }
 
@@ -60,11 +88,30 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// One held slot, as the limiter sees it.
+struct Entry {
+    ip: IpAddr,
+    prefix: IpAddr,
+    aggregate: IpAddr,
+    /// Woken (with a stored permit) when this slot is evicted.
+    evict: Arc<Notify>,
+}
+
 #[derive(Default)]
 struct Counts {
-    total: usize,
     per_ip: HashMap<IpAddr, usize>,
     per_prefix: HashMap<IpAddr, usize>,
+    per_aggregate: HashMap<IpAddr, usize>,
+    /// Every held slot, by id. Ids grow, so the smallest is the oldest.
+    held: HashMap<u64, Entry>,
+    /// Held slots whose peer has not yet sent message 1, oldest first.
+    awaiting_message_1: BTreeMap<u64, ()>,
+    next_id: u64,
+}
+
+fn inc(map: &mut HashMap<IpAddr, usize>, key: IpAddr) {
+    let n = map.entry(key).or_insert(0);
+    *n = n.saturating_add(1);
 }
 
 fn dec(map: &mut HashMap<IpAddr, usize>, key: &IpAddr) {
@@ -73,6 +120,23 @@ fn dec(map: &mut HashMap<IpAddr, usize>, key: &IpAddr) {
         if *n == 0 {
             map.remove(key);
         }
+    }
+}
+
+impl Counts {
+    fn total(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Remove slot `id` and its counts. Returns the entry if it was held
+    /// (so a second release of the same slot is a no-op).
+    fn release(&mut self, id: u64) -> Option<Entry> {
+        let entry = self.held.remove(&id)?;
+        self.awaiting_message_1.remove(&id);
+        dec(&mut self.per_ip, &entry.ip);
+        dec(&mut self.per_prefix, &entry.prefix);
+        dec(&mut self.per_aggregate, &entry.aggregate);
+        Some(entry)
     }
 }
 
@@ -92,6 +156,7 @@ pub struct HandshakeSlots {
     max_total: usize,
     max_ip: usize,
     max_prefix: usize,
+    max_aggregate: usize,
 }
 
 impl Default for HandshakeSlots {
@@ -101,75 +166,113 @@ impl Default for HandshakeSlots {
 }
 
 impl HandshakeSlots {
+    /// Custom limits. The per-aggregate cap is `MAX_PER_AGGREGATE`, raised to
+    /// `max_prefix` if that is larger, so it never undercuts the prefix cap.
+    /// A zero limit refuses every handshake (fails closed).
     pub fn with_limits(max_total: usize, max_ip: usize, max_prefix: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Counts::default())),
             max_total,
             max_ip,
             max_prefix,
+            max_aggregate: MAX_PER_AGGREGATE.max(max_prefix),
         }
     }
 
     /// Take a slot for a handshake from `ip`, or say which limit refused it.
+    ///
+    /// The newcomer's own per-address, per-prefix and per-aggregate limits
+    /// are checked first, so a source that is already at its share can never
+    /// evict anyone. Only then, if the global cap is full, the oldest slot
+    /// still waiting for message 1 is evicted to make room; if every held
+    /// slot is past message 1, the newcomer is refused.
     pub fn try_acquire(&self, ip: IpAddr) -> Result<HandshakeSlot, SlotRefusal> {
         let ip = canonical(ip);
         let prefix = prefix_of(ip);
+        let aggregate = aggregate_of(ip);
         let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if c.total >= self.max_total {
-            return Err(SlotRefusal::Global);
-        }
         if c.per_ip.get(&ip).copied().unwrap_or(0) >= self.max_ip {
             return Err(SlotRefusal::PerIp);
         }
         if c.per_prefix.get(&prefix).copied().unwrap_or(0) >= self.max_prefix {
             return Err(SlotRefusal::PerPrefix);
         }
-        c.total = c.total.saturating_add(1);
-        let n = c.per_ip.entry(ip).or_insert(0);
-        *n = n.saturating_add(1);
-        let n = c.per_prefix.entry(prefix).or_insert(0);
-        *n = n.saturating_add(1);
+        if c.per_aggregate.get(&aggregate).copied().unwrap_or(0) >= self.max_aggregate {
+            return Err(SlotRefusal::PerAggregate);
+        }
+        if c.total() >= self.max_total {
+            let oldest = c.awaiting_message_1.keys().next().copied();
+            let Some(victim) = oldest else {
+                return Err(SlotRefusal::Global);
+            };
+            if let Some(entry) = c.release(victim) {
+                entry.evict.notify_one();
+            }
+        }
+        let id = c.next_id;
+        c.next_id = c.next_id.wrapping_add(1);
+        inc(&mut c.per_ip, ip);
+        inc(&mut c.per_prefix, prefix);
+        inc(&mut c.per_aggregate, aggregate);
+        let evict = Arc::new(Notify::new());
+        c.held.insert(
+            id,
+            Entry {
+                ip,
+                prefix,
+                aggregate,
+                evict: evict.clone(),
+            },
+        );
+        c.awaiting_message_1.insert(id, ());
         Ok(HandshakeSlot {
             inner: self.inner.clone(),
-            ip,
-            prefix,
+            id,
+            evict,
         })
     }
 
     /// Handshakes in flight now.
     pub fn in_flight(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).total
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).total()
     }
 }
 
-/// One in-flight handshake; released when dropped.
+/// One in-flight handshake; released when dropped (or when evicted).
 pub struct HandshakeSlot {
     inner: Arc<Mutex<Counts>>,
-    ip: IpAddr,
-    prefix: IpAddr,
+    id: u64,
+    evict: Arc<Notify>,
 }
 
 impl HandshakeSlot {
-    /// RED: inert until implemented.
-    pub fn message_1_received(&self) {}
-
-    /// RED: inert until implemented.
-    pub async fn evicted(&self) {
-        std::future::pending::<()>().await
+    /// The peer has sent Noise message 1: from now on this slot is never
+    /// evicted (the handshake deadline bounds it instead).
+    pub fn message_1_received(&self) {
+        let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        c.awaiting_message_1.remove(&self.id);
     }
 
-    /// RED: inert until implemented.
+    /// Resolves once this slot has been evicted to admit a newer handshake.
+    /// Never resolves otherwise. The holder MUST race its handshake against
+    /// this (`tokio::select!`) and drop the connection when it fires: an
+    /// evicted slot no longer counts toward any limit.
+    pub async fn evicted(&self) {
+        self.evict.notified().await;
+    }
+
+    /// Was this slot evicted? (Its counts are already released.)
     pub fn is_evicted(&self) -> bool {
-        false
+        let c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !c.held.contains_key(&self.id)
     }
 }
 
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
         let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        c.total = c.total.saturating_sub(1);
-        dec(&mut c.per_ip, &self.ip);
-        dec(&mut c.per_prefix, &self.prefix);
+        // A no-op if the slot was evicted (already released).
+        let _ = c.release(self.id);
     }
 }
 

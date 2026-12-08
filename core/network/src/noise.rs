@@ -477,12 +477,18 @@ where
     let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG_LEN]);
 
     // ← e  (hybrid: payload "CPQ1" || X-Wing public key, required)
-    let _ = message_1_timeout; // RED: no deadline yet
-    let msg1 = recv_frame(stream).await?;
+    let msg1 = tokio::time::timeout(message_1_timeout, recv_frame(stream))
+        .await
+        .map_err(|_| {
+            NetworkError::TransportError(format!(
+                "noise msg1 not received within {:?}",
+                message_1_timeout
+            ))
+        })??;
     let n = hs
         .read_message(&msg1, &mut buf)
         .map_err(|e| transport_err("noise msg1", e))?;
-    let _ = on_message_1; // RED: hook not called yet
+    on_message_1();
     let m1_payload = buf.get(..n).unwrap_or_default();
     let m2_payload = if hybrid {
         let pk = parse_hybrid_m1_payload(m1_payload)?;
