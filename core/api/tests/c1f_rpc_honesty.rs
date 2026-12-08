@@ -517,10 +517,14 @@ fn average_gas_price_is_floor_mean_or_none() {
 }
 
 #[test]
-fn get_token_total_minted_is_null_and_supply_is_one_trillion() {
-    let one_trillion_salt_wei = primitive_types::U256::from(1_000_000_000_000u128)
+fn get_token_total_minted_is_null_and_supply_is_the_generated_cap() {
+    // TOK1B E0-5: the supply is the generated 1B SALT canon (salt-economics.toml), not the
+    // 1T SALT of the r1007 testnet.
+    let max_supply_salt = citrate_economics::generated::SUPPLY_MAX_SUPPLY_SALT;
+    assert_eq!(max_supply_salt, 1_000_000_000, "the TOK1B canon is 1B SALT");
+    let cap_wei = primitive_types::U256::from(max_supply_salt)
         .saturating_mul(primitive_types::U256::exp10(18));
-    let expected_supply = format!("0x{:x}", one_trillion_salt_wei);
+    let expected_supply = format!("0x{:x}", cap_wei);
 
     let econ = Arc::new(citrate_economics::UnifiedEconomicsManager::new(
         citrate_economics::UnifiedEconomicsConfig::default(),
