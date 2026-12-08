@@ -79,7 +79,18 @@ contract PQAccountTest is Test {
         c.ecdsaCosigner = m == PQAccount.Mode.HYBRID ? cosigner : address(0);
         c.guardianThreshold = gt;
         c.recoveryDelay = gs.length == 0 ? 0 : 7 days;
+        c.guardianCosigners = new address[](gOrder.length);
+        for (uint256 i = 0; i < gOrder.length; ++i) {
+            c.guardianCosigners[i] = vm.addr(_guardianEcdsaKey(gOrder[i]));
+        }
     }
+
+    /// The classical half of guardian `seed` (D1: guardians are hybrid).
+    function _guardianEcdsaKey(uint256 seed) internal pure returns (uint256) {
+        return uint256(keccak256(abi.encode("pq-guardian-ecdsa", seed))) % (SECP256K1_N - 1) + 1;
+    }
+
+    uint256 internal constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     function _none() internal pure returns (uint256[] memory) {
         return new uint256[](0);
@@ -224,8 +235,18 @@ contract PQAccountTest is Test {
         // A one-guardian set whose key is also a signer.
         b.guardians = new bytes32[](1);
         b.guardians[0] = c.signers[1];
+        b.guardianCosigners = new address[](1);
+        b.guardianCosigners[0] = c.guardianCosigners[0];
         b.guardianThreshold = 1;
         _expectInvalid(b, 10);
+        // D1: every guardian has a classical co-signer (same length, non-zero).
+        b = _copy(c);
+        b.guardianCosigners = new address[](2);
+        (b.guardianCosigners[0], b.guardianCosigners[1]) = (c.guardianCosigners[0], c.guardianCosigners[1]);
+        _expectInvalid(b, 11);
+        b = _copy(c);
+        b.guardianCosigners[1] = address(0);
+        _expectInvalid(b, 12);
     }
 
     function _copy(PQAccount.Config memory c) internal pure returns (PQAccount.Config memory b) {
@@ -414,12 +435,19 @@ contract PQAccountTest is Test {
 
     // ------------------------------------------------------------ recovery
 
+    /// Guardian ML-DSA signatures and their classical co-signatures (D1) over the recovery digest.
     function _recoverySigs(PQAccount a, uint256[] memory go, uint256[] memory idx, PQAccount.Config memory n)
         internal
         view
-        returns (PQAccount.PQSig[] memory)
+        returns (PQAccount.PQSig[] memory pqs, bytes[] memory ecs)
     {
-        return _pq(go, idx, CTX_RECOVERY, a.recoveryDigest(impl.configHash(n)));
+        bytes32 d = a.recoveryDigest(impl.configHash(n));
+        pqs = _pq(go, idx, CTX_RECOVERY, d);
+        ecs = new bytes[](idx.length);
+        for (uint256 i = 0; i < idx.length; ++i) {
+            (uint8 v, bytes32 r, bytes32 s_) = vm.sign(_guardianEcdsaKey(go[idx[i]]), d.toEthSignedMessageHash());
+            ecs[i] = abi.encodePacked(r, s_, v);
+        }
     }
 
     function test_guardian_recovery_timelock_and_finalize() public {
@@ -427,22 +455,23 @@ contract PQAccountTest is Test {
             _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _seeds(21, 22, 23), 2);
         PQAccount a = _deploy(c, 0);
         (PQAccount.Config memory n, uint256[] memory no,) =
-            _cfg(_seeds(2), 1, PQAccount.Mode.PQ_ONLY, _seeds(24, 25, 26), 2);
+            _cfg(_seeds(2), 1, PQAccount.Mode.HYBRID, _seeds(24, 25, 26), 2);
 
-        PQAccount.PQSig[] memory tooFew = _recoverySigs(a, go, _idx(0), n);
+        (PQAccount.PQSig[] memory tooFew, bytes[] memory tooFewEc) = _recoverySigs(a, go, _idx(0), n);
         vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
-        a.initiateRecovery(n, tooFew);
+        a.initiateRecovery(n, tooFew, tooFewEc);
 
+        (, bytes[] memory ec01) = _recoverySigs(a, go, _idx(0, 1), n);
         PQAccount.PQSig[] memory wrongCtx = _pq(go, _idx(0, 1), CTX_USEROP, a.recoveryDigest(impl.configHash(n)));
         vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
-        a.initiateRecovery(n, wrongCtx);
+        a.initiateRecovery(n, wrongCtx, ec01);
 
-        PQAccount.PQSig[] memory enough = _recoverySigs(a, go, _idx(0, 2), n);
-        a.initiateRecovery(n, enough);
+        (PQAccount.PQSig[] memory enough, bytes[] memory enoughEc) = _recoverySigs(a, go, _idx(0, 2), n);
+        a.initiateRecovery(n, enough, enoughEc);
         assertEq(a.pendingRecoveryHash(), impl.configHash(n));
 
         vm.expectRevert(PQAccount.RecoveryPending.selector);
-        a.initiateRecovery(n, enough);
+        a.initiateRecovery(n, enough, enoughEc);
 
         vm.warp(block.timestamp + 7 days - 1);
         vm.expectRevert();
@@ -455,31 +484,80 @@ contract PQAccountTest is Test {
         assertEq(a.currentConfigHash(), impl.configHash(n));
 
         PackedUserOperation memory op = _op(a, _transfer(1 ether));
-        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        bytes32 h = _hash(op);
+        op.signature = abi.encode(_pq(no, _idx(0), CTX_USEROP, h), _ecdsa(h));
         _handle(op);
         assertEq(sink.balance, 1 ether);
     }
 
-    function test_cancel_blocks_replay_and_rotation_cancels() public {
-        (PQAccount.Config memory c, uint256[] memory so, uint256[] memory go) =
-            _cfg(_seeds(1), 1, PQAccount.Mode.PQ_ONLY, _seeds(21, 22, 23), 2);
+    /// D1: a guardian signs HYBRID. ML-DSA alone, ECDSA alone, the wrong classical key or a
+    /// swapped pair never counts.
+    function test_guardians_must_sign_both_halves() public {
+        (PQAccount.Config memory c,, uint256[] memory go) =
+            _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _seeds(21, 22, 23), 2);
+        PQAccount a = _deploy(c, 0);
+        (PQAccount.Config memory n,,) = _cfg(_seeds(2), 1, PQAccount.Mode.HYBRID, _none(), 0);
+        (PQAccount.PQSig[] memory pqs, bytes[] memory ecs) = _recoverySigs(a, go, _idx(0, 1), n);
+
+        bytes[] memory none = new bytes[](2);
+        vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
+        a.initiateRecovery(n, pqs, none);
+
+        bytes[] memory swapped = new bytes[](2);
+        (swapped[0], swapped[1]) = (ecs[1], ecs[0]);
+        vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
+        a.initiateRecovery(n, pqs, swapped);
+
+        bytes[] memory foreign = new bytes[](2);
+        bytes32 d = a.recoveryDigest(impl.configHash(n));
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(0xBEEF, d.toEthSignedMessageHash());
+        (foreign[0], foreign[1]) = (ecs[0], abi.encodePacked(r, s_, v));
+        vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
+        a.initiateRecovery(n, pqs, foreign);
+
+        bytes[] memory one = new bytes[](1);
+        one[0] = ecs[0];
+        vm.expectRevert(PQAccount.LengthMismatch.selector);
+        a.initiateRecovery(n, pqs, one);
+
+        a.initiateRecovery(n, pqs, ecs);
+        assertEq(a.pendingRecoveryHash(), impl.configHash(n));
+    }
+
+    /// D1: recovery can never move an account away from HYBRID.
+    function test_recovery_cannot_leave_hybrid() public {
+        (PQAccount.Config memory c,, uint256[] memory go) =
+            _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _seeds(21, 22, 23), 2);
         PQAccount a = _deploy(c, 0);
         (PQAccount.Config memory n,,) = _cfg(_seeds(2), 1, PQAccount.Mode.PQ_ONLY, _none(), 0);
-        PQAccount.PQSig[] memory g = _recoverySigs(a, go, _idx(0, 1), n);
-        a.initiateRecovery(n, g);
+        (PQAccount.PQSig[] memory pqs, bytes[] memory ecs) = _recoverySigs(a, go, _idx(0, 1), n);
+        vm.expectRevert(PQAccount.RecoveryMustBeHybrid.selector);
+        a.initiateRecovery(n, pqs, ecs);
+    }
+
+    function test_cancel_blocks_replay_and_rotation_cancels() public {
+        (PQAccount.Config memory c, uint256[] memory so, uint256[] memory go) =
+            _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _seeds(21, 22, 23), 2);
+        PQAccount a = _deploy(c, 0);
+        (PQAccount.Config memory n,,) = _cfg(_seeds(2), 1, PQAccount.Mode.HYBRID, _none(), 0);
+        (PQAccount.PQSig[] memory g, bytes[] memory gEc) = _recoverySigs(a, go, _idx(0, 1), n);
+        a.initiateRecovery(n, g, gEc);
 
         PackedUserOperation memory op =
             _op(a, abi.encodeCall(PQAccount.execute, (address(a), 0, abi.encodeCall(PQAccount.cancelRecovery, ()))));
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        bytes32 h = _hash(op);
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
         _handle(op);
         assertEq(a.pendingRecoveryHash(), bytes32(0));
 
         vm.expectRevert(PQAccount.GuardianCheckFailed.selector);
-        a.initiateRecovery(n, g); // nonce bumped: replay refused
+        a.initiateRecovery(n, g, gEc); // nonce bumped: replay refused
 
-        a.initiateRecovery(n, _recoverySigs(a, go, _idx(1, 2), n));
+        (PQAccount.PQSig[] memory g2, bytes[] memory g2Ec) = _recoverySigs(a, go, _idx(1, 2), n);
+        a.initiateRecovery(n, g2, g2Ec);
         op = _op(a, abi.encodeCall(PQAccount.execute, (address(a), 0, abi.encodeCall(PQAccount.rotate, (c)))));
-        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, _hash(op)), bytes(""));
+        h = _hash(op);
+        op.signature = abi.encode(_pq(so, _idx(0), CTX_USEROP, h), _ecdsa(h));
         _handle(op);
         assertEq(a.pendingRecoveryHash(), bytes32(0), "rotation cancels a pending recovery");
         vm.warp(block.timestamp + 30 days);
@@ -491,7 +569,7 @@ contract PQAccountTest is Test {
         (PQAccount.Config memory c,,) = _cfg(_seeds(1), 1, PQAccount.Mode.PQ_ONLY, _none(), 0);
         PQAccount a = _deploy(c, 0);
         vm.expectRevert(PQAccount.NoGuardians.selector);
-        a.initiateRecovery(c, new PQAccount.PQSig[](0));
+        a.initiateRecovery(c, new PQAccount.PQSig[](0), new bytes[](0));
     }
 
     // ------------------------------------------------------------ fuzz

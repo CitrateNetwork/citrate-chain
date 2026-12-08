@@ -21,6 +21,8 @@ contract PQAccountGoldenTest is Test {
         c.ecdsaCosigner = address(0x000000000000000000000000000000000000c051);
         c.guardians = new bytes32[](1);
         c.guardians[0] = bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333));
+        c.guardianCosigners = new address[](1);
+        c.guardianCosigners[0] = address(0x0000000000000000000000000000000000006A01);
         c.guardianThreshold = 1;
         c.recoveryDelay = 7 days;
     }
