@@ -269,3 +269,82 @@ fn sealed_seed_round_trip_and_binding() {
     swapped.public_key_hash = hex::encode(PqKey::from_seed(&[10u8; 32]).public_key_hash());
     assert!(open_seed(&swapped, "pw").is_err(), "AAD binds the key hash");
 }
+
+#[test]
+fn genesis_holder_check_pins_code_and_create2_address() {
+    use citrate_wallet_core::pq_account::{
+        check_genesis_holder, clone_runtime_code, GenesisHolder,
+    };
+    let g = |i: u8| [i; 32];
+    let cfg = AccountConfig {
+        signers: (1..=5).map(g).collect(),
+        threshold: 3,
+        mode: Mode::Hybrid,
+        ecdsa_cosigner: [0xc0; 20],
+        guardians: (6..=8).map(g).collect(),
+        guardian_threshold: 2,
+        recovery_delay: 14 * 86_400,
+        guardian_cosigners: vec![[0x61; 20], [0x62; 20], [0x63; 20]],
+    };
+    let factory = h20("fac7000000000000000000000000000000000001");
+    let implementation = h20("1111111111111111111111111111111111111111");
+    let impl_code = b"pqaccount runtime (placeholder bytes for the pin test)".to_vec();
+    let pin: [u8; 32] = Keccak256::digest(&impl_code).into();
+    let salt = [9u8; 32];
+    let addr = predict_account_address(&factory, &implementation, &cfg, &salt);
+    let code = clone_runtime_code(&implementation);
+    assert_eq!(code.len(), 44);
+    // The runtime is the tail of the Solady init code whose hash the factory uses.
+    let mut init = vec![0x60, 0x2c, 0x3d, 0x81, 0x60, 0x09, 0x3d, 0x39, 0xf3];
+    init.extend_from_slice(&code);
+    assert_eq!(
+        <[u8; 32]>::from(Keccak256::digest(&init)),
+        citrate_wallet_core::pq_account::clone_init_code_hash(&implementation)
+    );
+    let ok = GenesisHolder {
+        address: addr,
+        code: &code,
+        config: &cfg,
+        user_salt: salt,
+    };
+    check_genesis_holder(&factory, &implementation, &impl_code, &pin, &ok).expect("valid holder");
+
+    let wrong_pin = [0u8; 32];
+    assert!(check_genesis_holder(&factory, &implementation, &impl_code, &wrong_pin, &ok).is_err());
+    let moved = GenesisHolder {
+        address: [0x77; 20],
+        ..GenesisHolder {
+            address: addr,
+            code: &code,
+            config: &cfg,
+            user_salt: salt,
+        }
+    };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &moved).is_err(),
+        "address not CREATE2-derived"
+    );
+    let eoa = GenesisHolder {
+        address: addr,
+        code: &[],
+        config: &cfg,
+        user_salt: salt,
+    };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &eoa).is_err(),
+        "no code (EOA)"
+    );
+    let mut weak = cfg.clone();
+    weak.recovery_delay = 7 * 86_400;
+    let weak_addr = predict_account_address(&factory, &implementation, &weak, &salt);
+    let w = GenesisHolder {
+        address: weak_addr,
+        code: &code,
+        config: &weak,
+        user_salt: salt,
+    };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &w).is_err(),
+        "not the genesis shape"
+    );
+}

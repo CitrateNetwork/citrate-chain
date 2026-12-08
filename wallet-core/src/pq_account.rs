@@ -711,3 +711,66 @@ pub fn open_seed(sealed: &SealedPqSeed, password: &str) -> Result<PqKey, WalletE
     }
     Ok(key)
 }
+
+// ------------------------------------------------------------------ genesis holder check
+
+/// Runtime code of a Solady ERC-1167 clone of `implementation` (what the factory
+/// deploys at every account address).
+pub fn clone_runtime_code(implementation: &[u8; 20]) -> Vec<u8> {
+    // Solady LibClone ERC-1167 runtime (44 bytes): the init code is
+    // 602c3d8160093d39f3 || this.
+    let mut code = Vec::with_capacity(44);
+    code.extend_from_slice(&[
+        0x3d, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x3d, 0x37, 0x36, 0x3d, 0x73,
+    ]);
+    code.extend_from_slice(implementation);
+    code.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x3d, 0x93, 0x80, 0x3e, 0x60, 0x2a, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    code
+}
+
+/// One block-0 allocation holder as the genesis builder sees it.
+pub struct GenesisHolder<'a> {
+    /// The funded address in the allocation book.
+    pub address: [u8; 20],
+    /// The runtime code the builder placed at `address`.
+    pub code: &'a [u8],
+    /// The committed account config and the CREATE2 user salt from the ceremony book.
+    pub config: &'a AccountConfig,
+    pub user_salt: [u8; 32],
+}
+
+/// GenesisCheck PQ-HOLDERS for one holder (owner round 3 + D1, REVIEWER-2 on #541):
+/// the implementation's runtime code hashes to the pinned value, the holder address is
+/// exactly the factory's CREATE2 address for its committed config and salt, the code at
+/// the holder is the clone of that implementation, and the config is the genesis shape.
+/// Fails closed with a reason.
+pub fn check_genesis_holder(
+    factory: &[u8; 20],
+    implementation: &[u8; 20],
+    implementation_code: &[u8],
+    pinned_implementation_code_hash: &[u8; 32],
+    holder: &GenesisHolder<'_>,
+) -> Result<(), WalletError> {
+    let bad = |what: String| Err(WalletError::KeyGeneration(format!("PQ-HOLDERS: {what}")));
+    if keccak(implementation_code) != *pinned_implementation_code_hash {
+        return bad("PQAccount implementation code hash does not match the pin".into());
+    }
+    holder.config.validate_genesis_holder()?;
+    let want = predict_account_address(factory, implementation, holder.config, &holder.user_salt);
+    if want != holder.address {
+        return bad(format!(
+            "holder 0x{} is not the factory address 0x{} for its committed config",
+            hex::encode(holder.address),
+            hex::encode(want)
+        ));
+    }
+    if holder.code != clone_runtime_code(implementation).as_slice() {
+        return bad(format!(
+            "code at 0x{} is not the PQAccount clone",
+            hex::encode(holder.address)
+        ));
+    }
+    Ok(())
+}
