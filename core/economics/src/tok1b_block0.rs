@@ -376,6 +376,146 @@ pub fn check_team_vesting(
     Ok(())
 }
 
+/// The ceremony book's value for one immutable word of a pinned block-0 contract (allocation
+/// section `immutables`: book name -> immutable name -> binding). Address bindings name what
+/// they point at, so a raw word cannot smuggle in a block-0 contract's address.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImmutableBinding {
+    /// The address of the book contract of this name.
+    Book(String),
+    /// The address of the committed PQAccount (`pq_accounts`) with this label (exactly one).
+    PqAccount(String),
+    /// The genesis chain id.
+    ChainId,
+    /// An unsigned integer, decimal.
+    Uint(String),
+    /// A raw 32-byte word (0x-prefixed hex). Never the address of a block-0 code account: name
+    /// that with `book` or `pq_account`.
+    Word(String),
+}
+
+/// The `immutables` section of the allocation.
+pub type BookImmutables = BTreeMap<String, BTreeMap<String, ImmutableBinding>>;
+
+fn address_word(a: &[u8; 20]) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    for (d, s) in w.iter_mut().skip(12).zip(a) {
+        *d = *s;
+    }
+    w
+}
+
+/// What the book binds every masked immutable to (REVIEWER-H, 84ead25b: every masked word is a
+/// ceremony binding, so every one is checked against the book, not only the vesting wallet's).
+/// For each pinned book contract (`immutables`, from [`check_book_code`]) except the
+/// TEAM_VESTING wallet (bound to the schedule by [`check_team_vesting`], so it carries no book
+/// binding), the book names exactly the pin's immutables and each word equals its binding.
+/// Refused: a missing or extra binding, a binding for a contract with no checked pin, a word
+/// that differs, a `book` name or `pq_account` label that resolves to nothing (or, for a label,
+/// to more than one account), a bad `uint`/`word`, and a raw `word`/`uint` equal to the address
+/// of a code account in the allocation.
+pub fn check_book_immutables(
+    book: &BTreeMap<String, String>,
+    bindings: &BookImmutables,
+    immutables: &BTreeMap<String, ImmutableValues>,
+    pq_label_address: &dyn Fn(&str) -> Result<[u8; 20], GenesisError>,
+    accounts: &[GenesisAccount],
+    chain_id: u64,
+) -> Result<(), GenesisError> {
+    if let Some(c) = bindings
+        .keys()
+        .find(|c| !immutables.contains_key(c.as_str()))
+    {
+        return Err(invalid(format!(
+            "immutables: {c} is not a pinned block-0 book contract"
+        )));
+    }
+    if bindings.contains_key(BOOK_TEAM_VESTING) {
+        return Err(invalid(
+            "immutables: TeamVesting's words are bound to the book schedule (team_vesting), not \
+             listed",
+        ));
+    }
+    let code_word = |w: &[u8; 32]| {
+        accounts.iter().any(|a| {
+            a.code.as_ref().is_some_and(|c| !c.is_empty()) && address_word(&a.address.0) == *w
+        })
+    };
+    for (contract, values) in immutables {
+        if contract == BOOK_TEAM_VESTING {
+            continue;
+        }
+        let empty = BTreeMap::new();
+        let want = bindings.get(contract).unwrap_or(&empty);
+        if let Some(n) = want.keys().find(|n| !values.contains_key(n.as_str())) {
+            return Err(invalid(format!(
+                "immutables: {contract} has no immutable {n} in its pin"
+            )));
+        }
+        for (name, got) in values {
+            let b = want.get(name).ok_or_else(|| {
+                invalid(format!(
+                    "{contract}: immutable {name} is not bound by the ceremony book"
+                ))
+            })?;
+            let w = match b {
+                ImmutableBinding::Book(n) => {
+                    address_word(&book.get(n).and_then(|a| addr20(a)).ok_or_else(|| {
+                        invalid(format!("{contract}.{name}: no book contract {n}"))
+                    })?)
+                }
+                ImmutableBinding::PqAccount(l) => address_word(&pq_label_address(l)?),
+                ImmutableBinding::ChainId => u64_word(u128::from(chain_id)),
+                ImmutableBinding::Uint(s) => {
+                    let mut w = [0u8; 32];
+                    primitive_types::U256::from_dec_str(s)
+                        .map_err(|_| {
+                            invalid(format!("{contract}.{name}: uint {s:?} is not decimal"))
+                        })?
+                        .to_big_endian(&mut w);
+                    w
+                }
+                ImmutableBinding::Word(s) => s
+                    .strip_prefix("0x")
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                    .ok_or_else(|| {
+                        invalid(format!("{contract}.{name}: word is not 32 bytes of hex"))
+                    })?,
+            };
+            let raw = matches!(b, ImmutableBinding::Uint(_) | ImmutableBinding::Word(_));
+            if raw && code_word(&w) {
+                return Err(invalid(format!(
+                    "{contract}.{name}: a raw value equal to a block-0 code account's address \
+                     (bind it with book or pq_account)"
+                )));
+            }
+            if *got != w {
+                return Err(invalid(format!(
+                    "{contract}: immutable {name} is not the ceremony book's value"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Arachnid deterministic-deployment factory carries no storage in block 0 (it has none
+/// by construction; any word there is an unreviewed state write). REVIEWER-H, 84ead25b.
+pub fn check_arachnid_storage(
+    accounts: &[GenesisAccount],
+    arachnid: &[u8; 20],
+) -> Result<(), GenesisError> {
+    if accounts
+        .iter()
+        .any(|a| &a.address.0 == arachnid && !a.storage.is_empty())
+    {
+        return Err(invalid("the Arachnid factory carries storage"));
+    }
+    Ok(())
+}
+
 /// The GenesisCheck result file at the citrate-chain root (written by the ceremony book's
 /// GenesisCheck run over a node or devnet loaded from the allocation): `key=value` lines, `#`
 /// comments, as the C2-7 and code-account-transfer results.
@@ -386,8 +526,62 @@ pub fn alloc_sha256(alloc_json: &str) -> String {
     hex::encode(Sha256::digest(alloc_json.as_bytes()))
 }
 
+/// The canonical JSON of `v`: object keys sorted by code point, no whitespace, strings escaped
+/// as serde_json escapes them (Python: `json.dumps(v, sort_keys=True, separators=(",", ":"),
+/// ensure_ascii=False)`). Independent of serde_json's map ordering feature.
+fn canonical_json(v: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                if let Some(x) = m.get(k) {
+                    canonical_json(x, out);
+                }
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The sha256 (lowercase hex) of the ceremony book inside `alloc_json`: every top-level section
+/// except the `accounts` state dump (format, profile, inputs status, buckets, contracts,
+/// immutables, PQ accounts, TEAM_VESTING, validators), serialized as canonical JSON. This is
+/// the hash the ceremony record and the GenesisCheck result carry (REVIEWER-H, 84ead25b).
+pub fn book_sha256(alloc_json: &str) -> Result<String, GenesisError> {
+    let mut v: serde_json::Value =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("book: parse: {e}")))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| invalid("book: the allocation is not a JSON object"))?;
+    obj.remove("accounts");
+    let mut s = String::new();
+    canonical_json(&v, &mut s);
+    Ok(hex::encode(Sha256::digest(s.as_bytes())))
+}
+
 /// Refuse unless `result` is a GenesisCheck PASS for exactly `alloc_json`: `schema=1`,
-/// `alloc_sha256=` the allocation's sha256, `checks=` a positive count, `failures=0`,
+/// `alloc_sha256=` the allocation's sha256, `book_sha256=` its ceremony book's
+/// [`book_sha256`], `script_commit=` the 40-hex citrate-chain commit of the GenesisCheck script
+/// that ran (provenance, REVIEWER-H 84ead25b), `checks=` a positive count, `failures=0`,
 /// `result=PASS`, and no key repeated.
 pub fn check_genesis_check_result(
     alloc_json: &str,
@@ -421,6 +615,26 @@ pub fn check_genesis_check_result(
              allocation is {want})",
             kv.get("alloc_sha256")
         )));
+    }
+    let book = book_sha256(alloc_json)?;
+    if kv.get("book_sha256") != Some(&book.as_str()) {
+        return Err(invalid(format!(
+            "GenesisCheck result is for another ceremony book (book_sha256 {:?}, this book is \
+             {book})",
+            kv.get("book_sha256")
+        )));
+    }
+    let commit_ok = kv.get("script_commit").is_some_and(|c| {
+        c.len() == 40
+            && c.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && c.bytes().any(|b| b != b'0')
+    });
+    if !commit_ok {
+        return Err(invalid(
+            "GenesisCheck result does not name the script commit it ran (script_commit = 40 \
+             lowercase hex, not zero)",
+        ));
     }
     let checks = kv
         .get("checks")

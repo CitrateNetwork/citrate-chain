@@ -3,7 +3,7 @@
 //!
 //! Like r1006 ("genesis from ceremony state"), the contract ceremony (the chain#461/#463
 //! builder, genesis_ceremony.sh) runs on a private devnet and its post-ceremony state is
-//! dumped into an allocation file (`tok1b-genesis-alloc/2`). That file also names, by
+//! dumped into an allocation file (`tok1b-genesis-alloc/4`). That file also names, by
 //! neutral bucket identifier, the block-0 contract holding each genesis bucket (its
 //! CREATE2 address from the ceremony book). [`config_from_alloc`] turns it into a
 //! [`GenesisConfig`] and refuses any allocation that is not the TOK1B distribution
@@ -78,8 +78,10 @@ pub const PROFILE: &str = "tok1b";
 /// The allocation format [`config_from_alloc`] reads.
 /// Version 2 (B22): adds the `pq_accounts` section PQ-HOLDERS reads. Version 3 (owner round 6
 /// item 5): adds the `team_vesting` section (the TEAM_VESTING wallet's beneficiary and start).
-/// Earlier versions are refused.
-pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/3";
+/// Version 4 (REVIEWER-H 84ead25b): adds the `immutables` section (the book value of every
+/// masked immutable) and the `validators` section (each block-0 key set with its ML-DSA-65
+/// proof of possession). Earlier versions are refused.
+pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/4";
 
 /// The bucket the protocol holds: the node's emission schedule releases it.
 pub const EMISSION_BUCKET: &str = "EMISSION_POOL";
@@ -111,6 +113,13 @@ struct AllocFile {
     pq_accounts: BTreeMap<String, crate::tok1b_pq::BookPqAccount>,
     /// The TEAM_VESTING wallet's book entry (beneficiary, start).
     team_vesting: crate::tok1b_block0::BookTeamVesting,
+    /// Book name -> immutable name -> the ceremony book's value for that masked word.
+    #[serde(default)]
+    immutables: crate::tok1b_block0::BookImmutables,
+    /// The block-0 validator key sets with their ML-DSA-65 PoPs (empty when the registry
+    /// holds no key set at block 0).
+    #[serde(default)]
+    validators: Vec<crate::tok1b_validators::BookValidator>,
     accounts: Vec<AllocAccount>,
 }
 
@@ -216,7 +225,7 @@ pub fn bucket_grains(id: &str) -> Option<u128> {
 }
 
 /// The TOK1B genesis configuration from the ceremony allocation `alloc_json`
-/// (`tok1b-genesis-alloc/1`). Fails closed on anything that is not the generated
+/// (`tok1b-genesis-alloc/4`). Fails closed on anything that is not the generated
 /// distribution exactly (see the module docs).
 pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError> {
     config_from_alloc_pinned(alloc_json, &crate::tok1b_block0::BLOCK0_PINS)
@@ -410,6 +419,24 @@ fn config_from_alloc_pinned(
             crate::tok1b_pq::BOOK_FACTORY,
         ],
     )?;
+    let pq_label_address = |l: &str| -> Result<[u8; 20], GenesisError> {
+        let mut hits = f.pq_accounts.iter().filter(|(_, e)| e.label == l);
+        match (hits.next(), hits.next()) {
+            (Some((a, _)), None) => Ok(address(a)?.0),
+            _ => Err(invalid(format!(
+                "immutables: pq_account {l:?} is not exactly one committed PQAccount"
+            ))),
+        }
+    };
+    let chain_id = u64::try_from(GENESIS_CHAIN_ID).map_err(|_| invalid("chain id"))?;
+    crate::tok1b_block0::check_book_immutables(
+        &f.contracts,
+        &f.immutables,
+        &immutables,
+        &pq_label_address,
+        &accounts,
+        chain_id,
+    )?;
     let label_of = |a: &[u8; 20]| {
         f.pq_accounts
             .get(&format!("0x{}", hex::encode(a)))
@@ -434,6 +461,13 @@ fn config_from_alloc_pinned(
         &pins.pq,
     )?;
     crate::tok1b_pq::check_registry_sealed(&f.contracts, &accounts)?;
+    let registry = f
+        .contracts
+        .get(crate::tok1b_pq::BOOK_VALIDATOR_REGISTRY)
+        .map(|a| address(a))
+        .transpose()?
+        .ok_or_else(|| invalid("the block-0 book has no ValidatorRegistryV2"))?;
+    crate::tok1b_validators::check_validators(&f.validators, &registry.0, chain_id, &accounts)?;
     if held != U256::from(MAX_SUPPLY_GRAINS) {
         return Err(invalid(
             "the buckets do not sum to MAX_SUPPLY_GRAINS (INV-S2)",
@@ -444,7 +478,6 @@ fn config_from_alloc_pinned(
             .get("TREASURY")
             .ok_or_else(|| invalid("bucket TREASURY has no holder"))?,
     )?;
-    let chain_id = u64::try_from(GENESIS_CHAIN_ID).map_err(|_| invalid("chain id"))?;
     let cfg = GenesisConfig {
         chain_id,
         accounts,
@@ -503,6 +536,7 @@ fn check_code_accounts(
                     "the Arachnid factory's code is not the pinned runtime",
                 ));
             }
+            crate::tok1b_block0::check_arachnid_storage(std::slice::from_ref(acct), &ARACHNID.0)?;
             continue;
         }
         if !holders.contains(&acct.address) && !book.contains_key(&acct.address) {
@@ -512,6 +546,27 @@ fn check_code_accounts(
                 hex::encode(acct.address.0)
             )));
         }
+    }
+    Ok(())
+}
+
+/// A ceremony genesis carries the whole block-0 set: its book (`contracts`) names exactly
+/// [`KEEP_LIST`], no more and no fewer (REVIEWER-H 84ead25b; a rehearsal may book a subset).
+fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
+    let v: serde_json::Value =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    let booked: HashSet<&str> = v
+        .get("contracts")
+        .and_then(|c| c.as_object())
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if let Some(missing) = KEEP_LIST.iter().find(|n| !booked.contains(**n)) {
+        return Err(invalid(format!(
+            "a ceremony genesis books the whole keep list: {missing} is missing"
+        )));
+    }
+    if booked.len() != KEEP_LIST.len() {
+        return Err(invalid("a ceremony genesis books exactly the keep list"));
     }
     Ok(())
 }
@@ -581,6 +636,9 @@ fn build_genesis_pinned(
         )));
     }
     let mut cfg = config_from_alloc_pinned(alloc_json, pins)?;
+    if mode == BuildMode::Ceremony {
+        check_book_is_keep_list(alloc_json)?;
+    }
     crate::tok1b_block0::check_genesis_check_result(alloc_json, genesis_check_result)?;
     check_no_bn254_verifier(&cfg)?;
     check_code_account_transfer_gate(&cfg, transfers_result)?;

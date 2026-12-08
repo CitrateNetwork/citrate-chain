@@ -35,6 +35,9 @@ pub mod tok1b_block0;
 pub mod tok1b_inputs;
 /// TOK1B GenesisCheck PQ-HOLDERS and the per-genesis tables (B22).
 pub mod tok1b_pq;
+/// TOK1B GenesisCheck: the builder re-verifies every block-0 validator's ML-DSA-65 proof of
+/// possession from the ceremony book.
+pub mod tok1b_validators;
 pub mod token;
 pub mod unified_economics;
 
