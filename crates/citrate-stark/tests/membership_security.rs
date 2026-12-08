@@ -1,4 +1,4 @@
-//! Soundness of the pinned parameter set for AIR_MEMBERSHIP_V1, from Plonky3's own
+//! Soundness of the pinned parameter set for AIR_MEMBERSHIP_V2, from Plonky3's own
 //! calculator (p3-security, with Citrate patch 0002 for the independent batching
 //! coefficients of patch 0001; docs/precompiles/STARK_SOUNDNESS.md).
 //!
@@ -41,7 +41,7 @@ struct Measured {
 
 fn measure(grinding_counted: bool) -> Measured {
     let air = MembershipAir::new();
-    let log_h = AirId::MembershipV1.log_trace_height();
+    let log_h = AirId::MembershipV2.log_trace_height();
     let fp = fri_parameters_for_analysis(&PARAMS_B_PROVEN);
     let grinding = if grinding_counted {
         GrindingSites {
@@ -155,7 +155,7 @@ fn best_proven(m: &Measured) -> RegimeReport {
 fn pinned_parameters_meet_the_security_floor_without_grinding() {
     let m = measure(false);
     println!(
-        "AIR_MEMBERSHIP_V1, grinding NOT counted, batched functions {}",
+        "AIR_MEMBERSHIP_V2, grinding NOT counted, batched functions {}",
         m.num_batched_functions
     );
     print_regime("proven UDR", &m.proven.udr);

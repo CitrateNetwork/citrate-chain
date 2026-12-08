@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# stark_mutation.sh: constraint-deletion mutation testing for AIR_MEMBERSHIP_V1 (B21).
+# stark_mutation.sh: constraint-deletion mutation testing for AIR_MEMBERSHIP_V2 (B21).
 #
-# For every constraint id k of the membership AIR (crates/citrate-stark, 229 in total),
+# For every constraint id k of the membership AIR (crates/citrate-stark, 384 in total),
 # run the AIR test suite with constraint k deleted (feature `mutation`, env
 # CITRATE_STARK_MUTANT=k). Each run MUST fail: a constraint whose deletion no test
 # notices is either redundant or, worse, an untested soundness hole (the STARK spike's

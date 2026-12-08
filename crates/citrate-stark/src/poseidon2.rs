@@ -1,39 +1,39 @@
-//! Poseidon2-16 over KoalaBear as AIR constraints, one permutation per trace row.
+//! Poseidon2-24 over KoalaBear as AIR constraints, one permutation per trace row.
 //!
 //! Owned copy of the constraint and trace code of Plonky3's `p3-poseidon2-air`
 //! (deprecated upstream since v0.9.0-dev, evaluator `pub(crate)`), specialised to the
-//! KoalaBear parameters: width 16, S-box x^3 with no intermediate registers, 4 + 4 full
-//! rounds, 20 partial rounds, canonical KoalaBear round constants. Original code:
+//! KoalaBear parameters: width 24, S-box x^3 with no intermediate registers, 4 + 4 full
+//! rounds, 23 partial rounds, canonical KoalaBear round constants. Original code:
 //! Copyright (c) 2022 The Plonky3 Authors, MIT OR Apache-2.0 (third_party/plonky3).
 //!
-//! Column layout of the 164 Poseidon2 columns of a row (same order as upstream's
+//! Column layout of the 239 Poseidon2 columns of a row (same order as upstream's
 //! `Poseidon2Cols` with zero S-box registers):
 //!
 //! | Offset | Count | Content |
 //! |---|---|---|
-//! | 0 | 16 | permutation input |
-//! | 16 + 16 r | 16 | post-state of beginning full round r (r < 4) |
-//! | 80 + r | 1 | S-box output of partial round r (r < 20) |
-//! | 100 + 16 r | 16 | post-state of ending full round r (r < 4); r = 3 is the output |
+//! | 0 | 24 | permutation input |
+//! | 24 + 24 r | 24 | post-state of beginning full round r (r < 4) |
+//! | 120 + r | 1 | S-box output of partial round r (r < 23) |
+//! | 143 + 24 r | 24 | post-state of ending full round r (r < 4); r = 3 is the output |
 //!
-//! Constraint numbering (used by the mutation harness; 148 in total): beginning full
-//! round r lane j is `16 r + j`, partial round r is `64 + r`, ending full round r lane j
-//! is `84 + 16 r + j`.
+//! Constraint numbering (used by the mutation harness; 215 in total): beginning full
+//! round r lane j is `24 r + j`, partial round r is `96 + r`, ending full round r lane j
+//! is `119 + 24 r + j`.
 
 use p3_field::PrimeCharacteristicRing;
 use p3_koala_bear::{
     GenericPoseidon2LinearLayersKoalaBear, KOALABEAR_POSEIDON2_HALF_FULL_ROUNDS,
-    KOALABEAR_POSEIDON2_PARTIAL_ROUNDS_16, KOALABEAR_POSEIDON2_RC_16_EXTERNAL_FINAL,
-    KOALABEAR_POSEIDON2_RC_16_EXTERNAL_INITIAL, KOALABEAR_POSEIDON2_RC_16_INTERNAL, KoalaBear,
+    KOALABEAR_POSEIDON2_PARTIAL_ROUNDS_24, KOALABEAR_POSEIDON2_RC_24_EXTERNAL_FINAL,
+    KOALABEAR_POSEIDON2_RC_24_EXTERNAL_INITIAL, KOALABEAR_POSEIDON2_RC_24_INTERNAL, KoalaBear,
 };
 use p3_poseidon2::GenericPoseidon2LinearLayers;
 
 pub type F = KoalaBear;
 type Ll = GenericPoseidon2LinearLayersKoalaBear;
 
-pub const WIDTH: usize = 16;
+pub const WIDTH: usize = 24;
 pub const HALF_FULL_ROUNDS: usize = KOALABEAR_POSEIDON2_HALF_FULL_ROUNDS;
-pub const PARTIAL_ROUNDS: usize = KOALABEAR_POSEIDON2_PARTIAL_ROUNDS_16;
+pub const PARTIAL_ROUNDS: usize = KOALABEAR_POSEIDON2_PARTIAL_ROUNDS_24;
 
 pub const OFF_INPUT: usize = 0;
 pub const OFF_BEGIN: usize = WIDTH;
@@ -46,17 +46,17 @@ pub const OFF_OUTPUT: usize = OFF_END + (HALF_FULL_ROUNDS - 1) * WIDTH;
 /// Number of Poseidon2 round constraints per row.
 pub const P2_CONSTRAINTS: usize = 2 * HALF_FULL_ROUNDS * WIDTH + PARTIAL_ROUNDS;
 
-const _: () = assert!(HALF_FULL_ROUNDS == 4 && PARTIAL_ROUNDS == 20);
-const _: () = assert!(P2_COLS == 164 && P2_CONSTRAINTS == 148);
+const _: () = assert!(HALF_FULL_ROUNDS == 4 && PARTIAL_ROUNDS == 23);
+const _: () = assert!(P2_COLS == 239 && P2_CONSTRAINTS == 215);
 
 fn begin_rc(r: usize) -> &'static [F; WIDTH] {
-    &KOALABEAR_POSEIDON2_RC_16_EXTERNAL_INITIAL[r]
+    &KOALABEAR_POSEIDON2_RC_24_EXTERNAL_INITIAL[r]
 }
 fn end_rc(r: usize) -> &'static [F; WIDTH] {
-    &KOALABEAR_POSEIDON2_RC_16_EXTERNAL_FINAL[r]
+    &KOALABEAR_POSEIDON2_RC_24_EXTERNAL_FINAL[r]
 }
 fn partial_rc(r: usize) -> F {
-    KOALABEAR_POSEIDON2_RC_16_INTERNAL[r]
+    KOALABEAR_POSEIDON2_RC_24_INTERNAL[r]
 }
 
 /// Generic round evaluation shared by the trace generator and the constraint evaluator.
@@ -100,7 +100,7 @@ where
     }
 }
 
-/// The 164 Poseidon2 columns of one row for `input`. `fault = Some((k, d))` adds `d` to
+/// The 239 Poseidon2 columns of one row for `input`. `fault = Some((k, d))` adds `d` to
 /// the value of round equation `k` and carries the faulty value through the remaining
 /// rounds (test and mutation-harness use only; production passes `None`).
 pub fn fill_row(input: [F; WIDTH], fault: Option<(usize, F)>) -> [F; P2_COLS] {
@@ -118,7 +118,7 @@ pub fn fill_row(input: [F; WIDTH], fault: Option<(usize, F)>) -> [F; P2_COLS] {
 }
 
 /// Native permutation computed through the row generator (equals the reference
-/// `default_koalabear_poseidon2_16().permute`, checked in tests).
+/// `default_koalabear_poseidon2_24().permute`, checked in tests).
 pub fn permute(input: [F; WIDTH]) -> [F; WIDTH] {
     let row = fill_row(input, None);
     core::array::from_fn(|i| row[OFF_OUTPUT + i])

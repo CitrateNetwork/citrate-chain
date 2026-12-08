@@ -80,7 +80,10 @@ pub struct ParamSet {
 
 /// The only parameter set 0x0131 accepts at genesis.
 pub const PARAMS_B_PROVEN: ParamSet = ParamSet {
-    name: "KB8-K384-SHA3_384-R8-Q140-QP20-BP10-A2",
+    // KB<ext>-K<digest bits>-<transcript>-R<1/rate>-Q<queries>-QP<query PoW>-BP<batch PoW>
+    // -A<arity>-IB (independent batching coefficients, vendored patch 0001). Pinned to the
+    // values by tests/vendored_stack.rs::parameter_set_name_is_derived_from_its_values.
+    name: "KB8-K384-SHA3_384-R8-Q140-QP20-BP10-A2-IB",
     log_blowup: 3,
     num_queries: 140,
     query_pow_bits: 20,
@@ -94,23 +97,32 @@ pub const PARAMS_B_PROVEN: ParamSet = ParamSet {
 
 /// AIRs that 0x0131 can verify. The discriminant is the on-wire AIR id; ids are never
 /// reused, and an AIR change is a new id (a governed upgrade), not an edit.
+///
+/// Retired ids (never registered on any chain, never to be reused):
+/// - 1 = AIR_MEMBERSHIP_V1 (Poseidon2-16, 8-limb digests). Retired before genesis by lead
+///   decision 2 (2026-12-08): its ~248-bit leaf hash gave about 83 quantum bits of
+///   collision resistance (the double-mint path). `from_u32(1)` is `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum AirId {
-    /// Anonymous membership: Poseidon2 Merkle path of depth 20, nullifier, message binding.
-    MembershipV1 = 1,
+    /// Anonymous membership: Poseidon2-24 sponge (12-limb digests, capacity-tagged
+    /// domains), Merkle path of depth 20, nullifier, message binding.
+    MembershipV2 = 2,
 }
+
+/// AIR ids retired before genesis; `AirId::from_u32` refuses them.
+pub const RETIRED_AIR_IDS: &[u32] = &[1];
 
 impl AirId {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::MembershipV1 => "AIR_MEMBERSHIP_V1",
+            Self::MembershipV2 => "AIR_MEMBERSHIP_V2",
         }
     }
 
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
-            1 => Some(Self::MembershipV1),
+            2 => Some(Self::MembershipV2),
             _ => None,
         }
     }
@@ -118,8 +130,8 @@ impl AirId {
     /// The pinned trace height for this AIR (log2). Never taken from a proof.
     pub const fn log_trace_height(self) -> usize {
         match self {
-            // 22 used rows; the hiding budget (N >= 2 * (140 + 8 * points)) needs 512.
-            Self::MembershipV1 => 9,
+            // 43 used rows; the hiding budget (N >= 2 * (140 + 8 * points)) needs 512.
+            Self::MembershipV2 => 9,
         }
     }
 
