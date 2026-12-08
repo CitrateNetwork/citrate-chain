@@ -59,6 +59,8 @@ interface INodeGrantPool is IValidatorStake {
     function slash(uint256 tokenId, bytes32 evidence) external;
     /// @dev Self-stake unbonding time after release (NodeGrantPool immutable, builder input).
     function unbondingSeconds() external view returns (uint64);
+    /// @dev How long the pool keeps the grant slashable after release (NodeGrantPool immutable).
+    function evidenceWindowSeconds() external view returns (uint64);
 }
 
 /// @notice AttestorRegistry (TOK1B I2-2, interface X5).
@@ -299,6 +301,7 @@ contract ValidatorRegistryV2 {
     error EvidenceUsed(bytes32 evidenceId);
     error GenesisNotRecorded();
     error UnlockBeforeEvidenceClock(uint256 tokenId, uint256 earliestFinalize);
+    error PoolTimingUnsafe(uint64 unbondingSeconds, uint64 evidenceWindowSeconds);
     error GenesisAlreadyRecorded();
     error GenesisHashUnavailable();
     error EvidenceTooOld(uint64 epoch, uint256 acceptedUntil);
@@ -364,6 +367,16 @@ contract ValidatorRegistryV2 {
         if (address(sbt) == address(0) || address(grantPool) == address(0) || address(governor) == address(0)) {
             revert BindMissing();
         }
+        // The bound pool's timing must keep every weighted vote's equivocation slashable for as
+        // long as this registry accepts its evidence: U > W + EPOCH (chain#626 clock-epoch label,
+        // TLA+ ClockEpochEvidence _unbond negative), and the pool's window is the registry's W.
+        INodeGrantPool pool = INodeGrantPool(address(grantPool));
+        uint64 u = pool.unbondingSeconds();
+        uint64 w = pool.evidenceWindowSeconds();
+        if (
+            uint256(u) <= E.COMMITTEE_EVIDENCE_WINDOW_SECONDS + E.COMMITTEE_EPOCH_SECONDS
+                || uint256(w) != E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
+        ) revert PoolTimingUnsafe(u, w);
         isSealed = true;
         emit RegistrySealed();
     }
@@ -389,8 +402,11 @@ contract ValidatorRegistryV2 {
     ///         latest expiry of evidence for a vote cast before the hash was recorded (_requireFresh
     ///         clamps its window start to genesisHashSetAt). So self-stake unlocks no earlier than
     ///         max(T_exit + U, genesisHashSetAt + W + EPOCH). With the generated U > W + EPOCH the
-    ///         second term never binds once the hash is recorded; the check guards a misconfigured
-    ///         pool. TLA+ specs/tla/tok1b/ClockEpochEvidence.tla (_nogate negative).
+    ///         second term never binds once the hash is recorded (seal() refuses a pool with
+    ///         U <= W + EPOCH); the check is defense in depth. TLA+
+    ///         specs/tla/tok1b/ClockEpochEvidence.tla (_nogate negative). Launch requirement: the
+    ///         hash is recorded in blocks 1..256 (the TOK1B node does it by itself); if it is
+    ///         missed, exits wait for the governance recovery (setGenesisHash).
     function finalizeExit(uint256 tokenId) external {
         ExitRequest memory x = _exits[tokenId];
         if (!x.pending) revert NoExitPending(tokenId);
