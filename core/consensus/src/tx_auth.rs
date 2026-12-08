@@ -128,8 +128,8 @@ pub fn verify_for_block(tx: &Transaction, chain_id: u64) -> Result<Hash, TxAuthE
     verify_for_block_with(tx, chain_id, crate::tok1b_eoa::process_policy())
 }
 
-/// [`verify_for_block`] with the EOA policy given by the caller.
-pub fn verify_for_block_with(
+/// [`verify_for_block`] with the EOA policy given by the caller (tests).
+pub(crate) fn verify_for_block_with(
     tx: &Transaction,
     chain_id: u64,
     eoa: crate::tok1b_eoa::EoaPolicy,

@@ -457,7 +457,10 @@ impl Mempool {
 
     /// Test-only: run the pool under a given EOA policy.
     #[cfg(test)]
-    pub(crate) fn with_eoa_policy(mut self, policy: citrate_consensus::tok1b_eoa::EoaPolicy) -> Self {
+    pub(crate) fn with_eoa_policy(
+        mut self,
+        policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    ) -> Self {
         self.eoa_policy = policy;
         self
     }

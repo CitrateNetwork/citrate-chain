@@ -24,8 +24,8 @@ transaction types 0, 1 and 2 and native Ed25519 transactions; none of them can g
 
 | Id | Rule | Where | State |
 |---|---|---|---|
-| E-1 | The transaction calls (never creates) the genesis `PQAccountFactory` or the `EntryPoint`, at their 20-byte EVM addresses. | mempool admission + block import | this change |
-| E-3 | `value == 0`. | mempool admission + block import | this change |
+| E-1 | The transaction calls (never creates) the genesis `PQAccountFactory` or the `EntryPoint`, at their 20-byte EVM addresses, and is not a native AI operation (the executor dispatches those on the calldata prefix whatever the target; an inference request pays its fee from the sender). | mempool admission + block admission + block import | this change |
+| E-3 | `value == 0`. | mempool admission + block admission + block import | this change |
 | E-4 | No fee is paid from the EOA; gas is paid through the paymaster. | fee rules | follows (design decision pending) |
 | E-5 | A per-block budget for fee-exempt gas; a direct factory call only as the EOA's first transaction. | block validity | follows |
 | E-6 | No transaction leaves a positive SALT balance at an address without code, outside a closed system list (burn address, precompiles, the reward minter). | executor | follows |
@@ -42,13 +42,19 @@ one change. The node publishes the table at start-up (`tok1b_eoa::init_for_genes
 mempool and the executor are built. A TOK1B genesis without a system table admits no
 transaction (fail closed).
 
-## One predicate, two places
+## One predicate, three places
 
 `tok1b_eoa::check(tx, policy)` is pure. The mempool runs it at admission
-(`Mempool::validate_transaction`) and block import runs it in `tx_auth::verify_for_block`, which
-the executor, the mergeset path and the producer already call for every transaction. A producer
-therefore cannot select a transaction that import refuses, and an importer refuses a block that
-carries one.
+(`Mempool::validate_transaction`); the node's block-body admission (`admission::verify_block_body`,
+before and independent of the PBA activation gate) refuses a block that carries a refused
+transaction, so such a block is never stored and never executed (not skipped); and
+`tx_auth::verify_for_block`, which the executor, the mergeset path and the producer call, applies
+it again. A producer therefore cannot select a transaction that import refuses, and a node's PBA
+configuration cannot change which TOK1B blocks it accepts.
+
+Native AI operations (model register, inference, update) must come from a PQ account on a TOK1B
+genesis; whether the executor dispatches them from a contract call is an open item for the AI
+lanes.
 
 ## Model
 
