@@ -27,6 +27,7 @@ pub mod r1007;
 pub mod revenue_sharing;
 pub mod rewards;
 pub mod slashing;
+pub mod tok1b;
 pub mod token;
 pub mod unified_economics;
 
@@ -72,11 +73,14 @@ pub const TOKEN_SYMBOL: &str = "SALT";
 /// Native token name
 pub const TOKEN_NAME: &str = "Citrate";
 
-/// Total supply cap: 1 trillion SALT (reroll 2026-09: scaled 1000× from the
-/// former 1B cap, with the testnet_beta genesis distribution scaled in step).
-/// This is the single source of truth — `TokenConfig::default` and
-/// `GenesisConfig::validate` derive the wei cap from it.
-pub const TOTAL_SUPPLY: u128 = 1_000_000_000_000;
+/// Total supply cap: 1 billion SALT, the TOK1B genesis (supply.max_supply_salt in
+/// economics/salt-economics.toml, generated as [`generated::SUPPLY_MAX_SUPPLY_SALT`]; the
+/// const assertion below fails the build on any drift). `TokenConfig::default` and
+/// `GenesisConfig::validate` derive the wei cap from it. The 1T SALT profiles of the
+/// r1005..r1007 testnets are refused by a build with this cap
+/// ([`genesis::retired_profile`]).
+pub const TOTAL_SUPPLY: u128 = 1_000_000_000;
+const _: () = assert!(TOTAL_SUPPLY == generated::SUPPLY_MAX_SUPPLY_SALT);
 
 /// 10^DECIMALS: wei per SALT.
 #[cfg_attr(
