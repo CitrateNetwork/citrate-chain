@@ -106,6 +106,35 @@ fn parse_optional_cid(data: &[u8], offset: &mut usize) -> Result<Option<String>,
 }
 
 /// Gas fee in wei. INVARIANT: u64 × u64 < 2^128, so this never saturates in U256.
+/// The TOK1B EOA policy the executor applies (E-6): the process-wide policy; in unit tests a
+/// thread-local override set by [`with_eoa_policy`].
+fn eoa_policy() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+    #[cfg(test)]
+    if let Some(p) = EOA_POLICY_OVERRIDE.with(|c| c.get()) {
+        return p;
+    }
+    citrate_consensus::tok1b_eoa::process_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EOA_POLICY_OVERRIDE: std::cell::Cell<Option<citrate_consensus::tok1b_eoa::EoaPolicy>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: run `fut` with the executor's EOA policy set to `policy` on this thread (the
+/// `#[tokio::test]` runtime is single-threaded, so the whole future sees it).
+#[cfg(test)]
+pub(crate) async fn with_eoa_policy<F: std::future::Future>(
+    policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    fut: F,
+) -> F::Output {
+    EOA_POLICY_OVERRIDE.with(|c| c.set(Some(policy)));
+    let out = fut.await;
+    EOA_POLICY_OVERRIDE.with(|c| c.set(None));
+    out
+}
+
 fn gas_fee(gas: u64, gas_price: u64) -> U256 {
     U256::from(gas).saturating_mul(U256::from(gas_price))
 }
@@ -1474,6 +1503,40 @@ impl Executor {
     /// miss so a following write updates the committed account rather than an
     /// empty one. Only the apply, produce and settle paths call it, which own
     /// the working set while they run.
+    /// TOK1B E-6: whether `addr` may hold SALT after the current step. Always on other
+    /// geneses; on TOK1B only an exempt holder or an account with code (the pending code
+    /// `pending_code` when the step wrote one, else the resident code).
+    pub(crate) fn tok1b_may_hold(&self, addr: &Address, pending_code: Option<&[u8]>) -> bool {
+        use citrate_consensus::tok1b_eoa::{exempt_holder, holder_rule_active};
+        if !holder_rule_active(eoa_policy()) || exempt_holder(&addr.0) {
+            return true;
+        }
+        match pending_code {
+            Some(code) => !code.is_empty(),
+            None => {
+                let h = self.resident_account(addr).code_hash;
+                h != Hash::default() && h != mergeset::empty_code_hash()
+            }
+        }
+    }
+
+    /// TOK1B E-6: the lowest address whose balance this transaction raised (pending write
+    /// above the resident pre-transaction balance) that may not hold SALT, if any. `None`
+    /// on every other genesis.
+    fn tok1b_codeless_gain(&self, journal: &crate::mvcc::ScratchJournal) -> Option<Address> {
+        if !citrate_consensus::tok1b_eoa::holder_rule_active(eoa_policy()) {
+            return None;
+        }
+        journal
+            .iter_writes()
+            .filter_map(|(addr, w)| w.new_balance.map(|b| (addr, b, w.new_code.as_deref())))
+            .filter(|(addr, b, code)| {
+                *b > self.resident_account(addr).balance && !self.tok1b_may_hold(addr, *code)
+            })
+            .map(|(addr, _, _)| *addr)
+            .min_by_key(|a| a.0)
+    }
+
     pub(crate) fn resident_account(&self, address: &Address) -> crate::types::AccountState {
         if !self.state_db.accounts.exists(address) {
             if let Some(account) = self.get_account_from_store(address) {
@@ -2271,9 +2334,16 @@ impl Executor {
         // previous height with it.
         self.state_db.set_root_height(height);
 
-        // (1) basic block reward — identical to the pre-§R' credit loop.
+        // (1) basic block reward — identical to the pre-§R' credit loop, except
+        // that on TOK1B a recipient without code earns nothing (E-6: it burns).
         for (addr, amount) in basic_credits {
-            if *amount > U256::zero() {
+            if *amount > U256::zero() && !self.tok1b_may_hold(addr, None) {
+                warn!(
+                    "block {height}: reward recipient 0x{} holds no code on TOK1B; \
+                     the reward burns (E-6)",
+                    hex::encode(addr.0)
+                );
+            } else if *amount > U256::zero() {
                 // SRP-S4 WP-1.2 diagnostic (env-gated): log what the reward RMW reads
                 // and whether the account was RESIDENT or a store read-through, so the
                 // producer's and a cold-sync's logs can be diffed at the wedge height.
@@ -2731,6 +2801,16 @@ impl Executor {
                 );
                 Err(ExecutionError::ExecutionPanicked(msg))
             }
+        };
+
+        // TOK1B E-6: a transaction that leaves SALT at a codeless, non-exempt
+        // address reverts (its writes are discarded below like any failure).
+        let result = match result {
+            Ok(()) => match self.tok1b_codeless_gain(&context.journal.lock()) {
+                Some(addr) => Err(ExecutionError::Tok1bCodelessHolder(hex::encode(addr.0))),
+                None => Ok(()),
+            },
+            failed => failed,
         };
 
         // DPF-VM-1 WP-8 — capture the human-readable failure reason

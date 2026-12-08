@@ -26,9 +26,13 @@
 //!
 //! The same predicate runs at mempool admission, in the node's block-body admission (a block
 //! carrying a refused transaction is invalid, whatever the PBA activation) and in
-//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses. The
-//! execution rule that no SALT ends at a codeless address (E-6) follows in a later change
-//! (design note ADR_CONSENSUS_PQ section 5).
+//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses.
+//!
+//! **E-6** is an execution rule: a transaction that leaves a higher SALT balance at an address
+//! without code (after the transaction), other than an [`exempt_holder`], reverts; and a reward
+//! to a coinbase without code is not credited (it burns), so the coinbase must hold code
+//! (a PQ account) to earn. The executor applies it ([`holder_rule_active`]); design note
+//! ADR_CONSENSUS_PQ section 5.
 //!
 //! The factory and EntryPoint addresses come from [`TOK1B_SYSTEM_TABLES`], keyed by
 //! (chain id, block-0 hash) like `tok1b_hardening::TOK1B_HARDENED_GENESES`; the genesis builder
@@ -161,6 +165,20 @@ fn pays_no_fee(tx: &Transaction) -> bool {
     tx.gas_price == 0
         && tx.max_fee_per_gas.unwrap_or(0) == 0
         && tx.max_priority_fee_per_gas.unwrap_or(0) == 0
+}
+
+/// E-6: whether the no-SALT-at-codeless-addresses rule applies. True exactly on a TOK1B
+/// genesis.
+pub fn holder_rule_active(policy: EoaPolicy) -> bool {
+    matches!(policy, EoaPolicy::Tok1b(_))
+}
+
+/// E-6: the closed list of codeless addresses that may gain SALT: the zero address (burn) and
+/// the precompile range 0x01..=0x01FF (a value transfer to a precompile is a burn, as on
+/// Ethereum). Nothing else; the reward minter is a system caller, never a holder.
+pub fn exempt_holder(addr: &[u8; 20]) -> bool {
+    let (high, low) = addr.split_at(18);
+    high.iter().all(|&b| b == 0) && u16::from_be_bytes([low[0], low[1]]) <= 0x01FF
 }
 
 /// E-4: whether the base-fee rules (class A, the class-B precheck, the priority pool,
