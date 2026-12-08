@@ -98,8 +98,7 @@ contract PQAttacker is Test {
         AaUserOp memory op = _op(abi.encodeCall(PQAccount.execute, (address(this), 1 ether, "")));
         bytes32 h = ep.getUserOpHash(op);
         uint256 k = attackerKey % 1000 + 7;
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(k, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(k, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h)));
         PQAccount.PQSig[] memory pq = new PQAccount.PQSig[](1);
         pq[0] = PQAccount.PQSig(0, PQTestKeys.pk(1), PQTestKeys.sign(1, "citrate-pq-account/v1/userop", h));
         op.signature = abi.encode(pq, abi.encodePacked(r, s, v));
@@ -123,10 +122,11 @@ contract PQAttacker is Test {
         bytes[] memory ec = new bytes[](2);
         for (uint256 i = 0; i < 2; ++i) {
             uint256 seed = PQTestKeys.pkHash(21) == gs[i] ? 21 : 22;
-            g[i] = PQAccount.PQSig(uint8(i), PQTestKeys.pk(seed), PQTestKeys.sign(seed, "citrate-pq-account/v1/recovery", d));
-            (uint8 v, bytes32 r, bytes32 s) = vm.sign(
-                attackerKey % 1000 + 11 + i, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", d))
+            g[i] = PQAccount.PQSig(
+                uint8(i), PQTestKeys.pk(seed), PQTestKeys.sign(seed, "citrate-pq-account/v1/recovery", d)
             );
+            (uint8 v, bytes32 r, bytes32 s) =
+                vm.sign(attackerKey % 1000 + 11 + i, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", d)));
             ec[i] = abi.encodePacked(r, s, v);
         }
         try acct.initiateRecovery(n, g, ec) {} catch {}

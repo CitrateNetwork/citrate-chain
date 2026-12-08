@@ -75,10 +75,10 @@ contract PQAccountGoldenTest is Test {
     }
 
     // wallet-core asserts the same values (wallet-core/tests/pq_account_golden.rs).
-    bytes32 internal constant GOLDEN_CONFIG_HASH = 0xeb6ccf2804bded7b3a9408b5e86e39b93964bb7ee4ae3e814ad194a3c9566f10;
-    address internal constant GOLDEN_ADDRESS = 0x0358ec588005131b012efb77D4401423aEA53FdC;
+    bytes32 internal constant GOLDEN_CONFIG_HASH = 0x59deabf2d9a1fdb41a4e17742e58c44f668246f848202517b19117baa9d695c9;
+    address internal constant GOLDEN_ADDRESS = 0xA9789F261025ca13198b32B7876B23c1E1854870;
     bytes32 internal constant GOLDEN_1271 = 0xa3665ec1bc9b62c7b0fe5e71dcf84cf95bbf694131ce0a3ba0efc0e5348da15b;
-    bytes32 internal constant GOLDEN_RECOVERY = 0xabec364809170646e0142e8c57e9115ea95cf5a9b03428762b869f1fb0545b87;
+    bytes32 internal constant GOLDEN_RECOVERY = 0x7db74047ac6c5299be0c53a51961db5bf0e8b2716b067f05c0f93037d03db20e;
     bytes32 internal constant GOLDEN_USEROP = 0xe5b26d710d79216df9dbbebb6ab998c262432cffe76fc12d494fbfd270973fdf;
     bytes32 internal constant GOLDEN_SIG_ENC = 0x9ee0663199a1362dfda0ea321a6520d1c2b86ffbe77452460b6927375a6dab38;
 }
