@@ -14,6 +14,7 @@
 #   producer_baseline.sh check      # print the checklist; exit 1 on any FAIL
 #   producer_baseline.sh print-unit         # the citrate-node unit template
 #   producer_baseline.sh print-disk-alert   # the disk alert script it installs
+#   producer_baseline.sh print-health-alert # the head-age / memory-pressure alert it installs
 #   producer_baseline.sh check-ufw-status < status   # verdict on `ufw status verbose`
 #
 #   ssh root@HOST 'bash -s -- apply' < scripts/ops/producer_baseline.sh
@@ -74,6 +75,10 @@
 #     signing key is checked against a pinned fingerprint before apt trusts it.
 #   - citrate-disk-alert.timer: every 5 min, logs at crit and fails its unit when
 #     any watched filesystem is at or above 80% used. Local logging only.
+#   - citrate-health-alert.timer: every minute, logs at crit and fails its unit when
+#     the node's head block is older than 60 s, its RPC does not answer, or its
+#     memory cgroup is under pressure (B20). Local logging, plus
+#     /usr/local/bin/citrate-alert.sh when that hook exists.
 #   - citrate-node.service template (identical to gen_node_config.py's unit for the
 #     default paths), installed DISABLED and not started.
 #
@@ -133,12 +138,17 @@ ExecStart=/usr/local/bin/citrate-node --config /etc/citrate/node.toml
 Restart=always
 RestartSec=5s
 LimitNOFILE=65536
-# Memory backstop sized for an 8 GB host: throttle reclaim at 6 GiB, kill at
-# 6.5 GiB (Restart=always brings the node back), and bound swap so a growing
-# node is restarted instead of thrashing the box.
-MemoryHigh=6G
+# Memory backstop sized for an 8 GB host: ONE hard limit and no throttle. At
+# MemoryMax the kernel first drops the node's page cache, then OOM-kills it, and
+# Restart=always brings it back after RestartSec. There is deliberately no
+# MemoryHigh below MemoryMax: a node that grows past MemoryHigh is held in the
+# reclaim throttle (memory.pressure near 100%) without ever reaching MemoryMax,
+# so it is never killed and never restarted: a livelock, not a recovery. No
+# swap for the node either: swapping a growing node is the same slow livelock.
+MemoryHigh=infinity
 MemoryMax=6656M
-MemorySwapMax=1G
+MemorySwapMax=0
+OOMPolicy=stop
 # Two glibc malloc arenas: with the default (8 per core) the node's RSS kept
 # creeping under sustained load from arena fragmentation; capped, it is flat.
 Environment=MALLOC_ARENA_MAX=2
@@ -189,6 +199,92 @@ for p in $PATHS; do
     echo "citrate-disk-alert: ok $mnt ${used}% used (threshold ${PCT}%)"
   fi
 done
+exit "$rc"
+EOF
+}
+
+health_alert_script() {
+  cat <<'EOF'
+#!/usr/bin/env bash
+# citrate-health-alert: log loudly when this producer's head is stale, its RPC does
+# not answer, or the node's memory cgroup is under pressure. Installed by
+# scripts/ops/producer_baseline.sh; a timer runs it every minute. Exit 1 while any
+# check alerts, so `systemctl --failed` shows it too.
+# Why (B20): a producer held in its memory throttle keeps its service "active"
+# while it produces nothing, so only the head age and memory.pressure show it.
+#   CITRATE_HEALTH_RPC           node JSON-RPC (default http://127.0.0.1:8545)
+#   CITRATE_HEAD_MAX_AGE_SECS    stale head threshold, seconds (default 60)
+#   CITRATE_MEM_PRESSURE_PCT     memory.pressure "full avg60" threshold, % (default 10)
+#   CITRATE_MEM_ANON_PCT         anonymous memory as % of memory.max (default 85)
+#   CITRATE_NODE_CGROUP          the node's cgroup directory
+#   CITRATE_ALERT_HOOK           optional executable, run as HOOK "<title>" "<body>"
+#   CITRATE_HEALTH_ALERT_SYSLOG  0 to skip logger (tests)
+set -uo pipefail
+RPC="${CITRATE_HEALTH_RPC:-http://127.0.0.1:8545}"
+MAX_AGE="${CITRATE_HEAD_MAX_AGE_SECS:-60}"
+PSI_PCT="${CITRATE_MEM_PRESSURE_PCT:-10}"
+ANON_PCT="${CITRATE_MEM_ANON_PCT:-85}"
+CG="${CITRATE_NODE_CGROUP:-/sys/fs/cgroup/system.slice/citrate-node.service}"
+HOOK="${CITRATE_ALERT_HOOK:-/usr/local/bin/citrate-alert.sh}"
+for v in "$MAX_AGE" "$PSI_PCT" "$ANON_PCT"; do
+  case "$v" in ''|*[!0-9]*) echo "citrate-health-alert: bad threshold '$v'" >&2; exit 2 ;; esac
+done
+host="$(hostname -s 2>/dev/null || echo producer)"
+rc=0
+alert() {
+  local msg="HEALTH ALERT $host: $1"
+  echo "$msg" >&2
+  if [ "${CITRATE_HEALTH_ALERT_SYSLOG:-1}" != 0 ]; then
+    logger -p user.crit -t citrate-health-alert -- "$msg" || true
+  fi
+  if [ -x "$HOOK" ]; then
+    "$HOOK" "citrate-health-alert $host" "$1" >/dev/null 2>&1 || true
+  fi
+  rc=1
+}
+
+# 1. Head age, from the node's own latest block.
+body='{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}'
+resp="$(curl -s -m 5 -H 'content-type: application/json' --data "$body" "$RPC" 2>/dev/null || true)"
+ts_hex="$(printf '%s' "$resp" | grep -o '"timestamp" *: *"0x[0-9a-fA-F]*"' | head -n1 | grep -o '0x[0-9a-fA-F]*' || true)"
+if [ -z "$ts_hex" ]; then
+  alert "node RPC $RPC gave no latest block within 5 s (node down, wedged or throttled)"
+else
+  ts=$((ts_hex))
+  [ "$ts" -gt 100000000000 ] && ts=$((ts / 1000))  # milliseconds, not seconds
+  now="$(date +%s)"
+  age=$((now - ts))
+  if [ "$age" -gt "$MAX_AGE" ]; then
+    alert "head block is ${age}s old (threshold ${MAX_AGE}s): the chain is not advancing here"
+  else
+    echo "citrate-health-alert: ok head age ${age}s (threshold ${MAX_AGE}s)"
+  fi
+fi
+
+# 2. Memory pressure and anonymous memory of the node's cgroup.
+if [ -r "$CG/memory.pressure" ]; then
+  full60="$(awk '$1 == "full" { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub(/^avg60=/, "", $i); print $i } }' "$CG/memory.pressure")"
+  full60="${full60%%.*}"
+  if [ -n "$full60" ] && [ "$full60" -ge "$PSI_PCT" ]; then
+    alert "node memory.pressure full avg60=${full60}% (threshold ${PSI_PCT}%): the node is stalled on memory"
+  else
+    echo "citrate-health-alert: ok memory pressure full avg60=${full60:-?}%"
+  fi
+  max="$(cat "$CG/memory.max" 2>/dev/null || echo max)"
+  anon="$(awk '$1 == "anon" { print $2 }' "$CG/memory.stat" 2>/dev/null || true)"
+  case "$max" in ''|max|*[!0-9]*) ;; *)
+    if [ -n "$anon" ]; then
+      pct=$((anon * 100 / max))
+      if [ "$pct" -ge "$ANON_PCT" ]; then
+        alert "node anonymous memory $((anon / 1048576)) MiB is ${pct}% of MemoryMax $((max / 1048576)) MiB (threshold ${ANON_PCT}%): plan a restart"
+      else
+        echo "citrate-health-alert: ok node anon memory ${pct}% of MemoryMax"
+      fi
+    fi ;;
+  esac
+else
+  echo "citrate-health-alert: no cgroup at $CG (node not running?)" >&2
+fi
 exit "$rc"
 EOF
 }
@@ -994,6 +1090,34 @@ EOF
   note "timer $(systemctl is-active citrate-disk-alert.timer), threshold ${DISK_ALERT_PCT}%"
 }
 
+apply_health_alert() {
+  echo "[health alert]"
+  put_file /usr/local/sbin/citrate-health-alert 0755 root:root < <(health_alert_script)
+  put_file /etc/systemd/system/citrate-health-alert.service 0644 root:root <<'EOF'
+[Unit]
+Description=Citrate producer health alert (stale head, RPC down, memory pressure)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/citrate-health-alert
+EOF
+  put_file /etc/systemd/system/citrate-health-alert.timer 0644 root:root <<'EOF'
+[Unit]
+Description=Run citrate-health-alert every minute
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now citrate-health-alert.timer >/dev/null 2>&1
+  note "timer $(systemctl is-active citrate-health-alert.timer)"
+}
+
 apply_unit_template() {
   echo "[citrate-node unit template]"
   if [ ! -e "$R$UNIT_PATH" ]; then
@@ -1023,6 +1147,7 @@ do_apply() {
   apply_firewall
   apply_monitoring
   apply_disk_alert
+  apply_health_alert
   apply_unit_template
   if [ "${#CHANGED[@]}" -eq 0 ]; then
     echo "changed: nothing (already converged)"
@@ -1135,6 +1260,9 @@ do_check() {
     row WARN disk-usage "at or above ${DISK_ALERT_PCT}% on a watched path"
   fi
 
+  ok_if health-alert "timer active (stale head > 60 s, RPC down, memory pressure)" \
+    sh -c 'systemctl is-active --quiet citrate-health-alert.timer && systemctl is-enabled --quiet citrate-health-alert.timer && [ -x /usr/local/sbin/citrate-health-alert ]'
+
   if [ ! -e "$UNIT_PATH" ]; then
     row FAIL node-unit "$UNIT_PATH missing"
   elif unit_template | cmp -s - "$UNIT_PATH"; then
@@ -1185,6 +1313,7 @@ case "$CMD" in
   check) do_check ;;
   print-unit) unit_template ;;
   print-disk-alert) disk_alert_script ;;
+  print-health-alert) health_alert_script ;;
   check-ufw-status) check_ufw_status ;;
-  *) echo "usage: $0 apply|check [--ssh-from CIDR[,CIDR]] | print-unit | print-disk-alert | check-ufw-status [--ssh-from ...]" >&2; exit 2 ;;
+  *) echo "usage: $0 apply|check [--ssh-from CIDR[,CIDR]] | print-unit | print-disk-alert | print-health-alert | check-ufw-status [--ssh-from ...]" >&2; exit 2 ;;
 esac
