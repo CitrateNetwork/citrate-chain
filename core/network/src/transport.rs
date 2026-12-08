@@ -77,6 +77,14 @@ fn inbound_accept_permitted(rl: &Mutex<HashMap<IpAddr, (Instant, u32)>>, ip: IpA
     }
 }
 
+/// Longest a connection may spend in the pre-registration stage: the Noise
+/// handshake plus the Hello/HelloAck exchange, from the moment the
+/// per-connection task starts until the peer is registered. One deadline covers
+/// the whole stage, inbound and outbound, so a peer that stops part-way (sends
+/// nothing, stops after Noise message 1, or never sends its Hello) is dropped
+/// and its task, socket and buffers are released. Node-local: no wire change.
+pub const PRE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Parameters sent during handshake.
 #[derive(Debug, Clone)]
 pub struct HandshakeParams {
