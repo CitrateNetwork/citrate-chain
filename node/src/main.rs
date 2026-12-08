@@ -654,6 +654,7 @@ async fn node_main() -> Result<()> {
             citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+            citrate_execution::tok1b_exec::init_for_genesis(chain_id, g);
             citrate_execution::storage_root_hardening::init_for_genesis(
                 chain_id,
                 g,
@@ -1927,6 +1928,15 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             "Supply hardening fork not scheduled (source: {}); legacy rules",
             supply_source
         ),
+    }
+    // TOK1B execution rule (plain transfers to code accounts run the EVM call
+    // path), keyed to the loaded genesis; off on r1006/r1007 and every genesis
+    // without an entry in `tok1b_exec::TOK1B_EXEC_GENESES`.
+    if citrate_execution::tok1b_exec::init_for_genesis(
+        config.chain.chain_id,
+        running_genesis.as_ref(),
+    ) {
+        info!("TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path");
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until

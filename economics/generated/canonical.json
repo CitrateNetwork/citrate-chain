@@ -46,10 +46,12 @@
       "burn_share_bps": 5000,
       "buy_and_burn_band_bps": 200,
       "buy_and_burn_max_delay_seconds": 86400,
+      "inference_provider_min_stake_grains": 100000000000000000,
       "marketplace_fee_bps": 1000,
       "marketplace_fee_max_bps": 1500,
       "marketplace_fee_min_bps": 0,
       "marketplace_fee_step_bps": 100,
+      "model_registration_fee_grains": 100000000000000,
       "stakers_share_bps": 2500,
       "treasury_share_bps": 2500
     },
@@ -283,13 +285,7 @@
       "invariants": "INV-O1, INV-F4",
       "meaning": "TWAP window of the SALT_USD quote feed and COMPUTE_USD (quotes, credits, clearing, buy-and-burn band)",
       "unit": "seconds"
-    },
-    "treasury_timelock_seconds": {
-      "consumers": "E2-5 Treasury constructor (delay), genesis builder",
-      "invariants": "INV-T2, INV-T1",
-      "meaning": "delay between queueing a treasury spend and executing it; separate from the governance timelock",
-      "unit": "seconds"
     }
   },
-  "source_sha256": "2fe5dee57868404332e023f7aab64af346d12df34b27c4f6e32fcef85dfa6c2a"
+  "source_sha256": "7232c288276dc4dff86e598834128c0df7b39cee372fe52489e4bd8976b660d8"
 }

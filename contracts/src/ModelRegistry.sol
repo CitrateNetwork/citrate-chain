@@ -4,6 +4,7 @@
 pragma solidity ^0.8.26;
 
 import {InitialAdmin} from "./lib/InitialAdmin.sol";
+import {SaltEconomics as E} from "./lib/SaltEconomics.sol";
 
 import "./interfaces/IModelRegistry.sol";
 import "./lib/AccessControl.sol";
@@ -47,7 +48,10 @@ contract ModelRegistry is IModelRegistry, AccessControl, ReentrancyGuard {
     
     bytes32[] public allModelHashes;
     uint256 public totalModels;
-    uint256 public constant REGISTRATION_FEE = 0.1 ether; // 0.1 LATT
+    /// @notice Registration fee in grains, from the generated SaltEconomics constants
+    ///         (salt-economics.toml fees.model_registration_fee_grains: 0.0001 SALT, the 1T-era
+    ///         0.1 / 1,000; owner L5 Q2, SALT SUPPLY SCALE).
+    uint256 public constant REGISTRATION_FEE = E.FEES_MODEL_REGISTRATION_FEE_GRAINS;
     
     // Events
     event ModelRegistered(

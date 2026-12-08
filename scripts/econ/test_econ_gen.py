@@ -154,10 +154,53 @@ class EconConfig(unittest.TestCase):
                      "oracle_committee_min_members", "oracle_committee_quorum_bps",
                      "oracle_committee_min_quorum_count", "oracle_committee_max_term_seconds"}
         self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
-                                                "emission_topup_trigger_floor_max",
-                                                "treasury_timelock_seconds"} | oracle_v2)
+                                                "emission_topup_trigger_floor_max"} | oracle_v2)
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
             self.assertNotIn(k, c["emission"])
+
+    # X20 (owner L5 Q2, SALT SUPPLY SCALE): block-0 marketplace amounts are exactly 1/1000 of the
+    # 1T-era values and nonzero.
+    def test_block0_marketplace_amounts_scaled(self):
+        f = self.cfg["fees"]
+        grain = 10 ** self.cfg["units"]["decimals"]
+        self.assertEqual(f["model_registration_fee_grains"] * 1000, grain // 10)        # was 0.1 SALT
+        self.assertEqual(f["inference_provider_min_stake_grains"] * 1000, 100 * grain)  # was 100 SALT
+        self.assertGreater(f["model_registration_fee_grains"], 0)
+        self.assertGreater(f["inference_provider_min_stake_grains"], 0)
+
+    # Lead decision 2026-11-30: the treasury delay is governance.timelock_seconds.
+    def test_separate_treasury_delay_refused(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertNotIn("treasury_timelock_seconds", self.cfg["open"]["key"])
+        self.bad(lambda c: c["open"]["key"].update(treasury_timelock_seconds=dict(meta)), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(timelock_seconds=1), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(delay_seconds=1), "no separate treasury delay")
+
+    # TOK-REV-9 P3 on #565: the delay guard is an allowlist, not a name match, so a delay under
+    # any other name (spend_wait, cooldown, ...) is refused too.
+    def test_treasury_keys_need_an_allowlist_entry(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertEqual(eg.TREASURY_SCALAR_ALLOWLIST, frozenset())
+        self.assertEqual(eg.TREASURY_OPEN_KEY_ALLOWLIST, frozenset())
+        for name in ("treasury_spend_wait_seconds", "treasury_cooldown_seconds", "treasury_x"):
+            self.bad(lambda c, n=name: c["open"]["key"].update({n: dict(meta)}), "not on the treasury allowlist")
+        for name, value in (("spend_wait_seconds", 1), ("cooldown_blocks", 10)):
+            self.bad(lambda c, n=name, v=value: c["treasury"].update({n: v}), "not on the treasury allowlist")
+        # A bool or string is refused too (since #588 the type check may refuse it first).
+        for name, value in (("enabled", True), ("label", "x")):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["treasury"][name] = value
+            with self.assertRaises(eg.EconError):
+                eg.validate(cfg)
+        # The allowlist is the only way in: an allowlisted name passes the guard.
+        cfg = copy.deepcopy(self.cfg)
+        cfg["treasury"]["spend_wait_seconds"] = 1
+        orig = eg.TREASURY_SCALAR_ALLOWLIST
+        try:
+            eg.TREASURY_SCALAR_ALLOWLIST = frozenset({"spend_wait_seconds"})
+            eg.validate_treasury(cfg)
+        finally:
+            eg.TREASURY_SCALAR_ALLOWLIST = orig
 
     def test_owner_value_relations_bite(self):
         cases = [
@@ -174,6 +217,8 @@ class EconConfig(unittest.TestCase):
             (lambda c: c["oracle"].update(committee_min_members=2), ">= 3"),
             (lambda c: c["oracle"].update(committee_quorum_bps=5_000), "strict majority"),
             (lambda c: c["oracle"].update(committee_min_members=4, committee_min_quorum_count=2), "over half"),
+            (lambda c: c["fees"].update(model_registration_fee_grains=0), "must be >= 1"),
+            (lambda c: c["fees"].pop("inference_provider_min_stake_grains"), "inference_provider_min_stake_grains: missing"),
         ]
         for mutate, needle in cases:
             with self.subTest(needle=needle):
