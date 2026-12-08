@@ -22,6 +22,7 @@ pub mod exact_code;
 pub mod mpt_state_root;
 pub mod storage_root_hardening;
 pub mod supply_hardening;
+pub mod tok1b_exec;
 
 /// PBA-L1a-003: consensus-affecting cargo features of THIS build of the
 /// execution crate. Dependent binaries assert on these at compile time (a

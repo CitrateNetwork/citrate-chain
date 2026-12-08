@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # salt_supply_tripwire.sh — keep the contracts' SALT supply basis on the canon.
 #
-# Two checks:
+# Three checks:
+#   0. (TOK1B E0-5) `TOTAL_SUPPLY` in core/economics/src/lib.rs equals
+#      supply.max_supply_salt in economics/salt-economics.toml, the one source of
+#      truth for the 1B SALT genesis (planset tok1b-mainnet 03).
 #   1. contracts/src/lib/SaltSupply.sol TOTAL_SUPPLY equals `TOTAL_SUPPLY` in
 #      core/economics/src/lib.rs (whole SALT; the Solidity side is `<n> ether`).
 #   2. No deploy script under contracts/script passes a numeric literal as
@@ -28,6 +31,21 @@ check_constant() {
   [ -n "$r" ] || { echo "$rs: TOTAL_SUPPLY not found"; return 1; }
   [ -n "$s" ] || { echo "$sol: TOTAL_SUPPLY (<n> ether) not found"; return 1; }
   [ "$r" = "$s" ] || { echo "SaltSupply.TOTAL_SUPPLY ($s ether) != core/economics TOTAL_SUPPLY ($r)"; return 1; }
+  return 0
+}
+
+# check_canon <root> ; core/economics TOTAL_SUPPLY must equal the TOML's max supply
+check_canon() {
+  local rs toml r t
+  rs="$1/core/economics/src/lib.rs"; toml="$1/economics/salt-economics.toml"
+  [ -f "$toml" ] || { echo "missing $toml"; return 1; }
+  t="$(sed -nE 's/^max_supply_salt = ([0-9_]+).*/\1/p' "$toml" | head -1 | norm)"
+  [ -n "$t" ] || { echo "$toml: supply.max_supply_salt not found"; return 1; }
+  if grep -qE '^pub const TOTAL_SUPPLY: u128 = generated::SUPPLY_MAX_SUPPLY_SALT;' "$rs"; then
+    return 0   # derived from the generated constant, which the econ parity tripwire pins
+  fi
+  r="$(sed -nE 's/^pub const TOTAL_SUPPLY: u128 = ([0-9_]+);.*/\1/p' "$rs" | head -1 | norm)"
+  [ "$r" = "$t" ] || { echo "core/economics TOTAL_SUPPLY (${r:-?}) != salt-economics.toml max_supply_salt ($t)"; return 1; }
   return 0
 }
 
@@ -59,14 +77,15 @@ check_literals() {
   return 0
 }
 
-scan() { local rc=0; check_constant "$1" || rc=1; check_literals "$1" || rc=1; return $rc; }
+scan() { local rc=0; check_canon "$1" || rc=1; check_constant "$1" || rc=1; check_literals "$1" || rc=1; return $rc; }
 
 self_test() {
   local d rc=0
   d="$(mktemp -d)"; trap 'rm -rf "${d:?}"' RETURN
-  mkdir -p "$d/core/economics/src" "$d/contracts/src/lib" "$d/contracts/script"
-  printf 'pub const TOTAL_SUPPLY: u128 = 1_000_000_000_000;\n' > "$d/core/economics/src/lib.rs"
-  printf 'library SaltSupply {\n    uint256 internal constant TOTAL_SUPPLY = 1_000_000_000_000 ether;\n}\n' > "$d/contracts/src/lib/SaltSupply.sol"
+  mkdir -p "$d/core/economics/src" "$d/contracts/src/lib" "$d/contracts/script" "$d/economics"
+  printf '[supply]\nmax_supply_salt = 1_000_000_000    # INV-S1\n' > "$d/economics/salt-economics.toml"
+  printf 'pub const TOTAL_SUPPLY: u128 = 1_000_000_000;\n' > "$d/core/economics/src/lib.rs"
+  printf 'library SaltSupply {\n    uint256 internal constant TOTAL_SUPPLY = 1_000_000_000 ether;\n}\n' > "$d/contracts/src/lib/SaltSupply.sol"
   cat > "$d/contracts/script/Ok.s.sol" <<'SOL'
 contract S { function f() external {
   TreasuryGovernor g = new TreasuryGovernor{salt: Salts.salt("TreasuryGovernor")}(
@@ -78,9 +97,12 @@ contract S { function f() external {
 SOL
   scan "$d" >/dev/null || { echo "self-test: flagged a clean tree"; rc=1; }
   # negative controls: each must be caught
-  printf 'pub const TOTAL_SUPPLY: u128 = 1_000_000_000;\n' > "$d/core/economics/src/lib.rs"
-  check_constant "$d" >/dev/null && { echo "self-test: missed a Rust/Solidity supply drift"; rc=1; }
   printf 'pub const TOTAL_SUPPLY: u128 = 1_000_000_000_000;\n' > "$d/core/economics/src/lib.rs"
+  check_constant "$d" >/dev/null && { echo "self-test: missed a Rust/Solidity supply drift"; rc=1; }
+  check_canon "$d" >/dev/null && { echo "self-test: missed core/economics at 1T against the 1B canon"; rc=1; }
+  printf 'pub const TOTAL_SUPPLY: u128 = generated::SUPPLY_MAX_SUPPLY_SALT;\n' > "$d/core/economics/src/lib.rs"
+  check_canon "$d" >/dev/null || { echo "self-test: refused TOTAL_SUPPLY derived from the generated constant"; rc=1; }
+  printf 'pub const TOTAL_SUPPLY: u128 = 1_000_000_000;\n' > "$d/core/economics/src/lib.rs"
   cat > "$d/contracts/script/Bad1.s.sol" <<'SOL'
 contract B { function f() external {
   new TreasuryGovernor{salt: Salts.salt("TreasuryGovernor")}(
@@ -99,7 +121,7 @@ SOL
 
 if [ "${1:-}" = "--self-test" ]; then self_test; exit $?; fi
 if ! scan "$REPO_ROOT"; then
-  echo "salt-supply tripwire: FAILED (pass SaltSupply.TOTAL_SUPPLY; keep it equal to core/economics TOTAL_SUPPLY)"
+  echo "salt-supply tripwire: FAILED (TOTAL_SUPPLY = salt-economics.toml max supply; pass SaltSupply.TOTAL_SUPPLY; keep it equal to core/economics TOTAL_SUPPLY)"
   exit 1
 fi
 echo "salt-supply tripwire: clean"

@@ -81,6 +81,10 @@ INCLUDED_DATA = ["contracts/addresses/r1007/40204.json"]
 FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST, WORKFLOW]
 OPTIONAL_FILES = ["rust-toolchain"] + INCLUDED_DATA
 PREFIXES = ["scripts/genesis/"]
+# Vendored third-party crates (third_party/plonky3, B21): byte-pinned copies whose lib.rs files
+# include_str! their README.md as crate docs. Inside a vendored crate every file is in the set,
+# Markdown included, so the include is placed and a README edit is a declared change.
+VENDORED = "third_party/"
 CARGO_CONFIG = re.compile(r"(?:.*/)?\.cargo/config(?:\.toml)?")
 CRATE_SKIP = ("tests/", "benches/", "examples/")
 
@@ -205,7 +209,11 @@ def membership(crate_dirs):
         for cd in crate_dirs:
             if p.startswith(cd):
                 rel = p[len(cd):]
-                return not (rel.startswith(CRATE_SKIP) or p.endswith((".md", "_tests.rs", "_test.rs")))
+                if rel.startswith(CRATE_SKIP):
+                    return False
+                if cd.startswith(VENDORED):
+                    return True
+                return not p.endswith((".md", "_tests.rs", "_test.rs"))
         return False
 
     return in_set
@@ -569,9 +577,10 @@ def _lock(extra_ver="1.0.0", outside_ver="2.0.0"):
     pkgs = [(n, [] if n == "citrate-consensus" else ["citrate-consensus"]) for n in ROOT_CRATES]
     out = "version = 3\n\n"
     for name, deps in pkgs:
-        deps = deps + (["sha3"] if name == "citrate-consensus" else [])
+        deps = deps + (["sha3", "vend"] if name == "citrate-consensus" else [])
         out += f'[[package]]\nname = "{name}"\nversion = "0.1.0"\ndependencies = [\n'
         out += "".join(f' "{x}",\n' for x in deps) + "]\n\n"
+    out += '[[package]]\nname = "vend"\nversion = "0.8.0"\n\n'
     out += f'[[package]]\nname = "sha3"\nversion = "{extra_ver}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "aa"\n\n'
     out += f'[[package]]\nname = "unrelated-tool"\nversion = "{outside_ver}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "bb"\n'
     return out
@@ -588,6 +597,9 @@ def _fixture(d):
         _write(d, f"core/{sub}/src/lib.rs", f"// {name}\npub const X: u64 = 1;\n")
         _write(d, f"core/{sub}/tests/t.rs", "#[test]\nfn t() {}\n")
         _write(d, f"core/{sub}/README.md", "# crate\n")
+    _write(d, "third_party/vend/Cargo.toml", '[package]\nname = "vend"\nversion = "0.8.0"\n')
+    _write(d, "third_party/vend/src/lib.rs", '#![doc = include_str!("../README.md")]\npub const V: u8 = 1;\n')
+    _write(d, "third_party/vend/README.md", "# vendored\n")
     for f in NODE_FILES:
         if not f.endswith(".toml") and not f.endswith("build.rs"):
             _write(d, f, "// node\n")
@@ -707,6 +719,7 @@ def self_test():
             ("toolchain", "rust-toolchain.toml", '[toolchain]\nchannel = "1.101.0"\n', None),
             ("in-closure lock bump", "Cargo.lock", _lock(extra_ver="1.0.1"), None),
             ("file mode", "core/execution/src/lib.rs", "// citrate-execution\npub const X: u64 = 1;\n", 0o755),
+            ("vendored crate README (included as crate docs)", "third_party/vend/README.md", "# vendored 2\n", None),
             ("the checker itself", SELF, open(os.path.abspath(__file__), encoding="utf-8").read() + "# x\n", None),
         ]:
             head = _git(d, "rev-parse", "HEAD")
