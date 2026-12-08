@@ -221,6 +221,13 @@ impl Executor {
         {
             return false;
         }
+        // A listed address without code is a wrong table entry: never call it (a call would
+        // touch accounts and report success with nothing recorded).
+        let code = self.resident_account(&Address(registry)).code_hash;
+        if code == Hash::default() || code == empty_code_hash() {
+            warn!("TOK1B: genesis-hash recorder 0x{} has no code; not called", hex::encode(registry));
+            return false;
+        }
         let value_semantics = crate::executor::value_semantics_at(height);
         let block_ctx = self.get_block_context();
         let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
