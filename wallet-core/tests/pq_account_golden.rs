@@ -29,6 +29,7 @@ fn golden_config() -> AccountConfig {
         guardians: vec![[0x33; 32]],
         guardian_threshold: 1,
         recovery_delay: 7 * 86_400,
+        guardian_cosigners: vec![h20("0000000000000000000000000000000000006a01")],
     }
 }
 
@@ -41,7 +42,7 @@ fn config_hash_matches_contract() {
     c.validate().expect("valid");
     assert_eq!(
         hex::encode(c.config_hash()),
-        "eb6ccf2804bded7b3a9408b5e86e39b93964bb7ee4ae3e814ad194a3c9566f10"
+        "59deabf2d9a1fdb41a4e17742e58c44f668246f848202517b19117baa9d695c9"
     );
 }
 
@@ -55,7 +56,7 @@ fn factory_address_matches_contract() {
         &golden_config(),
         &salt,
     );
-    assert_eq!(hex::encode(a), "0358ec588005131b012efb77d4401423aea53fdc");
+    assert_eq!(hex::encode(a), "a9789f261025ca13198b32b7876b23c1e1854870");
 }
 
 #[test]
@@ -72,7 +73,7 @@ fn erc1271_and_recovery_digests_match_contract() {
             0,
             &golden_config().config_hash()
         )),
-        "abec364809170646e0142e8c57e9115ea95cf5a9b03428762b869f1fb0545b87"
+        "7db74047ac6c5299be0c53a51961db5bf0e8b2716b067f05c0f93037d03db20e"
     );
 }
 
@@ -205,6 +206,43 @@ fn config_validation_mirrors_contract_codes() {
     let mut c = ok.clone();
     c.guardians = vec![[0x22; 32]];
     assert_eq!(code(&c), 10);
+    let mut c = ok.clone();
+    c.guardian_cosigners.clear();
+    assert_eq!(code(&c), 11);
+    let mut c = ok.clone();
+    c.guardian_cosigners = vec![[0; 20]];
+    assert_eq!(code(&c), 12);
+}
+
+#[test]
+fn genesis_holder_shape_is_enforced() {
+    let g = |i: u8| [i; 32];
+    let holder = AccountConfig {
+        signers: (1..=5).map(g).collect(),
+        threshold: 3,
+        mode: Mode::Hybrid,
+        ecdsa_cosigner: [0xc0; 20],
+        guardians: (6..=8).map(g).collect(),
+        guardian_threshold: 2,
+        recovery_delay: 14 * 86_400,
+        guardian_cosigners: vec![[0x61; 20], [0x62; 20], [0x63; 20]],
+    };
+    holder.validate_genesis_holder().expect("owner round 3 shape");
+    let mut c = holder.clone();
+    c.guardians.clear();
+    c.guardian_cosigners.clear();
+    c.guardian_threshold = 0;
+    c.recovery_delay = 0;
+    assert!(c.validate_genesis_holder().is_err(), "guardian-less holder refused (PQB-12)");
+    let mut c = holder.clone();
+    c.recovery_delay = 7 * 86_400;
+    assert!(c.validate_genesis_holder().is_err(), "14-day timelock");
+    let mut c = holder.clone();
+    c.threshold = 2;
+    assert!(c.validate_genesis_holder().is_err(), "3-of-5");
+    let single = AccountConfig::single([1; 32], Mode::Hybrid, [0xc0; 20]);
+    single.validate().expect("a user account may have no guardians");
+    assert!(single.validate_genesis_holder().is_err());
 }
 
 #[cfg(feature = "native")]

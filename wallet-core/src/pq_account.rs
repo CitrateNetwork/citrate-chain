@@ -218,6 +218,9 @@ pub struct AccountConfig {
     pub guardians: Vec<[u8; 32]>,
     pub guardian_threshold: u8,
     pub recovery_delay: u32,
+    /// D1: each guardian's classical co-signer (same order as `guardians`); a
+    /// guardian approval needs its ML-DSA signature AND this key's signature.
+    pub guardian_cosigners: Vec<[u8; 20]>,
 }
 
 /// Contract limits (`PQAccount.MAX_SIGNERS`, `MAX_GUARDIANS`, delays).
@@ -227,7 +230,9 @@ pub const MIN_RECOVERY_DELAY: u32 = 2 * 86_400;
 pub const MAX_RECOVERY_DELAY: u32 = 90 * 86_400;
 
 impl AccountConfig {
-    /// A single-key account with no guardians.
+    /// A single-key account with no guardians. Without guardians a lost key is
+    /// unrecoverable: wallets must warn (PQB-12), and a genesis holder is refused
+    /// ([`Self::validate_genesis_holder`]).
     pub fn single(signer: [u8; 32], mode: Mode, ecdsa_cosigner: [u8; 20]) -> Self {
         Self {
             signers: vec![signer],
@@ -237,6 +242,7 @@ impl AccountConfig {
             guardians: Vec::new(),
             guardian_threshold: 0,
             recovery_delay: 0,
+            guardian_cosigners: Vec::new(),
         }
     }
 
@@ -244,8 +250,41 @@ impl AccountConfig {
     /// increasing). Duplicates stay and are refused by [`Self::validate`].
     pub fn normalized(mut self) -> Self {
         self.signers.sort_unstable();
-        self.guardians.sort_unstable();
+        let mut pairs: Vec<([u8; 32], [u8; 20])> = self
+            .guardians
+            .iter()
+            .copied()
+            .zip(self.guardian_cosigners.iter().copied())
+            .collect();
+        if pairs.len() == self.guardians.len() && pairs.len() == self.guardian_cosigners.len() {
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            self.guardians = pairs.iter().map(|p| p.0).collect();
+            self.guardian_cosigners = pairs.iter().map(|p| p.1).collect();
+        } else {
+            self.guardians.sort_unstable();
+        }
         self
+    }
+
+    /// Owner round 3 (2026-12-08): a genesis allocation holder is HYBRID, 3-of-5
+    /// signers, 3 hybrid guardians with a 2-of-3 or 3-of-3 guardian threshold, and a
+    /// 14-day recovery timelock. Also runs [`Self::validate`].
+    pub fn validate_genesis_holder(&self) -> Result<(), WalletError> {
+        self.validate()?;
+        let bad = |what: &str| Err(WalletError::KeyGeneration(format!("not a genesis holder config: {what}")));
+        if self.mode != Mode::Hybrid {
+            return bad("mode must be HYBRID");
+        }
+        if self.signers.len() != 5 || self.threshold != 3 {
+            return bad("signers must be 3-of-5");
+        }
+        if self.guardians.len() != 3 || self.guardian_threshold < 2 {
+            return bad("needs 3 hybrid guardians, threshold >= 2");
+        }
+        if self.recovery_delay != 14 * 86_400 {
+            return bad("recovery timelock must be 14 days");
+        }
+        Ok(())
     }
 
     /// The same rules as `PQAccount._validateConfig`, with the same codes, so
@@ -282,6 +321,12 @@ impl AccountConfig {
         if self.guardians.iter().any(|g| self.signers.contains(g)) {
             return bad(10);
         }
+        if self.guardian_cosigners.len() != ng {
+            return bad(11);
+        }
+        if self.guardian_cosigners.iter().any(|c| *c == zero) {
+            return bad(12);
+        }
         if ng == 0 {
             if self.guardian_threshold != 0 {
                 return bad(8);
@@ -302,18 +347,19 @@ impl AccountConfig {
 
     /// `PQAccount.configHash(cfg)`: keccak256(abi.encode(CONFIG_TAG, signers,
     /// threshold, uint8(mode), ecdsaCosigner, guardians, guardianThreshold,
-    /// recoveryDelay)).
+    /// recoveryDelay, guardianCosigners)).
     pub fn config_hash(&self) -> [u8; 32] {
-        let head_words = 8usize;
+        let head_words = 9usize;
         let signers_off = head_words * 32;
         // Lists are bounded by MAX_SIGNERS / MAX_GUARDIANS in practice; saturating
         // arithmetic keeps the encoder total for any input.
         let guardians_off = signers_off
             .saturating_add(32usize.saturating_mul(self.signers.len().saturating_add(1)));
-        let mut out = Vec::with_capacity(
-            guardians_off
-                .saturating_add(32usize.saturating_mul(self.guardians.len().saturating_add(1))),
-        );
+        let cosigners_off = guardians_off
+            .saturating_add(32usize.saturating_mul(self.guardians.len().saturating_add(1)));
+        let mut out = Vec::with_capacity(cosigners_off.saturating_add(
+            32usize.saturating_mul(self.guardian_cosigners.len().saturating_add(1)),
+        ));
         out.extend_from_slice(&config_tag());
         out.extend_from_slice(&word_usize(signers_off));
         out.extend_from_slice(&word_u64(u64::from(self.threshold)));
@@ -322,6 +368,7 @@ impl AccountConfig {
         out.extend_from_slice(&word_usize(guardians_off));
         out.extend_from_slice(&word_u64(u64::from(self.guardian_threshold)));
         out.extend_from_slice(&word_u64(u64::from(self.recovery_delay)));
+        out.extend_from_slice(&word_usize(cosigners_off));
         out.extend_from_slice(&word_usize(self.signers.len()));
         for s in &self.signers {
             out.extend_from_slice(s);
@@ -329,6 +376,10 @@ impl AccountConfig {
         out.extend_from_slice(&word_usize(self.guardians.len()));
         for g in &self.guardians {
             out.extend_from_slice(g);
+        }
+        out.extend_from_slice(&word_usize(self.guardian_cosigners.len()));
+        for c in &self.guardian_cosigners {
+            out.extend_from_slice(&word_address(c));
         }
         keccak(&out)
     }
