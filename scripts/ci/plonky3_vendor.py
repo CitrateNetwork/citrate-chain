@@ -65,7 +65,9 @@ CURVE_PREFIX = (
     "secp", "starknet-curve", "kzg", "snark-verifier", "plonky2",
 )
 
-SKIP_DIRS = {"tests", "benches", "examples", "testdata"}
+# testdata/ is kept: p3-keccak's src/nist_tests.rs (a #[cfg(test)] module) include_str!s it,
+# and the consensus fingerprint places every include of a crate in the closure.
+SKIP_DIRS = {"tests", "benches", "examples"}
 SKIP_FILES = {".cargo-checksum.json", "Cargo.toml.orig", "generate_constants.py",
               ".cargo_vcs_info.json"}
 
