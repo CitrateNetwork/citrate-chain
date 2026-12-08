@@ -23,13 +23,19 @@ fn h20(s: &str) -> [u8; 20] {
 fn golden_config() -> AccountConfig {
     AccountConfig {
         signers: vec![[0x11; 32], [0x22; 32]],
+        signer_cosigners: vec![
+            h20("000000000000000000000000000000000000c051"),
+            h20("000000000000000000000000000000000000c052"),
+        ],
         threshold: 2,
         mode: Mode::Hybrid,
-        ecdsa_cosigner: h20("000000000000000000000000000000000000c051"),
-        guardians: vec![[0x33; 32]],
-        guardian_threshold: 1,
-        recovery_delay: 7 * 86_400,
-        guardian_cosigners: vec![h20("0000000000000000000000000000000000006a01")],
+        guardians: vec![[0x33; 32], [0x44; 32]],
+        guardian_cosigners: vec![
+            h20("0000000000000000000000000000000000006a01"),
+            h20("0000000000000000000000000000000000006a02"),
+        ],
+        guardian_threshold: 2,
+        recovery_delay: 14 * 86_400,
     }
 }
 
@@ -42,7 +48,7 @@ fn config_hash_matches_contract() {
     c.validate().expect("valid");
     assert_eq!(
         hex::encode(c.config_hash()),
-        "59deabf2d9a1fdb41a4e17742e58c44f668246f848202517b19117baa9d695c9"
+        "99815600fe3815718a957b2c2ca12d8af08ef684cc9322a4c152cb2540975c8b"
     );
 }
 
@@ -56,7 +62,7 @@ fn factory_address_matches_contract() {
         &golden_config(),
         &salt,
     );
-    assert_eq!(hex::encode(a), "a9789f261025ca13198b32b7876b23c1e1854870");
+    assert_eq!(hex::encode(a), "5ad411c52af440461adc66c13078afb6801ba843");
 }
 
 #[test]
@@ -73,7 +79,7 @@ fn erc1271_and_recovery_digests_match_contract() {
             0,
             &golden_config().config_hash()
         )),
-        "7db74047ac6c5299be0c53a51961db5bf0e8b2716b067f05c0f93037d03db20e"
+        "e27001220f184c8a2ea08d07d7c0680513d4d44cf0056e9dab927c7dbab5beed"
     );
 }
 
@@ -112,18 +118,20 @@ fn signature_encoding_matches_abi_encode() {
             index: 1,
             public_key: vec![0u8; 33],
             signature: vec![0xff],
+            ecdsa: vec![0xd1],
         },
         PqSigPart {
             index: 0,
             public_key: vec![1, 2, 3, 4],
             signature: vec![0x0a, 0x0b],
+            ecdsa: vec![0xc0, 0xc0, 0xc0],
         },
     ];
-    let enc = encode_signature(&parts, &[0xc0, 0xc0, 0xc0]);
-    assert_eq!(enc.len(), 704);
+    let enc = encode_signature(&parts);
+    assert_eq!(enc.len(), 864);
     assert_eq!(
         hex::encode(Keccak256::digest(&enc)),
-        "9ee0663199a1362dfda0ea321a6520d1c2b86ffbe77452460b6927375a6dab38"
+        "79d6a00a1d619335a5c2984b2ec29989b1faa198199df4c03edc78f6c33b4f5d"
     );
 }
 
@@ -192,8 +200,17 @@ fn config_validation_mirrors_contract_codes() {
     c.threshold = 3;
     assert_eq!(code(&c), 3);
     let mut c = ok.clone();
-    c.ecdsa_cosigner = [0; 20];
+    c.signer_cosigners.pop();
     assert_eq!(code(&c), 4);
+    let mut c = ok.clone();
+    c.signer_cosigners[1] = [0; 20];
+    assert_eq!(code(&c), 13);
+    let mut c = ok.clone();
+    c.signer_cosigners[1] = c.signer_cosigners[0];
+    assert_eq!(code(&c), 15);
+    let mut c = ok.clone();
+    c.guardian_threshold = 1;
+    assert_eq!(code(&c), 14);
     let mut c = ok.clone();
     c.mode = Mode::PqOnly;
     assert_eq!(code(&c), 5);
@@ -204,13 +221,14 @@ fn config_validation_mirrors_contract_codes() {
     c.recovery_delay = 86_400;
     assert_eq!(code(&c), 9);
     let mut c = ok.clone();
-    c.guardians = vec![[0x22; 32]];
+    c.guardians[0] = [0x22; 32];
+    c.guardians.sort_unstable();
     assert_eq!(code(&c), 10);
     let mut c = ok.clone();
     c.guardian_cosigners.clear();
     assert_eq!(code(&c), 11);
     let mut c = ok.clone();
-    c.guardian_cosigners = vec![[0; 20]];
+    c.guardian_cosigners[0] = [0; 20];
     assert_eq!(code(&c), 12);
 }
 
@@ -219,9 +237,9 @@ fn genesis_holder_shape_is_enforced() {
     let g = |i: u8| [i; 32];
     let holder = AccountConfig {
         signers: (1..=5).map(g).collect(),
+        signer_cosigners: (0xc1..=0xc5).map(|b| [b; 20]).collect(),
         threshold: 3,
         mode: Mode::Hybrid,
-        ecdsa_cosigner: [0xc0; 20],
         guardians: (6..=8).map(g).collect(),
         guardian_threshold: 2,
         recovery_delay: 14 * 86_400,
@@ -240,12 +258,12 @@ fn genesis_holder_shape_is_enforced() {
         "guardian-less holder refused (PQB-12)"
     );
     let mut c = holder.clone();
-    c.recovery_delay = 7 * 86_400;
+    c.recovery_delay = 13 * 86_400;
     assert!(c.validate_genesis_holder().is_err(), "14-day timelock");
     let mut c = holder.clone();
     c.threshold = 2;
     assert!(c.validate_genesis_holder().is_err(), "3-of-5");
-    let single = AccountConfig::single([1; 32], Mode::Hybrid, [0xc0; 20]);
+    let single = AccountConfig::single([1; 32], Mode::Hybrid, Some([0xc0; 20]));
     single
         .validate()
         .expect("a user account may have no guardians");
@@ -278,9 +296,9 @@ fn genesis_holder_check_pins_code_and_create2_address() {
     let g = |i: u8| [i; 32];
     let cfg = AccountConfig {
         signers: (1..=5).map(g).collect(),
+        signer_cosigners: (0xc1..=0xc5).map(|b| [b; 20]).collect(),
         threshold: 3,
         mode: Mode::Hybrid,
-        ecdsa_cosigner: [0xc0; 20],
         guardians: (6..=8).map(g).collect(),
         guardian_threshold: 2,
         recovery_delay: 14 * 86_400,
@@ -335,7 +353,7 @@ fn genesis_holder_check_pins_code_and_create2_address() {
         "no code (EOA)"
     );
     let mut weak = cfg.clone();
-    weak.recovery_delay = 7 * 86_400;
+    weak.recovery_delay = 30 * 86_400;
     let weak_addr = predict_account_address(&factory, &implementation, &weak, &salt);
     let w = GenesisHolder {
         address: weak_addr,
