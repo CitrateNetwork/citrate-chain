@@ -21,12 +21,11 @@ use citrate_execution::revm_adapter::{
 };
 use citrate_execution::types::Address;
 use citrate_execution::StateDB;
+use k256::ecdsa::SigningKey;
 use libcrux_ml_dsa::ml_dsa_65::{generate_key_pair, sign, MLDSA65KeyPair};
 use primitive_types::U256;
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
-use k256::ecdsa::SigningKey;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
 
 const CHAIN: u64 = 40204;
 const BLOCK: u64 = 10;
@@ -244,7 +243,14 @@ fn deploy_with(cfg: &Cfg) -> (Chain, [u8; 20]) {
     clone.extend_from_slice(&implementation);
     clone.extend_from_slice(&hex::decode("5af43d3d93803e602a57fd5bf3").expect("hex"));
     let code_hash = chain.db.accounts.get_code_hash(&Address(account));
-    assert_eq!(chain.db.get_code(&code_hash).expect("account code"), clone);
+    let stored = chain.db.get_code(&code_hash).expect("account code");
+    // The state DB stores REVM's analysed bytecode, which appends zero (STOP) padding
+    // after the 44 bytes; the executable prefix must be exactly the clone.
+    assert_eq!(&stored[..clone.len()], clone.as_slice());
+    assert!(
+        stored[clone.len()..].iter().all(|b| *b == 0),
+        "only STOP padding after the clone"
+    );
     chain.db.accounts.set_balance(
         Address(account),
         U256::from(5u64) * U256::from(10u64).pow(U256::from(18u64)),
@@ -475,14 +481,38 @@ fn hybrid_needs_both_real_halves() {
     let pk = key.verification_key.as_ref().to_vec();
     let pq = mldsa_sign(&key, b"citrate-pq-account/v1/userop", &h);
     let ec = eip191_sign(&co, &h);
-    let run = |sig: Vec<u8>| chain.call(ENTRY_POINT, account, validate_calldata(&account, &h, &sig)).0;
-    assert_eq!(run(hybrid_signature(&pk, &pq, &ec)), word_u(0).to_vec(), "both halves");
-    assert_eq!(run(hybrid_signature(&pk, &pq, &[])), word_u(1).to_vec(), "ML-DSA alone");
+    let run = |sig: Vec<u8>| {
+        chain
+            .call(ENTRY_POINT, account, validate_calldata(&account, &h, &sig))
+            .0
+    };
+    assert_eq!(
+        run(hybrid_signature(&pk, &pq, &ec)),
+        word_u(0).to_vec(),
+        "both halves"
+    );
+    assert_eq!(
+        run(hybrid_signature(&pk, &pq, &[])),
+        word_u(1).to_vec(),
+        "ML-DSA alone"
+    );
     let wrong = SigningKey::from_slice(&[0x43; 32]).expect("secp key");
-    assert_eq!(run(hybrid_signature(&pk, &pq, &eip191_sign(&wrong, &h))), word_u(1).to_vec(), "wrong co-signer");
+    assert_eq!(
+        run(hybrid_signature(&pk, &pq, &eip191_sign(&wrong, &h))),
+        word_u(1).to_vec(),
+        "wrong co-signer"
+    );
     let other = generate_key_pair([0x44; 32]);
     let pq_other = mldsa_sign(&other, b"citrate-pq-account/v1/userop", &h);
-    assert_eq!(run(hybrid_signature(other.verification_key.as_ref(), &pq_other, &ec)), word_u(1).to_vec(), "co-signer + foreign ML-DSA");
+    assert_eq!(
+        run(hybrid_signature(
+            other.verification_key.as_ref(),
+            &pq_other,
+            &ec
+        )),
+        word_u(1).to_vec(),
+        "co-signer + foreign ML-DSA"
+    );
 }
 
 /// D1 on the real precompile: guardians approve a recovery only with ML-DSA AND classical halves.
@@ -491,7 +521,12 @@ fn hybrid_guardian_recovery_with_real_signatures() {
     let owner = generate_key_pair([0x51; 32]);
     let co = SigningKey::from_slice(&[0x52; 32]).expect("secp key");
     let mut gs: Vec<(MLDSA65KeyPair, SigningKey)> = (0..2u8)
-        .map(|i| (generate_key_pair([0x60 + i; 32]), SigningKey::from_slice(&[0x70 + i; 32]).expect("secp key")))
+        .map(|i| {
+            (
+                generate_key_pair([0x60 + i; 32]),
+                SigningKey::from_slice(&[0x70 + i; 32]).expect("secp key"),
+            )
+        })
         .collect();
     gs.sort_by_key(|(k, _)| keccak(k.verification_key.as_ref()));
     let cfg = Cfg {
@@ -499,7 +534,10 @@ fn hybrid_guardian_recovery_with_real_signatures() {
         threshold: 1,
         hybrid: true,
         cosigner: eth_address(&co),
-        guardians: gs.iter().map(|(k, _)| keccak(k.verification_key.as_ref())).collect(),
+        guardians: gs
+            .iter()
+            .map(|(k, _)| keccak(k.verification_key.as_ref()))
+            .collect(),
         guardian_threshold: 2,
         recovery_delay: 2 * 86_400,
         guardian_cosigners: gs.iter().map(|(_, e)| eth_address(e)).collect(),
@@ -556,7 +594,13 @@ fn hybrid_guardian_recovery_with_real_signatures() {
         }
         let ecs: Vec<Vec<u8>> = gs
             .iter()
-            .map(|(_, e)| if with_classical { enc_bytes(&eip191_sign(e, &d)) } else { enc_bytes(&[]) })
+            .map(|(_, e)| {
+                if with_classical {
+                    enc_bytes(&eip191_sign(e, &d))
+                } else {
+                    enc_bytes(&[])
+                }
+            })
             .collect();
         let mut barr = word_u(ecs.len() as u64).to_vec();
         let mut off = 32 * ecs.len();
@@ -568,7 +612,10 @@ fn hybrid_guardian_recovery_with_real_signatures() {
             barr.extend_from_slice(e);
         }
         let tuple = new_cfg.tuple();
-        let mut cd = selector(&format!("initiateRecovery({sig_cfg},(uint8,bytes,bytes)[],bytes[])")).to_vec();
+        let mut cd = selector(&format!(
+            "initiateRecovery({sig_cfg},(uint8,bytes,bytes)[],bytes[])"
+        ))
+        .to_vec();
         cd.extend_from_slice(&word_u(96));
         cd.extend_from_slice(&word_u((96 + tuple.len()) as u64));
         cd.extend_from_slice(&word_u((96 + tuple.len() + arr.len()) as u64));
@@ -578,9 +625,16 @@ fn hybrid_guardian_recovery_with_real_signatures() {
         cd
     };
     // ML-DSA halves only: refused.
-    assert!(chain.try_call(DEPLOYER, account, encode(false)).is_err(), "guardians without classical halves");
+    assert!(
+        chain.try_call(DEPLOYER, account, encode(false)).is_err(),
+        "guardians without classical halves"
+    );
     // Both halves: the recovery is pending for exactly the new config.
     chain.call(DEPLOYER, account, encode(true));
-    let (pending, _) = chain.call(DEPLOYER, account, selector("pendingRecoveryHash()").to_vec());
+    let (pending, _) = chain.call(
+        DEPLOYER,
+        account,
+        selector("pendingRecoveryHash()").to_vec(),
+    );
     assert_eq!(pending, h, "pending recovery is the new config");
 }
