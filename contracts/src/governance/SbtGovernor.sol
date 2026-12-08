@@ -3,6 +3,8 @@ pragma solidity ^0.8.26;
 
 import {ISbtElectorate} from "./ISbtElectorate.sol";
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {PrivilegedSunset} from "./PrivilegedSunset.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @title SbtGovernor: one live membership SBT, one vote; delegation by token id
 /// @notice TOK1B GOV-S1 G1-1. White paper G.7; invariants INV-V2, INV-V3 and the governance
@@ -38,8 +40,9 @@ import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 ///         reveals (with delegators) during the reveal period. These values come from
 ///         SaltEconomics (generated from salt-economics.toml).
 ///
-///         Not here: bounded, step-limited parameters (G1-2); guardian and emergency roles
-///         (G1-3). Timelock, voting and reveal periods, execution window and quorum are open
+///         Guardian (G1-3, INV-P5): may only cancel a queued proposal, and only while
+///         PrivilegedSunset says the transitional roles are active (until GM + 12 months).
+///         Bounded parameters and the emergency rollback live in GovernedParameters. Timelock, voting and reveal periods, execution window and quorum are open
 ///         in salt-economics.toml: they are constructor arguments the genesis builder sets,
 ///         and zero is refused.
 contract SbtGovernor {
@@ -55,7 +58,8 @@ contract SbtGovernor {
         Succeeded,
         Queued,
         Executed,
-        Expired
+        Expired,
+        Canceled
     }
 
     struct Edge {
@@ -80,6 +84,7 @@ contract SbtGovernor {
         uint256 againstVotes;
         uint256 abstainVotes;
         bool executed;
+        bool canceled;
     }
 
     uint8 public constant AGAINST = 0;
@@ -98,6 +103,9 @@ contract SbtGovernor {
     uint64 public immutable timelockDelay;
     uint64 public immutable executionWindow;
     uint16 public immutable quorumBps;
+    /// @notice The guardian (a 2-of-3 multisig); address(0) for none.
+    address public immutable guardian;
+    PrivilegedSunset public immutable sunset;
 
     Proposal[] internal _proposals;
     mapping(uint256 => Edge[]) internal _edges;
@@ -111,6 +119,8 @@ contract SbtGovernor {
     mapping(uint256 => mapping(uint256 => uint256)) public delegatedCounted;
     /// @notice proposal => voter => sealed ballot (commit-reveal classes).
     mapping(uint256 => mapping(uint256 => bytes32)) public commitment;
+    /// @dev Class + 1 of the proposal being executed; 0 when none.
+    uint8 internal _executing;
 
     event Delegated(uint256 indexed from, uint256 indexed to, uint64 expiresAt);
     event Undelegated(uint256 indexed from);
@@ -120,6 +130,7 @@ contract SbtGovernor {
     event VoteCast(uint256 indexed id, uint256 indexed voter, uint8 support, uint256 weight);
     event ProposalQueued(uint256 indexed id, uint64 eta);
     event ProposalExecuted(uint256 indexed id);
+    event ProposalCanceled(uint256 indexed id);
 
     error BadConfig();
     error NotTokenHolder(uint256 tokenId, address caller);
@@ -146,6 +157,9 @@ contract SbtGovernor {
     error HasNotVoted(uint256 id, uint256 voter);
     error TallyAboveElectorate(uint256 id);
     error CallFailed(bytes returndata);
+    error NotGuardian(address caller);
+    error GuardianExpired();
+    error RoleOverlap(address account);
     error ValueNotSupported();
 
     constructor(
@@ -154,12 +168,26 @@ contract SbtGovernor {
         uint64 revealPeriod_,
         uint64 timelockDelay_,
         uint64 executionWindow_,
-        uint16 quorumBps_
+        uint16 quorumBps_,
+        address guardian_,
+        PrivilegedSunset sunset_
     ) {
         if (
             address(electorate_) == address(0) || votingPeriod_ == 0 || revealPeriod_ == 0 || timelockDelay_ == 0
                 || executionWindow_ == 0 || quorumBps_ == 0 || quorumBps_ > BPS
+                || (guardian_ != address(0) && address(sunset_) == address(0))
         ) revert BadConfig();
+        // PBA-L2-002: a set guardian is never zero or the CREATE2 factory, and never the
+        // account that records GM (this governor) or the ceremony deployer (powerless after seal).
+        guardian = guardian_ == address(0) ? address(0) : InitialAdmin.check(guardian_);
+        if (guardian_ != address(0) && (guardian_ == address(this) || guardian_ == sunset_.ceremonyDeployer())) {
+            revert RoleOverlap(guardian_);
+        }
+        // Owner 2026-11-30 05:20Z (Q8): mainnet is recorded by a timelocked governance proposal.
+        // The sunset's activator is this governor: the ceremony binds it on the sunset
+        // (PrivilegedSunset.bindGovernor checks this governor names that sunset) and seals; no
+        // constructor takes the other's address (block-0 deploy method, LEAD DECISION 09:00Z).
+        sunset = sunset_;
         electorate = electorate_;
         votingPeriod = votingPeriod_;
         revealPeriod = revealPeriod_;
@@ -366,9 +394,28 @@ contract SbtGovernor {
         if (state(id) != ProposalState.Queued || block.timestamp < p.eta) revert WrongState(id);
         p.executed = true;
         emit ProposalExecuted(id);
+        _executing = uint8(p.class_) + 1;
         bool ok;
         (ok, ret) = p.target.call{value: p.value}(p.data);
+        _executing = 0;
         if (!ok) revert CallFailed(ret);
+    }
+
+    /// @notice Guardian veto: cancel a queued proposal before it executes. Nothing else; and
+    ///         never at or after GM + 12 months (INV-P5).
+    function cancel(uint256 id) external {
+        if (guardian == address(0) || msg.sender != guardian) revert NotGuardian(msg.sender);
+        if (!sunset.privilegedActive()) revert GuardianExpired();
+        if (state(id) != ProposalState.Queued) revert WrongState(id);
+        _proposals[id].canceled = true;
+        emit ProposalCanceled(id);
+    }
+
+    /// @notice True only while this governor executes a passed proposal of class `c`. Targets
+    ///         that must be changed only by one class (GovernedParameters: Parameter, so only by
+    ///         a sealed ballot) check it, so a General proposal cannot reach them.
+    function isExecuting(ProposalClass c) external view returns (bool) {
+        return _executing == uint8(c) + 1;
     }
 
     // ---------------------------------------------------------------- views
@@ -376,6 +423,7 @@ contract SbtGovernor {
     function state(uint256 id) public view returns (ProposalState) {
         Proposal storage p = _get(id);
         if (p.executed) return ProposalState.Executed;
+        if (p.canceled) return ProposalState.Canceled;
         if (p.eta != 0) {
             return block.timestamp > uint256(p.eta) + executionWindow ? ProposalState.Expired : ProposalState.Queued;
         }

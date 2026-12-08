@@ -976,29 +976,33 @@ impl PrecompileExecutor {
 
     // Helper functions for BN254 curve operations
 
-    /// Parse a G1 point from 64 bytes (x: 32 bytes, y: 32 bytes, big-endian)
+    /// Parse a G1 point from 64 bytes (x: 32 bytes, y: 32 bytes, big-endian).
+    ///
+    /// EIP-196 input rules, matching REVM's 0x06-0x08 (the path contract code
+    /// runs): each coordinate must be a canonical field element (< p, never
+    /// reduced); (0, 0) is the point at infinity; any other pair must be on the
+    /// curve. `G1Affine::new` asserts (panics) on an off-curve point, so the
+    /// point is built unchecked and validated explicitly. Pinned by
+    /// `tests/bn254_differential.rs` (TOK1B C2-7).
     fn parse_g1_point(input: &[u8]) -> Option<G1Affine> {
         let (x_be, rest) = input.split_first_chunk::<32>()?;
         let y_be = rest.first_chunk::<32>()?;
 
-        // Check for point at infinity (both coordinates zero)
-        if x_be.iter().chain(y_be).all(|&b| b == 0) {
+        let x = fq_from_be_canonical(x_be)?;
+        let y = fq_from_be_canonical(y_be)?;
+        if x == Fq::ZERO && y == Fq::ZERO {
             return Some(G1Affine::identity());
         }
 
-        let x = fq_from_be(x_be);
-        let y = fq_from_be(y_be);
-
-        // Construct point and validate it's on the curve
-        let point = G1Affine::new(x, y);
-        if point.is_on_curve() && point.is_in_correct_subgroup_assuming_on_curve() {
-            Some(point)
-        } else {
-            None
-        }
+        let point = G1Affine::new_unchecked(x, y);
+        (point.is_on_curve() && point.is_in_correct_subgroup_assuming_on_curve()).then_some(point)
     }
 
-    /// Parse a G2 point from 128 bytes (x_im, x_re, y_im, y_re each 32 bytes, big-endian)
+    /// Parse a G2 point from 128 bytes (x_im, x_re, y_im, y_re each 32 bytes, big-endian).
+    ///
+    /// EIP-197 input rules, matching REVM: canonical coordinates (< p), all
+    /// zero is the point at infinity, otherwise on the twist AND in the
+    /// order-r subgroup. Built unchecked because `G2Affine::new` asserts.
     fn parse_g2_point(input: &[u8]) -> Option<G2Affine> {
         // EVM encoding: x_imaginary ‖ x_real ‖ y_imaginary ‖ y_real (32 bytes each)
         let (x_im, rest) = input.split_first_chunk::<32>()?;
@@ -1006,25 +1010,15 @@ impl PrecompileExecutor {
         let (y_im, rest) = rest.split_first_chunk::<32>()?;
         let y_re = rest.first_chunk::<32>()?;
 
-        // Check for point at infinity
-        if [x_im, x_re, y_im, y_re]
-            .iter()
-            .all(|w| w.iter().all(|&b| b == 0))
-        {
+        // Fq2 = c0 + c1*u where c0 is real, c1 is imaginary
+        let x = Fq2::new(fq_from_be_canonical(x_re)?, fq_from_be_canonical(x_im)?);
+        let y = Fq2::new(fq_from_be_canonical(y_re)?, fq_from_be_canonical(y_im)?);
+        if x == Fq2::ZERO && y == Fq2::ZERO {
             return Some(G2Affine::identity());
         }
 
-        // Fq2 = c0 + c1*u where c0 is real, c1 is imaginary
-        let x = Fq2::new(fq_from_be(x_re), fq_from_be(x_im));
-        let y = Fq2::new(fq_from_be(y_re), fq_from_be(y_im));
-
-        // Construct point and validate
-        let point = G2Affine::new(x, y);
-        if point.is_on_curve() && point.is_in_correct_subgroup_assuming_on_curve() {
-            Some(point)
-        } else {
-            None
-        }
+        let point = G2Affine::new_unchecked(x, y);
+        (point.is_on_curve() && point.is_in_correct_subgroup_assuming_on_curve()).then_some(point)
     }
 
     /// Serialize a G1 point to 64 bytes (x: 32 bytes, y: 32 bytes, big-endian)
@@ -1045,11 +1039,17 @@ impl PrecompileExecutor {
     }
 }
 
-/// An Fq element from a 32-byte big-endian word (reduced mod p, as before).
-fn fq_from_be(be: &[u8; 32]) -> Fq {
-    let mut le = *be;
-    le.reverse();
-    Fq::from_le_bytes_mod_order(&le)
+/// An Fq element from a 32-byte big-endian word, or None when the word is not
+/// a canonical field element (>= p). EIP-196/197 reject such input; it is
+/// never reduced mod p.
+fn fq_from_be_canonical(be: &[u8; 32]) -> Option<Fq> {
+    let mut limbs = [0u64; 4];
+    for (limb, chunk) in limbs.iter_mut().zip(be.rchunks_exact(8)) {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(chunk);
+        *limb = u64::from_be_bytes(b);
+    }
+    Fq::from_bigint(BigInt::new(limbs))
 }
 
 /// A 32-byte word with `bytes` right-aligned (left zero-padded).
