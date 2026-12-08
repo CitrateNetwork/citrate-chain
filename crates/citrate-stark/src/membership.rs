@@ -232,7 +232,9 @@ impl Statement {
 
 /// One trace row as the prover chooses it. The Poseidon2 columns are generated from
 /// `input` (honestly unless `fault` is set); the glue columns are taken as given.
-#[derive(Clone, Copy, Debug)]
+/// No `Debug`: a row carries the member secret (`s`, and on the leaf and nullifier rows
+/// `input`) and path values.
+#[derive(Clone, Copy)]
 pub struct RowSpec {
     pub input: [F; WIDTH],
     pub s: Digest,
@@ -533,14 +535,28 @@ pub fn prove_with(
         return Err(ProveError::WitnessMismatch);
     }
     let air = MembershipAir::new();
-    let proof = p3_uni_stark::prove(
-        cfg,
-        &air,
-        build_trace(&honest_rows(w, &st.scope)),
-        &st.public_values(),
-    )
-    .map_err(|e| ProveError::Prover(format!("{e:?}")))?;
+    let mut rows = honest_rows(w, &st.scope);
+    let trace = build_trace(&rows);
+    wipe_rows(&mut rows);
+    // The trace matrix (and its low-degree extension) is consumed and freed inside the
+    // vendored prover without a wipe; callers that need more than best effort run the
+    // prover in a process they can discard (citrate-core does).
+    let proof = p3_uni_stark::prove(cfg, &air, trace, &st.public_values())
+        .map_err(|e| ProveError::Prover(format!("{e:?}")))?;
     postcard::to_allocvec(&proof).map_err(|_| ProveError::Encode)
+}
+
+/// Overwrites every secret-bearing cell of the prover's row specs (best effort, as
+/// `Witness::drop`).
+fn wipe_rows(rows: &mut [RowSpec]) {
+    for r in rows.iter_mut() {
+        r.input = [F::ZERO; WIDTH];
+        r.s = [F::ZERO; DIGEST];
+        r.sib = [F::ZERO; DIGEST];
+        r.cur = [F::ZERO; DIGEST];
+        r.dir = F::ZERO;
+    }
+    core::hint::black_box(rows);
 }
 
 /// Expected `degree_bits` of a proof at the pinned height (the hiding PCS doubles the
