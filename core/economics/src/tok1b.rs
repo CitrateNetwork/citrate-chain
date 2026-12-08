@@ -1122,9 +1122,41 @@ mod tests {
     /// allocation; test value).
     fn genesis_check_pass(alloc_json: &str) -> String {
         format!(
-            "schema=1\nalloc_sha256={}\nchecks=53\nfailures=0\nresult=PASS\n",
-            alloc_sha256(alloc_json)
+            "schema=1\nalloc_sha256={}\nbook_sha256={}\nscript_commit={}\nchecks=53\nfailures=0\nresult=PASS\n",
+            alloc_sha256(alloc_json),
+            crate::tok1b_block0::book_sha256(alloc_json).expect("book"),
+            SCRIPT_COMMIT
         )
+    }
+
+    /// A GenesisCheck script commit (test value).
+    const SCRIPT_COMMIT: &str = "84ead25b6853e77a367de810eb76c4060d68fc05";
+
+    /// The book binding of the stand-in protocol immutable `governance` = `[tag; 20]`.
+    fn governance_binding(tag: u8) -> Value {
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(&[tag; 20]);
+        json!({"governance": {"word": h(&w)}})
+    }
+
+    /// [`fixture`] as a ceremony allocation: `final` inputs and the whole keep list booked
+    /// (every name not in the fixture gets the 0x6080 stand-in at its own address).
+    fn final_fixture() -> Value {
+        let mut v = fixture();
+        v["inputs_status"] = json!("final");
+        for (i, name) in (0u8..).zip(KEEP_LIST) {
+            if v["contracts"].get(name).is_some() {
+                continue;
+            }
+            let at = format!("0xf0{}{i:02x}", "00".repeat(18));
+            v["contracts"][name] = json!(at.clone());
+            v["accounts"]
+                .as_array_mut()
+                .expect("accounts")
+                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+        }
+        sort_accounts(&mut v);
+        v
     }
 
     fn h(b: &[u8]) -> String {
@@ -1278,6 +1310,8 @@ mod tests {
                 "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT,
                 "TeamVesting": TEAM_VESTING_AT},
             "team_vesting": {"beneficiary": h(&ben), "start": VEST_START},
+            "immutables": {"Treasury": governance_binding(0xe1),
+                "NodeGrantPool": governance_binding(0xe2)},
             "pq_accounts": pq, "accounts": accounts});
         sort_accounts(&mut v);
         v
@@ -1441,7 +1475,7 @@ mod tests {
     fn the_format_profile_status_and_order_are_checked() {
         let mut v = fixture();
         v["profile"] = json!("r1007");
-        assert!(err(&v).contains("not a tok1b-genesis-alloc/3 file"));
+        assert!(err(&v).contains("not a tok1b-genesis-alloc/4 file"));
 
         let mut v = fixture();
         v["inputs_status"] = json!("placeholder");
@@ -1607,8 +1641,7 @@ mod tests {
         .expect_err("rehearsal inputs at the ceremony")
         .to_string();
         assert!(e.contains("final"), "{e}");
-        let mut f = fixture();
-        f["inputs_status"] = json!("final");
+        let f = final_fixture();
         build_genesis(
             &f.to_string(),
             std::slice::from_ref(&p),
@@ -2026,7 +2059,9 @@ mod tests {
         // A version-1 allocation (bucket holders as plain contracts) is refused.
         let mut v = fixture();
         v["format"] = json!("tok1b-genesis-alloc/1");
-        refused(&v, "not a tok1b-genesis-alloc/3 file");
+        refused(&v, "not a tok1b-genesis-alloc/4 file");
+        v["format"] = json!("tok1b-genesis-alloc/3");
+        refused(&v, "not a tok1b-genesis-alloc/4 file");
         // Upper-case hex in a committed key hash is refused (one canonical spelling).
         let mut v = fixture();
         let at = holder_of(&v, "RESERVE_B");
@@ -2235,11 +2270,16 @@ mod tests {
             &v,
             "Treasury: runtime code does not match the reviewed compile",
         );
-        // The immutable slot is a ceremony binding (checked by the GenesisCheck result), not
-        // part of the pin: another value builds.
+        // The immutable slot is a ceremony binding, not part of the pin: another value is
+        // refused unless the book binds it (REVIEWER-H 84ead25b), and then it builds.
         let mut v = fixture();
         acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, [0x42; 20])));
-        build(&v).expect("immutables are masked");
+        refused(
+            &v,
+            "Treasury: immutable governance is not the ceremony book's value",
+        );
+        v["immutables"]["Treasury"] = governance_binding(0x42);
+        build(&v).expect("a masked immutable equal to its book binding");
         // Zero padding after the pinned length builds; another byte does not.
         let mut v = fixture();
         let mut c = protocol_code(0xe2, [0xe2; 20]);
@@ -2433,9 +2473,7 @@ mod tests {
             assert!(e.contains(want), "{want}: {e}");
         }
         // The ceremony build has the same gate.
-        let mut f = fixture();
-        f["inputs_status"] = json!("final");
-        let fin = f.to_string();
+        let fin = final_fixture().to_string();
         let e = run(None, BuildMode::Ceremony, &fin)
             .expect_err("none")
             .to_string();
@@ -3107,6 +3145,395 @@ mod tests {
             }
         }
         assert!(err(&v).contains("pinned runtime"), "{}", err(&v));
+    }
+
+    // ── REVIEWER-H (84ead25b) follow-ups: book-bound immutables, PASS provenance, ceremony
+    //    keep list, Arachnid storage, Rust re-verification of every validator PoP ──
+
+    #[test]
+    fn every_masked_immutable_is_bound_by_the_book() {
+        // Missing binding.
+        let mut v = fixture();
+        v["immutables"]
+            .as_object_mut()
+            .expect("imm")
+            .remove("Treasury");
+        refused(
+            &v,
+            "Treasury: immutable governance is not bound by the ceremony book",
+        );
+        // A name the pin does not have.
+        let mut v = fixture();
+        v["immutables"]["Treasury"]["owner"] = json!("chain_id");
+        refused(&v, "immutables: Treasury has no immutable owner in its pin");
+        // A contract with no checked pin (the PQAccount pair is pinned exactly) or not booked.
+        for c in ["PQAccount", "Nope"] {
+            let mut v = fixture();
+            v["immutables"][c] = json!({});
+            refused(&v, "is not a pinned block-0 book contract");
+        }
+        // TeamVesting is bound to its schedule, never listed.
+        let mut v = fixture();
+        v["immutables"]["TeamVesting"] = json!({});
+        refused(&v, "TeamVesting's words are bound to the book schedule");
+        // A word that differs from its binding.
+        let mut v = fixture();
+        v["immutables"]["NodeGrantPool"] = governance_binding(0x43);
+        refused(
+            &v,
+            "NodeGrantPool: immutable governance is not the ceremony book's value",
+        );
+        // A malformed raw word.
+        let mut v = fixture();
+        v["immutables"]["Treasury"]["governance"] = json!({"word": "0x1234"});
+        refused(&v, "word is not 32 bytes of hex");
+    }
+
+    #[test]
+    fn an_address_immutable_names_what_it_points_at() {
+        let vr2 = addr20(VR2_AT);
+        // Bound to a book contract by name: builds.
+        let mut v = fixture();
+        acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, vr2)));
+        v["immutables"]["Treasury"] = json!({"governance": {"book": "ValidatorRegistryV2"}});
+        build(&v).expect("book-bound address immutable");
+        // The same address as a raw word is refused (it must be named).
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(&vr2);
+        v["immutables"]["Treasury"] = json!({"governance": {"word": h(&w)}});
+        refused(&v, "a raw value equal to a block-0 code account's address");
+        // A book name that is not booked.
+        v["immutables"]["Treasury"] = json!({"governance": {"book": "Nope"}});
+        refused(&v, "Treasury.governance: no book contract Nope");
+        // Bound to the wrong book contract.
+        v["immutables"]["Treasury"] = json!({"governance": {"book": "EntryPoint"}});
+        refused(
+            &v,
+            "Treasury: immutable governance is not the ceremony book's value",
+        );
+        // A committed PQAccount by label.
+        let ben = addr20(v["team_vesting"]["beneficiary"].as_str().expect("ben"));
+        let mut v = fixture();
+        acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, ben)));
+        v["immutables"]["Treasury"] = json!({"governance":
+            {"pq_account": crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL}});
+        build(&v).expect("pq_account-bound address immutable");
+        v["immutables"]["Treasury"] = json!({"governance": {"pq_account": "no such label"}});
+        refused(&v, "is not exactly one committed PQAccount");
+    }
+
+    #[test]
+    fn a_number_immutable_is_the_chain_id_or_a_decimal() {
+        let chain = u64::try_from(GENESIS_CHAIN_ID).expect("chain");
+        let mut imm = [0u8; 20];
+        imm[12..].copy_from_slice(&chain.to_be_bytes());
+        let mut v = fixture();
+        acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, imm)));
+        v["immutables"]["Treasury"] = json!({"governance": "chain_id"});
+        build(&v).expect("chain_id binding");
+        v["immutables"]["Treasury"] = json!({"governance": {"uint": chain.to_string()}});
+        build(&v).expect("uint binding");
+        v["immutables"]["Treasury"] = json!({"governance": {"uint": (chain + 1).to_string()}});
+        refused(
+            &v,
+            "Treasury: immutable governance is not the ceremony book's value",
+        );
+        v["immutables"]["Treasury"] = json!({"governance": {"uint": "0x10"}});
+        refused(&v, "is not decimal");
+    }
+
+    fn addr20(s: &str) -> [u8; 20] {
+        let b = hex::decode(s.trim_start_matches("0x")).expect("hex");
+        <[u8; 20]>::try_from(b.as_slice()).expect("20 bytes")
+    }
+
+    #[test]
+    fn the_book_hash_is_canonical_and_excludes_the_state_dump() {
+        use crate::tok1b_block0::book_sha256;
+        // Cross-language vector: Python json.dumps(sort_keys=True, separators=(",", ":"),
+        // ensure_ascii=False) of the allocation minus `accounts`, sha256.
+        let a = r#"{"profile":"tok1b","format":"tok1b-genesis-alloc/4","contracts":{"Treasury":"0x00000000000000000000000000000000000000e1","EntryPoint":"0x00000000000000000000000000000000000000c3"},"team_vesting":{"start":1800000000,"beneficiary":"0x01"},"accounts":[{"address":"0x01"}],"validators":[]}"#;
+        assert_eq!(
+            book_sha256(a).expect("hash"),
+            "6cb7c0e4b6e14a79f92537578e2c72c50e42dd7d171f1b5bb79b4298b647aa57"
+        );
+        // The state dump does not move it; a book section does.
+        let v = fixture();
+        let base = book_sha256(&v.to_string()).expect("hash");
+        let mut w = v.clone();
+        w["accounts"].as_array_mut().expect("a").pop();
+        assert_eq!(book_sha256(&w.to_string()).expect("hash"), base);
+        let mut w = v;
+        w["team_vesting"]["start"] = json!(VEST_START + 1);
+        assert_ne!(book_sha256(&w.to_string()).expect("hash"), base);
+    }
+
+    #[test]
+    fn the_genesis_check_result_names_its_book_and_script_commit() {
+        let alloc = fixture().to_string();
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |gc: &str| {
+            build_genesis_pinned(
+                &alloc,
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Rehearsal,
+                Some(TRANSFERS_PASS),
+                Some(gc),
+                &pins(),
+            )
+        };
+        let pass = genesis_check_pass(&alloc);
+        run(&pass).expect("PASS with provenance");
+        let book = crate::tok1b_block0::book_sha256(&alloc).expect("book");
+        let mut other_book = fixture();
+        other_book["team_vesting"]["start"] = json!(VEST_START + 1);
+        let other = crate::tok1b_block0::book_sha256(&other_book.to_string()).expect("b");
+        for (bad, want) in [
+            (
+                pass.replace(&format!("book_sha256={book}\n"), ""),
+                "another ceremony book",
+            ),
+            (pass.replace(&book, &other), "another ceremony book"),
+            (
+                pass.replace(&format!("script_commit={SCRIPT_COMMIT}\n"), ""),
+                "script commit",
+            ),
+            (
+                pass.replace(SCRIPT_COMMIT, &SCRIPT_COMMIT[..39]),
+                "script commit",
+            ),
+            (
+                pass.replace(SCRIPT_COMMIT, &"0".repeat(40)),
+                "script commit",
+            ),
+            (
+                pass.replace(SCRIPT_COMMIT, &SCRIPT_COMMIT.to_uppercase()),
+                "script commit",
+            ),
+        ] {
+            let e = run(&bad).expect_err(want).to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_ceremony_genesis_books_exactly_the_keep_list() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value, mode: BuildMode| {
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                mode,
+                Some(TRANSFERS_PASS),
+            )
+        };
+        run(&final_fixture(), BuildMode::Ceremony).expect("the whole keep list");
+        // A ceremony book short of one keep-list name (its account removed too).
+        let mut v = final_fixture();
+        let at = v["contracts"]["WorkMarket"]
+            .as_str()
+            .expect("wm")
+            .to_string();
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("WorkMarket");
+        v["accounts"]
+            .as_array_mut()
+            .expect("a")
+            .retain(|a| a["address"] != at.as_str());
+        let e = run(&v, BuildMode::Ceremony).expect_err("short").to_string();
+        assert!(e.contains("WorkMarket is missing"), "{e}");
+        // A rehearsal may book a subset.
+        let mut r = fixture();
+        r["inputs_status"] = json!("rehearsal");
+        run(&r, BuildMode::Rehearsal).expect("rehearsal subset");
+    }
+
+    #[test]
+    fn the_arachnid_factory_carries_no_storage() {
+        let mut v = fixture();
+        acct_mut(&mut v, "0x4e59b44847b379578588920ca78fbf26c0b4956c")["storage"] =
+            json!({h(&vr2_slot(0)): h(&[1u8; 32])});
+        refused(&v, "the Arachnid factory carries storage");
+    }
+
+    // ── validators: the ML-DSA-65 PoP re-verified in Rust (test keys only) ──
+
+    fn map_slot(key: &[u8; 32], slot: u64) -> [u8; 32] {
+        let mut b = [0u8; 64];
+        b[..32].copy_from_slice(key);
+        b[56..].copy_from_slice(&slot.to_be_bytes());
+        kk(&b)
+    }
+
+    fn slot_add(base: &[u8; 32], i: u64) -> [u8; 32] {
+        let mut w = [0u8; 32];
+        (primitive_types::U256::from_big_endian(base) + primitive_types::U256::from(i))
+            .to_big_endian(&mut w);
+        w
+    }
+
+    struct TestValidator {
+        entry: Value,
+        storage: Vec<([u8; 32], [u8; 32])>,
+    }
+
+    /// A validator key set from test seed `seed`: its book entry (PoP signed over the bind
+    /// digest at `chain`/`registry`/`nonce` with `ctx`) and the registry storage bindKeys
+    /// writes for it.
+    fn test_validator(
+        seed: u8,
+        institution: bool,
+        chain: u64,
+        registry: [u8; 20],
+        nonce: u64,
+        ctx: &[u8],
+    ) -> TestValidator {
+        use libcrux_ml_dsa::ml_dsa_65::{generate_key_pair, sign};
+        let kp = generate_key_pair([seed; 32]);
+        let pk: [u8; 1952] = *kp.verification_key.as_ref();
+        let holder = kk(&[b'h', seed]);
+        let node_id = kk(&[b'n', seed]);
+        let ed_key = kk(&[b'e', seed]);
+        let (vx, vy) = (kk(&[b'x', seed]), kk(&[b'y', seed]));
+        let d = crate::tok1b_validators::bind_digest(
+            institution,
+            chain,
+            &registry,
+            &holder,
+            &node_id,
+            &ed_key,
+            &vx,
+            &vy,
+            &pk,
+            nonce,
+        );
+        let pop = sign(&kp.signing_key, &d, ctx, [seed ^ 0x5a; 32]).expect("sign");
+        let mut storage = Vec::new();
+        let p = map_slot(&ed_key, crate::tok1b_validators::VR2_MLDSA_PK_SLOT);
+        let mut marker = [0u8; 32];
+        marker[24..].copy_from_slice(&3905u64.to_be_bytes());
+        storage.push((p, marker));
+        let data = kk(&p);
+        for (j, c) in (0u64..).zip(pk.chunks(32)) {
+            let w: [u8; 32] = c.try_into().expect("32");
+            if w != [0u8; 32] {
+                storage.push((slot_add(&data, j), w));
+            }
+        }
+        if !institution {
+            let base = map_slot(&holder, crate::tok1b_validators::VR2_KEYS_SLOT);
+            let mut flags = [0u8; 32];
+            flags[23] = 1; // live
+            flags[31] = seed; // bindSeq
+            let mut ks = vec![node_id, ed_key, vx, vy, flags, kk(&pk)];
+            for (k, w) in ks.drain(..).enumerate() {
+                storage.push((slot_add(&base, k as u64), w));
+            }
+        }
+        TestValidator {
+            entry: json!({"kind": if institution {"institution"} else {"token"},
+                "holder": h(&holder), "node_id": h(&node_id), "ed_key": h(&ed_key),
+                "vrf_x": h(&vx), "vrf_y": h(&vy), "mldsa_pk": h(&pk),
+                "mldsa_pop": h(pop.as_ref())}),
+            storage,
+        }
+    }
+
+    fn chain() -> u64 {
+        u64::try_from(GENESIS_CHAIN_ID).expect("chain")
+    }
+
+    const POP_CTX: &[u8] = b"citrate-validator-pq-pop/v1";
+
+    /// `v` with validators `vs` in the book and their storage in the registry.
+    fn with_validators(mut v: Value, vs: &[&TestValidator]) -> Value {
+        let mut book = Vec::new();
+        for t in vs {
+            book.push(t.entry.clone());
+            for (k, w) in &t.storage {
+                acct_mut(&mut v, VR2_AT)["storage"][h(k)] = json!(h(w));
+            }
+        }
+        v["validators"] = json!(book);
+        v
+    }
+
+    #[test]
+    fn every_book_validator_pop_is_reverified_in_rust() {
+        let vr2 = addr20(VR2_AT);
+        let a = test_validator(1, false, chain(), vr2, 0, POP_CTX);
+        let b = test_validator(2, true, chain(), vr2, 0, POP_CTX);
+        build(&with_validators(fixture(), &[&a, &b])).expect("token + institution key sets");
+        // A PoP over another chain, registry or nonce, or under another context, is refused.
+        for t in [
+            test_validator(3, false, chain() + 1, vr2, 0, POP_CTX),
+            test_validator(3, false, chain(), [0xd2; 20], 0, POP_CTX),
+            test_validator(3, false, chain(), vr2, 1, POP_CTX),
+            test_validator(3, false, chain(), vr2, 0, b"citrate-consensus/v1/vote"),
+            test_validator(3, true, chain(), [0xd2; 20], 0, POP_CTX),
+        ] {
+            refused(
+                &with_validators(fixture(), &[&t]),
+                "proof of possession does not verify",
+            );
+        }
+        // A PoP of another key (the book swaps PoPs between two validators).
+        let c = test_validator(4, false, chain(), vr2, 0, POP_CTX);
+        let mut v = with_validators(fixture(), &[&a, &c]);
+        let pa = v["validators"][0]["mldsa_pop"].clone();
+        v["validators"][0]["mldsa_pop"] = v["validators"][1]["mldsa_pop"].clone();
+        v["validators"][1]["mldsa_pop"] = pa;
+        refused(&v, "proof of possession does not verify");
+        // Wrong lengths.
+        let mut v = with_validators(fixture(), &[&a]);
+        v["validators"][0]["mldsa_pk"] = json!("0x00");
+        refused(&v, "mldsa_pk: not 1952 bytes");
+        // Listed twice.
+        refused(&with_validators(fixture(), &[&a, &a]), "listed twice");
+    }
+
+    #[test]
+    fn the_registry_holds_exactly_the_book_validators_keys() {
+        let vr2 = addr20(VR2_AT);
+        let a = test_validator(1, false, chain(), vr2, 0, POP_CTX);
+        // The book lists it but the registry does not hold the key.
+        let mut v = fixture();
+        v["validators"] = json!([a.entry.clone()]);
+        refused(&v, "does not hold its ML-DSA key");
+        // One key word differs.
+        let mut v = with_validators(fixture(), &[&a]);
+        let (k, w) = a.storage[1];
+        let mut w2 = w;
+        w2[0] ^= 1;
+        acct_mut(&mut v, VR2_AT)["storage"][h(&k)] = json!(h(&w2));
+        refused(&v, "the registry's ML-DSA key differs from the book's");
+        // The token key set differs (mldsaPkHash, then live).
+        for idx in [5u64, 4] {
+            let mut v = with_validators(fixture(), &[&a]);
+            let holder = hex::decode(
+                a.entry["holder"]
+                    .as_str()
+                    .expect("h")
+                    .trim_start_matches("0x"),
+            )
+            .expect("hex");
+            let base = map_slot(
+                &holder.try_into().expect("32"),
+                crate::tok1b_validators::VR2_KEYS_SLOT,
+            );
+            acct_mut(&mut v, VR2_AT)["storage"][h(&slot_add(&base, idx))] = json!(h(&[7u8; 32]));
+            refused(&v, "key set for the token differs from the book");
+        }
+        // The registry holds a key the book does not list.
+        let b = test_validator(2, false, chain(), vr2, 0, POP_CTX);
+        let mut v = with_validators(fixture(), &[&a, &b]);
+        v["validators"].as_array_mut().expect("v").pop();
+        refused(&v, "holds an ML-DSA key the book does not list");
+        assert_eq!(crate::tok1b_validators::PK_LENGTH_MARKER, 2 * 1952 + 1);
     }
 
     #[test]

@@ -1289,6 +1289,7 @@ dependencies = [
  "citrate-storage",
  "citrate-wallet-core",
  "hex",
+ "libcrux-ml-dsa",
  "primitive-types",
  "proptest",
  "serde",

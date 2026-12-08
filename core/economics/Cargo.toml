@@ -24,3 +24,6 @@ citrate-wallet-core = { path = "../../wallet-core", default-features = false, fe
 
 [dev-dependencies]
 proptest = "1.4"
+# Test keys for the validator PoP re-verification tests (tok1b_validators); the same pinned
+# version as citrate-execution and wallet-core (no new crate in the lockfile).
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
