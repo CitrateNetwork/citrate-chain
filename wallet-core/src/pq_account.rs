@@ -328,7 +328,7 @@ impl AccountConfig {
         if self.guardian_cosigners.len() != ng {
             return bad(11);
         }
-        if self.guardian_cosigners.iter().any(|c| *c == zero) {
+        if self.guardian_cosigners.contains(&zero) {
             return bad(12);
         }
         if ng == 0 {
