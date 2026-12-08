@@ -174,6 +174,36 @@ contract ValidatorRegistryV2MutantsTest is Test {
         assertEq(reg.exitEffectiveAt(ka), 0, "the request is consumed without a clock check");
     }
 
+    /// `ks.bindSeq = ++_bindSeq` removed: the global binding order is strictly increasing across
+    /// token and institution key sets, and a rotation gets a later number.
+    function test_bindSeqIsAStrictGlobalOrder() public {
+        _sealAll();
+        _bind(ka, alice, nodeA);
+        uint64 s1 = reg.keySetOf(ka).bindSeq;
+        _bindInst(_instSetup());
+        uint64 s2 = reg.institutionKeySetOf(GROUP).bindSeq;
+        vm.prank(alice);
+        reg.unbindKeys(ka);
+        _bind(ka, alice, nodeA);
+        uint64 s3 = reg.keySetOf(ka).bindSeq;
+        assertEq(s1, 1);
+        assertEq(s2, 2);
+        assertEq(s3, 3);
+    }
+
+    /// Vr2GenesisCheck instKeys.nonce removed: a group that rotated during the ceremony is refused.
+    function test_genesisCheckRefusesARotatedInstitutionKeySet() public {
+        _sealAll();
+        bytes32 nodeI = _instSetup();
+        _bindInst(nodeI);
+        gc.instKeySet(reg, GROUP);
+        vm.prank(instAdmin);
+        reg.unbindInstitutionKeys(GROUP);
+        _bindInst(nodeI);
+        _expectFail("instKeys.nonce");
+        gc.instKeySet(reg, GROUP);
+    }
+
     // ── bindKeys (TokenNotLive removed) ──
 
     function test_bindKeysRefusesANonLiveTokenWhoseHolderStillResolves() public {
