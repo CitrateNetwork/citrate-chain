@@ -123,6 +123,13 @@ contract FixturePool {
         return S_MIN;
     }
 
+    /// NodeGrantPool.unbondingSeconds (genesis-builder input; the generated value here).
+    uint64 public unbondingSeconds = uint64(E.GRANT_POOL_UNBONDING_SECONDS);
+
+    function setUnbondingSeconds(uint64 u) external {
+        unbondingSeconds = u;
+    }
+
     function release(uint256 id) external {
         require(msg.sender == registry, "not registry");
         require(bonds[id].status == 1, "bad status");
@@ -793,10 +800,23 @@ contract ValidatorRegistryV2Test is Test {
         assertEq(reg.individualWeight(k), 0);
     }
 
+    bytes32 internal constant GENESIS_HASH = keccak256("tok1b-genesis");
+
+    /// recordGenesisHash in an early block (a launch requirement: the producer includes it in
+    /// blocks 1..256 of a TOK1B chain). Restores the block number afterwards.
+    function _recordGenesis() internal {
+        uint256 n = vm.getBlockNumber();
+        vm.roll(10);
+        vm.setBlockhash(0, GENESIS_HASH);
+        reg.recordGenesisHash();
+        vm.roll(n);
+    }
+
     function test_exitKeepsWeightUntilEffectiveThenReleases() public {
         address alice = _addr(1);
         uint256 k = _member(alice, 100);
         _ownNode(k, alice);
+        _recordGenesis();
         uint256 epoch = E.COMMITTEE_EPOCH_SECONDS;
         vm.prank(alice);
         reg.requestExit(k);
@@ -820,6 +840,7 @@ contract ValidatorRegistryV2Test is Test {
     function test_exitRefusals() public {
         address alice = _addr(1);
         uint256 k = _member(alice, 100);
+        _recordGenesis();
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotTokenHolder.selector, k));
         reg.requestExit(k);
         vm.prank(alice);
@@ -838,5 +859,67 @@ contract ValidatorRegistryV2Test is Test {
         assertFalse(reg.isAttested(k), "at attestedUntil: lapsed");
         fresh.set(k, uint64(vm.getBlockTimestamp() + 1));
         assertTrue(reg.isAttested(k));
+    }
+
+    // ───────────── genesis gate (lead decision 2026-12-08, REVIEWER-3 on #626/#548) ─────────────
+
+    /// While the genesis hash is unset no evidence can land (submitEquivocation needs it), so no
+    /// exit may finalize: NodeGrantPool.release is the only path to a self-stake unlock.
+    function test_genesisGate_noExitFinalizesWhileTheGenesisHashIsUnset() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        vm.prank(alice);
+        reg.requestExit(k);
+        vm.warp(reg.exitEffectiveAt(k));
+        vm.expectRevert(ValidatorRegistryV2.GenesisNotRecorded.selector);
+        reg.finalizeExit(k);
+        assertEq(stk.released(k), 0, "no release, no unlock clock");
+        _recordGenesis();
+        reg.finalizeExit(k);
+        assertEq(stk.released(k), 1, "releases once the hash is recorded");
+    }
+
+    /// The unlock never precedes genesisHashSetAt + W + EPOCH (the latest expiry of evidence for a
+    /// vote cast before the record): with an unbonding time too short for that (a misconfigured
+    /// pool), the exit waits until now + U reaches it.
+    function test_genesisGate_unlockNotBeforeTheEvidenceClockOfTheRecord() public {
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        vm.prank(alice);
+        reg.requestExit(k);
+        vm.warp(reg.exitEffectiveAt(k));
+        _recordGenesis();
+        uint256 clock = uint256(reg.genesisHashSetAt()) + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
+            + E.COMMITTEE_EPOCH_SECONDS;
+        uint64 shortU = uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS); // < W + EPOCH
+        stk.setUnbondingSeconds(shortU);
+        uint256 earliest = clock - shortU;
+        assertGt(earliest, vm.getBlockTimestamp(), "the short pool would unlock too early now");
+        vm.expectRevert(
+            abi.encodeWithSelector(ValidatorRegistryV2.UnlockBeforeEvidenceClock.selector, k, earliest)
+        );
+        reg.finalizeExit(k);
+        vm.warp(earliest);
+        reg.finalizeExit(k);
+        assertEq(stk.released(k), 1);
+        assertGe(vm.getBlockTimestamp() + shortU, clock, "unlock >= genesisHashSetAt + W + EPOCH");
+    }
+
+    /// With the generated unbonding time (21 d > 14 d + 1 h) the gate never delays an exit once
+    /// the hash is recorded: max(T_exit + U, setAt + W + EPOCH) = T_exit + U.
+    function test_genesisGate_generatedUnbondingNeverDelaysARecordedExit() public {
+        assertGt(
+            E.GRANT_POOL_UNBONDING_SECONDS,
+            E.COMMITTEE_EVIDENCE_WINDOW_SECONDS + E.COMMITTEE_EPOCH_SECONDS,
+            "U > W + EPOCH"
+        );
+        address alice = _addr(1);
+        uint256 k = _member(alice, 100);
+        _recordGenesis();
+        vm.prank(alice);
+        reg.requestExit(k);
+        vm.warp(reg.exitEffectiveAt(k));
+        reg.finalizeExit(k);
+        assertEq(stk.released(k), 1);
     }
 }
