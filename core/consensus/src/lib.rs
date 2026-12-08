@@ -33,6 +33,7 @@ pub mod slots;
 pub mod tip_selection;
 pub mod tok1b_hardening;
 pub mod tx_auth;
+pub mod tx_size;
 pub mod types;
 pub mod vrf;
 pub mod vrf_encoding;

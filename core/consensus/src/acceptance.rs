@@ -131,7 +131,28 @@ impl InclusionColor {
 /// repeats neither a tx hash nor a (sender, nonce) pair. `Err` names the
 /// first violation. Signature, chain-id and tx-root checks live with the
 /// existing PBA body rules.
+///
+/// B21: on a TOK1B genesis it also applies the transaction-data and block-size rules of
+/// [`crate::tx_size`] (`class_a_violation_at`).
 pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Result<(), String> {
+    class_a_violation_at(
+        txs,
+        base_fee,
+        crate::tok1b_hardening::active(),
+        crate::tx_size::TOK1B_MEMBERSHIP_MINT,
+    )
+}
+
+/// [`class_a_violation`] with the TOK1B flag and mint contract given explicitly (tests).
+pub fn class_a_violation_at(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    tok1b: bool,
+    mint: Option<[u8; 20]>,
+) -> Result<(), String> {
+    if tok1b {
+        crate::tx_size::block_size_violation(txs, mint)?;
+    }
     let mut gas: u64 = 0;
     let mut hashes = std::collections::HashSet::with_capacity(txs.len());
     let mut sender_nonces = std::collections::HashSet::with_capacity(txs.len());
@@ -182,6 +203,33 @@ mod tests {
     #[test]
     fn class_a_accepts_a_clean_list() {
         let txs = vec![tx(1, 1, 0, 21_000, 10), tx(2, 1, 1, 21_000, 10)];
+        assert!(class_a_violation(&txs, 10).is_ok());
+    }
+
+    /// B21: the size rules bind only on a TOK1B genesis.
+    #[test]
+    fn class_a_size_rules_are_tok1b_only() {
+        let mut t = tx(1, 1, 0, 21_000, 10);
+        t.data = vec![0u8; crate::tx_size::MAX_TX_DATA_BYTES + 1];
+        let txs = vec![t];
+        assert!(
+            class_a_violation_at(&txs, 10, false, None).is_ok(),
+            "off TOK1B: no consensus size rule"
+        );
+        assert!(
+            class_a_violation_at(&txs, 10, true, None).is_err(),
+            "TOK1B: 128 KiB + 1 to a plain target"
+        );
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&crate::tx_size::STARK_VERIFY);
+        let mut big = tx(2, 2, 0, 21_000, 10);
+        big.to = Some(PublicKey::new(k));
+        big.data = vec![0u8; 600_000];
+        assert!(
+            class_a_violation_at(&[big], 10, true, None).is_ok(),
+            "TOK1B: 0x0131 call may be large"
+        );
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
         assert!(class_a_violation(&txs, 10).is_ok());
     }
 

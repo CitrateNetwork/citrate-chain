@@ -4489,7 +4489,7 @@ pub(crate) const PRODUCER_BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub(crate) const MAX_BLOCK_TXS: usize = 5_000;
 
 /// Serialized-size cap of one block's transactions (1 MB, the transport limit).
-pub(crate) const MAX_BLOCK_BYTES: usize = 1_000_000;
+pub(crate) const MAX_BLOCK_BYTES: usize = citrate_consensus::tx_size::MAX_BLOCK_TX_BYTES;
 
 /// Most candidates one block considers (bounds selection and execution work
 /// for a large pool).
@@ -4524,9 +4524,20 @@ impl CandidateWindow {
         self.count >= self.max_count
     }
 
+    /// Bytes `tx` takes in the block. On a TOK1B genesis the exact wire size, the measure
+    /// the consensus block rule uses (`citrate_consensus::tx_size`), so a built block never
+    /// fails it; elsewhere the mempool's estimate, as before.
+    fn size_of(tx: &Transaction) -> usize {
+        if citrate_consensus::tok1b_hardening::active() {
+            citrate_consensus::tx_size::wire_size(tx)
+        } else {
+            Mempool::tx_size(tx)
+        }
+    }
+
     /// Whether `tx` fits the remaining count, bytes and its sender's slots.
     pub(crate) fn fits(&self, tx: &Transaction) -> bool {
-        let size = Mempool::tx_size(tx);
+        let size = Self::size_of(tx);
         self.count < self.max_count
             && self.bytes.saturating_add(size) <= self.max_bytes
             && self.per_sender.get(&tx.from).copied().unwrap_or(0) < self.max_per_sender
@@ -4534,7 +4545,7 @@ impl CandidateWindow {
 
     pub(crate) fn record(&mut self, tx: &Transaction) {
         self.count = self.count.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(Mempool::tx_size(tx));
+        self.bytes = self.bytes.saturating_add(Self::size_of(tx));
         let per_sender = self.per_sender.entry(tx.from).or_insert(0);
         *per_sender = per_sender.saturating_add(1);
     }
