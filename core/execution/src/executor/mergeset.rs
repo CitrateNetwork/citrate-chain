@@ -655,8 +655,20 @@ mod tests {
         assert!(e.record_genesis_hash(&header(1, 1_796_083_201)));
         assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
         assert_eq!(word(&e, 1), U256::from(1_796_083_201u64));
+        let root = e.calculate_state_root();
         assert!(!e.record_genesis_hash(&header(2, 1_796_083_202)), "refused once recorded");
         assert_eq!(word(&e, 1), U256::from(1_796_083_201u64), "first record kept");
+        assert_eq!(e.calculate_state_root(), root, "a refused call changes no state");
+    }
+
+    /// A listed address without code (a wrong table entry) is never called: nothing is
+    /// touched and nothing is reported as recorded.
+    #[test]
+    fn an_address_without_code_is_not_called() {
+        let e = executor(Some([0x77; 20]));
+        let root = e.calculate_state_root();
+        assert!(!e.record_genesis_hash(&header(1, 10)));
+        assert_eq!(e.calculate_state_root(), root);
     }
 
     /// Only heights 1..=256 (BLOCKHASH(0) is readable there); never at genesis or later.

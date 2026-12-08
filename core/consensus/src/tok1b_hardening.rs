@@ -127,9 +127,19 @@ mod tests {
                 None
             );
         }
-        // Every recorder entry is a hardened genesis (one table cannot drift from the other).
+        // The two tables list the same geneses (ToB sharp-edges review): a recorder for a
+        // non-TOK1B genesis would change its state; a TOK1B genesis without one would skip the
+        // launch-required record and leave every ValidatorRegistryV2 exit waiting for the
+        // governance recovery.
         for (c, h, _) in TOK1B_GENESIS_HASH_RECORDERS {
             assert!(listed_in(TOK1B_HARDENED_GENESES, *c, Some(h)));
+        }
+        for (c, h) in TOK1B_HARDENED_GENESES {
+            assert!(
+                recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *c, Some(h)).is_some(),
+                "TOK1B genesis 0x{} has no genesis-hash recorder",
+                hex::encode(h)
+            );
         }
         let table = [(40204u64, [7u8; 32], [0x42u8; 20])];
         assert_eq!(recorder_in(&table, 40204, Some(&[7u8; 32])), Some([0x42u8; 20]));
