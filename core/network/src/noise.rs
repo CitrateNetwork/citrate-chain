@@ -32,6 +32,7 @@ use citrate_pqc::kem;
 use parking_lot::Mutex;
 use snow::{Builder, HandshakeState, TransportState};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -442,21 +443,52 @@ pub async fn handshake_initiator_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Ok(session)
 }
 
-/// Perform the Noise handshake selected by `mode` as **responder**.
+/// Longest a responder waits for Noise message 1 (one small frame an honest
+/// initiator sends immediately after connecting). Shorter than the whole
+/// handshake deadline, so a connection that never starts is dropped early.
+pub const MESSAGE_1_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Perform the Noise handshake selected by `mode` as **responder**, waiting at
+/// most [`MESSAGE_1_TIMEOUT`] for message 1.
 pub async fn handshake_responder_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     keypair: &NoiseKeypair,
     mode: &HandshakeMode,
 ) -> Result<NoiseSession, NetworkError> {
+    handshake_responder_staged(stream, keypair, mode, MESSAGE_1_TIMEOUT, || {}).await
+}
+
+/// [`handshake_responder_with`] with an explicit message-1 deadline and a hook
+/// that runs once a well-formed message 1 has been read (the transport uses it
+/// to mark its handshake slot as no longer evictable).
+pub(crate) async fn handshake_responder_staged<S, F>(
+    stream: &mut S,
+    keypair: &NoiseKeypair,
+    mode: &HandshakeMode,
+    message_1_timeout: Duration,
+    on_message_1: F,
+) -> Result<NoiseSession, NetworkError>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    F: FnOnce(),
+{
     let hybrid = mode.is_hybrid();
     let mut hs = build_handshake(keypair, mode, false)?;
     let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG_LEN]);
 
     // ← e  (hybrid: payload "CPQ1" || X-Wing public key, required)
-    let msg1 = recv_frame(stream).await?;
+    let msg1 = tokio::time::timeout(message_1_timeout, recv_frame(stream))
+        .await
+        .map_err(|_| {
+            NetworkError::TransportError(format!(
+                "noise msg1 not received within {:?}",
+                message_1_timeout
+            ))
+        })??;
     let n = hs
         .read_message(&msg1, &mut buf)
         .map_err(|e| transport_err("noise msg1", e))?;
+    on_message_1();
     let m1_payload = buf.get(..n).unwrap_or_default();
     let m2_payload = if hybrid {
         let pk = parse_hybrid_m1_payload(m1_payload)?;
@@ -963,5 +995,73 @@ mod tests {
         assert!(parse_hybrid_m2_payload(&[]).is_err());
         assert!(parse_hybrid_m2_payload(&[0u8; HYBRID_M2_PAYLOAD_LEN - 1]).is_err());
         assert!(parse_hybrid_m2_payload(&[0u8; HYBRID_M2_PAYLOAD_LEN + 1]).is_err());
+    }
+
+    /// Hardening: a peer that connects and never sends message 1 is dropped
+    /// at MESSAGE_1_TIMEOUT, well before the whole-handshake deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_responder_gives_up_on_a_peer_that_never_sends_message_1() {
+        const { assert!(MESSAGE_1_TIMEOUT.as_secs() >= 2 && MESSAGE_1_TIMEOUT.as_secs() <= 3) };
+        let (_silent, mut ours) = tokio::io::duplex(MAX_NOISE_MSG_LEN);
+        let kp = NoiseKeypair::generate().expect("keypair");
+        let hooked = std::sync::atomic::AtomicBool::new(false);
+        let start = tokio::time::Instant::now();
+        // The outer bound turns "never gives up" into a clean failure.
+        let r = tokio::time::timeout(
+            MESSAGE_1_TIMEOUT + Duration::from_secs(5),
+            handshake_responder_staged(
+                &mut ours,
+                &kp,
+                &HandshakeMode::Classical,
+                MESSAGE_1_TIMEOUT,
+                || hooked.store(true, std::sync::atomic::Ordering::SeqCst),
+            ),
+        )
+        .await
+        .expect("the responder must give up on a silent peer by itself");
+        let waited = start.elapsed();
+        assert!(r.is_err(), "a silent peer must not complete");
+        assert!(
+            waited >= MESSAGE_1_TIMEOUT && waited < MESSAGE_1_TIMEOUT + Duration::from_secs(1),
+            "dropped after {waited:?}, expected {MESSAGE_1_TIMEOUT:?}"
+        );
+        assert!(!hooked.load(std::sync::atomic::Ordering::SeqCst));
+
+        // The default responder applies the same deadline.
+        let (_silent, mut ours) = tokio::io::duplex(MAX_NOISE_MSG_LEN);
+        let start = tokio::time::Instant::now();
+        let r = tokio::time::timeout(
+            MESSAGE_1_TIMEOUT + Duration::from_secs(5),
+            handshake_responder_with(&mut ours, &kp, &HandshakeMode::Classical),
+        )
+        .await
+        .expect("the default responder gives up by itself");
+        assert!(r.is_err());
+        assert!(start.elapsed() < MESSAGE_1_TIMEOUT + Duration::from_secs(1));
+    }
+
+    /// The message-1 hook runs once a well-formed message 1 is read, and a
+    /// peer that sent message 1 is not cut off by the message-1 deadline.
+    #[tokio::test]
+    async fn the_message_1_hook_runs_and_an_honest_handshake_completes() {
+        let (mut a, mut b) = tokio::io::duplex(MAX_NOISE_MSG_LEN);
+        let ikp = NoiseKeypair::generate().expect("keypair");
+        let rkp = NoiseKeypair::generate().expect("keypair");
+        let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = hooked.clone();
+        let responder = tokio::spawn(async move {
+            handshake_responder_staged(
+                &mut b,
+                &rkp,
+                &HandshakeMode::Classical,
+                MESSAGE_1_TIMEOUT,
+                move || h.store(true, std::sync::atomic::Ordering::SeqCst),
+            )
+            .await
+        });
+        let init = handshake_initiator(&mut a, &ikp).await;
+        assert!(init.is_ok());
+        assert!(responder.await.expect("join").is_ok());
+        assert!(hooked.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
