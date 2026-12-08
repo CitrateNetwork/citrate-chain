@@ -12,7 +12,7 @@ import {Vr2Signer, Vr2Votes} from "./helpers/Vr2Signer.sol";
 /// @title ValidatorRegistryV2PqTest: the ML-DSA-65 key slot and dual-signature evidence (B22 PR-V)
 /// @notice Owner round 3 (R3-2, R3-4) and SD-8/C-5/C-13: each validator key set carries a full
 ///         1952-byte ML-DSA-65 key with a proof of possession, bound in the same call as the
-///         Ed25519 / VRF / BLS keys, and equivocation evidence needs BOTH the Ed25519 and the
+///         Ed25519 / VRF keys, and equivocation evidence needs BOTH the Ed25519 and the
 ///         ML-DSA-65 signature on each vote. NO verifier is mocked here: the signature oracles
 ///         (helpers/SigOracles.sol) sit at 0x0120, 0x0123 and the P-256 verifier with the real
 ///         input framing, and only the holder of a key can sign with it, so every forgery,
@@ -77,7 +77,7 @@ contract ValidatorRegistryV2PqTest is Test {
         internal
     {
         vm.prank(holder);
-        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     /// An honest, fully signed bind; returns the keys.
@@ -168,7 +168,7 @@ contract ValidatorRegistryV2PqTest is Test {
         Vr2Signer.BindSigs memory s = aliceKeys.signDigest(k, aliceKeys.tokenDigest(reg, ka, nodeA, k));
         vm.expectEmit(true, true, false, true, address(reg));
         emit ValidatorRegistryV2.KeysBound(
-            ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.bls), keccak256(k.pk)
+            ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk)
         );
         _bindCall(alice, ka, nodeA, k, s);
     }
@@ -221,13 +221,13 @@ contract ValidatorRegistryV2PqTest is Test {
         bytes32 good = aliceKeys.tokenDigest(reg, ka, nodeA, k);
         Vr2Signer.BindSigs memory s = aliceKeys.signDigest(k, good);
         bytes32[4] memory wrong;
-        wrong[0] = reg.bindKeysDigest(kb, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.bls), keccak256(k.pk), 0);
-        wrong[1] = reg.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.bls), keccak256(k.pk), 1);
+        wrong[0] = reg.bindKeysDigest(kb, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), 0);
+        wrong[1] = reg.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), 1);
         ValidatorRegistryV2 other = new ValidatorRegistryV2(address(this), att);
-        wrong[2] = other.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.bls), keccak256(k.pk), 0);
+        wrong[2] = other.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), 0);
         uint256 cid = vm.getChainId();
         vm.chainId(cid + 1);
-        wrong[3] = reg.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.bls), keccak256(k.pk), 0);
+        wrong[3] = reg.bindKeysDigest(ka, nodeA, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), 0);
         vm.chainId(cid);
         for (uint256 i; i < 4; ++i) {
             assertTrue(wrong[i] != good);
@@ -265,13 +265,13 @@ contract ValidatorRegistryV2PqTest is Test {
         for (uint256 i; i < 4; ++i) {
             vm.prank(alice);
             vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
-            reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, new bytes(pkLens[i]), s.pop);
+            reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, new bytes(pkLens[i]), s.pop);
         }
         uint256[4] memory sigLens = [uint256(0), 3308, 3310, 1952];
         for (uint256 i; i < 4; ++i) {
             vm.prank(alice);
             vm.expectRevert(ValidatorRegistryV2.BadKeyLength.selector);
-            reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, new bytes(sigLens[i]));
+            reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.pk, new bytes(sigLens[i]));
         }
     }
 
@@ -308,9 +308,9 @@ contract ValidatorRegistryV2PqTest is Test {
         w.pop = new bytes(3309);
         vm.prank(instAdmin);
         vm.expectRevert(ValidatorRegistryV2.BadKeySignature.selector);
-        reg.bindInstitutionKeys(grp, nodeI, k.ed, w.edSig, w.vrf, k.bls, k.blsPop, k.pk, w.pop);
+        reg.bindInstitutionKeys(grp, nodeI, k.ed, w.edSig, w.vrf, k.pk, w.pop);
         vm.prank(instAdmin);
-        reg.bindInstitutionKeys(grp, nodeI, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindInstitutionKeys(grp, nodeI, k.ed, s.edSig, s.vrf, k.pk, s.pop);
         assertEq(reg.institutionKeySetOf(grp).mldsaPkHash, keccak256(k.pk));
         assertEq(reg.mldsaPubKeyOf(k.ed), k.pk);
         // dual evidence works for institution keys as well

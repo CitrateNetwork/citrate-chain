@@ -115,7 +115,7 @@ contract Vr2Handler is Test {
         Vr2Signer.Keys memory k = signers[i].newKeys();
         Vr2Signer.BindSigs memory s = signers[i].signDigest(k, signers[i].tokenDigest(reg, tokens[i], nodes[i], k));
         vm.prank(holders[i]);
-        try reg.bindKeys(tokens[i], nodes[i], k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop) {
+        try reg.bindKeys(tokens[i], nodes[i], k.ed, s.edSig, s.vrf, k.pk, s.pop) {
             _keys[tokens[i]].push(k);
             return true;
         } catch {
@@ -337,7 +337,7 @@ contract Vr2Handler is Test {
         s.vrf = [m.vx, m.vy, r, ss];
         s.pop = pqKey ? new bytes(3309) : attacker.signPq(m.pk, POP_CTX, abi.encodePacked(d));
         vm.prank(holders[EVIL]);
-        try reg.bindKeys(t, nodes[EVIL], m.ed, s.edSig, s.vrf, m.bls, m.blsPop, m.pk, s.pop) {
+        try reg.bindKeys(t, nodes[EVIL], m.ed, s.edSig, s.vrf, m.pk, s.pop) {
             squatWins += 1;
         } catch {}
     }

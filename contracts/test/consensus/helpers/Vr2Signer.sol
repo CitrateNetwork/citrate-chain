@@ -18,8 +18,6 @@ contract Vr2Signer {
         uint256 vx;
         uint256 vy;
         bytes pk;
-        bytes bls;
-        bytes blsPop;
     }
 
     struct BindSigs {
@@ -28,14 +26,10 @@ contract Vr2Signer {
         bytes pop;
     }
 
-    uint256 internal _seq;
-
     function newKeys() public returns (Keys memory k) {
         k.ed = SigOracles.ed().edKeygen();
         (k.vx, k.vy) = SigOracles.p256().vrfKeygen();
         k.pk = SigOracles.pq().pqKeygen();
-        k.bls = abi.encodePacked(keccak256(abi.encode("bls", address(this), ++_seq)), bytes16(0));
-        k.blsPop = new bytes(96);
     }
 
     function nodeKey() external returns (bytes32) {
@@ -63,15 +57,7 @@ contract Vr2Signer {
         view
         returns (bytes32)
     {
-        return reg.bindKeysDigest(
-            tokenId,
-            nodeId,
-            k.ed,
-            keccak256(abi.encode(k.vx, k.vy)),
-            keccak256(k.bls),
-            keccak256(k.pk),
-            reg.bindNonce(tokenId)
-        );
+        return reg.bindKeysDigest(tokenId, nodeId, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), reg.bindNonce(tokenId));
     }
 
     function instDigest(ValidatorRegistryV2 reg, bytes32 group, bytes32 nodeId, Keys memory k)
@@ -79,15 +65,7 @@ contract Vr2Signer {
         view
         returns (bytes32)
     {
-        return reg.bindInstitutionKeysDigest(
-            group,
-            nodeId,
-            k.ed,
-            keccak256(abi.encode(k.vx, k.vy)),
-            keccak256(k.bls),
-            keccak256(k.pk),
-            reg.institutionBindNonce(group)
-        );
+        return reg.bindInstitutionKeysDigest(group, nodeId, k.ed, keccak256(abi.encode(k.vx, k.vy)), keccak256(k.pk), reg.institutionBindNonce(group));
     }
 
     function signVote(Keys memory k, bytes memory vote) public view returns (bytes memory edSig, bytes memory pqSig) {

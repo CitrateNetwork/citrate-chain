@@ -58,7 +58,7 @@ contract ValidatorRegistryV2FuzzTest is Test {
         k = keys.newKeys();
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, ka, nodeA, k));
         vm.prank(alice);
-        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     // ───────────────────── revert paths not covered elsewhere ─────────────────────
@@ -144,7 +144,7 @@ contract ValidatorRegistryV2FuzzTest is Test {
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, ka, nodeA, k));
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotTokenHolder.selector, ka));
-        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     // ───────────────────────────── the genesis hash ─────────────────────────────

@@ -80,7 +80,7 @@ contract ValidatorRegistryV2MutantsTest is Test {
         k = keys.newKeys();
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, t, node, k));
         vm.prank(holder);
-        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     function _instSetup() internal returns (bytes32 nodeI) {
@@ -97,7 +97,7 @@ contract ValidatorRegistryV2MutantsTest is Test {
         k = keys.newKeys();
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.instDigest(reg, GROUP, nodeI, k));
         vm.prank(instAdmin);
-        reg.bindInstitutionKeys(GROUP, nodeI, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindInstitutionKeys(GROUP, nodeI, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     function _record() internal {
@@ -183,7 +183,7 @@ contract ValidatorRegistryV2MutantsTest is Test {
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, ka, nodeA, k));
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.TokenNotLive.selector, ka));
-        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(ka, nodeA, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     // ── bindInstitutionKeys (`!n.live ||` removed / weakened) ──
@@ -197,7 +197,7 @@ contract ValidatorRegistryV2MutantsTest is Test {
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.instDigest(reg, GROUP, nodeI, k));
         vm.prank(instAdmin);
         vm.expectRevert(abi.encodeWithSelector(ValidatorRegistryV2.NotSigningNode.selector, nodeI));
-        reg.bindInstitutionKeys(GROUP, nodeI, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindInstitutionKeys(GROUP, nodeI, k.ed, s.edSig, s.vrf, k.pk, s.pop);
     }
 
     // ── submitEquivocation: token branch ──

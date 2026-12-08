@@ -115,7 +115,7 @@ contract Vr2GenesisCheckTest is Test {
         Vr2Signer.Keys memory k = keys.newKeys();
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, t, node, k));
         vm.prank(alice);
-        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.pk, s.pop);
         bytes32 at = keccak256(abi.encode(k.ed, Vr2GenesisCheck.MLDSA_PK_SLOT));
         assertEq(uint256(vm.load(address(reg), at)), 2 * 1952 + 1, "_mldsaPkOf at slot 37");
         bytes32 first = vm.load(address(reg), keccak256(abi.encode(at)));
@@ -125,6 +125,20 @@ contract Vr2GenesisCheckTest is Test {
             want := mload(add(pk, 32))
         }
         assertEq(first, want, "first word of the stored key");
+
+        // _keys[tokenId] (KeySet, no BLS fields): nodeId +0, edKey +1, vrfX +2, vrfY +3,
+        // bindSeq (uint64) + live (bool) packed at +4, mldsaPkHash +5.
+        bytes32 base = keccak256(abi.encode(t, Vr2GenesisCheck.KEYS_SLOT));
+        assertEq(Vr2GenesisCheck.KEYS_SLOT, 13);
+        assertEq(vm.load(address(reg), base), node, "KeySet.nodeId at +0");
+        assertEq(vm.load(address(reg), bytes32(uint256(base) + 1)), k.ed, "KeySet.edKey at +1");
+        assertEq(uint256(vm.load(address(reg), bytes32(uint256(base) + 2))), k.vx, "KeySet.vrfX at +2");
+        assertEq(uint256(vm.load(address(reg), bytes32(uint256(base) + 3))), k.vy, "KeySet.vrfY at +3");
+        uint256 w4 = uint256(vm.load(address(reg), bytes32(uint256(base) + 4)));
+        assertEq(uint64(w4), reg.keySetOf(t).bindSeq, "KeySet.bindSeq low 8 bytes of +4");
+        assertEq(uint8(w4 >> 64), 1, "KeySet.live at +4 offset 8");
+        assertEq(vm.load(address(reg), bytes32(uint256(base) + 5)), keccak256(k.pk), "KeySet.mldsaPkHash at +5");
+        assertEq(vm.load(address(reg), bytes32(uint256(base) + 6)), bytes32(0), "nothing after mldsaPkHash");
     }
 
     // ─────────────────────────── assertBlock0 ───────────────────────────
@@ -235,7 +249,7 @@ contract Vr2GenesisCheckTest is Test {
             Vr2Signer.Keys memory k = keys.newKeys();
             Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, t, node, k));
             vm.prank(alice);
-            reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+            reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.pk, s.pop);
             if (i == 0) {
                 gc.keySet(reg, t);
                 vm.prank(alice);
@@ -262,7 +276,7 @@ contract Vr2GenesisCheckTest is Test {
         Vr2Signer.Keys memory k = keys.newKeys();
         Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, t, node, k));
         vm.prank(alice);
-        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+        reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.pk, s.pop);
         gc.keySet(reg, t);
         // a tampered stored key (a bad block-0 state write) is caught
         bytes32 at = keccak256(abi.encode(k.ed, Vr2GenesisCheck.MLDSA_PK_SLOT));

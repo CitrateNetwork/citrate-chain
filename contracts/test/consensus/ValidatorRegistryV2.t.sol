@@ -276,13 +276,13 @@ contract ValidatorRegistryV2Test is Test {
     function _bindTokenKeys(uint256 id, address who, bytes32 node) internal {
         (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
         vm.prank(who);
-        reg.bindKeys(id, node, ed, new bytes(64), vrf, bls, new bytes(96), _pqPk(ed), _pqPop());
+        reg.bindKeys(id, node, ed, new bytes(64), vrf, _pqPk(ed), _pqPop());
     }
 
     function _bindInstKeys(bytes32 group, address instAdmin, bytes32 node) internal {
         (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
         vm.prank(instAdmin);
-        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, bls, new bytes(96), _pqPk(ed), _pqPop());
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, _pqPk(ed), _pqPop());
     }
 
     /// A live, freshly attested member with stake `mult` x s_min (in 1/100 units).
