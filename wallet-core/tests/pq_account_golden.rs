@@ -230,6 +230,69 @@ fn config_validation_mirrors_contract_codes() {
     let mut c = ok.clone();
     c.guardian_cosigners[0] = [0; 20];
     assert_eq!(code(&c), 12);
+    // Rule 16: two guardians may not share one classical key.
+    let mut c = ok.clone();
+    c.guardian_cosigners[1] = c.guardian_cosigners[0];
+    assert_eq!(code(&c), 16);
+    // Rule 17: a classical key is never both a signer and a guardian co-signer.
+    let mut c = ok.clone();
+    c.guardian_cosigners[1] = c.signer_cosigners[0];
+    assert_eq!(code(&c), 17);
+    // Rule order matches the contract: zero (12) before duplicate (16) before cross-set (17).
+    let mut c = ok.clone();
+    c.guardian_cosigners = vec![c.signer_cosigners[0], [0; 20]];
+    assert_eq!(code(&c), 12);
+    let mut c = ok.clone();
+    c.guardian_cosigners = vec![c.signer_cosigners[0], c.signer_cosigners[0]];
+    assert_eq!(code(&c), 16);
+}
+
+/// `PQAccountGolden.t.sol::test_storage_layout_golden` asserts the same words against the
+/// real clone after `initialize`.
+#[test]
+fn genesis_storage_matches_contract_layout() {
+    use citrate_wallet_core::pq_account::expected_genesis_storage;
+    let c = golden_config();
+    let got: std::collections::BTreeMap<[u8; 32], [u8; 32]> =
+        expected_genesis_storage(&c).into_iter().collect();
+    let word = |v: u128| {
+        let mut w = [0u8; 32];
+        w[16..].copy_from_slice(&v.to_be_bytes());
+        w
+    };
+    let elem = |base: u128, i: u128| {
+        let start = Keccak256::digest(word(base));
+        let mut w: [u8; 32] = start.into();
+        // keccak256(slot) + i, i small: add into the low bytes with carry.
+        let mut carry = i;
+        for b in w.iter_mut().rev() {
+            let s = u128::from(*b) + (carry & 0xff);
+            *b = (s & 0xff) as u8;
+            carry = (carry >> 8) + (s >> 8);
+            if carry == 0 {
+                break;
+            }
+        }
+        w
+    };
+    let addr = |a: [u8; 20]| {
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(&a);
+        w
+    };
+    let mut want = std::collections::BTreeMap::new();
+    for base in [0u128, 2, 3, 4] {
+        want.insert(word(base), word(2));
+    }
+    for i in 0..2usize {
+        want.insert(elem(0, i as u128), c.signers[i]);
+        want.insert(elem(2, i as u128), addr(c.signer_cosigners[i]));
+        want.insert(elem(3, i as u128), c.guardians[i]);
+        want.insert(elem(4, i as u128), addr(c.guardian_cosigners[i]));
+    }
+    want.insert(word(1), word(0x0102));
+    want.insert(word(5), word(0x0100_0000_0000_0000_0100_1275_0002));
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -291,7 +354,7 @@ fn sealed_seed_round_trip_and_binding() {
 #[test]
 fn genesis_holder_check_pins_code_and_create2_address() {
     use citrate_wallet_core::pq_account::{
-        check_genesis_holder, clone_runtime_code, GenesisHolder,
+        check_genesis_holder, clone_runtime_code, expected_genesis_storage, GenesisHolder,
     };
     let g = |i: u8| [i; 32];
     let cfg = AccountConfig {
@@ -319,35 +382,100 @@ fn genesis_holder_check_pins_code_and_create2_address() {
         <[u8; 32]>::from(Keccak256::digest(&init)),
         citrate_wallet_core::pq_account::clone_init_code_hash(&implementation)
     );
+    let storage = expected_genesis_storage(&cfg);
     let ok = GenesisHolder {
         address: addr,
         code: &code,
+        storage: &storage,
         config: &cfg,
         user_salt: salt,
     };
     check_genesis_holder(&factory, &implementation, &impl_code, &pin, &ok).expect("valid holder");
 
+    // The chain may store code padded with zero bytes: only the first 44 bytes are the clone.
+    let mut padded = code.clone();
+    padded.extend_from_slice(&[0u8; 33]);
+    let p = GenesisHolder { code: &padded, ..ok };
+    check_genesis_holder(&factory, &implementation, &impl_code, &pin, &p).expect("zero padding");
+    let mut tail = padded.clone();
+    tail[50] = 0x5b;
+    let t = GenesisHolder { code: &tail, ..ok };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &t).is_err(),
+        "non-zero bytes after the clone"
+    );
+    let short = GenesisHolder { code: &code[..43], ..ok };
+    assert!(check_genesis_holder(&factory, &implementation, &impl_code, &pin, &short).is_err());
+
+    // The block-0 stored config must be exactly what initialize(cfg) writes.
+    let mut extra = storage.clone();
+    extra.push(([0xee; 32], [1; 32]));
+    let x = GenesisHolder { storage: &extra, ..ok };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &x).is_err(),
+        "extra storage slot"
+    );
+    let mut other = cfg.clone();
+    other.signers[4] = [0x09; 32];
+    let other_storage = expected_genesis_storage(&other);
+    let y = GenesisHolder { storage: &other_storage, ..ok };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &y).is_err(),
+        "stored signers differ from the committed config"
+    );
+    let missing = &storage[1..];
+    let z = GenesisHolder { storage: missing, ..ok };
+    assert!(check_genesis_holder(&factory, &implementation, &impl_code, &pin, &z).is_err());
+    let mut zero_written = storage.clone();
+    zero_written.push(([0xef; 32], [0; 32]));
+    let zw = GenesisHolder { storage: &zero_written, ..ok };
+    check_genesis_holder(&factory, &implementation, &impl_code, &pin, &zw)
+        .expect("an explicit zero word is the same as an absent slot");
+
+    // Distinct co-signers: a shared guardian classical key is refused even when the
+    // address, code and storage all match that (bad) config.
+    let mut shared = cfg.clone();
+    shared.guardian_cosigners[2] = shared.guardian_cosigners[0];
+    let shared_addr = predict_account_address(&factory, &implementation, &shared, &salt);
+    let shared_storage = expected_genesis_storage(&shared);
+    let sh = GenesisHolder {
+        address: shared_addr,
+        code: &code,
+        storage: &shared_storage,
+        config: &shared,
+        user_salt: salt,
+    };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &sh).is_err(),
+        "two guardians share a classical key"
+    );
+    let mut cross = cfg.clone();
+    cross.guardian_cosigners[1] = cross.signer_cosigners[3];
+    let cross_addr = predict_account_address(&factory, &implementation, &cross, &salt);
+    let cross_storage = expected_genesis_storage(&cross);
+    let cr = GenesisHolder {
+        address: cross_addr,
+        code: &code,
+        storage: &cross_storage,
+        config: &cross,
+        user_salt: salt,
+    };
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &cr).is_err(),
+        "a classical key in both sets"
+    );
+
     let wrong_pin = [0u8; 32];
     assert!(check_genesis_holder(&factory, &implementation, &impl_code, &wrong_pin, &ok).is_err());
     let moved = GenesisHolder {
         address: [0x77; 20],
-        ..GenesisHolder {
-            address: addr,
-            code: &code,
-            config: &cfg,
-            user_salt: salt,
-        }
+        ..ok
     };
     assert!(
         check_genesis_holder(&factory, &implementation, &impl_code, &pin, &moved).is_err(),
         "address not CREATE2-derived"
     );
-    let eoa = GenesisHolder {
-        address: addr,
-        code: &[],
-        config: &cfg,
-        user_salt: salt,
-    };
+    let eoa = GenesisHolder { code: &[], ..ok };
     assert!(
         check_genesis_holder(&factory, &implementation, &impl_code, &pin, &eoa).is_err(),
         "no code (EOA)"
@@ -355,9 +483,11 @@ fn genesis_holder_check_pins_code_and_create2_address() {
     let mut weak = cfg.clone();
     weak.recovery_delay = 30 * 86_400;
     let weak_addr = predict_account_address(&factory, &implementation, &weak, &salt);
+    let weak_storage = expected_genesis_storage(&weak);
     let w = GenesisHolder {
         address: weak_addr,
         code: &code,
+        storage: &weak_storage,
         config: &weak,
         user_salt: salt,
     };
