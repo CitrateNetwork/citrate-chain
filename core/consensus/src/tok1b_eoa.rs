@@ -10,13 +10,25 @@
 //!   `EntryPoint`, at their 20-byte EVM addresses, and is not a native AI operation (the
 //!   executor dispatches those on the calldata prefix whatever the target, and an inference
 //!   request pays its fee from the sender); and
-//! * **E-3** it carries no value (`value == 0`): an EOA never sends SALT.
+//! * **E-3** it carries no value (`value == 0`): an EOA never sends SALT;
+//! * **E-4** it pays no fee (`gas_price == 0`, and `max_fee_per_gas` and
+//!   `max_priority_fee_per_gas` are zero or absent): an EOA holds no SALT to pay with. The
+//!   class is fee-exempt: class A ([`crate::acceptance::class_a_violation`]), the executor's
+//!   class-B precheck and the priority pool waive the base fee, and the mempool waives
+//!   `min_gas_price`. The gas still counts against the block's gas limits; a bundler is paid
+//!   back through the EntryPoint to its beneficiary, which must hold code; and
+//! * **E-5** a direct call to the factory is the sender's first transaction (`nonce == 0`; an
+//!   EOA bootstraps one account directly, later accounts go through EntryPoint `initCode`),
+//!   and the direct factory calls of one block declare at most [`BOOTSTRAP_GAS_BUDGET`] gas
+//!   ([`bootstrap_budget`], checked with class A and honoured by the producer's packing). The
+//!   budget covers direct factory calls only: every EntryPoint call (each bundler `handleOps`)
+//!   is also from an EOA, so a budget over all EOA gas would cap every block.
 //!
 //! The same predicate runs at mempool admission, in the node's block-body admission (a block
 //! carrying a refused transaction is invalid, whatever the PBA activation) and in
-//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses. The fee rule (E-4, gas through the
-//! paymaster), the per-block budget (E-5) and the execution rule that no SALT ends at a codeless
-//! address (E-6) follow in later changes (design note ADR_CONSENSUS_PQ section 5).
+//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses. The
+//! execution rule that no SALT ends at a codeless address (E-6) follows in a later change
+//! (design note ADR_CONSENSUS_PQ section 5).
 //!
 //! The factory and EntryPoint addresses come from [`TOK1B_SYSTEM_TABLES`], keyed by
 //! (chain id, block-0 hash) like `tok1b_hardening::TOK1B_HARDENED_GENESES`; the genesis builder
@@ -40,6 +52,10 @@ pub struct SystemTable {
 /// adds the TOK1B genesis (owner merge), in the same change as its `TOK1B_HARDENED_GENESES` row.
 pub const TOK1B_SYSTEM_TABLES: &[(u64, [u8; 32], SystemTable)] = &[];
 
+/// E-5: the most gas the direct EOA->factory calls of one block may declare, a quarter of the
+/// block's own list budget (`INCLUDE_GAS_LIMIT`; lead decision O-E1/O-E3, 2026-12-08).
+pub const BOOTSTRAP_GAS_BUDGET: u64 = crate::acceptance::INCLUDE_GAS_LIMIT / 4;
+
 /// Why a transaction breaks the bootstrap-only EOA rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EoaRuleError {
@@ -53,6 +69,14 @@ pub enum EoaRuleError {
     ValueTransfer,
     #[error("an EOA may not run a native AI operation on this network (use a PQ account)")]
     NativeAiOp,
+    #[error("an EOA pays no fee on this network: gas price, max fee and priority fee must be 0")]
+    FeeNotZero,
+    #[error(
+        "a direct call to the PQ account factory must be the sender's first transaction (nonce 0)"
+    )]
+    FactoryCallNotFirst,
+    #[error("the block's direct PQ account factory calls exceed the bootstrap gas budget")]
+    BootstrapBudgetExceeded,
 }
 
 /// What the rule needs to know about the running genesis.
@@ -122,6 +146,57 @@ pub fn check(tx: &Transaction, policy: EoaPolicy) -> Result<(), EoaRuleError> {
     }
     if crate::types::AiOpKind::of(tx).is_some() {
         return Err(EoaRuleError::NativeAiOp);
+    }
+    if !pays_no_fee(tx) {
+        return Err(EoaRuleError::FeeNotZero);
+    }
+    if target == table.pq_account_factory && tx.nonce != 0 {
+        return Err(EoaRuleError::FactoryCallNotFirst);
+    }
+    Ok(())
+}
+
+/// E-4: every fee field is zero (an absent EIP-1559 field counts as zero).
+fn pays_no_fee(tx: &Transaction) -> bool {
+    tx.gas_price == 0
+        && tx.max_fee_per_gas.unwrap_or(0) == 0
+        && tx.max_priority_fee_per_gas.unwrap_or(0) == 0
+}
+
+/// E-4: whether the base-fee rules (class A, the class-B precheck, the priority pool,
+/// `min_gas_price`) are waived. True exactly on a TOK1B genesis, where [`check`] admits only
+/// zero-fee transactions.
+pub fn fee_exempt(policy: EoaPolicy) -> bool {
+    matches!(policy, EoaPolicy::Tok1b(_))
+}
+
+/// E-5: the gas `tx` counts against [`BOOTSTRAP_GAS_BUDGET`]: its declared `gas_limit` when it
+/// directly calls the factory on a TOK1B genesis, else 0.
+pub fn bootstrap_gas(tx: &Transaction, policy: EoaPolicy) -> u64 {
+    let EoaPolicy::Tok1b(Some(table)) = policy else {
+        return 0;
+    };
+    let direct = tx
+        .to
+        .as_ref()
+        .and_then(|to| evm_address(to.as_bytes()))
+        .is_some_and(|a| a == table.pq_account_factory);
+    if direct {
+        tx.gas_limit
+    } else {
+        0
+    }
+}
+
+/// E-5: the block rule over a transaction list: the direct factory calls declare at most
+/// [`BOOTSTRAP_GAS_BUDGET`] gas in total (an overflowing sum is refused).
+pub fn bootstrap_budget(txs: &[Transaction], policy: EoaPolicy) -> Result<(), EoaRuleError> {
+    let mut used: u64 = 0;
+    for tx in txs {
+        used = used
+            .checked_add(bootstrap_gas(tx, policy))
+            .filter(|u| *u <= BOOTSTRAP_GAS_BUDGET)
+            .ok_or(EoaRuleError::BootstrapBudgetExceeded)?;
     }
     Ok(())
 }
@@ -326,7 +401,10 @@ mod tests {
 
     #[test]
     fn e5_budget_counts_direct_factory_calls_only() {
-        assert_eq!(BOOTSTRAP_GAS_BUDGET, crate::acceptance::INCLUDE_GAS_LIMIT / 4);
+        assert_eq!(
+            BOOTSTRAP_GAS_BUDGET,
+            crate::acceptance::INCLUDE_GAS_LIMIT / 4
+        );
         let mut f = tx(Some(key_of(FACTORY)), 0);
         f.gas_limit = BOOTSTRAP_GAS_BUDGET;
         let mut e = tx(Some(key_of(ENTRY)), 0);

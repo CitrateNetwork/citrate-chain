@@ -132,6 +132,17 @@ impl InclusionColor {
 /// first violation. Signature, chain-id and tx-root checks live with the
 /// existing PBA body rules.
 pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Result<(), String> {
+    class_a_violation_with(txs, base_fee, crate::tok1b_eoa::process_policy())
+}
+
+/// [`class_a_violation`] under an explicit TOK1B EOA policy. On a TOK1B genesis every
+/// transaction is fee-exempt (E-4: [`pays_base_fee`] is waived) and the block's direct
+/// EOA->factory calls stay within `tok1b_eoa::BOOTSTRAP_GAS_BUDGET` (E-5).
+pub fn class_a_violation_with(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    eoa: crate::tok1b_eoa::EoaPolicy,
+) -> Result<(), String> {
     let mut gas: u64 = 0;
     let mut hashes = std::collections::HashSet::with_capacity(txs.len());
     let mut sender_nonces = std::collections::HashSet::with_capacity(txs.len());
@@ -144,7 +155,7 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
                 "tx #{i}: block gas limit sum {gas} exceeds INCLUDE_GAS_LIMIT {INCLUDE_GAS_LIMIT}"
             ));
         }
-        if tx.gas_price < base_fee {
+        if !pays_base_fee(tx, base_fee, eoa) {
             return Err(format!(
                 "tx #{i} ({}): gas price {} below base fee {base_fee}",
                 tx.hash, tx.gas_price
@@ -160,7 +171,19 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
             ));
         }
     }
+    crate::tok1b_eoa::bootstrap_budget(txs, eoa)
+        .map_err(|e| format!("{e} ({} gas)", crate::tok1b_eoa::BOOTSTRAP_GAS_BUDGET))?;
     Ok(())
+}
+
+/// The base-fee rule for one transaction: `gas_price >= base_fee`, waived on a TOK1B genesis
+/// where every transaction is fee-exempt (`tok1b_eoa` E-4).
+pub fn pays_base_fee(
+    tx: &crate::types::Transaction,
+    base_fee: u64,
+    eoa: crate::tok1b_eoa::EoaPolicy,
+) -> bool {
+    crate::tok1b_eoa::fee_exempt(eoa) || tx.gas_price >= base_fee
 }
 
 #[cfg(test)]

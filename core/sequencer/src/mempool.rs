@@ -1001,8 +1001,12 @@ impl Mempool {
             }
         }
 
-        // Check gas price
-        if tx.gas_price < self.config.min_gas_price {
+        // Check gas price. Waived on a TOK1B genesis: there every transaction
+        // is fee-exempt and `tok1b_eoa::check` above refused any non-zero fee
+        // (E-4).
+        if !citrate_consensus::tok1b_eoa::fee_exempt(self.eoa_policy)
+            && tx.gas_price < self.config.min_gas_price
+        {
             tracing::warn!(
                 "Transaction gas price too low: {} < {}",
                 tx.gas_price,
@@ -1952,7 +1956,10 @@ mod tests {
             .add_transaction(free(0x57, 0, entry), TxClass::Standard)
             .await
             .expect_err("min_gas_price still applies off TOK1B");
-        assert!(matches!(err, MempoolError::GasPriceTooLow { .. }), "{err:?}");
+        assert!(
+            matches!(err, MempoolError::GasPriceTooLow { .. }),
+            "{err:?}"
+        );
     }
 
     /// PBA-L1a-017: a payload larger than any block could carry must not be

@@ -180,6 +180,20 @@ pub fn new_shared_reward_policy() -> SharedRewardPolicy {
 ///   * type-2 (`eth_tx_type` 2): tip = `min(max_priority_fee, gas_price - base_fee)`
 ///     (with `gas_price == max_fee_per_gas`) — the canonical EIP-1559 effective tip.
 pub fn true_priority_per_gas(tx: &Transaction, base_fee: u64) -> Option<u64> {
+    true_priority_per_gas_with(tx, base_fee, citrate_consensus::tok1b_eoa::process_policy())
+}
+
+/// [`true_priority_per_gas`] under an explicit TOK1B EOA policy: on a TOK1B genesis a
+/// zero-fee transaction (the fee-exempt class, `tok1b_eoa` E-4) has zero priority instead of
+/// rejecting the block; any other transaction keeps the EIP-1559 rule.
+pub fn true_priority_per_gas_with(
+    tx: &Transaction,
+    base_fee: u64,
+    eoa: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> Option<u64> {
+    if tx.gas_price == 0 && citrate_consensus::tok1b_eoa::fee_exempt(eoa) {
+        return Some(0);
+    }
     // §R' reject rule: `None` when the price cannot cover the base fee.
     let over_base = tx.gas_price.checked_sub(base_fee)?;
     let tip = if tx.eth_tx_type == 2 {
@@ -220,6 +234,22 @@ pub fn compute_priority_pool(
     receipts: &[TransactionReceipt],
     base_fee: u64,
 ) -> Result<U256, ExecutionError> {
+    compute_priority_pool_with(
+        txs,
+        receipts,
+        base_fee,
+        citrate_consensus::tok1b_eoa::process_policy(),
+    )
+}
+
+/// [`compute_priority_pool`] under an explicit TOK1B EOA policy (see
+/// [`true_priority_per_gas_with`]).
+pub fn compute_priority_pool_with(
+    txs: &[Transaction],
+    receipts: &[TransactionReceipt],
+    base_fee: u64,
+    eoa: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> Result<U256, ExecutionError> {
     if txs.len() != receipts.len() {
         return Err(ExecutionError::RewardSettlement(format!(
             "tx/receipt count mismatch: {} txs vs {} receipts",
@@ -229,7 +259,7 @@ pub fn compute_priority_pool(
     }
     let mut pool = U256::zero();
     for (tx, receipt) in txs.iter().zip(receipts.iter()) {
-        let tip = true_priority_per_gas(tx, base_fee).ok_or_else(|| {
+        let tip = true_priority_per_gas_with(tx, base_fee, eoa).ok_or_else(|| {
             ExecutionError::RewardSettlement(format!(
                 "tx {} gas_price {} below base_fee {} (EIP-1559 invalid)",
                 tx.hash, tx.gas_price, base_fee
@@ -431,15 +461,22 @@ mod tests {
         let tok1b = EoaPolicy::Tok1b(None);
         let free = mk_tx(2, 0, Some(0), 21_000);
         assert_eq!(true_priority_per_gas_with(&free, BASE, tok1b), Some(0));
-        assert_eq!(true_priority_per_gas_with(&free, BASE, EoaPolicy::Off), None);
-        assert_eq!(true_priority_per_gas(&free, BASE), None);
-        let pool = compute_priority_pool_with(&[free.clone()], &[mk_receipt(true, 21_000)], BASE, tok1b)
-            .expect("fee-exempt pool");
-        assert_eq!(pool, U256::zero());
-        assert!(
-            compute_priority_pool_with(&[free], &[mk_receipt(true, 21_000)], BASE, EoaPolicy::Off)
-                .is_err()
+        assert_eq!(
+            true_priority_per_gas_with(&free, BASE, EoaPolicy::Off),
+            None
         );
+        assert_eq!(true_priority_per_gas(&free, BASE), None);
+        let pool =
+            compute_priority_pool_with(&[free.clone()], &[mk_receipt(true, 21_000)], BASE, tok1b)
+                .expect("fee-exempt pool");
+        assert_eq!(pool, U256::zero());
+        assert!(compute_priority_pool_with(
+            &[free],
+            &[mk_receipt(true, 21_000)],
+            BASE,
+            EoaPolicy::Off
+        )
+        .is_err());
         // A paying transaction keeps the EIP-1559 tip under the TOK1B policy
         // (the admission and import rules refuse it there; the pool math is
         // not where that rule lives).
