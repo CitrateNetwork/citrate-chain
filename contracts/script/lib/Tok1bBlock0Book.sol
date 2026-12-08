@@ -18,16 +18,19 @@ pragma solidity ^0.8.26;
 ///         `contracts` keys); an absent contract is absent from the book, never a zero address.
 library Tok1bBlock0Book {
     address internal constant ARACHNID = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-    uint256 internal constant TOK1B_COUNT = 14;
+    uint256 internal constant TOK1B_COUNT = 17;
     uint256 internal constant V060_COUNT = 10;
     uint256 internal constant COUNT = TOK1B_COUNT + V060_COUNT + 2;
 
-    /// The TOK1B set: the Tok1bCeremony phase (13) and the vendored SemaphoreVerifier its
-    /// verifier step deploys (C2-7 gate).
+    /// The TOK1B set = the Tok1bCeremony phase (B21/B22, 2026-12-08): no Semaphore verifier (ADR
+    /// G1); CitrateMembershipVerifierV2 (0x0131 STARK, G2); the ERC-4337 v0.7 EntryPoint and the
+    /// PQAccount implementation and factory (every genesis holder is a factory PQAccount); the
+    /// TEAM_VESTING wallet (owner round 6 item 5). Equals core/economics tok1b::KEEP_LIST with the
+    /// V060 set and ModelRegistry/InferenceRouter (29).
     function tok1b() internal pure returns (string[TOK1B_COUNT] memory n) {
         n = [
             "AttestorRegistry",
-            "CitrateMembershipVerifier",
+            "CitrateMembershipVerifierV2",
             "ValidatorRegistryV2",
             "MemberSBTv2",
             "PrivilegedSunset",
@@ -39,7 +42,10 @@ library Tok1bBlock0Book {
             "GovernedParameters",
             "FeeRouter",
             "EmergencyPause",
-            "SemaphoreVerifier"
+            "EntryPoint",
+            "PQAccount",
+            "PQAccountFactory",
+            "TeamVesting"
         ];
     }
 

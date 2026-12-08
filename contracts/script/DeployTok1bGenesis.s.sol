@@ -8,6 +8,7 @@ import "./lib/GenesisProfile.sol";
 import {Tok1bCeremony} from "./lib/Tok1bCeremony.sol";
 import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 import {AttestorRegistry} from "../src/identity/AttestorRegistry.sol";
+import {PQAccount} from "../src/aa/pq/PQAccount.sol";
 
 /// @title DeployTok1bGenesis: the TOK1B phase of the block-0 ceremony (GEN-S1 N1-3)
 /// @notice Runs `Tok1bCeremony.run` on the ceremony devnet, broadcasting as the ceremony
@@ -20,10 +21,13 @@ import {AttestorRegistry} from "../src/identity/AttestorRegistry.sol";
 ///
 ///         Inputs (env): DEPLOYER_ADDRESS, TOK1B_GUARDIAN, TOK1B_EMERGENCY, TOK1B_ORCHESTRATOR,
 ///         TOK1B_GAS_FUNDER, GENESIS_MAINNET_BACKSTOP_TIMESTAMP (must be 1830297599, lead
-///         decision 2026-11-30: 2027-12-31T23:59:59Z), TOK1B_SEMAPHORE_VERIFIER (deployed and
-///         hash-checked by the verifier step, only with C2-7 green), TOK1B_INITIAL_ATTESTOR,
+///         decision 2026-11-30: 2027-12-31T23:59:59Z), TOK1B_INITIAL_ATTESTOR,
 ///         TOK1B_INITIAL_ATTESTOR_CAP, TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS,
-///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_STAKING_REWARD_PERIOD_SECONDS, TOK1B_BOOK_OUT.
+///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_STAKING_REWARD_PERIOD_SECONDS, TOK1B_BOOK_OUT,
+///         TOK1B_TEAM_VESTING_START, TOK1B_HOLDERS_JSON (the K3 holder configs, public keys
+///         only: {"holders":[{"label","userSalt","signers","signerCosigners","threshold","mode"
+///         (0 PQ_ONLY, 1 HYBRID),"guardians","guardianCosigners","guardianThreshold",
+///         "recoveryDelay"}]}). Writes TOK1B_HOLDERS_OUT: label -> holder address.
 contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
 
@@ -46,9 +50,32 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         p.initialAttestors = new AttestorRegistry.InitialAttestor[](1);
         p.initialAttestors[0] =
             AttestorRegistry.InitialAttestor(vm.envAddress("TOK1B_INITIAL_ATTESTOR"), 1, uint32(cap), uint16(govCap));
-        p.semaphoreVerifier = vm.envAddress("TOK1B_SEMAPHORE_VERIFIER");
         p.rootGrace = uint64(vm.envUint("TOK1B_ROOT_GRACE_SECONDS"));
         p.stakingRewardPeriodSeconds = vm.envUint("TOK1B_STAKING_REWARD_PERIOD_SECONDS");
+        p.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
+        p.holders = holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
+    }
+
+    /// The committed holder configs from the K3 roster file (public halves only).
+    function holdersFrom(string memory json) public pure returns (Tok1bCeremony.Holder[] memory h) {
+        uint256 n = abi.decode(vm.parseJson(json, ".holders.length"), (uint256));
+        require(n > 0, "TOK1B_HOLDERS_JSON: no holders");
+        h = new Tok1bCeremony.Holder[](n);
+        for (uint256 i; i < n; ++i) {
+            string memory k = string.concat(".holders[", vm.toString(i), "]");
+            h[i].label = vm.parseJsonString(json, string.concat(k, ".label"));
+            h[i].userSalt = vm.parseJsonBytes32(json, string.concat(k, ".userSalt"));
+            PQAccount.Config memory c;
+            c.signers = vm.parseJsonBytes32Array(json, string.concat(k, ".signers"));
+            c.signerCosigners = vm.parseJsonAddressArray(json, string.concat(k, ".signerCosigners"));
+            c.threshold = uint8(vm.parseJsonUint(json, string.concat(k, ".threshold")));
+            c.mode = PQAccount.Mode(vm.parseJsonUint(json, string.concat(k, ".mode")));
+            c.guardians = vm.parseJsonBytes32Array(json, string.concat(k, ".guardians"));
+            c.guardianCosigners = vm.parseJsonAddressArray(json, string.concat(k, ".guardianCosigners"));
+            c.guardianThreshold = uint8(vm.parseJsonUint(json, string.concat(k, ".guardianThreshold")));
+            c.recoveryDelay = uint32(vm.parseJsonUint(json, string.concat(k, ".recoveryDelay")));
+            h[i].config = c;
+        }
     }
 
     function run() external {
@@ -63,26 +90,37 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         vm.stopBroadcast();
         require(bytes(r.failure).length == 0, string.concat("TOK1B ceremony stopped: ", r.failure));
         require(p.ceremonyDeployer.balance == 0, "the ceremony deployer still holds SALT (run the devnet at gas price 0)");
-        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r, p.semaphoreVerifier));
+        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r));
+        _writeBook("TOK1B_HOLDERS_OUT", holdersJson(p, r));
     }
 
     /// The TOK1B phase book: every phase contract present (a missing one is refused: the
-    /// ceremony did not complete), plus the SemaphoreVerifier.
-    function bookJson(address deployer, Tok1bCeremony.Run memory r, address semaphoreVerifier)
-        public
-        view
-        returns (string memory)
-    {
-        string[13] memory n = Tok1bCeremony.names();
-        address[13] memory a = Tok1bCeremony.addresses(r);
-        string[] memory names = new string[](14);
-        address[] memory addrs = new address[](14);
-        for (uint256 i; i < 13; ++i) {
+    /// ceremony did not complete).
+    function bookJson(address deployer, Tok1bCeremony.Run memory r) public view returns (string memory) {
+        uint256 k = Tok1bCeremony.PHASE_COUNT;
+        string[17] memory n = Tok1bCeremony.names();
+        address[17] memory a = Tok1bCeremony.addresses(r);
+        string[] memory names = new string[](k);
+        address[] memory addrs = new address[](k);
+        for (uint256 i; i < k; ++i) {
             require(a[i] != address(0) && a[i].code.length != 0, string.concat("book: ", n[i], " is absent"));
             (names[i], addrs[i]) = (n[i], a[i]);
         }
-        (names[13], addrs[13]) = ("SemaphoreVerifier", semaphoreVerifier);
         return canonicalBookJson(deployer, names, addrs);
+    }
+
+    /// label -> factory-created holder address (the alloc step's pq_accounts and buckets).
+    function holdersJson(Tok1bCeremony.Params memory p, Tok1bCeremony.Run memory r)
+        public
+        view
+        returns (string memory json)
+    {
+        json = "{";
+        for (uint256 i; i < p.holders.length; ++i) {
+            require(r.holders[i].code.length != 0, string.concat("holders: ", p.holders[i].label, " is absent"));
+            json = string.concat(json, i == 0 ? "" : ",", '"', p.holders[i].label, '":"', vm.toString(r.holders[i]), '"');
+        }
+        json = string.concat(json, "}");
     }
 
     /// X22: a book in the shape of citrate-core src-tauri/addresses/40204.canonical.json

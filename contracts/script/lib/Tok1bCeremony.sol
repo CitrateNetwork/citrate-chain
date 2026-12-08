@@ -3,7 +3,11 @@ pragma solidity ^0.8.26;
 
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
-import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
+import {CitrateMembershipVerifierV2} from "../../src/identity/zk/CitrateMembershipVerifierV2.sol";
+import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
+import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
+import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
+import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
 import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
@@ -62,10 +66,26 @@ library Tok1bCeremony {
         address gasFunder; // where the deployer's unused gas money goes back (devnet only)
         uint64 latestGm; // G1-3 backstop, 1830297599 = 2027-12-31T23:59:59Z (owner 05:20Z)
         AttestorRegistry.InitialAttestor[] initialAttestors;
-        address semaphoreVerifier; // deployed by the verifier step (own profile, C2-7 gate)
         uint64 rootGrace; // not owner-fixed yet: ceremony input
         uint256 stakingRewardPeriodSeconds; // staking.reward_period_seconds: asked of the owner
+        /// The company PQAccounts the factory creates in the ceremony (owner policy: every genesis
+        /// allocation in a hybrid PQAccount): RESERVE_A/B/C and the TeamVesting beneficiary, with
+        /// their committed K3 configs (public keys only) and CREATE2 user salts.
+        Holder[] holders;
+        /// Vesting start of the TEAM_VESTING wallet (unix seconds; ceremony input).
+        uint64 teamVestingStart;
     }
+
+    /// One factory-created holder: its neutral label (a bucket id, or
+    /// TEAM_VESTING_BENEFICIARY_LABEL), its committed config and its CREATE2 user salt.
+    struct Holder {
+        string label;
+        bytes32 userSalt;
+        PQAccount.Config config;
+    }
+
+    /// The pq_accounts label of the TeamVesting beneficiary (core tok1b_block0).
+    string internal constant TEAM_VESTING_BENEFICIARY_LABEL = "beneficiary:TeamVesting";
 
     struct Run {
         address sunset;
@@ -81,6 +101,11 @@ library Tok1bCeremony {
         address parameters;
         address feeRouter;
         address emergencyPause;
+        address entryPoint;
+        address pqImplementation;
+        address pqFactory;
+        address teamVesting;
+        address[] holders; // same order as Params.holders
         string failure; // empty when every step succeeded
     }
 
@@ -148,10 +173,40 @@ library Tok1bCeremony {
         );
     }
 
+    /// CitrateMembershipVerifierV2(rootSource = AttestorRegistry, rootGrace): 0x0131 STARK, no BN254.
     function verifierInit(Params memory p, address attestors_) internal pure returns (bytes memory) {
-        return abi.encodePacked(
-            type(CitrateMembershipVerifier).creationCode, abi.encode(p.semaphoreVerifier, attestors_, p.rootGrace)
-        );
+        return abi.encodePacked(type(CitrateMembershipVerifierV2).creationCode, abi.encode(attestors_, p.rootGrace));
+    }
+
+    function entryPointInit() internal pure returns (bytes memory) {
+        return type(EntryPoint).creationCode;
+    }
+
+    /// PQAccount(entryPoint): the implementation every holder clone delegates to; its constructor
+    /// locks it (_initialized), which the builder checks in block 0.
+    function pqImplementationInit(address entryPoint_) internal pure returns (bytes memory) {
+        return abi.encodePacked(type(PQAccount).creationCode, abi.encode(entryPoint_));
+    }
+
+    function pqFactoryInit(address implementation_) internal pure returns (bytes memory) {
+        return abi.encodePacked(type(PQAccountFactory).creationCode, abi.encode(implementation_));
+    }
+
+    /// Tok1bTeamVesting(beneficiary = the committed PQAccount, start): 48-month vest and 12-month
+    /// cliff fixed in code (owner round 6 item 5).
+    function teamVestingInit(Params memory p, address beneficiary_) internal pure returns (bytes memory) {
+        return abi.encodePacked(type(Tok1bTeamVesting).creationCode, abi.encode(beneficiary_, p.teamVestingStart));
+    }
+
+    /// Index of the TeamVesting beneficiary in `holders` (exactly one), else >= holders.length.
+    function beneficiaryIndex(Holder[] memory holders) internal pure returns (uint256 at) {
+        at = type(uint256).max;
+        for (uint256 i; i < holders.length; ++i) {
+            if (keccak256(bytes(holders[i].label)) == keccak256(bytes(TEAM_VESTING_BENEFICIARY_LABEL))) {
+                if (at != type(uint256).max) return type(uint256).max - 1; // listed twice
+                at = i;
+            }
+        }
     }
 
     function registryInit(Params memory p, address attestors_) internal pure returns (bytes memory) {
@@ -301,7 +356,10 @@ library Tok1bCeremony {
             "AttestorRegistry(ceremonyDeployer, Bounds, initial) (TOK-ID2 #521)"
         );
         r.membershipVerifier = _deploy(
-            r, "Genesis.CitrateMembershipVerifier", verifierInit(p, r.attestors), "CitrateMembershipVerifier (TOK-ZK #525)"
+            r,
+            "Genesis.CitrateMembershipVerifierV2",
+            verifierInit(p, r.attestors),
+            "CitrateMembershipVerifierV2(attestors, rootGrace) (B21 G2, 0x0131)"
         );
         r.validatorRegistry = _deploy(
             r,
@@ -378,6 +436,46 @@ library Tok1bCeremony {
         _bindPauseAndSeal(r, r.treasury, "Treasury (TOK-ECON2 #543)");
         _bindPauseAndSeal(r, r.grantPool, "NodeGrantPool (TOK-ECON2 #528)");
         _bindPauseAndSeal(r, r.feeRouter, "FeeRouter (TOK-ECON2 #542)");
+        _deployAccounts(p, r);
+    }
+
+    /// The PQ account layer (B22): the EntryPoint, the locked PQAccount implementation, the
+    /// factory, then every committed holder created THROUGH the factory (never written as state),
+    /// then the TEAM_VESTING wallet naming the beneficiary holder. Holder funding is the
+    /// allocation step (block-0 balances), validated by the builder and GenesisCheck.
+    function _deployAccounts(Params memory p, Run memory r) private {
+        r.entryPoint = _deploy(r, "Genesis.EntryPoint", entryPointInit(), "EntryPoint v0.7 (account-abstraction)");
+        r.pqImplementation = _deploy(
+            r, "Genesis.PQAccount", pqImplementationInit(r.entryPoint), "PQAccount(entryPoint) (chain#618)"
+        );
+        r.pqFactory = _deploy(
+            r, "Genesis.PQAccountFactory", pqFactoryInit(r.pqImplementation), "PQAccountFactory(implementation) (chain#618)"
+        );
+        r.holders = new address[](p.holders.length);
+        for (uint256 i; i < p.holders.length; ++i) {
+            if (bytes(r.failure).length != 0) return;
+            (bool ok, bytes memory ret) =
+                r.pqFactory.call(abi.encodeCall(PQAccountFactory.createAccount, (p.holders[i].config, p.holders[i].userSalt)));
+            address want = ok ? PQAccountFactory(r.pqFactory).getAddress(p.holders[i].config, p.holders[i].userSalt) : address(0);
+            if (!ok || ret.length != 32 || abi.decode(ret, (address)) != want || want.code.length == 0) {
+                r.failure = string.concat("PQAccountFactory.createAccount(", p.holders[i].label, ") (chain#618)");
+                return;
+            }
+            r.holders[i] = want;
+        }
+        uint256 b = beneficiaryIndex(p.holders);
+        if (b >= p.holders.length) {
+            if (bytes(r.failure).length == 0) {
+                r.failure = "holders: exactly one beneficiary:TeamVesting PQAccount (owner round 6 item 5)";
+            }
+            return;
+        }
+        r.teamVesting = _deploy(
+            r,
+            "Genesis.TeamVesting",
+            teamVestingInit(p, r.holders[b]),
+            "Tok1bTeamVesting(beneficiary PQAccount, start) (owner round 6 item 5)"
+        );
     }
 
     /// The last ceremony step: the deployer sends whatever is left of its gas money back to
@@ -392,12 +490,13 @@ library Tok1bCeremony {
         require(ok, "relinquish: the gas funder refused the return");
     }
 
-    /// The TOK1B phase's block-0 contracts, by book name. The SemaphoreVerifier is deployed by
-    /// the verifier step and joins the book from `Params.semaphoreVerifier`.
-    function names() internal pure returns (string[13] memory n) {
+    uint256 internal constant PHASE_COUNT = 17;
+
+    /// The TOK1B phase's block-0 contracts, by book name (= Tok1bBlock0Book.tok1b()).
+    function names() internal pure returns (string[PHASE_COUNT] memory n) {
         n = [
             "AttestorRegistry",
-            "CitrateMembershipVerifier",
+            "CitrateMembershipVerifierV2",
             "ValidatorRegistryV2",
             "MemberSBTv2",
             "PrivilegedSunset",
@@ -408,11 +507,15 @@ library Tok1bCeremony {
             "StakingTiers",
             "GovernedParameters",
             "FeeRouter",
-            "EmergencyPause"
+            "EmergencyPause",
+            "EntryPoint",
+            "PQAccount",
+            "PQAccountFactory",
+            "TeamVesting"
         ];
     }
 
-    function addresses(Run memory r) internal pure returns (address[13] memory a) {
+    function addresses(Run memory r) internal pure returns (address[PHASE_COUNT] memory a) {
         a = [
             r.attestors,
             r.membershipVerifier,
@@ -426,7 +529,11 @@ library Tok1bCeremony {
             r.stakingTiers,
             r.parameters,
             r.feeRouter,
-            r.emergencyPause
+            r.emergencyPause,
+            r.entryPoint,
+            r.pqImplementation,
+            r.pqFactory,
+            r.teamVesting
         ];
     }
 }
