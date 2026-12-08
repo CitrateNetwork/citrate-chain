@@ -296,6 +296,24 @@ mod tests {
         assert!(!body.contains("set_supply_hardening_height("));
     }
 
+    /// TOK1B zero-fee class: the RPC binary's mempool runs the same outer-call simulator as
+    /// the node (else, once the TOK1B flag is published, it refuses every zero-fee
+    /// transaction: the guard fails closed without a simulator).
+    #[test]
+    fn tok1b_mempool_wires_the_fee_exempt_simulator() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let exec = body
+            .find("Executor::with_chain_id_and_inference_mode(")
+            .expect("node-app builds an executor");
+        let pool = body.find("Mempool::new(").expect("node-app builds a mempool");
+        let sim = body
+            .find(".with_fee_exempt_simulator(fee_exempt_guard::executor_simulator(")
+            .expect("node-app wires the shared simulator");
+        assert!(exec < pool, "the executor exists when the pool is built");
+        assert!(pool < sim, "the simulator is set on that pool");
+    }
+
     #[test]
     fn override_takes_precedence_on_windows() {
         let override_dir = PathBuf::from("custom-data");

@@ -377,6 +377,53 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// The production simulator (the node and the RPC binary node-app both wire it): a call
+    /// the EVM reverts is `Reverts`, a call that returns is `Succeeds`, and the run leaves the
+    /// shared state untouched (the sender's balance and nonce overrides stay on the isolated
+    /// copy).
+    #[tokio::test]
+    async fn executor_simulator_reports_revert_and_success_without_touching_state() {
+        use citrate_consensus::types::{Hash, Signature};
+        use citrate_execution::address_utils::normalize_address;
+        use citrate_execution::{Executor, StateDB};
+        let key = |b: u8| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&[b; 20]);
+            PublicKey::new(k)
+        };
+        let executor = Arc::new(Executor::new(Arc::new(StateDB::new())));
+        // PUSH1 0 PUSH1 0 REVERT
+        executor
+            .state_db()
+            .set_code(normalize_address(&key(0xc1)), vec![0x60, 0x00, 0x60, 0x00, 0xfd]);
+        // STOP
+        executor
+            .state_db()
+            .set_code(normalize_address(&key(0xc2)), vec![0x00]);
+        let sim = executor_simulator(executor.clone(), Arc::new(|| 7), Duration::from_secs(2));
+        let call = |to: u8| Transaction {
+            hash: Hash::new([to; 32]),
+            nonce: 0,
+            from: key(0xa1),
+            to: Some(key(to)),
+            value: 0,
+            gas_limit: 100_000,
+            gas_price: 0,
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            signature: Signature::new([1; 64]),
+            chain_id: Some(40204),
+            ..Default::default()
+        };
+        assert!(
+            matches!(sim(call(0xc1)).await, SimVerdict::Reverts(_)),
+            "a reverting outer call is dropped"
+        );
+        assert_eq!(sim(call(0xc2)).await, SimVerdict::Succeeds);
+        let sender = normalize_address(&key(0xa1));
+        assert!(executor.state_db().accounts.get_balance(&sender).is_zero());
+        assert_eq!(executor.state_db().accounts.get_nonce(&sender), 0);
+    }
+
     fn cfg() -> GuardConfig {
         GuardConfig {
             source_burst: 8,
