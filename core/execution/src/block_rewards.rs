@@ -422,6 +422,31 @@ mod tests {
         assert_eq!(pool, U256::from(5u64 * 20_000 + 4u64 * 30_000));
     }
 
+    /// TOK1B E-4: a fee-exempt (zero-fee) transaction contributes no
+    /// priority and does not make the block's settlement fail, though it pays
+    /// less than the base fee; elsewhere the same transaction rejects the block.
+    #[test]
+    fn tok1b_fee_exempt_transaction_has_zero_priority() {
+        use citrate_consensus::tok1b_eoa::EoaPolicy;
+        let tok1b = EoaPolicy::Tok1b(None);
+        let free = mk_tx(2, 0, Some(0), 21_000);
+        assert_eq!(true_priority_per_gas_with(&free, BASE, tok1b), Some(0));
+        assert_eq!(true_priority_per_gas_with(&free, BASE, EoaPolicy::Off), None);
+        assert_eq!(true_priority_per_gas(&free, BASE), None);
+        let pool = compute_priority_pool_with(&[free.clone()], &[mk_receipt(true, 21_000)], BASE, tok1b)
+            .expect("fee-exempt pool");
+        assert_eq!(pool, U256::zero());
+        assert!(
+            compute_priority_pool_with(&[free], &[mk_receipt(true, 21_000)], BASE, EoaPolicy::Off)
+                .is_err()
+        );
+        // A paying transaction keeps the EIP-1559 tip under the TOK1B policy
+        // (the admission and import rules refuse it there; the pool math is
+        // not where that rule lives).
+        let paying = mk_tx(0, BASE + 5, None, 21_000);
+        assert_eq!(true_priority_per_gas_with(&paying, BASE, tok1b), Some(5));
+    }
+
     #[test]
     fn zero_tip_contributes_nothing() {
         let tx = mk_tx(0, BASE, None, 21_000); // tip 0

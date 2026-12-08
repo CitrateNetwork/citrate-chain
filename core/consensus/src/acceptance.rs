@@ -197,6 +197,61 @@ mod tests {
         assert!(class_a_violation(&cheap, 10).is_err());
     }
 
+    /// TOK1B (E-4, E-5): every transaction is fee-exempt, so the base-fee
+    /// rule does not apply, and the block's direct EOA->factory calls declare
+    /// at most BOOTSTRAP_GAS_BUDGET gas. Every other genesis is unchanged.
+    #[test]
+    fn class_a_on_tok1b_skips_the_base_fee_and_enforces_the_bootstrap_budget() {
+        use crate::tok1b_eoa::{EoaPolicy, SystemTable, BOOTSTRAP_GAS_BUDGET};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let call = |h: u8, from: u8, to: [u8; 20], gas: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&to);
+            let mut t = tx(h, from, 0, gas, 0);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        // Zero price under a 1 gwei base fee: fine on TOK1B, refused elsewhere.
+        let free = vec![call(1, 1, entry, 21_000)];
+        assert!(class_a_violation_with(&free, 1_000_000_000, on).is_ok());
+        assert!(class_a_violation_with(&free, 1_000_000_000, EoaPolicy::Off).is_err());
+        assert!(class_a_violation(&free, 1_000_000_000).is_err());
+        // The budget: exactly full passes (with EntryPoint gas filling the rest) ...
+        let full = vec![
+            call(1, 1, factory, BOOTSTRAP_GAS_BUDGET),
+            call(2, 2, entry, INCLUDE_GAS_LIMIT - BOOTSTRAP_GAS_BUDGET),
+        ];
+        assert!(class_a_violation_with(&full, 1_000_000_000, on).is_ok());
+        // ... one more gas of factory calls makes the block invalid.
+        let over = vec![
+            call(1, 1, factory, BOOTSTRAP_GAS_BUDGET - 20_999),
+            call(2, 2, factory, 21_000),
+        ];
+        let err = class_a_violation_with(&over, 0, on).expect_err("over the bootstrap budget");
+        assert!(err.contains("bootstrap"), "{err}");
+        // Elsewhere the same list is only checked against INCLUDE_GAS_LIMIT.
+        assert!(class_a_violation_with(&over, 0, EoaPolicy::Off).is_ok());
+        // The other class-A rules still hold on TOK1B.
+        let dup = vec![call(1, 1, entry, 21_000), call(1, 2, entry, 21_000)];
+        assert!(class_a_violation_with(&dup, 0, on).is_err());
+        let big = vec![call(1, 1, entry, INCLUDE_GAS_LIMIT), call(2, 2, entry, 1)];
+        assert!(class_a_violation_with(&big, 0, on).is_err());
+    }
+
+    #[test]
+    fn pays_base_fee_is_waived_only_on_tok1b() {
+        use crate::tok1b_eoa::EoaPolicy;
+        let t = tx(1, 1, 0, 21_000, 0);
+        assert!(pays_base_fee(&t, 0, EoaPolicy::Off));
+        assert!(!pays_base_fee(&t, 1, EoaPolicy::Off));
+        assert!(pays_base_fee(&t, 1_000_000_000, EoaPolicy::Tok1b(None)));
+    }
+
     #[test]
     fn open_question_defaults_are_the_spec_defaults() {
         assert_eq!(EMISSION_ATTRIBUTION, EmissionAttribution::SplitAmongBlues);

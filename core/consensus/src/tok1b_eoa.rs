@@ -275,4 +275,148 @@ mod tests {
             );
         }
     }
+
+    // ── E-4 (no fee from the EOA) and E-5 (factory call first, block budget) ──
+
+    #[test]
+    fn e4_any_non_zero_fee_field_is_refused() {
+        for target in [FACTORY, ENTRY] {
+            let mut t = tx(Some(key_of(target)), 0);
+            t.gas_price = 1;
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            let mut t = tx(Some(key_of(target)), 0);
+            t.max_fee_per_gas = Some(1);
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            let mut t = tx(Some(key_of(target)), 0);
+            t.max_priority_fee_per_gas = Some(1);
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            // A legacy transaction has no EIP-1559 fields: zero price is enough.
+            let mut t = tx(Some(key_of(target)), 0);
+            t.eth_tx_type = 0;
+            t.max_fee_per_gas = None;
+            t.max_priority_fee_per_gas = None;
+            assert_eq!(check(&t, ON), Ok(()));
+        }
+        // Every other genesis: fees are not this rule's business.
+        let mut t = tx(Some(key_of([0x22; 20])), 0);
+        t.gas_price = 7;
+        assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+    }
+
+    #[test]
+    fn e5_a_direct_factory_call_must_be_the_senders_first_transaction() {
+        let mut t = tx(Some(key_of(FACTORY)), 0);
+        t.nonce = 1;
+        assert_eq!(check(&t, ON), Err(EoaRuleError::FactoryCallNotFirst));
+        t.nonce = u64::MAX;
+        assert_eq!(check(&t, ON), Err(EoaRuleError::FactoryCallNotFirst));
+        // EntryPoint calls (bundlers) are not limited to the first nonce.
+        let mut e = tx(Some(key_of(ENTRY)), 0);
+        e.nonce = 41;
+        assert_eq!(check(&e, ON), Ok(()));
+        assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+    }
+
+    #[test]
+    fn fee_exemption_is_exactly_the_tok1b_policy() {
+        assert!(fee_exempt(ON));
+        assert!(fee_exempt(EoaPolicy::Tok1b(None)));
+        assert!(!fee_exempt(EoaPolicy::Off));
+    }
+
+    #[test]
+    fn e5_budget_counts_direct_factory_calls_only() {
+        assert_eq!(BOOTSTRAP_GAS_BUDGET, crate::acceptance::INCLUDE_GAS_LIMIT / 4);
+        let mut f = tx(Some(key_of(FACTORY)), 0);
+        f.gas_limit = BOOTSTRAP_GAS_BUDGET;
+        let mut e = tx(Some(key_of(ENTRY)), 0);
+        e.gas_limit = crate::acceptance::INCLUDE_GAS_LIMIT - BOOTSTRAP_GAS_BUDGET;
+        assert_eq!(bootstrap_gas(&f, ON), BOOTSTRAP_GAS_BUDGET);
+        assert_eq!(bootstrap_gas(&e, ON), 0);
+        assert_eq!(bootstrap_gas(&f, EoaPolicy::Off), 0);
+        // Exactly the budget passes, however much EntryPoint gas rides along.
+        assert_eq!(bootstrap_budget(&[f.clone(), e.clone()], ON), Ok(()));
+        // One more gas of factory calls is refused.
+        let mut f2 = tx(Some(key_of(FACTORY)), 0);
+        f2.from = key_of([0x12; 20]);
+        f2.gas_limit = 1;
+        assert_eq!(
+            bootstrap_budget(&[f.clone(), e, f2.clone()], ON),
+            Err(EoaRuleError::BootstrapBudgetExceeded)
+        );
+        assert_eq!(bootstrap_budget(&[f, f2], EoaPolicy::Off), Ok(()));
+        // Overflowing sums are refused, never wrapped.
+        let mut huge = tx(Some(key_of(FACTORY)), 0);
+        huge.gas_limit = u64::MAX;
+        assert_eq!(
+            bootstrap_budget(&[huge.clone(), huge], ON),
+            Err(EoaRuleError::BootstrapBudgetExceeded)
+        );
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn any_tx() -> impl Strategy<Value = Transaction> {
+            (
+                prop_oneof![
+                    Just(Some(FACTORY)),
+                    Just(Some(ENTRY)),
+                    Just(Some([0x22u8; 20])),
+                    Just(None)
+                ],
+                prop_oneof![Just(0u128), 1u128..=u128::MAX],
+                prop_oneof![Just(0u64), any::<u64>()],
+                prop_oneof![Just(0u64), any::<u64>()],
+                prop_oneof![Just(None), Just(Some(0u64)), any::<u64>().prop_map(Some)],
+                prop_oneof![Just(None), Just(Some(0u64)), any::<u64>().prop_map(Some)],
+                0u64..=crate::acceptance::INCLUDE_GAS_LIMIT,
+            )
+                .prop_map(|(to, value, nonce, price, max_fee, tip, gas)| {
+                    let mut t = tx(to.map(key_of), value);
+                    t.nonce = nonce;
+                    t.gas_price = price;
+                    t.max_fee_per_gas = max_fee;
+                    t.max_priority_fee_per_gas = tip;
+                    t.gas_limit = gas;
+                    t
+                })
+        }
+
+        proptest! {
+            /// Whatever passes the rule on TOK1B pays nothing, sends nothing,
+            /// calls only the two system contracts, and calls the factory only
+            /// at nonce 0.
+            #[test]
+            fn accepted_transactions_satisfy_every_rule(t in any_tx()) {
+                if check(&t, ON).is_ok() {
+                    prop_assert_eq!(t.gas_price, 0);
+                    prop_assert_eq!(t.max_fee_per_gas.unwrap_or(0), 0);
+                    prop_assert_eq!(t.max_priority_fee_per_gas.unwrap_or(0), 0);
+                    prop_assert_eq!(t.value, 0);
+                    let to = t.to.map(|k| evm_address(k.as_bytes()));
+                    prop_assert!(to == Some(Some(FACTORY)) || to == Some(Some(ENTRY)));
+                    if to == Some(Some(FACTORY)) {
+                        prop_assert_eq!(t.nonce, 0);
+                    }
+                }
+                prop_assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+            }
+
+            /// The budget verdict is exactly "sum of direct factory gas within
+            /// BOOTSTRAP_GAS_BUDGET" (u128 arithmetic as the oracle).
+            #[test]
+            fn budget_matches_the_u128_oracle(txs in proptest::collection::vec(any_tx(), 0..12)) {
+                let sum: u128 = txs
+                    .iter()
+                    .filter(|t| t.to.map(|k| evm_address(k.as_bytes())) == Some(Some(FACTORY)))
+                    .map(|t| u128::from(t.gas_limit))
+                    .sum();
+                let ok = sum <= u128::from(BOOTSTRAP_GAS_BUDGET);
+                prop_assert_eq!(bootstrap_budget(&txs, ON).is_ok(), ok);
+                prop_assert_eq!(bootstrap_budget(&txs, EoaPolicy::Off), Ok(()));
+            }
+        }
+    }
 }

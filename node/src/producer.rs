@@ -5321,6 +5321,63 @@ mod tests {
         }
     }
 
+    /// TOK1B E-5: the producer packs direct EOA->factory calls only up to
+    /// BOOTSTRAP_GAS_BUDGET of declared gas, defers the rest (they stay in
+    /// the pool), and still fills the block with EntryPoint calls; the packed
+    /// list passes the importers' class-A rule. Every other genesis packs to
+    /// INCLUDE_GAS_LIMIT as before.
+    #[test]
+    fn pack_respects_the_tok1b_bootstrap_budget() {
+        use citrate_consensus::acceptance::{class_a_violation_with, INCLUDE_GAS_LIMIT};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable, BOOTSTRAP_GAS_BUDGET};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let call = |seed: u16, to: [u8; 20], gas: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&to);
+            let mut from = [0u8; 32];
+            from[..2].copy_from_slice(&seed.to_be_bytes());
+            from[2] = 0x5e;
+            let mut h = from;
+            h[31] = to[0];
+            Transaction {
+                hash: Hash::new(h),
+                from: PublicKey::new(from),
+                to: Some(PublicKey::new(k)),
+                gas_limit: gas,
+                ..Default::default()
+            }
+        };
+        // 1.5x the budget of factory calls, then EntryPoint calls.
+        let per = 500_000u64;
+        let n_factory = (BOOTSTRAP_GAS_BUDGET * 3 / 2) / per;
+        let mut candidates: Vec<Transaction> =
+            (0..n_factory as u16).map(|i| call(i, factory, per)).collect();
+        candidates.extend((0..40u16).map(|i| call(1_000 + i, entry, per)));
+
+        let packed = pack_own(&candidates, on);
+        let factory_gas: u64 = packed
+            .iter()
+            .filter(|t| citrate_consensus::tok1b_eoa::bootstrap_gas(t, on) > 0)
+            .map(|t| t.gas_limit)
+            .sum();
+        assert_eq!(factory_gas, BOOTSTRAP_GAS_BUDGET / per * per);
+        assert!(factory_gas <= BOOTSTRAP_GAS_BUDGET);
+        let entry_in = packed.len() as u64 - factory_gas / per;
+        assert_eq!(entry_in, 40, "EntryPoint calls fill past the bootstrap budget");
+        assert!(class_a_violation_with(&packed, 0, on).is_ok());
+
+        // Off TOK1B the same candidates pack by INCLUDE_GAS_LIMIT alone.
+        let off = pack_own(&candidates, EoaPolicy::Off);
+        let off_gas: u64 = off.iter().map(|t| t.gas_limit).sum();
+        assert!(off_gas <= INCLUDE_GAS_LIMIT);
+        assert!(off.len() > packed.len());
+    }
+
     fn funded(state_db: &citrate_execution::StateDB, a: Address) {
         state_db.accounts.create_account_if_not_exists(a);
         state_db

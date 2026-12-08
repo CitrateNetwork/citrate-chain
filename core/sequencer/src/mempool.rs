@@ -1834,9 +1834,17 @@ mod tests {
         let pool = pba_pool().with_eoa_policy(policy);
         // Each sender is fresh and the pool has no state reader, so any
         // first nonce is admissible: draw it at run time (no fixed value).
+        // E-4: every TOK1B transaction carries a zero fee (the fixture's
+        // price is cleared so each refusal below is for its own reason).
         let nonce = || u64::from(rand::random::<u16>());
+        let pba_native_tx = |seed: u8, nonce: u64, len: usize| {
+            let mut t = pba_native_tx(seed, nonce, len);
+            t.gas_price = 0;
+            t
+        };
 
-        let mut ok = pba_native_tx(0x41, nonce(), 0);
+        // E-5: a direct factory call is the sender's first transaction.
+        let mut ok = pba_native_tx(0x41, 0, 0);
         ok.to = to(factory);
         pool.add_transaction(ok, TxClass::Standard)
             .await
@@ -1853,7 +1861,8 @@ mod tests {
             (0x45, to(factory), 1),
             (0x46, to(entry), 10),
         ] {
-            let mut bad = pba_native_tx(seed, nonce(), 0);
+            let n = if target == to(factory) { 0 } else { nonce() };
+            let mut bad = pba_native_tx(seed, n, 0);
             bad.to = target;
             bad.value = value;
             let err = pool
@@ -1868,15 +1877,82 @@ mod tests {
 
         // A TOK1B genesis without a system table admits nothing.
         let closed = pba_pool().with_eoa_policy(EoaPolicy::Tok1b(None));
-        let mut t = pba_native_tx(0x47, nonce(), 0);
+        let mut t = pba_native_tx(0x47, 0, 0);
         t.to = to(factory);
         assert!(closed.add_transaction(t, TxClass::Standard).await.is_err());
 
         // Every other genesis: unchanged (the default pool has the rule off).
         pba_pool()
-            .add_transaction(pba_native_tx(0x48, nonce(), 0), TxClass::Standard)
+            .add_transaction(self::pba_native_tx(0x48, nonce(), 0), TxClass::Standard)
             .await
             .expect("the default pool admits a plain transfer");
+    }
+
+    /// TOK1B E-4 at admission: a zero-fee transaction is admitted although it
+    /// is under min_gas_price (the class is fee-exempt), and any non-zero fee
+    /// field is refused. E-5: a direct factory call above nonce 0 is refused.
+    /// Every other genesis still enforces min_gas_price.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_class_and_first_factory_call_at_admission() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let to = |addr: [u8; 20]| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Some(PublicKey::new(k))
+        };
+        let free = |seed: u8, nonce: u64, target: [u8; 20]| {
+            let mut t = pba_native_tx(seed, nonce, 0);
+            t.gas_price = 0;
+            t.to = to(target);
+            t
+        };
+        let pool = pba_pool().with_eoa_policy(policy);
+        assert!(pool.config.min_gas_price > 0);
+        pool.add_transaction(free(0x51, 0, factory), TxClass::Standard)
+            .await
+            .expect("zero-fee factory call at nonce 0 is admitted under min_gas_price");
+        let bundler_nonce = 1 + u64::from(rand::random::<u16>());
+        pool.add_transaction(free(0x52, bundler_nonce, entry), TxClass::Standard)
+            .await
+            .expect("zero-fee EntryPoint call at any nonce is admitted");
+
+        let mut priced = free(0x53, 0, entry);
+        priced.gas_price = 1;
+        let mut capped = free(0x54, 0, entry);
+        capped.eth_tx_type = 2;
+        capped.max_fee_per_gas = Some(1);
+        let mut tipped = free(0x55, 0, entry);
+        tipped.eth_tx_type = 2;
+        tipped.max_priority_fee_per_gas = Some(1);
+        let late_factory = free(0x56, 1 + u64::from(rand::random::<u16>()), factory);
+        for (bad, why) in [
+            (priced, "fee"),
+            (capped, "fee"),
+            (tipped, "fee"),
+            (late_factory, "first transaction"),
+        ] {
+            let err = pool
+                .add_transaction(bad, TxClass::Standard)
+                .await
+                .expect_err("refused under E-4/E-5");
+            assert!(
+                matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("bootstrap-only EOA") && m.contains(why)),
+                "{why}: {err:?}"
+            );
+        }
+
+        // Every other genesis: a zero price is below min_gas_price.
+        let err = pba_pool()
+            .add_transaction(free(0x57, 0, entry), TxClass::Standard)
+            .await
+            .expect_err("min_gas_price still applies off TOK1B");
+        assert!(matches!(err, MempoolError::GasPriceTooLow { .. }), "{err:?}");
     }
 
     /// PBA-L1a-017: a payload larger than any block could carry must not be
