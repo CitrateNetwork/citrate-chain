@@ -30,6 +30,8 @@ pub mod rewards;
 pub mod slashing;
 pub mod tok1b;
 pub mod tok1b_inputs;
+/// TOK1B GenesisCheck PQ-HOLDERS and the per-genesis tables (B22).
+pub mod tok1b_pq;
 pub mod token;
 pub mod unified_economics;
 

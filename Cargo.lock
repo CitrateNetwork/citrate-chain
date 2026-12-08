@@ -1287,6 +1287,7 @@ dependencies = [
  "citrate-consensus",
  "citrate-execution",
  "citrate-storage",
+ "citrate-wallet-core",
  "hex",
  "primitive-types",
  "proptest",

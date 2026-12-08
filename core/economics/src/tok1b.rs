@@ -10,8 +10,11 @@
 //! exactly (white paper v0.4 G.2; GenesisCheck.tla INV_S1, INV_S2, INV_T2):
 //!
 //! * every bucket of [`crate::generated::ALLOCATION`] except the emission pool has a
-//!   holder, each holder is a distinct account with code (a contract, never a key), and it
-//!   holds exactly its bucket's grains;
+//!   holder, each holder is a distinct hybrid post-quantum smart account (a `PQAccount` clone
+//!   the block-0 `PQAccountFactory` places at its CREATE2 address, never a key and never a
+//!   plain contract), and it holds exactly its bucket's grains (GenesisCheck PQ-HOLDERS,
+//!   [`crate::tok1b_pq`]; owner policy addendum 2026-12-08: every genesis allocation sits in
+//!   a hybrid PQAccount);
 //! * no other account holds any SALT;
 //! * the emission pool is protocol-held: the fixed system account
 //!   [`EMISSION_POOL_ADDRESS`] (no code, no key, not chosen by the alloc) holds exactly its
@@ -19,9 +22,11 @@
 //!   left to mint (`mining_pool_max` is zero), so block 0 holds exactly
 //!   `MAX_SUPPLY_GRAINS`;
 //! * the chain id is the generated `GENESIS_CHAIN_ID`;
+//! * no block-0 code calls the BN254 precompiles 0x06-0x08 or is the Semaphore Groth16
+//!   verifier (B21, ADR G1: pairing-curve proofs carry no soundness in block 0; no override);
 //! * every account with code is a bucket holder, an entry of the allocation's `contracts`
 //!   book whose name is on the block-0 keep list ([`KEEP_LIST`], lead decision 2026-11-30
-//!   08:04Z), or the Arachnid factory with its pinned runtime. Anything else is refused,
+//!   08:04Z, B21 G1/G2 and B22 amendments), or the Arachnid factory with its pinned runtime. Anything else is refused,
 //!   including the EIP-2935/4788/7002/7251 system contracts an anvil (Prague) dump carries:
 //!   the Citrate EVM runs `SpecId::CANCUN` (citrate-execution revm_adapter) and no node code
 //!   calls them, so they would be dead code in block 0 (TOK-CEREMONY dry run F1).
@@ -65,7 +70,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const PROFILE: &str = "tok1b";
 
 /// The allocation format [`config_from_alloc`] reads.
-pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/1";
+/// Version 2 (B22): adds the `pq_accounts` section PQ-HOLDERS reads; a version-1 file (bucket
+/// holders as plain contracts) is refused.
+pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/2";
 
 /// The bucket the protocol holds: the node's emission schedule releases it.
 pub const EMISSION_BUCKET: &str = "EMISSION_POOL";
@@ -91,16 +98,24 @@ struct AllocFile {
     /// not a bucket holder or the Arachnid factory must be here.
     #[serde(default)]
     contracts: BTreeMap<String, String>,
+    /// Holder address -> its committed `PQAccount` config and CREATE2 user salt (B22
+    /// PQ-HOLDERS). Every funded address except the emission account must be here.
+    pq_accounts: BTreeMap<String, crate::tok1b_pq::BookPqAccount>,
     accounts: Vec<AllocAccount>,
 }
 
 /// The block-0 keep list (LEAD DECISION 2026-11-30 08:04Z, crosswalk X22): the TOK1B set,
-/// the V060GenesisSpec set, ModelRegistry and InferenceRouter. The same list as
-/// contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also asserts the
-/// exact equality; this builder refuses anything outside it.
-pub const KEEP_LIST: [&str; 26] = [
+/// the V060GenesisSpec set, ModelRegistry and InferenceRouter, amended for B21/B22
+/// (2026-12-08): the Semaphore `SemaphoreVerifier` and `CitrateMembershipVerifier` are out
+/// (ADR G1, owner-approved), `CitrateMembershipVerifierV2` (STARK, precompile 0x0131) is in
+/// (G2), and so are the `PQAccount` implementation, the `PQAccountFactory` and the ERC-4337
+/// v0.7 `EntryPoint` (owner policy addendum: every allocation in a hybrid PQAccount; round 3
+/// item 1: the factory and the EntryPoint are the only targets of a bootstrap EOA). The same
+/// list as contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also
+/// asserts the exact equality; this builder refuses anything outside it.
+pub const KEEP_LIST: [&str; 28] = [
     "AttestorRegistry",
-    "CitrateMembershipVerifier",
+    "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
     "MemberSBTv2",
     "PrivilegedSunset",
@@ -112,7 +127,9 @@ pub const KEEP_LIST: [&str; 26] = [
     "GovernedParameters",
     "FeeRouter",
     "EmergencyPause",
-    "SemaphoreVerifier",
+    "PQAccount",
+    "PQAccountFactory",
+    "EntryPoint",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -191,6 +208,15 @@ pub fn bucket_grains(id: &str) -> Option<u128> {
 /// (`tok1b-genesis-alloc/1`). Fails closed on anything that is not the generated
 /// distribution exactly (see the module docs).
 pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError> {
+    config_from_alloc_pinned(alloc_json, &crate::tok1b_pq::PINS)
+}
+
+/// [`config_from_alloc`] against the PQ-HOLDERS code pins `pins` (the compiled
+/// [`crate::tok1b_pq::PINS`] outside unit tests).
+fn config_from_alloc_pinned(
+    alloc_json: &str,
+    pins: &crate::tok1b_pq::PqPins,
+) -> Result<GenesisConfig, GenesisError> {
     let f: AllocFile =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
     if f.format != ALLOC_FORMAT || f.profile != PROFILE {
@@ -270,6 +296,7 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
     let mut held = U256::zero();
+    let mut held_by: BTreeMap<[u8; 20], String> = BTreeMap::new();
     let mut emission_seen = false;
     for acct in &accounts {
         if acct.address == EMISSION_POOL_ADDRESS {
@@ -303,6 +330,7 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
                         "bucket {id}: holder has no code (a bucket is never held by a key)"
                     )));
                 }
+                held_by.insert(acct.address.0, (*id).to_string());
                 held = held
                     .checked_add(acct.balance)
                     .ok_or(GenesisError::ExceedsSupply)?;
@@ -325,6 +353,15 @@ pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError
         )));
     }
     check_code_accounts(&f, &accounts, &holder_set)?;
+    crate::tok1b_pq::check_pq_holders(
+        &f.contracts,
+        &f.pq_accounts,
+        &held_by,
+        &accounts,
+        &EMISSION_POOL_ADDRESS.0,
+        pins,
+    )?;
+    crate::tok1b_pq::check_registry_sealed(&f.contracts, &accounts)?;
     if held != U256::from(MAX_SUPPLY_GRAINS) {
         return Err(invalid(
             "the buckets do not sum to MAX_SUPPLY_GRAINS (INV-S2)",
@@ -428,10 +465,28 @@ pub enum BuildMode {
 pub fn build_genesis(
     alloc_json: &str,
     prior: &[crate::nonce_floor::PriorChainSnapshot],
+    inputs: &crate::tok1b_inputs::CeremonyInputs,
+    mode: BuildMode,
+    transfers_result: Option<&str>,
+) -> Result<GenesisConfig, GenesisError> {
+    build_genesis_pinned(
+        alloc_json,
+        prior,
+        inputs,
+        mode,
+        transfers_result,
+        &crate::tok1b_pq::PINS,
+    )
+}
+
+/// [`build_genesis`] against the PQ-HOLDERS code pins `pins`.
+fn build_genesis_pinned(
+    alloc_json: &str,
+    prior: &[crate::nonce_floor::PriorChainSnapshot],
     _inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
-    c2_7_result: Option<&str>,
     transfers_result: Option<&str>,
+    pins: &crate::tok1b_pq::PqPins,
 ) -> Result<GenesisConfig, GenesisError> {
     use crate::nonce_floor as nf;
     let status = serde_json::from_str::<serde_json::Value>(alloc_json)
@@ -450,8 +505,8 @@ pub fn build_genesis(
             "a {mode:?} genesis needs inputs_status {want:?}, the allocation has {status:?}"
         )));
     }
-    let mut cfg = config_from_alloc(alloc_json)?;
-    check_zk_verifier_gate(&cfg, c2_7_result)?;
+    let mut cfg = config_from_alloc_pinned(alloc_json, pins)?;
+    check_no_bn254_verifier(&cfg)?;
     check_code_account_transfer_gate(&cfg, transfers_result)?;
     check_no_legacy_membership_stake(&cfg, prior)?;
     let floor_err = |e: nf::NonceFloorError| invalid(format!("nonce floor (N1-7): {e}"));
@@ -568,17 +623,35 @@ pub fn build_genesis_from_env(
     alloc_json: &str,
     prior: &[crate::nonce_floor::PriorChainSnapshot],
     mode: BuildMode,
-    c2_7_result: Option<&str>,
     transfers_result: Option<&str>,
 ) -> Result<GenesisConfig, GenesisError> {
     let inputs = crate::tok1b_inputs::CeremonyInputs::read(&|k| std::env::var(k).ok())?;
-    build_genesis(
-        alloc_json,
-        prior,
-        &inputs,
-        mode,
-        c2_7_result,
-        transfers_result,
+    build_genesis(alloc_json, prior, &inputs, mode, transfers_result)
+}
+
+/// The per-genesis tables (B21/B22 genesis cut, lead decision 2026-12-08T14:12:13Z) for the
+/// block 0 that `alloc_json` describes, whose block-0 hash is `genesis_hash` (the N1-4 hash
+/// command's output). The allocation is checked in full first (PQ-HOLDERS included).
+pub fn genesis_tables(
+    alloc_json: &str,
+    genesis_hash: [u8; 32],
+) -> Result<crate::tok1b_pq::Tok1bGenesisTables, GenesisError> {
+    genesis_tables_pinned(alloc_json, genesis_hash, &crate::tok1b_pq::PINS)
+}
+
+fn genesis_tables_pinned(
+    alloc_json: &str,
+    genesis_hash: [u8; 32],
+    pins: &crate::tok1b_pq::PqPins,
+) -> Result<crate::tok1b_pq::Tok1bGenesisTables, GenesisError> {
+    let cfg = config_from_alloc_pinned(alloc_json, pins)?;
+    let f: AllocFile =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    crate::tok1b_pq::genesis_tables(
+        cfg.chain_id,
+        genesis_hash,
+        &f.contracts,
+        EMISSION_POOL_ADDRESS.0,
     )
 }
 
@@ -590,38 +663,9 @@ pub const SEMAPHORE_VERIFIER_RUNTIME_KECCAK: [u8; 32] = [
     0x17, 0x37, 0xf2, 0x60, 0x5b, 0x3e, 0xf2, 0xb6, 0x91, 0x18, 0x70, 0xbc, 0x39, 0x10, 0xd9, 0x08,
 ];
 
-/// The C2-7 result file (REVM BN254 precompiles vs arkworks differential, TOK-BN254
-/// chain#558), at the citrate-chain root: `key=value` lines, `#` comments.
-pub const C2_7_RESULT_PATH: &str = "consensus/bn254-differential.result";
-
-/// Whether `text` is a green C2-7 result: `schema=1`, `result=PASS`, `disagreements=0` and
-/// `spec_violations=0` (TOK-BN254's guard rule, LOG 07:14Z). Freshness (sources_sha256,
-/// fuzz_iterations) is checked by C2-7's own `result_file_is_current` test in CI.
-pub fn c2_7_is_green(text: &str) -> bool {
-    let mut kv = std::collections::BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line.split_once('=') {
-            Some((k, v)) => {
-                if kv.insert(k.trim(), v.trim()).is_some() {
-                    return false; // a repeated key is not a well-formed result
-                }
-            }
-            None => return false,
-        }
-    }
-    kv.get("schema") == Some(&"1")
-        && kv.get("result") == Some(&"PASS")
-        && kv.get("disagreements") == Some(&"0")
-        && kv.get("spec_violations") == Some(&"0")
-}
-
 /// The code-account value-transfer suite's result file (TOK-EXEC,
 /// core/execution/tests/tok1b_code_account_transfers.rs), at the citrate-chain root:
-/// `key=value` lines, `#` comments, the same convention as [`C2_7_RESULT_PATH`].
+/// `key=value` lines, `#` comments (the C2-7 result convention).
 pub const CODE_ACCOUNT_TRANSFERS_RESULT_PATH: &str =
     "consensus/tok1b-code-account-transfers.result";
 
@@ -675,22 +719,20 @@ fn check_code_account_transfer_gate(
     )))
 }
 
-/// Crosswalk merge order (TOK1B lead, 2026-11-30): the ZK verifiers join block 0 only after
-/// C2-7 (the REVM BN254 precompile vs arkworks differential test) is green. A block 0 that
-/// holds the SemaphoreVerifier (its runtime keccak) or any contract embedding a
-/// SemaphoreVerifier address (CitrateMembershipVerifier keeps it as an immutable) is refused
-/// unless `c2_7_result` (the contents of [`C2_7_RESULT_PATH`]) is green ([`c2_7_is_green`]).
-fn check_zk_verifier_gate(
-    cfg: &GenesisConfig,
-    c2_7_result: Option<&str>,
-) -> Result<(), GenesisError> {
-    zk_verifier_gate(cfg, c2_7_result, &SEMAPHORE_VERIFIER_RUNTIME_KECCAK)
+/// B21 / ADR G1 (owner-approved 2026-12-07, lead decision 2026-12-08): no pairing-curve proof
+/// carries soundness in the TOK1B block 0, and there is no override (the C2-7 PASS that used
+/// to admit the Semaphore verifier is gone; C2-7 still tests EVM equivalence of 0x06-0x08).
+/// Refused: any code whose keccak is the vendored SemaphoreVerifier's, any code that
+/// STATICCALLs a BN254 precompile ([`calls_bn254_precompile`]), and any code that embeds the
+/// address of such a contract (the Semaphore `CitrateMembershipVerifier` keeps its verifier as
+/// an immutable).
+fn check_no_bn254_verifier(cfg: &GenesisConfig) -> Result<(), GenesisError> {
+    bn254_verifier_gate(cfg, &SEMAPHORE_VERIFIER_RUNTIME_KECCAK)
 }
 
-/// [`check_zk_verifier_gate`] for the verifier runtime keccak `verifier_runtime_keccak`.
-fn zk_verifier_gate(
+/// [`check_no_bn254_verifier`] for the verifier runtime keccak `verifier_runtime_keccak`.
+fn bn254_verifier_gate(
     cfg: &GenesisConfig,
-    c2_7_result: Option<&str>,
     verifier_runtime_keccak: &[u8; 32],
 ) -> Result<(), GenesisError> {
     use sha3::{Digest, Keccak256};
@@ -700,39 +742,37 @@ fn zk_verifier_gate(
         .filter(|a| {
             a.code.as_ref().is_some_and(|c| {
                 let h: [u8; 32] = Keccak256::digest(c).into();
-                // The recorded hash, or (fail closed on a recompile, TOK-REV-9 P2) any code
-                // that STATICCALLs the BN254 precompiles.
                 h == *verifier_runtime_keccak || calls_bn254_precompile(c)
             })
         })
         .map(|a| a.address.0)
         .collect();
-    let dependants = cfg.accounts.iter().any(|a| {
+    if let Some(v) = verifiers.first() {
+        return Err(invalid(format!(
+            "0x{}: block-0 code that is a BN254 (pairing) verifier or calls 0x06-0x08; B21: \
+             no pairing-curve proof in block 0 (membership is the STARK verifier on 0x0131)",
+            hex::encode(v)
+        )));
+    }
+    if let Some(d) = cfg.accounts.iter().find(|a| {
         a.code.as_ref().is_some_and(|c| {
             verifiers
                 .iter()
                 .any(|v| !c.is_empty() && c.windows(20).any(|w| w == v.as_slice()))
         })
-    });
-    if verifiers.is_empty() && !dependants {
-        return Ok(());
+    }) {
+        return Err(invalid(format!(
+            "0x{}: block-0 code that embeds a BN254 verifier address (B21)",
+            hex::encode(d.address.0)
+        )));
     }
-    let green = c2_7_result.is_some_and(c2_7_is_green);
-    if green {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "block 0 holds the ZK membership verifier, but no green C2-7 result \
-             ({C2_7_RESULT_PATH}: result=PASS, 0 disagreements, 0 spec violations) given: the verifiers join block 0 only \
-             after the REVM BN254 differential test"
-        )))
-    }
+    Ok(())
 }
 
 /// Whether `code` pushes a BN254 precompile address (0x06 add, 0x07 mul, 0x08 pairing) as a
 /// one-byte immediate and executes STATICCALL within the next 16 opcodes: the shape of
-/// `staticcall(gas(), 0x08, ...)` under the legacy and via-IR pipelines. Coarse on purpose:
-/// a false positive only means the builder asks for the C2-7 result.
+/// `staticcall(gas(), 0x08, ...)` under the legacy and via-IR pipelines. Coarse on purpose
+/// (fails closed): a false positive refuses the book and shows up in the dry run.
 pub fn calls_bn254_precompile(code: &[u8]) -> bool {
     const STATICCALL: u8 = 0xfa;
     const PUSH1: u8 = 0x60;
@@ -795,17 +835,141 @@ mod tests {
     const TRANSFERS_PASS: &str = "schema=1\ncases=12\nfailures=0\nresult=PASS\n";
     use serde_json::{json, Value};
 
-    /// A well-formed allocation: one contract per account-held bucket at 0x..b0+i, the
+    use crate::tok1b_pq::{expected_storage, CodePin, PqPins};
+    use citrate_wallet_core::pq_account::{
+        clone_runtime_code, predict_account_address, AccountConfig, Mode,
+    };
+
+    /// Test stand-ins for the block-0 PQAccount implementation and factory runtimes (the
+    /// unit tests pin these bytes; the compiled pins are checked against the dry-run runtime
+    /// in `the_compiled_pins_are_the_dry_run_runtimes`).
+    const IMPL_AT: [u8; 20] = {
+        let mut a = [0u8; 20];
+        a[19] = 0xc1;
+        a
+    };
+    const FACTORY_AT: [u8; 20] = {
+        let mut a = [0u8; 20];
+        a[19] = 0xc2;
+        a
+    };
+    const ENTRY_POINT_AT: &str = "0x00000000000000000000000000000000000000c3";
+    const VR2_AT: &str = "0x00000000000000000000000000000000000000d1";
+    /// isSealed = true at slot 3, byte offset 20 (governor address in the low 20 bytes left 0).
+    const VR2_SEALED_WORD: &str =
+        "0x0000000000000000000000010000000000000000000000000000000000000000";
+
+    fn vr2_slot(n: u8) -> [u8; 32] {
+        let mut w = [0u8; 32];
+        w[31] = n;
+        w
+    }
+    const IMPL_CODE: &[u8] = b"\x60\x80\x60\x40\x52 PQAccount implementation stand-in";
+    const FACTORY_CODE: &[u8] = b"\x60\x80\x60\x40\x52 PQAccountFactory stand-in";
+
+    fn kk(b: &[u8]) -> [u8; 32] {
+        use sha3::{Digest, Keccak256};
+        Keccak256::digest(b).into()
+    }
+
+    fn pins() -> PqPins {
+        PqPins {
+            implementation: CodePin {
+                len: IMPL_CODE.len(),
+                keccak: kk(IMPL_CODE),
+            },
+            factory: CodePin {
+                len: FACTORY_CODE.len(),
+                keccak: kk(FACTORY_CODE),
+            },
+        }
+    }
+
+    fn h(b: &[u8]) -> String {
+        format!("0x{}", hex::encode(b))
+    }
+
+    /// The genesis-shape config of bucket `label` (owner round 3 + D1): HYBRID, 3-of-5
+    /// signers, 3 hybrid guardians 2-of-3, 14-day recovery timelock. Test keys only.
+    fn holder_config(label: &str, i: u8) -> AccountConfig {
+        let key = |kind: &str, j: u8| kk(format!("{label}/{kind}/{j}").as_bytes());
+        AccountConfig {
+            signers: (0..5).map(|j| key("signer", j)).collect(),
+            threshold: 3,
+            mode: Mode::Hybrid,
+            ecdsa_cosigner: [0x11u8.wrapping_add(i); 20],
+            guardians: (0..3).map(|j| key("guardian", j)).collect(),
+            guardian_threshold: 2,
+            recovery_delay: 14 * 86_400,
+            guardian_cosigners: (0..3)
+                .map(|j| [0x21u8.wrapping_add(i * 3 + j); 20])
+                .collect(),
+        }
+        .normalized()
+    }
+
+    fn book_config(c: &AccountConfig) -> Value {
+        json!({
+            "signers": c.signers.iter().map(|x| h(x)).collect::<Vec<_>>(),
+            "threshold": c.threshold,
+            "mode": if c.mode == Mode::Hybrid { "hybrid" } else { "pq_only" },
+            "ecdsa_cosigner": h(&c.ecdsa_cosigner),
+            "guardians": c.guardians.iter().map(|x| h(x)).collect::<Vec<_>>(),
+            "guardian_threshold": c.guardian_threshold,
+            "recovery_delay": c.recovery_delay,
+            "guardian_cosigners": c.guardian_cosigners.iter().map(|x| h(x)).collect::<Vec<_>>(),
+        })
+    }
+
+    fn storage_json(c: &AccountConfig) -> Value {
+        let m: serde_json::Map<String, Value> = expected_storage(c)
+            .expect("storage")
+            .into_iter()
+            .map(|(k, v)| (h(&k), json!(h(&v))))
+            .collect();
+        Value::Object(m)
+    }
+
+    /// The address and committed entry of the holder of bucket `label` for `cfg`.
+    fn holder(label: &str, cfg: &AccountConfig) -> ([u8; 20], Value) {
+        let salt = kk(label.as_bytes());
+        let at = predict_account_address(&FACTORY_AT, &IMPL_AT, cfg, &salt);
+        (
+            at,
+            json!({"label": label, "user_salt": h(&salt), "config": book_config(cfg)}),
+        )
+    }
+
+    fn sort_accounts(v: &mut Value) {
+        v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .sort_by(|a, b| {
+                a["address"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(b["address"].as_str().unwrap_or_default())
+            });
+    }
+
+    /// A well-formed allocation: one hybrid PQAccount clone per account-held bucket at its
+    /// factory CREATE2 address, the implementation, factory and EntryPoint (code, no SALT), the
     /// Arachnid factory (code, no SALT) and one zero-balance key.
     fn fixture() -> Value {
         let mut buckets = serde_json::Map::new();
+        let mut pq = serde_json::Map::new();
         let mut accounts = Vec::new();
         let held = ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET);
         for (i, (id, _, grains)) in (0u8..).zip(held) {
-            let a = format!("0x{}{:02x}", "00".repeat(19), 0xb0 + i);
-            buckets.insert((*id).to_string(), json!(a));
-            accounts.push(json!({"address": a, "balance": format!("0x{grains:x}"),
-                "nonce": 1, "code": "0x6080"}));
+            let cfg = holder_config(id, i);
+            let (at, entry) = holder(id, &cfg);
+            buckets.insert((*id).to_string(), json!(h(&at)));
+            pq.insert(h(&at), entry);
+            accounts.push(
+                json!({"address": h(&at), "balance": format!("0x{grains:x}"),
+                "nonce": 1, "code": h(&clone_runtime_code(&IMPL_AT)),
+                "storage": storage_json(&cfg)}),
+            );
         }
         let e = bucket_grains(EMISSION_BUCKET).expect("emission");
         accounts.push(
@@ -817,14 +981,55 @@ mod tests {
             "balance": "0x0", "nonce": 1,
             "code": format!("0x{}", hex::encode(crate::genesis::ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE))}),
         );
+        accounts.push(
+            json!({"address": h(&IMPL_AT), "balance": "0x0", "nonce": 1, "code": h(IMPL_CODE)}),
+        );
+        accounts.push(json!({"address": h(&FACTORY_AT), "balance": "0x0", "nonce": 1, "code": h(FACTORY_CODE)}));
+        accounts.push(
+            json!({"address": ENTRY_POINT_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        accounts.push(
+            json!({"address": VR2_AT, "balance": "0x0", "nonce": 1, "code": "0x6080",
+            "storage": {h(&vr2_slot(3)): VR2_SEALED_WORD}}),
+        );
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
-        json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
-            "buckets": buckets, "accounts": accounts})
+        let mut v = json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
+            "buckets": buckets,
+            "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
+                "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT},
+            "pq_accounts": pq, "accounts": accounts});
+        sort_accounts(&mut v);
+        v
+    }
+
+    /// The fixture account at `address` (hex).
+    fn acct_mut<'a>(v: &'a mut Value, address: &str) -> &'a mut Value {
+        v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .iter_mut()
+            .find(|a| a["address"] == address)
+            .expect("account in the fixture")
+    }
+
+    /// The holder address of bucket `id` in `v`.
+    fn holder_of(v: &Value, id: &str) -> String {
+        v["buckets"][id].as_str().expect("holder").to_string()
     }
 
     fn build(v: &Value) -> Result<GenesisConfig, GenesisError> {
-        config_from_alloc(&v.to_string())
+        config_from_alloc_pinned(&v.to_string(), &pins())
+    }
+
+    fn build_genesis(
+        alloc_json: &str,
+        prior: &[crate::nonce_floor::PriorChainSnapshot],
+        inputs: &crate::tok1b_inputs::CeremonyInputs,
+        mode: BuildMode,
+        transfers_result: Option<&str>,
+    ) -> Result<GenesisConfig, GenesisError> {
+        build_genesis_pinned(alloc_json, prior, inputs, mode, transfers_result, &pins())
     }
 
     fn err(v: &Value) -> String {
@@ -865,14 +1070,15 @@ mod tests {
     fn a_bucket_one_grain_short_is_refused() {
         let mut v = fixture();
         let g = bucket_grains("TREASURY").expect("treasury") - 1;
-        v["accounts"][2]["balance"] = json!(format!("0x{g:x}"));
+        let at = holder_of(&v, "TREASURY");
+        acct_mut(&mut v, &at)["balance"] = json!(format!("0x{g:x}"));
         assert!(err(&v).contains("bucket TREASURY"), "{}", err(&v));
     }
 
     #[test]
     fn salt_outside_the_buckets_is_refused() {
         let mut v = fixture();
-        v["accounts"][8]["balance"] = json!("0x1");
+        acct_mut(&mut v, &format!("0x{}", "aa".repeat(20)))["balance"] = json!("0x1");
         assert!(
             err(&v).contains("outside the genesis buckets"),
             "{}",
@@ -882,8 +1088,9 @@ mod tests {
 
     #[test]
     fn the_emission_account_is_fixed_and_exact() {
+        const POOL: &str = "0x000000000000000000000000000000c17a7ee001";
         let mut v = fixture();
-        v["accounts"][6]["balance"] = json!("0x0");
+        acct_mut(&mut v, POOL)["balance"] = json!("0x0");
         assert!(
             err(&v).contains("protocol account must hold exactly"),
             "{}",
@@ -891,11 +1098,14 @@ mod tests {
         );
 
         let mut v = fixture();
-        v["accounts"][6]["code"] = json!("0x00");
+        acct_mut(&mut v, POOL)["code"] = json!("0x00");
         assert!(err(&v).contains("protocol account must hold exactly"));
 
         let mut v = fixture();
-        v["accounts"].as_array_mut().expect("accounts").remove(6);
+        v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .retain(|a| a["address"] != POOL);
         assert!(err(&v).contains("protocol account is not in the alloc"));
 
         let mut v = fixture();
@@ -906,7 +1116,8 @@ mod tests {
     #[test]
     fn a_bucket_held_by_a_key_is_refused() {
         let mut v = fixture();
-        v["accounts"][0]
+        let at = holder_of(&v, "NODE_GRANT_POOL");
+        acct_mut(&mut v, &at)
             .as_object_mut()
             .expect("account")
             .remove("code");
@@ -931,8 +1142,9 @@ mod tests {
         assert!(err(&v).contains("not an account-held TOK1B bucket"));
 
         let mut v = fixture();
+        let old = holder_of(&v, "TEAM_VESTING");
         v["buckets"]["TEAM_VESTING"] = json!(format!("0x{}", "dd".repeat(20)));
-        v["accounts"][1]["balance"] = json!("0x0");
+        acct_mut(&mut v, &old)["balance"] = json!("0x0");
         assert!(err(&v).contains("not in the alloc"));
     }
 
@@ -940,7 +1152,7 @@ mod tests {
     fn the_format_profile_status_and_order_are_checked() {
         let mut v = fixture();
         v["profile"] = json!("r1007");
-        assert!(err(&v).contains("not a tok1b-genesis-alloc/1 file"));
+        assert!(err(&v).contains("not a tok1b-genesis-alloc/2 file"));
 
         let mut v = fixture();
         v["inputs_status"] = json!("placeholder");
@@ -1028,7 +1240,6 @@ mod tests {
             &[p],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect("builds");
@@ -1061,7 +1272,6 @@ mod tests {
             &[],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect_err("no snapshot")
@@ -1077,19 +1287,17 @@ mod tests {
             &[prior(vec![(pool, 0, false)])],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect_err("emission account floored")
         .to_string();
         assert!(e.contains(EMISSION_BUCKET), "{e}");
-        let holder = format!("0x{}{:02x}", "00".repeat(19), 0xb0);
+        let holder = holder_of(&fixture(), "NODE_GRANT_POOL");
         let e = build_genesis(
             &fixture().to_string(),
             &[prior(vec![(holder, 3, false)])],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect_err("a block-0 contract floored")
@@ -1105,7 +1313,6 @@ mod tests {
             std::slice::from_ref(&p),
             &inputs(),
             BuildMode::Ceremony,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect_err("rehearsal inputs at the ceremony")
@@ -1118,7 +1325,6 @@ mod tests {
             std::slice::from_ref(&p),
             &inputs(),
             BuildMode::Ceremony,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect("final inputs build the ceremony genesis");
@@ -1127,7 +1333,6 @@ mod tests {
             &[p],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS)
         )
         .is_err());
@@ -1149,7 +1354,6 @@ mod tests {
             &fixture().to_string(),
             &[p],
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect_err("no ceremony inputs")
@@ -1163,7 +1367,6 @@ mod tests {
     const VERIFIER_AT: [u8; 20] = [0x5e; 20];
 
     fn with_verifier(dependant: bool) -> (GenesisConfig, [u8; 32]) {
-        use sha3::{Digest, Keccak256};
         let mut cfg = build(&fixture()).expect("tok1b builds");
         cfg.accounts.push(GenesisAccount {
             address: Address(VERIFIER_AT),
@@ -1183,45 +1386,26 @@ mod tests {
                 storage: vec![],
             });
         }
-        (cfg, Keccak256::digest(VERIFIER_CODE).into())
+        (cfg, kk(&VERIFIER_CODE))
     }
 
+    /// B21 / ADR G1: a BN254 verifier never enters block 0, whatever result file exists (the
+    /// C2-7 override is gone), and neither does a contract that embeds one.
     #[test]
-    fn the_zk_verifiers_join_block_0_only_after_a_green_c2_7_result() {
-        let pass =
-            "# C2-7\nschema=1\ncompared=511\ndisagreements=0\nspec_violations=0\nresult=PASS\n";
-        let fail = "schema=1\ndisagreements=0\nspec_violations=0\nresult=FAIL\n".to_string();
-        let other = "schema=2\ndisagreements=0\nspec_violations=0\nresult=PASS\n".to_string();
-        let disagree = "schema=1\ndisagreements=1\nspec_violations=0\nresult=PASS\n";
-        let twice = "schema=1\ndisagreements=0\nspec_violations=0\nresult=FAIL\nresult=PASS\n";
-        assert!(c2_7_is_green(pass));
-        for bad in [
-            fail.as_str(),
-            other.as_str(),
-            disagree,
-            twice,
-            "result=PASS",
-            "garbage",
-        ] {
-            assert!(!c2_7_is_green(bad), "{bad:?}");
-        }
+    fn no_bn254_verifier_enters_block_0_and_there_is_no_override() {
         for dependant in [false, true] {
             let (cfg, h) = with_verifier(dependant);
-            for r in [
-                None,
-                Some(fail.as_str()),
-                Some(other.as_str()),
-                Some("not json"),
-            ] {
-                let e = zk_verifier_gate(&cfg, r, &h)
-                    .expect_err("gated")
-                    .to_string();
-                assert!(e.contains("C2-7"), "{e}");
-            }
-            zk_verifier_gate(&cfg, Some(pass), &h).expect("a green C2-7 result admits it");
+            let e = bn254_verifier_gate(&cfg, &h)
+                .expect_err("refused")
+                .to_string();
+            assert!(e.contains("B21"), "{e}");
         }
-        // TOK-REV-9 P2: a verifier recompiled under another profile (another hash) that calls
-        // the pairing precompile is still gated, and so is its dependant.
+        // Only the dependant, once the verifier itself is gone: still refused.
+        let (mut cfg, h) = with_verifier(true);
+        cfg.accounts.retain(|a| a.address.0 != VERIFIER_AT);
+        bn254_verifier_gate(&cfg, &h).expect("no verifier left, the address is plain data");
+        // A verifier recompiled under another profile (another hash) that calls the pairing
+        // precompile is refused, and so is its dependant.
         let (mut cfg, _) = with_verifier(true);
         for a in cfg
             .accounts
@@ -1230,10 +1414,10 @@ mod tests {
         {
             a.code = Some(vec![0x60, 0x00, 0x60, 0x08, 0x5a, 0xfa, 0x00]); // PUSH1 0, PUSH1 8, GAS, STATICCALL
         }
-        let e = zk_verifier_gate(&cfg, None, &[0u8; 32])
-            .expect_err("a recompiled verifier is gated")
+        let e = bn254_verifier_gate(&cfg, &[0u8; 32])
+            .expect_err("a recompiled verifier is refused")
             .to_string();
-        assert!(e.contains("C2-7"), "{e}");
+        assert!(e.contains("0x06-0x08"), "{e}");
         assert!(calls_bn254_precompile(&[0x60, 0x06, 0x80, 0x5a, 0xfa]));
         assert!(
             !calls_bn254_precompile(&[0x60, 0x09, 0x5a, 0xfa]),
@@ -1247,9 +1431,461 @@ mod tests {
             !calls_bn254_precompile(&[0x60, 0x08, 0x5a, 0xf1]),
             "CALL, not STATICCALL"
         );
-        // No verifier in block 0: no result needed (the real hash on the plain fixture).
-        let plain = build(&fixture()).expect("tok1b builds");
-        check_zk_verifier_gate(&plain, None).expect("no verifier, no gate");
+        assert!(
+            !calls_bn254_precompile(&[0x61, 0x01, 0x31, 0x5a, 0xfa]),
+            "0x0131 (STARK verify) is a PUSH2"
+        );
+        // The recorded Semaphore runtime hash is refused by the compiled gate itself.
+        let mut cfg = build(&fixture()).expect("tok1b builds");
+        check_no_bn254_verifier(&cfg).expect("the plain fixture has no verifier");
+        cfg.accounts.push(GenesisAccount {
+            address: Address(VERIFIER_AT),
+            balance: U256::zero(),
+            nonce: 1,
+            code: Some(VERIFIER_CODE.to_vec()),
+            storage: vec![],
+        });
+        bn254_verifier_gate(&cfg, &SEMAPHORE_VERIFIER_RUNTIME_KECCAK)
+            .expect("an unrelated runtime is not the Semaphore verifier");
+        // And the builder runs the gate: a book carrying a pairing caller is refused end to end.
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let mut v = with_account(
+            fixture(),
+            json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1,
+                   "code": "0x6000600860005a5afa00"}),
+        );
+        v["contracts"]["SbtGovernor"] = json!(BOOK_AT);
+        let e = build_genesis(
+            &v.to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            Some(TRANSFERS_PASS),
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(e.contains("B21"), "{e}");
+    }
+
+    // ── B22 GenesisCheck PQ-HOLDERS (owner addendum 2026-12-08, round 3 item 3, D1) ──
+
+    fn refused(v: &Value, want: &str) {
+        let e = err(v);
+        assert!(e.contains(want), "expected {want:?}, got: {e}");
+    }
+
+    /// Replace bucket `id`'s holder by the factory account for `cfg` (consistent address,
+    /// code, storage and book entry), so a test isolates the config SHAPE rule.
+    fn rehome(v: &mut Value, id: &str, cfg: &AccountConfig) {
+        let old = holder_of(v, id);
+        let (at, entry) = holder(id, cfg);
+        let pq = v["pq_accounts"].as_object_mut().expect("pq");
+        pq.remove(&old);
+        pq.insert(h(&at), entry);
+        v["buckets"][id] = json!(h(&at));
+        let a = acct_mut(v, &old);
+        a["address"] = json!(h(&at));
+        a["storage"] = storage_json(cfg);
+        sort_accounts(v);
+    }
+
+    #[test]
+    fn every_bucket_holder_is_a_factory_clone_with_the_committed_config() {
+        let v = fixture();
+        let cfg = build(&v).expect("builds");
+        for (id, _, _) in ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET) {
+            let at = holder_of(&v, id);
+            let a = cfg
+                .accounts
+                .iter()
+                .find(|a| h(&a.address.0) == at)
+                .expect("holder");
+            assert_eq!(
+                a.code.as_deref(),
+                Some(clone_runtime_code(&IMPL_AT).as_slice())
+            );
+            assert_eq!(v["pq_accounts"][&at]["label"], json!(id));
+        }
+    }
+
+    #[test]
+    fn a_holder_off_its_create2_address_is_refused() {
+        // The committed config moves (one signer replaced) but the account stays: the
+        // address is no longer the factory's for that config.
+        let mut v = fixture();
+        let at = holder_of(&v, "TREASURY");
+        let mut c = holder_config("TREASURY", 2);
+        c.signers[0] = kk(b"another signer");
+        let c = c.normalized();
+        v["pq_accounts"][&at]["config"] = book_config(&c);
+        refused(&v, "is not the factory address");
+        // Another salt for the same config: also another address.
+        let mut v = fixture();
+        let at = holder_of(&v, "TREASURY");
+        v["pq_accounts"][&at]["user_salt"] = json!(h(&kk(b"other salt")));
+        refused(&v, "is not the factory address");
+    }
+
+    #[test]
+    fn a_holder_config_off_the_genesis_shape_is_refused() {
+        type Bend = fn(&mut AccountConfig);
+        let bends: [(&str, Bend); 6] = [
+            ("mode must be HYBRID", |c| {
+                c.mode = Mode::PqOnly;
+                c.ecdsa_cosigner = [0u8; 20];
+            }),
+            ("3-of-5", |c| c.threshold = 2),
+            ("3-of-5", |c| {
+                c.signers.pop();
+            }),
+            ("3 hybrid guardians", |c| c.guardian_threshold = 1),
+            ("3 hybrid guardians", |c| {
+                c.guardians.pop();
+                c.guardian_cosigners.pop();
+            }),
+            ("14 days", |c| c.recovery_delay = 13 * 86_400),
+        ];
+        for (want, bend) in bends {
+            let mut v = fixture();
+            let mut c = holder_config("RESERVE_A", 3);
+            bend(&mut c);
+            rehome(&mut v, "RESERVE_A", &c);
+            refused(&v, want);
+        }
+    }
+
+    #[test]
+    fn a_holder_whose_stored_config_differs_is_refused() {
+        // One stored signer replaced: the address and book still match the committed config.
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_B");
+        let st = acct_mut(&mut v, &at)["storage"]
+            .as_object_mut()
+            .expect("storage");
+        let k = st
+            .iter()
+            .find(|(_, val)| {
+                val.as_str()
+                    .is_some_and(|x| x.len() == 66 && !x.starts_with("0x0000"))
+            })
+            .map(|(k, _)| k.clone())
+            .expect("a signer word");
+        st.insert(k, json!(h(&kk(b"attacker key"))));
+        refused(&v, "stored config is not the committed config");
+        // One extra word.
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_B");
+        acct_mut(&mut v, &at)["storage"][h(&[0x77; 32])] = json!(h(&[1u8; 32]));
+        refused(&v, "stored config is not the committed config");
+        // A pending recovery at genesis (slot 5).
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_B");
+        let mut five = [0u8; 32];
+        five[31] = 5;
+        acct_mut(&mut v, &at)["storage"][h(&five)] = json!(h(&[9u8; 32]));
+        refused(&v, "stored config is not the committed config");
+    }
+
+    #[test]
+    fn a_holder_that_is_not_the_clone_is_refused() {
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_C");
+        acct_mut(&mut v, &at)["code"] = json!(h(IMPL_CODE));
+        refused(&v, "is not the PQAccount clone");
+        // The clone of another implementation.
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_C");
+        acct_mut(&mut v, &at)["code"] = json!(h(&clone_runtime_code(&[0xee; 20])));
+        refused(&v, "is not the PQAccount clone");
+        // Zero padding after the 44 clone bytes is accepted (a chain that pads code); any other
+        // trailing byte is not.
+        let mut v = fixture();
+        let at = holder_of(&v, "RESERVE_C");
+        let mut padded = clone_runtime_code(&IMPL_AT);
+        padded.extend_from_slice(&[0u8; 33]);
+        acct_mut(&mut v, &at)["code"] = json!(h(&padded));
+        build(&v).expect("zero padding after the clone is the same code");
+        *padded.last_mut().expect("byte") = 1;
+        acct_mut(&mut v, &at)["code"] = json!(h(&padded));
+        refused(&v, "is not the PQAccount clone");
+    }
+
+    #[test]
+    fn the_implementation_and_factory_must_be_the_pinned_runtimes() {
+        let mut v = fixture();
+        acct_mut(&mut v, &h(&IMPL_AT))["code"] = json!("0x6080");
+        refused(&v, "PQAccount: code shorter than the pinned");
+        let mut v = fixture();
+        let mut other = IMPL_CODE.to_vec();
+        other[0] ^= 1;
+        acct_mut(&mut v, &h(&IMPL_AT))["code"] = json!(h(&other));
+        refused(&v, "PQAccount: runtime code does not match the pin");
+        let mut v = fixture();
+        let mut padded = IMPL_CODE.to_vec();
+        padded.extend_from_slice(&[0u8; 33]);
+        acct_mut(&mut v, &h(&IMPL_AT))["code"] = json!(h(&padded));
+        build(&v).expect("zero padding after the pinned implementation is accepted");
+        padded.push(7);
+        acct_mut(&mut v, &h(&IMPL_AT))["code"] = json!(h(&padded));
+        refused(&v, "non-zero bytes after it");
+        let mut v = fixture();
+        acct_mut(&mut v, &h(&FACTORY_AT))["code"] = json!(h(IMPL_CODE));
+        refused(&v, "PQAccountFactory");
+        let mut v = fixture();
+        v["contracts"]
+            .as_object_mut()
+            .expect("book")
+            .remove("PQAccountFactory");
+        // The factory's code is now unbooked: refused by the keep-list check first.
+        refused(&v, "neither a bucket holder");
+    }
+
+    #[test]
+    fn every_funded_address_is_committed_and_every_commitment_funded() {
+        // A holder with no pq_accounts entry.
+        let mut v = fixture();
+        let at = holder_of(&v, "NODE_GRANT_POOL");
+        v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+        refused(&v, "is not a committed PQAccount");
+        // A committed account that holds nothing.
+        let mut v = fixture();
+        let c = holder_config("SPARE", 9);
+        let (spare, entry) = holder("SPARE", &c);
+        v["pq_accounts"][h(&spare)] = entry;
+        refused(&v, "holds no SALT in block 0");
+        // A label that is not the bucket held.
+        let mut v = fixture();
+        let at = holder_of(&v, "NODE_GRANT_POOL");
+        v["pq_accounts"][&at]["label"] = json!("TREASURY");
+        refused(&v, "committed for");
+        // The pq_accounts section is required (format 2).
+        let mut v = fixture();
+        v.as_object_mut().expect("alloc").remove("pq_accounts");
+        refused(&v, "parse");
+        // A version-1 allocation (bucket holders as plain contracts) is refused.
+        let mut v = fixture();
+        v["format"] = json!("tok1b-genesis-alloc/1");
+        refused(&v, "not a tok1b-genesis-alloc/2 file");
+        // Upper-case hex in a committed key hash is refused (one canonical spelling).
+        let mut v = fixture();
+        let at = holder_of(&v, "NODE_GRANT_POOL");
+        let s0 = v["pq_accounts"][&at]["config"]["signers"][0]
+            .as_str()
+            .expect("hex")
+            .to_uppercase()
+            .replacen("0X", "0x", 1);
+        v["pq_accounts"][&at]["config"]["signers"][0] = json!(s0);
+        refused(&v, "not lowercase");
+    }
+
+    #[test]
+    fn the_expected_storage_is_the_packed_layout() {
+        let c = holder_config("TREASURY", 2);
+        let st = expected_storage(&c).expect("storage");
+        let word = |n: u8| {
+            let mut w = [0u8; 32];
+            w[31] = n;
+            w
+        };
+        assert_eq!(st.get(&word(0)), Some(&word(5)), "5 signers");
+        assert_eq!(st.get(&word(2)), Some(&word(3)), "3 guardians");
+        assert_eq!(st.get(&word(3)), Some(&word(3)), "3 guardian co-signers");
+        let w1 = st.get(&word(1)).expect("slot 1");
+        assert_eq!(w1[31], 3, "threshold");
+        assert_eq!(w1[30], 1, "HYBRID");
+        assert_eq!(&w1[10..30], &c.ecdsa_cosigner, "co-signer");
+        let w4 = st.get(&word(4)).expect("slot 4");
+        assert_eq!(w4[31], 2, "guardian threshold");
+        assert_eq!(
+            &w4[27..31],
+            &(14u32 * 86_400).to_be_bytes(),
+            "recovery delay"
+        );
+        assert_eq!(&w4[19..27], &1u64.to_be_bytes(), "config nonce 1");
+        assert_eq!(w4[18], 1, "initialized");
+        assert_eq!(
+            st.len(),
+            5 + 5 + 3 + 3,
+            "slots 0-4 and the list elements, no other word"
+        );
+        // Signer i sits at keccak256(slot 0) + i, in committed (sorted) order.
+        let base = U256::from_big_endian(&kk(&word(0)));
+        for (i, s) in c.signers.iter().enumerate() {
+            let mut k = [0u8; 32];
+            (base + U256::from(i)).to_big_endian(&mut k);
+            assert_eq!(st.get(&k), Some(s));
+        }
+    }
+
+    /// REVIEWER-4 (2026-12-08): the registry is in block 0, sealed, with no genesis hash.
+    #[test]
+    fn the_validator_registry_is_sealed_in_block_0_with_no_genesis_hash() {
+        build(&fixture()).expect("sealed registry builds");
+        let mut v = fixture();
+        acct_mut(&mut v, VR2_AT)["storage"] = json!({});
+        refused(&v, "is not sealed");
+        // The governor address next to the flag does not stand in for it.
+        let mut v = fixture();
+        acct_mut(&mut v, VR2_AT)["storage"] = json!({h(&vr2_slot(3)):
+            "0x0000000000000000000000000000000000000000000000000000000000000001"});
+        refused(&v, "is not sealed");
+        for s in [11u8, 12] {
+            let mut v = fixture();
+            acct_mut(&mut v, VR2_AT)["storage"][h(&vr2_slot(s))] = json!(h(&[0xab; 32]));
+            refused(&v, "already holds a genesis hash");
+        }
+        let mut v = fixture();
+        v["contracts"]
+            .as_object_mut()
+            .expect("book")
+            .remove("ValidatorRegistryV2");
+        refused(&v, "neither a bucket holder");
+        let mut v = fixture();
+        acct_mut(&mut v, VR2_AT)
+            .as_object_mut()
+            .expect("acct")
+            .remove("code");
+        refused(&v, "no code");
+    }
+
+    // ── per-genesis tables (genesis cut checklist, lead 2026-12-08T14:12:13Z) ──
+
+    const DRY_HASH: [u8; 32] = [0xd7; 32];
+    const SBT_AT: &str = "0x00000000000000000000000000000000000000d2";
+
+    fn with_registry_and_sbt() -> Value {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": SBT_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"]["MemberSBTv2"] = json!(SBT_AT);
+        v
+    }
+
+    fn a20(s: &str) -> [u8; 20] {
+        <[u8; 20]>::try_from(hex::decode(&s[2..]).expect("hex").as_slice()).expect("20")
+    }
+
+    #[test]
+    fn the_genesis_tables_come_from_the_checked_book() {
+        let v = with_registry_and_sbt();
+        let t = genesis_tables_pinned(&v.to_string(), DRY_HASH, &pins()).expect("tables");
+        assert_eq!(t.chain_id, 40_204);
+        assert_eq!(t.genesis_hash_recorder, a20(VR2_AT));
+        assert_eq!(t.membership_mint, a20(SBT_AT));
+        assert_eq!(t.factory, FACTORY_AT);
+        assert_eq!(t.entry_point, a20(ENTRY_POINT_AT));
+        assert_eq!(t.exempt_holders, vec![EMISSION_POOL_ADDRESS.0]);
+        let j = t.to_json();
+        assert_eq!(j["format"], "tok1b-genesis-tables/1");
+        assert_eq!(j["TOK1B_GENESIS_HASH_RECORDERS"][0][2], VR2_AT);
+        // A book without MemberSBTv2 has no membership mint: refused.
+        let e = genesis_tables_pinned(&fixture().to_string(), DRY_HASH, &pins())
+            .expect_err("no SBT")
+            .to_string();
+        assert!(e.contains("MemberSBTv2"), "{e}");
+        // The allocation is checked first.
+        let mut bad = with_registry_and_sbt();
+        let at = holder_of(&bad, "TREASURY");
+        bad["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+        assert!(genesis_tables_pinned(&bad.to_string(), DRY_HASH, &pins()).is_err());
+    }
+
+    #[test]
+    fn the_compiled_tables_must_carry_exactly_this_genesis() {
+        use crate::tok1b_pq::{check_compiled_tables, CompiledTables};
+        let v = with_registry_and_sbt();
+        let t = genesis_tables_pinned(&v.to_string(), DRY_HASH, &pins()).expect("tables");
+        let ex = [EMISSION_POOL_ADDRESS.0];
+        let hardened = [(40_204u64, DRY_HASH)];
+        let rec = [(40_204u64, DRY_HASH, a20(VR2_AT))];
+        let sys = [(
+            40_204u64,
+            DRY_HASH,
+            FACTORY_AT,
+            a20(ENTRY_POINT_AT),
+            &ex[..],
+        )];
+        let good = CompiledTables {
+            hardened: &hardened,
+            recorders: &rec,
+            membership_mint: Some(a20(SBT_AT)),
+            system: &sys,
+        };
+        check_compiled_tables(&t, &good).expect("consistent tables");
+        // Today's node build carries no TOK1B row: refused (the cut adds every row together).
+        let none = CompiledTables {
+            hardened: citrate_consensus::tok1b_hardening::TOK1B_HARDENED_GENESES,
+            recorders: &[],
+            membership_mint: None,
+            system: &[],
+        };
+        assert!(check_compiled_tables(&t, &none).is_err());
+        let wrong_rec = [(40_204u64, DRY_HASH, a20(SBT_AT))];
+        let twice = [(40_204u64, DRY_HASH), (40_204u64, DRY_HASH)];
+        let other_ex = [[0x01; 20]];
+        let wrong_sys = [(
+            40_204u64,
+            DRY_HASH,
+            FACTORY_AT,
+            a20(ENTRY_POINT_AT),
+            &other_ex[..],
+        )];
+        for (what, c) in [
+            (
+                "hardened twice",
+                CompiledTables {
+                    hardened: &twice,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                },
+            ),
+            (
+                "recorder is not VR2",
+                CompiledTables {
+                    recorders: &wrong_rec,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                },
+            ),
+            (
+                "mint is not the SBT",
+                CompiledTables {
+                    membership_mint: Some(a20(VR2_AT)),
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                },
+            ),
+            (
+                "exempt list differs",
+                CompiledTables {
+                    system: &wrong_sys,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                },
+            ),
+            (
+                "no system row",
+                CompiledTables {
+                    system: &[],
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                },
+            ),
+        ] {
+            assert!(check_compiled_tables(&t, &c).is_err(), "{what}");
+        }
+    }
+
+    use crate::tok1b_pq::SystemRow as SysRow;
+
+    fn good_tables<'a>(
+        hardened: &'a [(u64, [u8; 32])],
+        rec: &'a [(u64, [u8; 32], [u8; 20])],
+        sys: &'a [SysRow<'a>],
+        mint: &str,
+    ) -> crate::tok1b_pq::CompiledTables<'a> {
+        crate::tok1b_pq::CompiledTables {
+            hardened,
+            recorders: rec,
+            membership_mint: Some(a20(mint)),
+            system: sys,
+        }
     }
 
     // Legacy membership stake contracts are not carried over (red first, then green).
@@ -1290,7 +1926,6 @@ mod tests {
                         std::slice::from_ref(&p),
                         &inputs(),
                         BuildMode::Rehearsal,
-                        None,
                         Some(TRANSFERS_PASS)
                     )
                     .is_err(),
@@ -1314,7 +1949,6 @@ mod tests {
                     std::slice::from_ref(&p),
                     &inputs(),
                     BuildMode::Rehearsal,
-                    None,
                     Some(TRANSFERS_PASS),
                 )
                 .expect_err("listed")
@@ -1326,7 +1960,6 @@ mod tests {
                     &[p],
                     &inputs(),
                     BuildMode::Rehearsal,
-                    None,
                     Some(TRANSFERS_PASS),
                 )
                 .expect("builds once excluded");
@@ -1356,7 +1989,6 @@ mod tests {
                 std::slice::from_ref(&p),
                 &inputs(),
                 BuildMode::Rehearsal,
-                None,
                 bad,
             )
             .expect_err("gated")
@@ -1369,7 +2001,6 @@ mod tests {
             &[p],
             &inputs(),
             BuildMode::Rehearsal,
-            None,
             Some(TRANSFERS_PASS),
         )
         .expect("a PASS admits the funded bucket holders");
@@ -1418,7 +2049,7 @@ mod tests {
             fixture(),
             json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
         );
-        v["contracts"] = json!({"SbtGovernor": BOOK_AT});
+        v["contracts"]["SbtGovernor"] = json!(BOOK_AT);
         build(&v).expect("a keep-list contract builds");
     }
 
@@ -1437,13 +2068,17 @@ mod tests {
             fixture(),
             json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
         );
-        v["contracts"] = json!({"TreasuryGovernor": BOOK_AT});
+        v["contracts"]["TreasuryGovernor"] = json!(BOOK_AT);
         assert!(
             err(&v).contains("not on the block-0 keep list"),
             "{}",
             err(&v)
         );
-        v["contracts"] = json!({"MembershipStakeVault": BOOK_AT});
+        v["contracts"]
+            .as_object_mut()
+            .expect("book")
+            .remove("TreasuryGovernor");
+        v["contracts"]["MembershipStakeVault"] = json!(BOOK_AT);
         assert!(
             err(&v).contains("not on the block-0 keep list"),
             "{}",
@@ -1454,9 +2089,9 @@ mod tests {
     #[test]
     fn a_book_entry_without_code_or_at_zero_is_refused() {
         let mut v = fixture();
-        v["contracts"] = json!({"SbtGovernor": BOOK_AT});
+        v["contracts"]["SbtGovernor"] = json!(BOOK_AT);
         assert!(err(&v).contains("no code"), "{}", err(&v));
-        v["contracts"] = json!({"SbtGovernor": format!("0x{}", "00".repeat(20))});
+        v["contracts"]["SbtGovernor"] = json!(format!("0x{}", "00".repeat(20)));
         assert!(err(&v).contains("the zero address"), "{}", err(&v));
     }
 
@@ -1473,10 +2108,21 @@ mod tests {
 
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 26);
+        assert_eq!(KEEP_LIST.len(), 28);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 26, "no name twice");
+        assert_eq!(unique.len(), 28, "no name twice");
+        // B21 G1/G2 and B22: the STARK verifier and the PQ account set are in, Semaphore is out.
+        for inn in [
+            "CitrateMembershipVerifierV2",
+            "PQAccount",
+            "PQAccountFactory",
+            "EntryPoint",
+        ] {
+            assert!(KEEP_LIST.contains(&inn), "{inn} is a block-0 contract");
+        }
         for out in [
+            "SemaphoreVerifier",
+            "CitrateMembershipVerifier",
             "TreasuryGovernor",
             "LoRAFactory",
             "IPFSIncentives",

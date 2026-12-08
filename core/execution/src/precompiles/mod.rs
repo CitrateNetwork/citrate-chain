@@ -111,6 +111,9 @@ pub fn execute_pure_at(
     if !addr_bytes[..18].iter().all(|&b| b == 0) {
         return Err(anyhow::anyhow!("Not a Citrate pure precompile address"));
     }
+    if retired_on_this_genesis(addr_bytes) {
+        return Err(retired_error(addr_bytes));
+    }
     let family = addr_bytes[18];
     let selector = addr_bytes[19];
 
@@ -200,6 +203,32 @@ pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 1] = [
 /// them on alone would fork from its peers).
 pub fn pq_precompiles_active() -> bool {
     citrate_consensus::tok1b_hardening::active()
+}
+
+/// B21 (ADR_BN254_DEPRECATION G4/G5, owner-approved 2026-12-07): the pairing-curve proof
+/// verifiers retired on a TOK1B genesis, from block 0: 0x0108 (Halo2-KZG inference proofs) and
+/// 0x0130 (Nova/HyperKZG CommD fold). On a TOK1B genesis ([`pq_precompiles_active`]) the REVM
+/// bridge registers them as reserved, always-failing addresses whatever the build features
+/// (`halo2-verifier`, `commd-fold-verify`), so no TOK1B node can accept a pairing proof and two
+/// builds cannot disagree about them. Every other genesis (r1007 replay included) is unchanged.
+/// 0x0131 (STARK verify) replaces both.
+pub const TOK1B_RETIRED_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+    verify::addresses::INFERENCE_PROOF_VERIFY, // 0x0108
+    commd_fold_verify::FOLD_COMMD_VERIFY,      // 0x0130
+];
+
+/// Whether `address` is retired on this node's genesis ([`TOK1B_RETIRED_PRECOMPILE_ADDRESSES`]
+/// on a TOK1B genesis).
+pub fn retired_on_this_genesis(address: &[u8; 20]) -> bool {
+    pq_precompiles_active() && TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(address)
+}
+
+/// The error a retired precompile returns (the call fails the frame, like a reserved address).
+fn retired_error(address: &[u8; 20]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "0x{}: pairing-curve verifier retired on the TOK1B genesis (B21)",
+        hex::encode(&address[18..])
+    )
 }
 
 /// Route a post-quantum precompile address. Pure and stateless; the REVM
@@ -392,6 +421,9 @@ impl PrecompileExecutor {
             // continue to route to the existing `inference` precompile
             // that requires the runtime.
             let selector = addr_bytes[19];
+            if retired_on_this_genesis(addr_bytes) {
+                return Err(retired_error(addr_bytes));
+            }
             if (0x07..=0x09).contains(&selector) {
                 return verify::execute(address, input, gas_limit);
             }
