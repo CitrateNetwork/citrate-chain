@@ -4,7 +4,8 @@
 // When a NoiseKeypair is provided, all connections perform a Noise handshake first,
 // then run the application Hello/HelloAck over the encrypted channel.
 
-use crate::noise::{self, NoiseKeypair};
+use crate::fragment::{self, Reassembler};
+use crate::noise::{self, NoiseKeypair, NoiseSession};
 use crate::peer::{Direction, Peer, PeerId, PeerInfo, PeerManager};
 use crate::protocol::{NetworkMessage, ProtocolVersion};
 use crate::NetworkError;
@@ -150,6 +151,122 @@ fn fits_one_noise_message(msg: &NetworkMessage, len: usize, addr: SocketAddr) ->
         noise::MAX_NOISE_PLAINTEXT_LEN
     );
     false
+}
+
+/// The wire payloads for one serialized message to one peer (protocol 1.4).
+///
+/// Unencrypted: the serialization as is (the 1 MiB frame codec bounds it). Encrypted: one
+/// Noise ciphertext when it fits one Noise message; otherwise, when the peer reassembles
+/// fragments (`fragments`), one ciphertext per [`NetworkMessage::Fragment`] (each fits one
+/// Noise message, `crate::fragment`); otherwise nothing (dropped and logged, as before
+/// 1.4). `Err` only when encryption itself fails (the caller closes the connection).
+fn wire_payloads(
+    msg: &NetworkMessage,
+    ser: Vec<u8>,
+    noise: Option<&NoiseSession>,
+    fragments: bool,
+    seq: &mut u32,
+    addr: SocketAddr,
+) -> Result<Vec<Vec<u8>>, NetworkError> {
+    let Some(ns) = noise else {
+        return Ok(vec![ser]);
+    };
+    if ser.len() <= noise::MAX_NOISE_PLAINTEXT_LEN {
+        return Ok(vec![ns.encrypt(&ser)?]);
+    }
+    if !fragments {
+        fits_one_noise_message(msg, ser.len(), addr);
+        return Ok(Vec::new());
+    }
+    let pieces = match fragment::split(&ser, *seq) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(
+                "dropping a {} message to {}: {} ({} bytes)",
+                msg.kind(),
+                addr,
+                e,
+                ser.len()
+            );
+            return Ok(Vec::new());
+        }
+    };
+    *seq = seq.wrapping_add(1);
+    let mut out = Vec::with_capacity(pieces.len());
+    for piece in &pieces {
+        let pser = bincode::serialize(piece)
+            .map_err(|e| NetworkError::ProtocolError(format!("fragment encode: {e}")))?;
+        out.push(ns.encrypt(&pser)?);
+    }
+    Ok(out)
+}
+
+/// One decrypted inbound plaintext to the message it completes, if any (protocol 1.4).
+///
+/// A [`NetworkMessage::Fragment`] goes to the connection's reassembler: `Ok(None)` while
+/// the message is incomplete, the decoded message when it completes. Any other message
+/// while a fragmented one is incomplete, a malformed fragment sequence, or a reassembled
+/// message that is itself a fragment is `Err` (the caller drops the connection, as for
+/// any decode failure).
+fn inbound_message(
+    reasm: &mut Reassembler,
+    plaintext: &[u8],
+) -> Result<Option<NetworkMessage>, String> {
+    match NetworkMessage::decode_inbound(plaintext).map_err(|e| e.to_string())? {
+        NetworkMessage::Fragment {
+            seq,
+            index,
+            count,
+            total_len,
+            data,
+        } => match reasm
+            .push(seq, index, count, total_len, data)
+            .map_err(|e| e.to_string())?
+        {
+            None => Ok(None),
+            Some(buf) => match NetworkMessage::decode_inbound(&buf).map_err(|e| e.to_string())? {
+                NetworkMessage::Fragment { .. } => {
+                    Err("a reassembled message is itself a fragment".to_string())
+                }
+                m => Ok(Some(m)),
+            },
+        },
+        _ if reasm.in_progress() => Err(fragment::FragmentError::Interleaved.to_string()),
+        m => Ok(Some(m)),
+    }
+}
+
+/// Writes `payloads` (one message's frames) in order. `false`: the connection is gone.
+///
+/// #149 — link 1 of the fleet deadlock. A bare `sink.send(..).await` parks FOREVER when
+/// the peer stops reading: the TCP window closes, no RST is ever sent, and there is no
+/// timeout. rpc-1 sat at Send-Q 535,288 bytes to boot1 in exactly this state. A parked
+/// writer stops draining this peer's send queue, which is what lets the queue fill and the
+/// whole node wedge (see `Peer::send`). Bound it: a peer that cannot absorb one frame in
+/// WRITE_TIMEOUT is gone, and dropping the connection releases the socket instead of
+/// holding a queue nobody drains.
+async fn send_payloads<S>(sink: &mut S, payloads: Vec<Vec<u8>>, addr: SocketAddr) -> bool
+where
+    S: futures::Sink<bytes::Bytes> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    for payload in payloads {
+        match tokio::time::timeout(WRITE_TIMEOUT, sink.send(bytes::Bytes::from(payload))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!("send to {} failed: {}", addr, e);
+                return false;
+            }
+            Err(_) => {
+                warn!(
+                    "send to {} timed out after {:?} — peer is not reading; closing",
+                    addr, WRITE_TIMEOUT
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl NetworkTransport {
@@ -480,6 +597,7 @@ async fn handle_inbound(
     let peer_w = peer.clone();
     let id_w = remote_id.clone();
     tokio::spawn(async move {
+        let mut frag_seq: u32 = 0;
         loop {
             // Latched flag first: `notify_waiters` only wakes tasks already
             // parked, so a close that fires while we are mid-iteration would be
@@ -493,56 +611,34 @@ async fn handle_inbound(
                 m = to_wire_rx.recv() => m,
             };
             let Some(msg) = msg else { break };
-            match bincode::serialize(&msg) {
-                Ok(ser) => {
-                    let payload = if let Some(ref ns) = noise_w {
-                        if !fits_one_noise_message(&msg, ser.len(), addr) {
-                            continue;
-                        }
-                        match ns.encrypt(&ser) {
-                            Ok(ct) => ct,
-                            Err(e) => {
-                                warn!("encrypt failed: {}", e);
-                                break;
-                            }
-                        }
-                    } else {
-                        ser
-                    };
-                    // #149 — link 1 of the fleet deadlock. A bare
-                    // `sink.send(..).await` parks FOREVER when the peer stops
-                    // reading: the TCP window closes, no RST is ever sent, and
-                    // there is no timeout. rpc-1 sat at Send-Q 535,288 bytes to
-                    // boot1 in exactly this state. A parked writer stops draining
-                    // this peer's send queue, which is what lets the queue fill
-                    // and the whole node wedge (see `Peer::send`). Bound it: a
-                    // peer that cannot absorb one frame in WRITE_TIMEOUT is gone,
-                    // and dropping the connection releases the socket instead of
-                    // holding a queue nobody drains.
-                    match tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        sink.send(bytes::Bytes::from(payload)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            warn!("send to {} failed: {}", addr, e);
-                            break;
-                        }
-                        Err(_) => {
-                            warn!(
-                                "send to {} timed out after {:?} — peer is not reading; closing",
-                                addr, WRITE_TIMEOUT
-                            );
-                            break;
-                        }
-                    }
-                }
+            let ser = match bincode::serialize(&msg) {
+                Ok(ser) => ser,
                 Err(e) => {
                     warn!("encode failed: {}", e);
                     break;
                 }
+            };
+            // Protocol 1.4: an encrypted message over one Noise message is split for a
+            // peer that reassembles (`wire_payloads`), dropped for one that does not.
+            let fragments = noise_w.is_some()
+                && ser.len() > noise::MAX_NOISE_PLAINTEXT_LEN
+                && peer_w.speaks_fragments().await;
+            let payloads = match wire_payloads(
+                &msg,
+                ser,
+                noise_w.as_deref(),
+                fragments,
+                &mut frag_seq,
+                addr,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("encrypt failed: {}", e);
+                    break;
+                }
+            };
+            if !send_payloads(&mut sink, payloads, addr).await {
+                break;
             }
         }
         // #152 — A WRITER THAT EXITS QUIETLY LEAVES A CORPSE.
@@ -577,6 +673,7 @@ async fn handle_inbound(
     // the same close signal as the writer — otherwise the read side keeps the
     // connection alive even after the writer has gone.
     let noise_r = noise_session;
+    let mut reasm = Reassembler::default();
     let (shutdown_r, closed_r) = peer.shutdown_handles();
     let mut msg_count = 0u32;
     let mut window_start = std::time::Instant::now();
@@ -621,10 +718,11 @@ async fn handle_inbound(
                 // peer-asserted `ecdsa_verified` flag at the deserialization
                 // boundary, so a gossiped tx can never claim a verification
                 // this node did not perform.
-                match NetworkMessage::decode_inbound(&plaintext) {
-                    Ok(msg) => {
+                match inbound_message(&mut reasm, &plaintext) {
+                    Ok(Some(msg)) => {
                         peer_manager.forward_incoming(remote_id.clone(), msg).await;
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         // Was: break WITHOUT remove_peer — the peer stayed registered
                         // and counted after a decode failure, leaking an inbound slot
@@ -815,6 +913,7 @@ async fn handle_outbound(
         let peer_w = peer.clone();
         let id_w = remote_id.clone();
         tokio::spawn(async move {
+            let mut frag_seq: u32 = 0;
             loop {
                 if closed_w.load(Ordering::SeqCst) {
                     break;
@@ -825,49 +924,34 @@ async fn handle_outbound(
                     m = to_wire_rx.recv() => m,
                 };
                 let Some(msg) = msg else { break };
-                match bincode::serialize(&msg) {
-                    Ok(ser) => {
-                        let payload = if let Some(ref ns) = noise_w {
-                            if !fits_one_noise_message(&msg, ser.len(), addr) {
-                                continue;
-                            }
-                            match ns.encrypt(&ser) {
-                                Ok(ct) => ct,
-                                Err(e) => {
-                                    warn!("encrypt failed: {}", e);
-                                    break;
-                                }
-                            }
-                        } else {
-                            ser
-                        };
-                        // #149 — same bound as the inbound writer above; see the
-                        // note there for why an unbounded write is a fleet-wide
-                        // deadlock and not merely a slow peer.
-                        match tokio::time::timeout(
-                            WRITE_TIMEOUT,
-                            sink.send(bytes::Bytes::from(payload)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                warn!("send to {} failed: {}", addr, e);
-                                break;
-                            }
-                            Err(_) => {
-                                warn!(
-                                    "send to {} timed out after {:?} — peer is not reading; closing",
-                                    addr, WRITE_TIMEOUT
-                                );
-                                break;
-                            }
-                        }
-                    }
+                let ser = match bincode::serialize(&msg) {
+                    Ok(ser) => ser,
                     Err(e) => {
                         warn!("encode failed: {}", e);
                         break;
                     }
+                };
+                // Protocol 1.4: an encrypted message over one Noise message is split for a
+                // peer that reassembles (`wire_payloads`), dropped for one that does not.
+                let fragments = noise_w.is_some()
+                    && ser.len() > noise::MAX_NOISE_PLAINTEXT_LEN
+                    && peer_w.speaks_fragments().await;
+                let payloads = match wire_payloads(
+                    &msg,
+                    ser,
+                    noise_w.as_deref(),
+                    fragments,
+                    &mut frag_seq,
+                    addr,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("encrypt failed: {}", e);
+                        break;
+                    }
+                };
+                if !send_payloads(&mut sink, payloads, addr).await {
+                    break;
                 }
             }
             // #152 — same eviction contract as the inbound writer; see the note
@@ -880,6 +964,7 @@ async fn handle_outbound(
 
         // Reader loop with rate limiting — same close contract as inbound.
         let noise_r = noise_session;
+        let mut reasm = Reassembler::default();
         let (shutdown_r, closed_r) = peer.shutdown_handles();
         let mut msg_count = 0u32;
         let mut window_start = std::time::Instant::now();
@@ -921,10 +1006,11 @@ async fn handle_outbound(
                         bytes.to_vec()
                     };
                     // SECURITY (C-01 network variant): sanitize at decode.
-                    match NetworkMessage::decode_inbound(&plaintext) {
-                        Ok(msg) => {
+                    match inbound_message(&mut reasm, &plaintext) {
+                        Ok(Some(msg)) => {
                             peer_manager.forward_incoming(remote_id.clone(), msg).await;
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             // de-register on decode failure (was a bare break →
                             // leaked an outbound slot; see the inbound path).
@@ -952,4 +1038,147 @@ async fn handle_outbound(
 /// First 16 hex chars of a key, for logs.
 fn short_hex(hex: &str) -> String {
     hex.get(..16).unwrap_or(hex).to_string()
+}
+
+#[cfg(test)]
+mod fragment_wire_tests {
+    //! Protocol 1.4 fragmentation through real Noise sessions (in-memory handshake).
+    use super::*;
+    use citrate_consensus::types::Hash;
+
+    async fn sessions() -> (NoiseSession, NoiseSession) {
+        let server_kp = NoiseKeypair::generate().expect("keygen");
+        let client_kp = NoiseKeypair::generate().expect("keygen");
+        let (mut c, mut s) = tokio::io::duplex(1 << 16);
+        let (client, server) = tokio::join!(
+            noise::handshake_initiator(&mut c, &client_kp),
+            noise::handshake_responder(&mut s, &server_kp)
+        );
+        (client.expect("initiator"), server.expect("responder"))
+    }
+
+    fn addr() -> SocketAddr {
+        "127.0.0.1:9".parse().expect("addr")
+    }
+
+    fn big(hashes: usize) -> NetworkMessage {
+        NetworkMessage::GetTransactions {
+            hashes: (0..hashes)
+                .map(|i| Hash::new([(i % 251) as u8; 32]))
+                .collect(),
+        }
+    }
+
+    /// Sends `msg` from `tx` and feeds every frame to a fresh reassembler on `rx`.
+    fn transfer(
+        tx: &NoiseSession,
+        rx: &NoiseSession,
+        msg: &NetworkMessage,
+        fragments: bool,
+    ) -> (usize, Vec<NetworkMessage>) {
+        let ser = bincode::serialize(msg).expect("ser");
+        let mut seq = 0;
+        let frames = wire_payloads(msg, ser, Some(tx), fragments, &mut seq, addr()).expect("wire");
+        let mut reasm = Reassembler::default();
+        let mut out = vec![];
+        for f in &frames {
+            assert!(f.len() <= 65_535, "every frame is one Noise message");
+            let pt = rx.decrypt(f).expect("decrypt");
+            if let Some(m) = inbound_message(&mut reasm, &pt).expect("inbound") {
+                out.push(m);
+            }
+        }
+        assert!(!reasm.in_progress());
+        (frames.len(), out)
+    }
+
+    #[tokio::test]
+    async fn small_message_is_one_frame() {
+        let (a, b) = sessions().await;
+        let m = big(10);
+        let (n, out) = transfer(&a, &b, &m, true);
+        assert_eq!(n, 1);
+        assert_eq!(
+            bincode::serialize(&out[0]).unwrap(),
+            bincode::serialize(&m).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_message_is_fragmented_and_reassembled() {
+        let (a, b) = sessions().await;
+        for hashes in [2_200usize, 18_000, 32_000] {
+            let m = big(hashes);
+            let (n, out) = transfer(&a, &b, &m, true);
+            assert!(n >= 2, "{hashes} hashes: {n} frames");
+            assert_eq!(out.len(), 1);
+            assert_eq!(
+                bincode::serialize(&out[0]).unwrap(),
+                bincode::serialize(&m).unwrap(),
+                "{hashes} hashes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_message_to_a_pre_1_4_peer_is_dropped() {
+        let (a, b) = sessions().await;
+        let (n, out) = transfer(&a, &b, &big(2_200), false);
+        assert_eq!((n, out.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn message_over_the_reassembly_cap_is_dropped() {
+        let (a, b) = sessions().await;
+        // 33,000 hashes serialize to ~1.06 MB, over the 1 MiB cap.
+        let (n, out) = transfer(&a, &b, &big(33_000), true);
+        assert_eq!((n, out.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_message_between_fragments_is_a_protocol_error() {
+        let (a, b) = sessions().await;
+        let m = big(4_000);
+        let ser = bincode::serialize(&m).unwrap();
+        let mut seq = 0;
+        let frames = wire_payloads(&m, ser, Some(&a), true, &mut seq, addr()).unwrap();
+        let small = wire_payloads(
+            &big(1),
+            bincode::serialize(&big(1)).unwrap(),
+            Some(&a),
+            true,
+            &mut seq,
+            addr(),
+        )
+        .unwrap();
+        // Noise nonces are sequential: decrypt in send order, then feed out of order.
+        let pts: Vec<Vec<u8>> = frames.iter().map(|f| b.decrypt(f).unwrap()).collect();
+        let small_pt = b.decrypt(&small[0]).unwrap();
+        let mut reasm = Reassembler::default();
+        assert!(inbound_message(&mut reasm, &pts[0]).unwrap().is_none());
+        assert!(inbound_message(&mut reasm, &small_pt).is_err());
+    }
+
+    #[test]
+    fn a_reassembled_fragment_is_refused() {
+        // A Fragment whose payload is itself a serialized Fragment.
+        let inner = NetworkMessage::Fragment {
+            seq: 1,
+            index: 0,
+            count: 2,
+            total_len: 70_000,
+            data: vec![7u8; 69_000],
+        };
+        let ser = bincode::serialize(&inner).unwrap();
+        let outer = fragment::split(&ser, 2).unwrap();
+        let mut reasm = Reassembler::default();
+        let mut last = Ok(None);
+        for f in &outer {
+            last = inbound_message(&mut reasm, &bincode::serialize(f).unwrap());
+            if last.is_err() {
+                break;
+            }
+        }
+        assert!(last.is_err(), "nested fragment accepted");
+    }
 }
