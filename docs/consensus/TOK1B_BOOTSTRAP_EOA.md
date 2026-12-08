@@ -72,6 +72,16 @@ stateless list rule: a block over it is invalid at admission and at apply (class
 producer's packing defers factory calls that do not fit (they stay in the pool) while EntryPoint
 calls keep filling the block.
 
+Keys that are past nonce 0 (note for wallets and operators). A direct factory call is accepted
+only as the sender's first transaction on this chain. A key whose nonce here is above 0 cannot
+call the factory directly. That includes any bundler key, any key that already submitted a
+transaction on TOK1B, and a legacy r1007 key whose history were carried into block 0. Such a
+key creates its PQ account through the EntryPoint instead: a UserOperation whose `initCode`
+calls the factory, with gas sponsored by a paymaster (an EOA holds no SALT). Note that the TOK1B
+genesis carries no r1007 user accounts or nonces (owner policy), so a legacy r1007 key starts at
+nonce 0 on TOK1B and may bootstrap directly once; after any transaction it must use the
+EntryPoint path.
+
 Residual (recorded for the lead): free outer gas means an EOA can submit EntryPoint calls that
 revert at no cost to itself. Bounds today: one fee-free transaction per (sender, nonce), the
 per-sender and pool caps, and `INCLUDE_GAS_LIMIT`. The ADR's admission-time simulation and
