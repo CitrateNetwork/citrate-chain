@@ -183,6 +183,16 @@ pub fn merge_depth_activation_height() -> u64 {
 /// it keeps every block.
 const MAX_GHOSTDAG_CACHE_ENTRIES: usize = 65_536;
 
+/// Give a pruned map's table back once it is mostly empty. A hash table never
+/// shrinks on its own, so without this a map that once held a long sync's
+/// worth of blocks would keep that table for the life of the process.
+fn shrink_if_sparse<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>) {
+    let len = map.len();
+    if map.capacity() > 1024 && map.capacity() > len.saturating_mul(4) {
+        map.shrink_to(len.saturating_mul(2));
+    }
+}
+
 /// Bound on the selected-chain walk from a disqualified tip to its first
 /// qualified ancestor (spec 06 §3.10). A disqualified run is as long as the
 /// branch built on a bad block; past this bound the tip is not a candidate.
@@ -1722,6 +1732,67 @@ impl GhostDag {
             .checked_add(1)
             .ok_or_else(|| GhostDagError::InvalidLinkage("height overflow".to_string()))?;
         Ok(Arc::new(self.compute_ghostdag(sp, &merges, height).await?))
+    }
+
+    /// Blocks registered with fork choice (`relations`), for the memory report.
+    pub async fn relation_count(&self) -> usize {
+        self.relations.read().await.len()
+    }
+
+    /// Drop every block below `floor` from the in-memory fork-choice maps
+    /// (`relations`, `keys`, the GHOSTDAG record cache and the tip set).
+    /// Returns how many registered blocks were dropped.
+    ///
+    /// Called right after `DagStore::prune` with the same floor (the pruning
+    /// point's height): the store has already deleted those blocks, so
+    /// keeping them here only grew memory without bound, about 1 KB per block
+    /// on a producer (B20): the maps held every block the process had ever
+    /// admitted, plus a table doubling each time that count crossed a power of
+    /// two.
+    ///
+    /// After the call a live node holds what a node restarted on the same
+    /// pruned store holds: the eager load registers nothing below the pruning
+    /// floor (`dag_prune::producer_eager_load_starts_at_the_pruning_floor`),
+    /// and every reader here already falls back to the DAG store on a miss.
+    /// Children lists of retained blocks only name higher blocks, so nothing
+    /// retained points at a dropped entry.
+    pub async fn forget_below(&self, floor: u64) -> usize {
+        let dropped: Vec<Hash> = {
+            let mut relations = self.relations.write().await;
+            let dropped: Vec<Hash> = relations
+                .iter()
+                .filter(|(_, r)| r.height < floor)
+                .map(|(h, _)| *h)
+                .collect();
+            for h in &dropped {
+                relations.remove(h);
+            }
+            shrink_if_sparse(&mut relations);
+            dropped
+        };
+        if dropped.is_empty() {
+            return 0;
+        }
+        {
+            let mut keys = self.keys.write().await;
+            for h in &dropped {
+                keys.remove(h);
+            }
+            shrink_if_sparse(&mut keys);
+        }
+        {
+            let mut cache = self.ghostdag_cache.write().await;
+            for h in &dropped {
+                cache.remove(h);
+            }
+        }
+        {
+            let mut tips = self.tips.write().await;
+            for h in &dropped {
+                tips.remove(h);
+            }
+        }
+        dropped.len()
     }
 
     /// PIL-13 tripwire metric: the number of cumulative blue-ancestry entries

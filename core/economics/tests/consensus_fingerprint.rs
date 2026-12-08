@@ -6,7 +6,11 @@
 //!
 //! * `genesis.<profile>`: block 0 of every genesis profile the node compiles, built with
 //!   the shared genesis code the node calls (`initialize_shared_genesis_state`,
-//!   `create_canonical_genesis_block`, `calculate_canonical_block_hash`).
+//!   `create_canonical_genesis_block`, `calculate_canonical_block_hash`). A profile in
+//!   [`PROFILES`] that the node no longer compiles (a retired genesis) renders the single
+//!   line `retired=true`, so retiring a genesis is itself a declared change. Retired
+//!   layouts are never built here: a build may refuse them (for example under a smaller
+//!   supply cap), and their prior block-0 hashes stay pinned by their own tests.
 //! * `params`: the consensus parameters: the genesis-keyed chain parameters and hardening
 //!   activations, the release genesis and checkpoint pins, and the finality, checkpoint,
 //!   committee, GHOSTDAG, slot and gas constants.
@@ -35,8 +39,10 @@ use sha3::Digest as _;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-/// Every genesis profile `node/src/genesis.rs` compiles, in its own order. A profile added
-/// there without being added here fails `profile_list_matches_the_node`.
+/// Every genesis profile `node/src/genesis.rs` compiles or has compiled, in the node's
+/// historical order. A profile the node compiles that is missing here fails
+/// `profile_list_matches_the_node`; one listed here that the node no longer compiles is
+/// rendered as retired.
 const PROFILES: &[&str] = &[
     "default",
     "testnet_beta",
@@ -52,14 +58,37 @@ fn hex32(b: &[u8; 32]) -> String {
     format!("0x{}", hex::encode(b))
 }
 
+/// A profile constructor's result, whether the constructor is infallible or returns a
+/// `Result` (constructors of retired layouts may become fallible). Only compiled profiles
+/// are ever built, so an error here is a real failure of a profile the node runs.
+trait IntoConfig {
+    fn into_config(self, profile: &str) -> GenesisConfig;
+}
+
+impl IntoConfig for GenesisConfig {
+    fn into_config(self, _profile: &str) -> GenesisConfig {
+        self
+    }
+}
+
+impl<E: std::fmt::Debug> IntoConfig for Result<GenesisConfig, E> {
+    fn into_config(self, profile: &str) -> GenesisConfig {
+        match self {
+            Ok(cfg) => cfg,
+            Err(e) => panic!("the compiled profile {profile} does not build: {e:?}"),
+        }
+    }
+}
+
+/// The config of a COMPILED profile. Never called for a retired one.
 fn config_for(profile: &str) -> GenesisConfig {
     match profile {
-        "default" => GenesisConfig::default(),
-        "testnet_beta" => GenesisConfig::testnet_beta(),
-        "team_testnet" => GenesisConfig::team_testnet_genesis(),
-        "mainnet" => GenesisConfig::mainnet(),
-        "r1006" => GenesisConfig::r1006().expect("the r1006 profile builds"),
-        "r1007" => GenesisConfig::r1007().expect("the r1007 profile builds"),
+        "default" => GenesisConfig::default().into_config(profile),
+        "testnet_beta" => GenesisConfig::testnet_beta().into_config(profile),
+        "team_testnet" => GenesisConfig::team_testnet_genesis().into_config(profile),
+        "mainnet" => GenesisConfig::mainnet().into_config(profile),
+        "r1006" => GenesisConfig::r1006().into_config(profile),
+        "r1007" => GenesisConfig::r1007().into_config(profile),
         other => panic!("profile {other} has no config here; add it to config_for"),
     }
 }
@@ -445,44 +474,93 @@ fn vote_layout_lines() -> Vec<String> {
     out
 }
 
-/// The profile names `initialize_genesis_state_with_profile` refuses with ("known: ...").
-fn node_known_profiles() -> Vec<String> {
-    let start = NODE_GENESIS_SRC
-        .find("is not compiled into this build (known:")
-        .expect("node/src/genesis.rs names its known profiles");
-    let rest = &NODE_GENESIS_SRC[start..];
-    let open = rest.find("(known:").expect("known list") + "(known:".len();
-    let close = rest[open..].find(')').expect("known list closes") + open;
-    rest[open..close]
-        .replace(['\\', '\n'], " ")
+const COMPILED_DECL: &str = "pub const COMPILED_GENESIS_PROFILES: &[&str] = &[";
+
+/// The profiles `node/src/genesis.rs` compiles. Read from its `COMPILED_GENESIS_PROFILES`
+/// constant when it declares one; otherwise from the literal list its refusal message
+/// names ("known: ..."). A list that is not plain profile names (a format placeholder, an
+/// expression) fails closed instead of being read as a profile.
+fn node_compiled_profiles() -> Vec<String> {
+    let raw = match NODE_GENESIS_SRC.find(COMPILED_DECL) {
+        Some(start) => {
+            let rest = &NODE_GENESIS_SRC[start + COMPILED_DECL.len()..];
+            let close = rest.find(']').expect("COMPILED_GENESIS_PROFILES closes");
+            rest[..close].replace('"', "")
+        }
+        None => {
+            let start = NODE_GENESIS_SRC
+                .find("is not compiled into this build (known:")
+                .expect("node/src/genesis.rs names its known profiles");
+            let rest = &NODE_GENESIS_SRC[start..];
+            let open = rest.find("(known:").expect("known list") + "(known:".len();
+            let close = rest[open..].find(')').expect("known list closes") + open;
+            rest[open..close].replace(['\\', '\n'], " ")
+        }
+    };
+    let names: Vec<String> = raw
         .split(',')
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(""))
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect();
+    for n in &names {
+        assert!(
+            n.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "node/src/genesis.rs profile list holds {n:?}, not a profile name: keep the \
+             compiled profiles a literal list"
+        );
+    }
+    assert!(!names.is_empty(), "node/src/genesis.rs compiles no genesis profile");
+    names
+}
+
+fn is_compiled(profile: &str, compiled: &[String]) -> bool {
+    compiled.iter().any(|c| c == profile)
 }
 
 #[test]
 fn profile_list_matches_the_node() {
-    let known = node_known_profiles();
-    assert_eq!(
-        known,
-        PROFILES.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        "node/src/genesis.rs compiles another profile set: add it to PROFILES and config_for \
-         (and declare the new genesis in consensus/FINGERPRINT.toml)"
-    );
+    let compiled = node_compiled_profiles();
+    for c in &compiled {
+        assert!(
+            PROFILES.contains(&c.as_str()),
+            "node/src/genesis.rs compiles the profile {c}: add it to PROFILES and config_for \
+             (and declare the new genesis in consensus/FINGERPRINT.toml)"
+        );
+    }
+    // The compiled profiles keep the historical order, so the rendered components do too.
+    let ordered: Vec<String> = PROFILES
+        .iter()
+        .filter(|p| is_compiled(p, &compiled))
+        .map(|p| p.to_string())
+        .collect();
+    assert_eq!(compiled, ordered, "node/src/genesis.rs lists its profiles out of order");
+}
+
+/// The component lines of a retired profile: the profile is never built.
+fn retired_lines() -> Vec<String> {
+    vec!["retired=true".to_string()]
 }
 
 #[test]
 fn consensus_fingerprint_components() {
     let mut out = String::new();
     citrate_execution::mpt_state_root::set_mpt_state_root_height(None);
+    let compiled = node_compiled_profiles();
+    let lines_for = |p: &str| {
+        if is_compiled(p, &compiled) {
+            genesis_lines(p)
+        } else {
+            retired_lines()
+        }
+    };
     for p in PROFILES.iter().filter(|p| **p != "r1007") {
-        for l in genesis_lines(p) {
+        for l in lines_for(p) {
             let _ = writeln!(out, "genesis.{p}|{l}");
         }
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
-    for l in genesis_lines("r1007") {
+    for l in lines_for("r1007") {
         let _ = writeln!(out, "genesis.r1007|{l}");
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(None);
