@@ -3214,7 +3214,19 @@ impl Executor {
     ) -> Result<(), ExecutionError> {
         match tx_type {
             TransactionType::Transfer { to, value } => {
-                self.execute_transfer(from, to, value, context).await
+                // TOK1B (`crate::tok1b_exec`): empty calldata to an account with
+                // code, or to a precompile, is an ordinary call, so `receive()` /
+                // `fallback()` or the precompile runs and may refuse the value, as
+                // on Ethereum. Off on every genesis without the rule (r1006,
+                // r1007): the plain transfer below, unchanged.
+                if crate::tok1b_exec::code_account_transfers_active()
+                    && self.transfer_target_runs_code(&to, context.block_number)
+                {
+                    self.execute_call(from, to, Vec::new(), value, context)
+                        .await
+                } else {
+                    self.execute_transfer(from, to, value, context).await
+                }
             }
 
             TransactionType::Deploy { code, init_data } => {
@@ -3269,6 +3281,20 @@ impl Executor {
                     .await
             }
         }
+    }
+
+    /// TOK1B: whether a value transfer to `to` must run code: `to` has code (its
+    /// code hash is neither unset nor the empty-code hash), or it is a native
+    /// Citrate precompile, or REVM registers a precompile there at this height.
+    /// The code hash is read through `resident_account`, which loads a cold
+    /// account from the persistent store, as `execute_call` does.
+    fn transfer_target_runs_code(&self, to: &Address, block_number: u64) -> bool {
+        let code_hash = self.resident_account(to).code_hash;
+        let has_code = code_hash != Hash::default()
+            && *code_hash.as_bytes() != crate::state::mpt::KECCAK_EMPTY;
+        has_code
+            || self.is_precompile_address(to)
+            || crate::revm_adapter::is_revm_precompile_at(to, block_number)
     }
 
     /// Execute transfer — value transfer routed through the per-tx journal
