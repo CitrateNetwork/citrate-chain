@@ -802,8 +802,12 @@ impl FinalityGadget {
         self.genesis_committee.as_deref()
     }
 
-    /// TOK1B clock epochs: set the label rule explicitly (tests; the node uses the
-    /// process store, see the field docs).
+    /// TOK1B clock epochs: set the label rule explicitly. TESTS ONLY (integration tests
+    /// need it, so it is not `cfg(test)`): the node takes the rule from the process store
+    /// (`tok1b_hardening::active()`), and a node that set it differently from its genesis
+    /// would sign labels its peers refuse, or (off on TOK1B) labels ValidatorRegistryV2
+    /// reads as 1970, which makes every equivocation look stale.
+    #[doc(hidden)]
     pub fn with_clock_epoch(mut self, on: bool) -> Self {
         self.clock_epoch = on;
         self
