@@ -1962,6 +1962,142 @@ mod tests {
         );
     }
 
+    /// The fee-exempt spam guard (owner R6.8, ADR 5.3) at admission on TOK1B:
+    /// a zero-fee call that the simulator says reverts is dropped and backs
+    /// off its source and sender; one that succeeds is admitted; no simulator
+    /// means no zero-fee admission (fail closed); every other genesis never
+    /// simulates.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_calls_are_simulated_and_reverts_dropped() {
+        use crate::fee_exempt_guard::{SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator = {
+            let calls = calls.clone();
+            Arc::new(move |tx: Transaction| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if tx.data.first() == Some(&0xBA) {
+                        SimVerdict::Reverts("AA23 reverted".into())
+                    } else {
+                        SimVerdict::Succeeds
+                    }
+                })
+            })
+        };
+        let call = |seed: u8, nonce: u64, first: u8| {
+            let mut t = pba_native_tx(seed, nonce, 4);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t.data[0] = first;
+            t
+        };
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(sim.clone());
+        let src = TxSource::Peer("peer-a".into());
+        pool.add_transaction_from(call(0x61, 3, 0x01), TxClass::Standard, src.clone())
+            .await
+            .expect("a call that simulates cleanly is admitted");
+        let err = pool
+            .add_transaction_from(call(0x62, 3, 0xBA), TxClass::Standard, src.clone())
+            .await
+            .expect_err("a reverting call is dropped");
+        assert!(
+            matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("simulation") && m.contains("AA23")),
+            "{err:?}"
+        );
+        // The revert backed off peer-a: its next clean call waits.
+        let err = pool
+            .add_transaction_from(call(0x63, 3, 0x01), TxClass::Standard, src)
+            .await
+            .expect_err("peer-a is backing off");
+        assert!(matches!(&err, MempoolError::FeeExemptGuard(_)), "{err:?}");
+        // Another peer is unaffected.
+        pool.add_transaction_from(
+            call(0x64, 3, 0x01),
+            TxClass::Standard,
+            TxSource::Peer("peer-b".into()),
+        )
+        .await
+        .expect("peer-b is not backing off");
+
+        // TOK1B without a simulator: no zero-fee admission (fail closed).
+        let closed = pba_pool().with_eoa_policy(policy);
+        let err = closed
+            .add_transaction(call(0x65, 3, 0x01), TxClass::Standard)
+            .await
+            .expect_err("no simulator, no admission");
+        assert!(
+            matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("simulator")),
+            "{err:?}"
+        );
+
+        // Every other genesis: the simulator is never called.
+        let before = calls.load(Ordering::SeqCst);
+        let off = pba_pool().with_fee_exempt_simulator(sim);
+        let _ = off
+            .add_transaction(pba_native_tx(0x66, 0, 0), TxClass::Standard)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    /// The per-peer rate limit of the zero-fee class at admission: a peer
+    /// past its burst is refused while another peer still gets in.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_class_is_rate_limited_per_peer() {
+        use crate::fee_exempt_guard::{GuardConfig, SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator =
+            Arc::new(|_tx: Transaction| Box::pin(async { SimVerdict::Succeeds }));
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(sim)
+            .with_fee_exempt_guard(GuardConfig {
+                source_burst: 3,
+                ..GuardConfig::default()
+            });
+        let call = |seed: u8| {
+            let mut t = pba_native_tx(seed, 5, 0);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        let spam = TxSource::Peer("spammer".into());
+        for seed in 0x70..0x73 {
+            pool.add_transaction_from(call(seed), TxClass::Standard, spam.clone())
+                .await
+                .expect("within the burst");
+        }
+        let err = pool
+            .add_transaction_from(call(0x73), TxClass::Standard, spam)
+            .await
+            .expect_err("over the burst");
+        assert!(matches!(&err, MempoolError::FeeExemptGuard(_)), "{err:?}");
+        pool.add_transaction_from(
+            call(0x74),
+            TxClass::Standard,
+            TxSource::Peer("honest".into()),
+        )
+        .await
+        .expect("an honest peer still gets in");
+    }
+
     /// PBA-L1a-017: a payload larger than any block could carry must not be
     /// admitted.
     #[tokio::test]
