@@ -654,6 +654,34 @@ impl StatefulPrecompile for CitrateAgentForkPrecompile {
     }
 }
 
+/// ADR_PQ_ACCOUNTS_2026-12-07: REVM adapter for one post-quantum precompile
+/// address (0x0123). Registered only when
+/// `precompiles::pq_precompiles_active()` (TOK1B genesis). Stateless.
+struct CitratePqPrecompile {
+    addr: Address,
+}
+
+impl StatefulPrecompile for CitratePqPrecompile {
+    fn call(&self, bytes: &Bytes, gas_limit: u64, _env: &Env) -> RevmPrecompileResult {
+        match crate::precompiles::execute_pq(&self.addr, bytes.as_ref(), gas_limit) {
+            Ok(res) if res.success => {
+                Ok(RevmPrecompileOutput::new(res.gas_used, res.output.into()))
+            }
+            Ok(_) => Err(RevmPrecompileErrors::Error(RevmPrecompileError::other(
+                "Citrate post-quantum precompile reported failure",
+            ))),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("Insufficient gas") {
+                    Err(RevmPrecompileErrors::Error(RevmPrecompileError::OutOfGas))
+                } else {
+                    Err(RevmPrecompileErrors::Error(RevmPrecompileError::other(msg)))
+                }
+            }
+        }
+    }
+}
+
 /// PBA-L1a-022: a reserved-but-unbridged Citrate precompile address. Only
 /// registered once the hardening is active; every call fails the frame.
 struct CitrateReservedPrecompile;
@@ -722,11 +750,18 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
     agent_fork: bool,
 ) {
     let prev = handler.pre_execution.load_precompiles.clone();
+    // ADR_PQ_ACCOUNTS_2026-12-07: the TOK1B-genesis-only PQ set (0x0123). Read
+    // once per registration from the process-wide genesis flag.
+    let pq = crate::precompiles::pq_precompiles_active();
     handler.pre_execution.load_precompiles = Arc::new(move || {
         let mut precompiles = prev();
         precompiles.extend(
             crate::precompiles::PURE_PRECOMPILE_ADDRESSES
                 .iter()
+                // B21 G4/G5: on a TOK1B genesis 0x0108 and 0x0130 are reserved (below).
+                .filter(|raw| {
+                    !(pq && crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(raw))
+                })
                 .map(|raw| {
                     (
                         RevmAddress::from_slice(raw),
@@ -747,6 +782,9 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
                         !(agent_fork
                             && crate::precompiles::AGENT_FORK_PRECOMPILE_ADDRESSES.contains(raw))
                     })
+                    .filter(|raw| {
+                        !(pq && crate::precompiles::PQ_PRECOMPILE_ADDRESSES.contains(raw))
+                    })
                     .map(|raw| {
                         (
                             RevmAddress::from_slice(&raw),
@@ -766,6 +804,36 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
                             RevmAddress::from_slice(raw),
                             ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
                                 CitrateAgentForkPrecompile {
+                                    addr: Address(*raw),
+                                },
+                            ))),
+                        )
+                    }),
+            );
+        }
+        if pq {
+            // B21 G4/G5: the retired pairing verifiers fail every call on a TOK1B genesis,
+            // registered whatever `hardened` says (the TOK1B genesis hardens from block 0).
+            precompiles.extend(
+                crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES
+                    .iter()
+                    .map(|raw| {
+                        (
+                            RevmAddress::from_slice(raw),
+                            ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
+                                CitrateReservedPrecompile,
+                            ))),
+                        )
+                    }),
+            );
+            precompiles.extend(
+                crate::precompiles::PQ_PRECOMPILE_ADDRESSES
+                    .iter()
+                    .map(|raw| {
+                        (
+                            RevmAddress::from_slice(raw),
+                            ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
+                                CitratePqPrecompile {
                                     addr: Address(*raw),
                                 },
                             ))),

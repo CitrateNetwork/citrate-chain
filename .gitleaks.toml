@@ -40,3 +40,12 @@ description = "Public sha256 pin and file name of the Semaphore 4.13.0 depth-20 
 # are allowed; any other value next to a key-like name is still reported, in every file.
 regexTarget = "secret"
 regexes = ['''^33f9a067a80c7daf90e085449073613a9559a1904dd40aeb6d603afb7988c2cc$''', '''^semaphore-20\.zkey$''']
+
+[[allowlists]]
+description = "Crate name libcrux-sha3 in Cargo.lock dependency lists"
+# Cargo.lock lists "libcrux-secrets" (a key-like name) right above "libcrux-sha3" in
+# libcrux-ml-dsa's dependency array (0x0123 ML-DSA-65 precompile), and the generic-api-key
+# rule reads the crate name as the secret. Only this exact crate name is allowed; any other
+# value next to a key-like name is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^libcrux-sha3$''']

@@ -16,6 +16,11 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 secp256k1 = { version = "0.27", default-features = false, features = ["std", "recovery"] }
 sha2 = "0.10"
 sha3 = "0.10"
+# ADR_PQ_ACCOUNTS_2026-12-07 (W1): ML-DSA-65 keys for PQ smart accounts. Same
+# exact pin and feature set as citrate-pqc and the chain's 0x0123 verifier
+# (portable only; pure Rust, WASM-friendly), so the wallet signs exactly what
+# the chain verifies.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 hmac = "0.12"
 rand = { workspace = true }
 hex = "0.4"

@@ -835,6 +835,24 @@ fn seed_genesis_state(
         )));
     }
 
+    // TOK1B (STATE-ROOT RULE, crate::tok1b module docs): block 0 is rooted under the MPT
+    // state root rule from 0, the rule the node runs for every block after it on this
+    // genesis. Building it under any other schedule is refused, as for r1007.
+    if crate::tok1b::is_tok1b_config(config)
+        && citrate_execution::mpt_state_root::mpt_state_root_height() != Some(0)
+    {
+        return Err(GenesisError::Invalid(format!(
+            "the TOK1B genesis is rooted under the MPT state root rule from block 0, but this \
+             process has it {}. Publish it before building the genesis \
+             (citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0)) in the \
+             ceremony tool, or the node's genesis-keyed table once N1-4 adds the TOK1B row)",
+            match citrate_execution::mpt_state_root::mpt_state_root_height() {
+                Some(h) => format!("from height {h}"),
+                None => "unset".to_string(),
+            }
+        )));
+    }
+
     // 1. Initialize genesis accounts
     for account in &config.accounts {
         executor.set_balance(&account.address, account.balance);
