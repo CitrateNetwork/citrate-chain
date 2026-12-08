@@ -236,6 +236,28 @@ fn mismatched_or_malformed_inputs_return_zero_not_a_failed_frame() {
     }
 }
 
+/// Cross-repo golden (B21): a 0x0131 input made by Citrate Core's in-app prover
+/// (crates/citrate-stark/tests/vectors/core_proof_v1.bin, see member_api.rs) verifies
+/// through the precompile itself, on the REVM path.
+#[test]
+fn core_made_golden_proof_verifies_through_0x0131() {
+    activate();
+    let input = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/citrate-stark/tests/vectors/core_proof_v1.bin"
+    ))
+    .expect("core_proof_v1.bin");
+    assert!(stark_verify::verify(&input), "predicate");
+    let out = call(ADDR, input.clone(), AFTER_PBA, None);
+    assert!(out.success);
+    assert_eq!(out.ret, word(1), "REVM path");
+    // One flipped proof byte is refused.
+    let mut bad = input;
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert_eq!(call(ADDR, bad, AFTER_PBA, None).ret, word(0));
+}
+
 #[test]
 fn short_gas_fails_the_frame() {
     activate();
