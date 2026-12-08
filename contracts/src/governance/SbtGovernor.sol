@@ -3,6 +3,8 @@ pragma solidity ^0.8.26;
 
 import {ISbtElectorate} from "./ISbtElectorate.sol";
 import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
+import {PrivilegedSunset} from "./PrivilegedSunset.sol";
+import {InitialAdmin} from "../lib/InitialAdmin.sol";
 
 /// @title SbtGovernor: one live membership SBT, one vote; delegation by token id
 /// @notice TOK1B GOV-S1 G1-1. White paper G.7; invariants INV-V2, INV-V3 and the governance
@@ -38,8 +40,9 @@ import {SaltEconomics as E} from "../lib/SaltEconomics.sol";
 ///         reveals (with delegators) during the reveal period. These values come from
 ///         SaltEconomics (generated from salt-economics.toml).
 ///
-///         Not here: bounded, step-limited parameters (G1-2); guardian and emergency roles
-///         (G1-3). Timelock, voting and reveal periods, execution window and quorum are open
+///         Guardian (G1-3, INV-P5): may only cancel a queued proposal, and only while
+///         PrivilegedSunset says the transitional roles are active (until GM + 12 months).
+///         Bounded parameters and the emergency rollback live in GovernedParameters. Timelock, voting and reveal periods, execution window and quorum are open
 ///         in salt-economics.toml: they are constructor arguments the genesis builder sets,
 ///         and zero is refused.
 contract SbtGovernor {
@@ -55,7 +58,8 @@ contract SbtGovernor {
         Succeeded,
         Queued,
         Executed,
-        Expired
+        Expired,
+        Canceled
     }
 
     struct Edge {
@@ -80,6 +84,7 @@ contract SbtGovernor {
         uint256 againstVotes;
         uint256 abstainVotes;
         bool executed;
+        bool canceled;
     }
 
     uint8 public constant AGAINST = 0;
@@ -91,6 +96,10 @@ contract SbtGovernor {
         uint64(E.GOVERNANCE_DELEGATION_EXPIRY_MONTHS * E.UNITS_SECONDS_PER_MONTH);
     uint256 public constant DELEGATION_CAP_BPS = E.GOVERNANCE_DELEGATION_CAP_BPS_OF_LIVE_SBTS;
     uint256 public constant DELEGATION_CAP_FLOOR = E.GOVERNANCE_DELEGATION_CAP_FLOOR;
+    /// @notice INV-I8: on an Attestor-class proposal the tokens one attestor minted count at most
+    ///         attestor.governance_share_cap_bps of the snapshot electorate (salt-economics.toml,
+    ///         read from the generated SaltEconomics library).
+    uint256 public constant ATTESTOR_SHARE_CAP_BPS = E.ATTESTOR_GOVERNANCE_SHARE_CAP_BPS;
 
     ISbtElectorate public immutable electorate;
     uint64 public immutable votingPeriod;
@@ -98,6 +107,9 @@ contract SbtGovernor {
     uint64 public immutable timelockDelay;
     uint64 public immutable executionWindow;
     uint16 public immutable quorumBps;
+    /// @notice The guardian (a 2-of-3 multisig); address(0) for none.
+    address public immutable guardian;
+    PrivilegedSunset public immutable sunset;
 
     Proposal[] internal _proposals;
     mapping(uint256 => Edge[]) internal _edges;
@@ -111,6 +123,8 @@ contract SbtGovernor {
     mapping(uint256 => mapping(uint256 => uint256)) public delegatedCounted;
     /// @notice proposal => voter => sealed ballot (commit-reveal classes).
     mapping(uint256 => mapping(uint256 => bytes32)) public commitment;
+    /// @notice proposal => mint attestor => its tokens counted with weight (Attestor class, INV-I8).
+    mapping(uint256 => mapping(address => uint256)) public attestorCounted;
     /// @dev Class + 1 of the proposal being executed; 0 when none.
     uint8 internal _executing;
 
@@ -122,6 +136,7 @@ contract SbtGovernor {
     event VoteCast(uint256 indexed id, uint256 indexed voter, uint8 support, uint256 weight);
     event ProposalQueued(uint256 indexed id, uint64 eta);
     event ProposalExecuted(uint256 indexed id);
+    event ProposalCanceled(uint256 indexed id);
 
     error BadConfig();
     error NotTokenHolder(uint256 tokenId, address caller);
@@ -148,7 +163,11 @@ contract SbtGovernor {
     error HasNotVoted(uint256 id, uint256 voter);
     error TallyAboveElectorate(uint256 id);
     error CallFailed(bytes returndata);
+    error NotGuardian(address caller);
+    error GuardianExpired();
+    error RoleOverlap(address account);
     error ValueNotSupported();
+    error NoCode(address target);
 
     constructor(
         ISbtElectorate electorate_,
@@ -156,12 +175,26 @@ contract SbtGovernor {
         uint64 revealPeriod_,
         uint64 timelockDelay_,
         uint64 executionWindow_,
-        uint16 quorumBps_
+        uint16 quorumBps_,
+        address guardian_,
+        PrivilegedSunset sunset_
     ) {
         if (
             address(electorate_) == address(0) || votingPeriod_ == 0 || revealPeriod_ == 0 || timelockDelay_ == 0
                 || executionWindow_ == 0 || quorumBps_ == 0 || quorumBps_ > BPS
+                || (guardian_ != address(0) && address(sunset_) == address(0))
         ) revert BadConfig();
+        // PBA-L2-002: a set guardian is never zero or the CREATE2 factory, and never the
+        // account that records GM (this governor) or the ceremony deployer (powerless after seal).
+        guardian = guardian_ == address(0) ? address(0) : InitialAdmin.check(guardian_);
+        if (guardian_ != address(0) && (guardian_ == address(this) || guardian_ == sunset_.ceremonyDeployer())) {
+            revert RoleOverlap(guardian_);
+        }
+        // Owner 2026-11-30 05:20Z (Q8): mainnet is recorded by a timelocked governance proposal.
+        // The sunset's activator is this governor: the ceremony binds it on the sunset
+        // (PrivilegedSunset.bindGovernor checks this governor names that sunset) and seals; no
+        // constructor takes the other's address (block-0 deploy method, LEAD DECISION 09:00Z).
+        sunset = sunset_;
         electorate = electorate_;
         votingPeriod = votingPeriod_;
         revealPeriod = revealPeriod_;
@@ -273,6 +306,8 @@ contract SbtGovernor {
         if (class_ > uint8(ProposalClass.Attestor)) revert BadClass(class_);
         // The governor holds no SALT (treasury funds sit in the treasury contract, E2-5).
         if (value != 0) revert ValueNotSupported();
+        // A2C-17: a call to an address without code succeeds and does nothing.
+        if (target.code.length == 0) revert NoCode(target);
         if (!electorate.isLive(proposer) || uint256(electorate.mintedAt(proposer)) + MIN_SBT_AGE > block.timestamp) {
             revert NotLive(proposer);
         }
@@ -301,7 +336,8 @@ contract SbtGovernor {
     }
 
     /// @notice Seal `voter`'s ballot on a parameter or attestor proposal (voting period).
-    ///         h = ballotHash(id, voter, support, salt).
+    ///         h = keccak256(abi.encode(block.chainid, address(this), id, voter, support, salt)),
+    ///         computed by the client (A2C-17: no view takes the salt, so it never goes to a node).
     function commitVote(uint256 id, uint256 voter, bytes32 h) external onlyHolder(voter) {
         Proposal storage p = _active(id);
         if (!_sealed(p.class_)) revert NotCommitReveal(id);
@@ -320,12 +356,13 @@ contract SbtGovernor {
     {
         Proposal storage p = _revealing(id);
         bytes32 h = commitment[id][voter];
-        if (h == bytes32(0) || h != ballotHash(id, voter, support, salt)) revert BadReveal(id, voter);
+        if (h == bytes32(0) || h != _ballotHash(id, voter, support, salt)) revert BadReveal(id, voter);
         _cast(id, p, voter, support, delegators);
     }
 
-    /// @notice The sealed-ballot hash, bound to chain, governor, proposal and voter.
-    function ballotHash(uint256 id, uint256 voter, uint8 support, bytes32 salt) public view returns (bytes32) {
+    /// @dev The sealed-ballot hash, bound to chain, governor, proposal and voter (encoding in
+    ///      commitVote's NatSpec).
+    function _ballotHash(uint256 id, uint256 voter, uint8 support, bytes32 salt) internal view returns (bytes32) {
         return keccak256(abi.encode(block.chainid, address(this), id, voter, support, salt));
     }
 
@@ -340,7 +377,7 @@ contract SbtGovernor {
         if (rep != 0 && _eligible(p, rep)) revert DelegatedAtSnapshot(voter);
         counted[id][voter] = true;
         _ballot[id][voter] = support + 1;
-        uint256 weight = 1 + _countDelegators(id, p, voter, delegators);
+        uint256 weight = _weightOf(id, p, voter) + _countDelegators(id, p, voter, delegators);
         _add(id, p, voter, support, weight);
     }
 
@@ -366,6 +403,7 @@ contract SbtGovernor {
     function execute(uint256 id) external returns (bytes memory ret) {
         Proposal storage p = _get(id);
         if (state(id) != ProposalState.Queued || block.timestamp < p.eta) revert WrongState(id);
+        if (p.target.code.length == 0) revert NoCode(p.target);
         p.executed = true;
         emit ProposalExecuted(id);
         _executing = uint8(p.class_) + 1;
@@ -373,6 +411,16 @@ contract SbtGovernor {
         (ok, ret) = p.target.call{value: p.value}(p.data);
         _executing = 0;
         if (!ok) revert CallFailed(ret);
+    }
+
+    /// @notice Guardian veto: cancel a queued proposal before it executes. Nothing else; and
+    ///         never at or after GM + 12 months (INV-P5).
+    function cancel(uint256 id) external {
+        if (guardian == address(0) || msg.sender != guardian) revert NotGuardian(msg.sender);
+        if (!sunset.privilegedActive()) revert GuardianExpired();
+        if (state(id) != ProposalState.Queued) revert WrongState(id);
+        _proposals[id].canceled = true;
+        emit ProposalCanceled(id);
     }
 
     /// @notice True only while this governor executes a passed proposal of class `c`. Targets
@@ -387,6 +435,7 @@ contract SbtGovernor {
     function state(uint256 id) public view returns (ProposalState) {
         Proposal storage p = _get(id);
         if (p.executed) return ProposalState.Executed;
+        if (p.canceled) return ProposalState.Canceled;
         if (p.eta != 0) {
             return block.timestamp > uint256(p.eta) + executionWindow ? ProposalState.Expired : ProposalState.Queued;
         }
@@ -439,9 +488,11 @@ contract SbtGovernor {
             && uint256(electorate.mintedAt(tokenId)) + MIN_SBT_AGE <= p.snapshot;
     }
 
+    /// @return w the weight the named delegators add (each 1, or 0 past its attestor's cap on an
+    ///         Attestor-class proposal).
     function _countDelegators(uint256 id, Proposal storage p, uint256 voter, uint256[] calldata delegators)
         internal
-        returns (uint256 n)
+        returns (uint256 w)
     {
         for (uint256 i; i < delegators.length; ++i) {
             uint256 d = delegators[i];
@@ -449,6 +500,7 @@ contract SbtGovernor {
             if (delegateAt(d, p.snapshot) != voter) revert NotDelegatedAtSnapshot(d, voter);
             _requireEligible(id, p, d);
             counted[id][d] = true;
+            w += _weightOf(id, p, d);
         }
         // INV-V4 per proposal: even if the electorate shrank after the delegations were made,
         // no voter carries more delegators than the cap at this proposal's electorate.
@@ -456,7 +508,25 @@ contract SbtGovernor {
         uint256 cap = _capFor(p.electorate);
         if (total > cap) revert DelegationCapReached(voter, cap);
         delegatedCounted[id][voter] = total;
-        return delegators.length;
+    }
+
+    /// @dev One counted token's weight: 1, except on an Attestor-class proposal (INV-I8), where the
+    ///      tokens of one mint attestor count only up to min(the SBT's countedForAttestorVoteAt
+    ///      the snapshot, floor(ATTESTOR_SHARE_CAP_BPS x the snapshot electorate)); every term is
+    ///      fixed at the snapshot, so a sync, suspension or cap change during the vote cannot move
+    ///      it. Within that cap ballots count first come (commit order is free; reveal order
+    ///      decides which of an over-cap attestor's ballots carry weight); a token past the cap is
+    ///      still counted (it cannot vote again) but adds 0.
+    function _weightOf(uint256 id, Proposal storage p, uint256 tokenId) internal returns (uint256) {
+        if (p.class_ != ProposalClass.Attestor) return 1;
+        address a = electorate.mintAttestorOf(tokenId);
+        uint256 used = attestorCounted[id][a];
+        uint256 cap = p.electorate * ATTESTOR_SHARE_CAP_BPS / BPS;
+        uint256 sbtCap = electorate.countedForAttestorVoteAt(a, p.snapshot - 1);
+        if (sbtCap < cap) cap = sbtCap;
+        if (used >= cap) return 0;
+        attestorCounted[id][a] = used + 1;
+        return 1;
     }
 
     function _add(uint256 id, Proposal storage p, uint256 voter, uint8 support, uint256 weight) internal {
