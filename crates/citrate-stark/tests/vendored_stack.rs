@@ -252,3 +252,59 @@ fn rev_pin_matches_vendor_toml() {
         "VENDOR.toml rev != PLONKY3_REV"
     );
 }
+
+/// CITRATE PATCH 0001 (third_party/plonky3/patches): the PCS batches its claimed openings
+/// with one independent coefficient per claimed evaluation, drawn as one fixed-length step
+/// after the claims and the batch grind, and never with the powers of a single `alpha`.
+/// The soundness test charges the batch-combination term as `BatchCoefficients::Independent`
+/// (PATCH 0002), which is only sound while this holds.
+#[test]
+fn fri_batches_openings_with_independent_coefficients() {
+    use citrate_stark::params::Challenge;
+    use p3_challenger::fs::{Kind, Length};
+    use p3_fri::PcsShape;
+
+    // Two commitments: a matrix of width 3 opened at two points, and one of width 5 at one.
+    let shape = PcsShape {
+        claimed_evaluation_counts: vec![vec![vec![3, 3]], vec![vec![5]]],
+        batch_pow_bits: PARAMS_B_PROVEN.batch_pow_bits,
+    };
+    assert_eq!(shape.num_batch_coefficients(), 11);
+    assert_eq!(shape.num_drawn_coefficients(), 10);
+    let pattern = shape.pattern::<F, Challenge>();
+    let steps = pattern.interactions();
+    assert!(
+        steps.iter().all(|s| s.label() != "alpha"),
+        "the PCS must not draw a single batching challenge"
+    );
+    let draws: Vec<_> = steps
+        .iter()
+        .filter(|s| s.label() == "batch_coefficients")
+        .collect();
+    assert_eq!(draws.len(), 1, "one fixed-length coefficient step");
+    assert_eq!(draws[0].kind(), Kind::Challenge);
+    assert_eq!(draws[0].length(), Length::Fixed(10));
+    // The draw comes after every claimed evaluation and after the batch grind.
+    let pos = |label: &str| {
+        steps
+            .iter()
+            .rposition(|s| s.label() == label)
+            .unwrap_or_else(|| panic!("no {label} step"))
+    };
+    assert!(pos("claimed_evaluations") < pos("batch_coefficients"));
+    assert!(pos("batch_pow") < pos("batch_coefficients"));
+
+    // A single claimed evaluation needs no draw: its coefficient is one.
+    let single = PcsShape {
+        claimed_evaluation_counts: vec![vec![vec![1]]],
+        batch_pow_bits: 0,
+    };
+    assert_eq!(single.num_drawn_coefficients(), 0);
+    assert!(
+        single
+            .pattern::<F, Challenge>()
+            .interactions()
+            .iter()
+            .all(|s| s.label() != "batch_coefficients")
+    );
+}
