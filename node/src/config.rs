@@ -471,7 +471,7 @@ pub struct MiningConfig {
 
 /// Chain id of local dev chains (`NodeConfig::devnet()`, `devnet.toml`,
 /// `devnet-config.toml`, the Docker devnet). Never a release network's id.
-pub const DEV_CHAIN_ID: u64 = 1337;
+pub const DEV_CHAIN_ID: u64 = citrate_economics::genesis::DEVNET_CHAIN_ID;
 
 impl Default for NodeConfig {
     fn default() -> Self {
