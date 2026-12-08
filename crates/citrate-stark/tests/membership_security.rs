@@ -27,9 +27,14 @@ fn pinned_parameters_meet_the_security_floor() {
     let air = MembershipAir::new();
     let log_h = AirId::MembershipV1.log_trace_height();
     let fp = fri_parameters_for_analysis(&PARAMS_B_PROVEN);
-    let grinding = GrindingSites {
-        out_of_domain: PARAMS_B_PROVEN.ood_pow_bits,
-        ..fp.grinding_sites()
+    let no_grind = std::env::var("CITRATE_STARK_NO_GRIND").is_ok();
+    let grinding = if no_grind {
+        GrindingSites::default()
+    } else {
+        GrindingSites {
+            out_of_domain: PARAMS_B_PROVEN.ood_pow_bits,
+            ..fp.grinding_sites()
+        }
     };
     let params = StarkSecurityParams::from_air::<F, Challenge, MembershipAir>(
         fp.security_regime(),
@@ -84,7 +89,10 @@ fn pinned_parameters_meet_the_security_floor() {
         })
         .fold(f64::INFINITY, f64::min);
     let (p, c) = (proven.security_bits(), conj.security_bits());
-    println!("proven {p:.1} conjectured {c:.1} quantum(proven) {quantum:.1}");
+    println!("no_grind={no_grind} proven {p:.1} conjectured {c:.1} quantum(proven) {quantum:.1}");
+    for t in best.terms() {
+        println!("  term {:<40} {:.1}", t.label, t.bits.bits());
+    }
     assert!(p >= 128.0, "proven classical {p}");
     assert!(c >= p, "conjectured {c} < proven {p}");
     assert!(quantum >= 100.0, "quantum (proven, conservative) {quantum}");
