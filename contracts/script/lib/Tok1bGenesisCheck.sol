@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import {Tok1bCeremony} from "./Tok1bCeremony.sol";
+import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
+import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
+import {CitrateMembershipVerifierV2} from "../../src/identity/zk/CitrateMembershipVerifierV2.sol";
+import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
+import {Vr2GenesisCheck} from "../../src/consensus/Vr2GenesisCheck.sol";
+import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
+import {Treasury} from "../../src/econ/Treasury.sol";
+import {FeeRouter} from "../../src/econ/FeeRouter.sol";
+import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
+import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
+import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
+import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
+import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
+import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
+import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
+
+/// @title Tok1bGenesisCheck: the ceremony book's GenesisCheck over a block-0 state (GEN-S1 N1-3)
+/// @notice Read-only. Runs every block-0 assertion the ceremony book makes against the state it
+///         is called on: a node (or devnet) started FROM the allocation, through
+///         `script/Tok1bGenesisCheck.s.sol --fork-url`, which feeds
+///         `scripts/genesis/tok1b_genesischeck_result.py` (the PASS file the builder requires:
+///         chain#561 `ops/tok1b-genesischeck.result`); and the in-memory ceremony in
+///         `Tok1bBlock0Integration.t.sol` (test_09e), so the script and the test run ONE check.
+///         Counts every assertion; never stops at the first failure, and names each failing one.
+///
+///         Covers: the book (every phase contract present with code); REGISTRY-V2's
+///         Vr2GenesisCheck.assertBlock0 (VR2 SEALED, no genesis hash, every binding); the seals of
+///         every contract with binds; the pairings and the generated values; REVIEWER-2's three
+///         (Treasury delay == governance timelock, the Treasury is a named pause target,
+///         genesisHash() == 0); the STARK membership verifier; the PQ account layer (EntryPoint,
+///         locked implementation, factory, every committed holder at its CREATE2 address with
+///         exactly its committed config); the TEAM_VESTING wallet (committed beneficiary,
+///         code-fixed schedule); every block-0 balance == its bucket (protocol contracts and
+///         PQAccounts); the ceremony deployer holds nothing.
+contract Tok1bGenesisCheck {
+    /// The ceremony book's view of one block 0.
+    struct Input {
+        Tok1bCeremony.Run run; // book addresses (holders: same order as `holders`)
+        Tok1bCeremony.Holder[] holders; // committed configs and salts (public halves)
+        address ceremonyDeployer;
+        uint64 teamVestingStart;
+        uint64 latestGm;
+        bool checkBalances; // false only for the in-memory ceremony before the allocation step
+    }
+
+    struct Result {
+        uint256 checks;
+        uint256 failures;
+        string failed; // "; "-joined tags of every failing check
+    }
+
+    address public constant EMISSION_POOL = 0x000000000000000000000000000000c17a7eE001;
+
+    function _c(Result memory r, bool ok, string memory tag) private pure {
+        ++r.checks;
+        if (!ok) {
+            ++r.failures;
+            r.failed = bytes(r.failed).length == 0 ? tag : string.concat(r.failed, "; ", tag);
+        }
+    }
+
+    /// External so `run` can catch its revert (Vr2GenesisCheck reverts naming the check).
+    function vr2Block0(ValidatorRegistryV2 vr, Vr2GenesisCheck.Book memory b) external view {
+        Vr2GenesisCheck.assertBlock0(vr, b);
+    }
+
+    /// External so `run` can see the implementation refuse initialize (it is locked).
+    function probeInitialize(address impl, PQAccount.Config memory c) external returns (bool initialized) {
+        (initialized,) = impl.call(abi.encodeCall(PQAccount.initialize, (c)));
+        // A success here would be a broken genesis; never leave the probe's write in place.
+        if (initialized) revert("implementation is not locked");
+    }
+
+    function _has(address a) private view returns (bool) {
+        return a != address(0) && a.code.length != 0;
+    }
+
+    function run(Input memory i) external returns (Result memory r) {
+        Tok1bCeremony.Run memory b = i.run;
+        string[17] memory n = Tok1bCeremony.names();
+        address[17] memory a = Tok1bCeremony.addresses(b);
+        for (uint256 k; k < n.length; ++k) {
+            _c(r, _has(a[k]), string.concat("book.", n[k]));
+        }
+        if (r.failures != 0) return r; // nothing below can be read without the book
+
+        ValidatorRegistryV2 vr = ValidatorRegistryV2(b.validatorRegistry);
+        try this.vr2Block0(
+            vr,
+            Vr2GenesisCheck.Book({
+                registry: b.validatorRegistry,
+                sbt: b.memberSbt,
+                grantPool: b.grantPool,
+                governor: b.governor,
+                attestors: b.attestors,
+                ceremonyDeployer: i.ceremonyDeployer
+            })
+        ) {
+            _c(r, true, "vr2.assertBlock0");
+        } catch {
+            _c(r, false, "vr2.assertBlock0");
+        }
+        _c(r, vr.isSealed(), "vr2.sealed");
+        _c(r, vr.genesisHash() == bytes32(0), "vr2.genesisHash==0");
+
+        address[7] memory sealedOnes =
+            [b.sunset, b.attestors, b.memberSbt, b.validatorRegistry, b.treasury, b.grantPool, b.feeRouter];
+        for (uint256 k; k < sealedOnes.length; ++k) {
+            (bool ok, bytes memory s) = sealedOnes[k].staticcall(abi.encodeWithSignature("isSealed()"));
+            _c(r, ok && s.length == 32 && abi.decode(s, (bool)), "sealed");
+        }
+
+        MemberSBTv2 sbt = MemberSBTv2(b.memberSbt);
+        Treasury t = Treasury(payable(b.treasury));
+        EmergencyPause pz = EmergencyPause(b.emergencyPause);
+        _c(r, sbt.slasher() == b.validatorRegistry, "sbt.slasher==vr2");
+        _c(r, sbt.governance() == b.governor, "sbt.governance==governor");
+        _c(r, NodeGrantPool(payable(b.grantPool)).registry() == b.validatorRegistry, "pool.registry==vr2");
+        _c(r, AttestorRegistry(b.attestors).minterOf(1) == b.memberSbt, "attestors.minter==sbt");
+        _c(r, t.controller() == b.governor && t.governance() == b.governor, "treasury.governor");
+        // REVIEWER-2 (2026-12-07): the three additions.
+        _c(r, uint256(t.delay()) == E.GOVERNANCE_TIMELOCK_SECONDS, "treasury.delay==timelock");
+        _c(r, pz.named(b.treasury), "pause.names(treasury)");
+        _c(r, vr.genesisHash() == bytes32(0), "reviewer2.genesisHash==0");
+        address[] memory named = Tok1bCeremony.pauseTargets(b);
+        for (uint256 k; k < named.length; ++k) {
+            _c(r, pz.named(named[k]), "pause.named");
+        }
+        _c(r, pz.governor() == b.governor, "pause.governor");
+        PrivilegedSunset sun = PrivilegedSunset(b.sunset);
+        _c(r, sun.latestGm() == i.latestGm && sun.activator() == b.governor, "sunset");
+        SbtGovernor g = SbtGovernor(payable(b.governor));
+        _c(r, address(g.electorate()) == b.memberSbt, "governor.electorate==sbt");
+        _c(r, uint256(g.votingPeriod()) == E.GOVERNANCE_VOTING_PERIOD_SECONDS, "governor.votingPeriod");
+        _c(r, uint256(g.quorumBps()) == E.GOVERNANCE_QUORUM_BPS, "governor.quorum");
+        FeeRouter fr = FeeRouter(payable(b.feeRouter));
+        _c(r, address(fr.treasury()) == b.treasury && address(fr.burner()) == b.burner, "feeRouter.pairs");
+
+        // Membership: the STARK verifier (0x0131), no BN254.
+        CitrateMembershipVerifierV2 ver = CitrateMembershipVerifierV2(b.membershipVerifier);
+        _c(r, address(sbt.membershipVerifier()) == b.membershipVerifier, "sbt.verifier==V2");
+        _c(r, address(ver.rootSource()) == b.attestors, "V2.rootSource==attestors");
+        _c(r, ver.STARK_VERIFY() == address(0x0131), "V2.0x0131");
+
+        // The PQ account layer.
+        PQAccount impl = PQAccount(payable(b.pqImplementation));
+        PQAccountFactory f = PQAccountFactory(b.pqFactory);
+        _c(r, impl.entryPoint() == b.entryPoint, "impl.entryPoint");
+        _c(r, address(f.implementation()) == b.pqImplementation, "factory.implementation");
+        if (i.holders.length != 0) {
+            try this.probeInitialize(b.pqImplementation, i.holders[0].config) returns (bool init) {
+                _c(r, !init, "impl.locked");
+            } catch {
+                _c(r, false, "impl.locked");
+            }
+        }
+        _c(r, b.holders.length == i.holders.length, "holders.count");
+        uint256 ben = Tok1bCeremony.beneficiaryIndex(i.holders);
+        _c(r, ben < i.holders.length, "holders.beneficiary");
+        for (uint256 k; k < i.holders.length && k < b.holders.length; ++k) {
+            address h = b.holders[k];
+            string memory tag = string.concat("holder.", i.holders[k].label);
+            _c(r, h == f.getAddress(i.holders[k].config, i.holders[k].userSalt) && h.code.length != 0, tag);
+            _c(
+                r,
+                h.code.length != 0 && PQAccount(payable(h)).currentConfigHash() == impl.configHash(i.holders[k].config),
+                string.concat(tag, ".config")
+            );
+            if (i.checkBalances) {
+                (bool known, uint256 want) = _bucketOf(i.holders[k].label);
+                _c(r, known ? h.balance == want : h.balance == 0, string.concat(tag, ".balance"));
+            }
+        }
+        if (ben < b.holders.length) {
+            Tok1bTeamVesting tv = Tok1bTeamVesting(payable(b.teamVesting));
+            _c(r, tv.owner() == b.holders[ben], "teamVesting.beneficiary");
+            _c(r, tv.start() == i.teamVestingStart, "teamVesting.start");
+            _c(r, tv.duration() == tv.VEST_SECONDS(), "teamVesting.duration");
+            _c(r, tv.cliff() == uint256(i.teamVestingStart) + tv.CLIFF_SECONDS(), "teamVesting.cliff");
+        }
+
+        // Every block-0 balance the book commits to (owner 15:30Z: protocol contracts hold
+        // their buckets directly; company buckets sit in PQAccounts, checked above).
+        if (i.checkBalances) {
+            _c(r, b.treasury.balance == E.ALLOCATION_TREASURY_GRAINS, "balance.Treasury");
+            _c(r, b.grantPool.balance == E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "balance.NodeGrantPool");
+            _c(r, b.teamVesting.balance == E.ALLOCATION_TEAM_VESTING_GRAINS, "balance.TeamVesting");
+            _c(r, EMISSION_POOL.balance == E.ALLOCATION_EMISSION_POOL_GRAINS, "balance.EMISSION_POOL");
+        }
+        _c(r, i.ceremonyDeployer.balance == 0, "deployer.balance==0");
+    }
+
+    function _bucketOf(string memory label) private pure returns (bool, uint256) {
+        bytes32 h = keccak256(bytes(label));
+        if (h == keccak256("RESERVE_A")) return (true, E.ALLOCATION_RESERVE_A_GRAINS);
+        if (h == keccak256("RESERVE_B")) return (true, E.ALLOCATION_RESERVE_B_GRAINS);
+        if (h == keccak256("RESERVE_C")) return (true, E.ALLOCATION_RESERVE_C_GRAINS);
+        return (false, 0);
+    }
+}

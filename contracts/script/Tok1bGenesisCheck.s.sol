@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import "forge-std/Script.sol";
+import {Tok1bCeremony} from "./lib/Tok1bCeremony.sol";
+import {Tok1bGenesisCheck} from "./lib/Tok1bGenesisCheck.sol";
+import {DeployTok1bGenesis} from "./DeployTok1bGenesis.s.sol";
+
+/// @title Tok1bGenesisCheckScript: GenesisCheck over a node started FROM the allocation
+/// @notice Read-only (never broadcast): `forge script script/Tok1bGenesisCheck.s.sol
+///         --fork-url <node rpc>` against a Citrate node (or devnet) whose block 0 IS the
+///         allocation under test, never the ceremony devnet itself. Writes the raw counts to
+///         TOK1B_GENESISCHECK_OUT as JSON {checks, failures, failed};
+///         scripts/genesis/tok1b_genesischeck_result.py turns that into the PASS file the builder
+///         requires, binding the allocation and book hashes and this script's commit.
+///
+///         Inputs (env): TOK1B_BOOK (the phase book DeployTok1bGenesis wrote), TOK1B_HOLDERS_OUT
+///         (label -> holder address, written by the same run), TOK1B_HOLDERS_JSON (the committed
+///         K3 configs, public halves), CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
+///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT.
+contract Tok1bGenesisCheckScript is Script {
+    function _book(string memory book, string memory name) internal pure returns (address) {
+        return vm.parseJsonAddress(book, string.concat(".contracts.", name));
+    }
+
+    function input() public returns (Tok1bGenesisCheck.Input memory i) {
+        string memory book = vm.readFile(vm.envString("TOK1B_BOOK"));
+        string memory holdersOut = vm.readFile(vm.envString("TOK1B_HOLDERS_OUT"));
+        i.holders = new DeployTok1bGenesis().holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
+        Tok1bCeremony.Run memory r;
+        r.attestors = _book(book, "AttestorRegistry");
+        r.membershipVerifier = _book(book, "CitrateMembershipVerifierV2");
+        r.validatorRegistry = _book(book, "ValidatorRegistryV2");
+        r.memberSbt = _book(book, "MemberSBTv2");
+        r.sunset = _book(book, "PrivilegedSunset");
+        r.governor = _book(book, "SbtGovernor");
+        r.treasury = _book(book, "Treasury");
+        r.burner = _book(book, "Burner");
+        r.grantPool = _book(book, "NodeGrantPool");
+        r.stakingTiers = _book(book, "StakingTiers");
+        r.parameters = _book(book, "GovernedParameters");
+        r.feeRouter = _book(book, "FeeRouter");
+        r.emergencyPause = _book(book, "EmergencyPause");
+        r.entryPoint = _book(book, "EntryPoint");
+        r.pqImplementation = _book(book, "PQAccount");
+        r.pqFactory = _book(book, "PQAccountFactory");
+        r.teamVesting = _book(book, "TeamVesting");
+        r.holders = new address[](i.holders.length);
+        for (uint256 k; k < i.holders.length; ++k) {
+            r.holders[k] = vm.parseJsonAddress(holdersOut, string.concat('.["', i.holders[k].label, '"]'));
+        }
+        i.run = r;
+        i.ceremonyDeployer = vm.envAddress("CEREMONY_DEPLOYER_ADDRESS");
+        i.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
+        i.latestGm = uint64(vm.envUint("GENESIS_MAINNET_BACKSTOP_TIMESTAMP"));
+        i.checkBalances = true;
+    }
+
+    function run() external {
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck(); // simulation only; never broadcast
+        Tok1bGenesisCheck.Result memory r = c.run(input());
+        string memory json = string.concat(
+            '{"checks":', vm.toString(r.checks), ',"failures":', vm.toString(r.failures), ',"failed":"', r.failed, '"}'
+        );
+        vm.writeFile(vm.envString("TOK1B_GENESISCHECK_OUT"), json);
+        console.log(json);
+    }
+}
