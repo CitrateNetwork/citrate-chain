@@ -88,8 +88,10 @@ k256 = { version = "0.13", features = ["ecdsa", "sha256", "ecdh"] }
 ed25519-dalek = { workspace = true }   # 0x0120 Ed25519 verify precompile (is_weak + verify_strict)
 # 0x0123 ML-DSA-65 verify precompile (ADR_PQ_ACCOUNTS_2026-12-07). Same exact
 # pin and feature set as citrate-pqc (portable only, no SIMD backends; every
-# libcrux-ml-dsa RustSec advisory is fixed at or below 0.0.12). A bump here
-# and in citrate-pqc move together (federation drift row).
+# libcrux-ml-dsa RustSec advisory is fixed at or below 0.0.12). libcrux is a
+# third-party crate, not a federation repo, so there is no manifest drift row:
+# the pins are kept equal by hand (B21/B22 sprint file, cross-repo deps table),
+# and both repos run the same ACVP + Wycheproof vectors with the same counts.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 # Precompile implementations

@@ -59,3 +59,13 @@ status: active
 - Only the marketplace fee bound is fixed by the sources (start 10%, max 15%); the contract
   enforces those two values from SaltEconomics and takes every other bound and step from the
   genesis builder.
+
+## G1-3 emergency roles and their sunset
+
+- The emergency multisig got the narrowest power that matches "roll back a parameter within
+  its bounds": restore the value before the last governed change. It cannot pick a value.
+- "Pause" stayed out: no source says what is paused or for how long, and an unbounded pause is
+  a standing veto. Owner question in the ADR.
+- A first version of the "just before expiry" test failed because the queued proposal had
+  already passed its 7-day execution window a year later; the guardian can only cancel what is
+  still Queued. The test now queues just before the expiry.

@@ -73,9 +73,10 @@ about 19 ns per gas here, i.e. underpriced relative to ECRECOVER; we do not adop
 
 ## Context and message boundary
 
-FIPS 204 signs `M' = 0 || len(ctx) || ctx || M`. Two (ctx, msg) pairs that produce the
-same `M'` are the same statement, so the precompile cannot tell them apart and does not
-try. Callers must use fixed context strings (the PQ account uses
-`citrate-pq-account/v1/{userop,1271,recovery}`), never a caller-chosen context. A
-context longer than 255 bytes cannot be expressed in the layout; the Wycheproof case
-that signs one is counted as rejected.
+FIPS 204 signs `M' = 0 || len(ctx) || ctx || M`, and the one-byte `len(ctx)` is part of
+what is signed, so two different valid (ctx, msg) pairs (context at most 255 bytes) can never
+produce the same `M'`: the context length pins the boundary. Callers still use fixed context
+strings for domain separation (the PQ account uses `citrate-pq-account/v1/{userop,1271,recovery}`).
+Wycheproof includes a case signed with a 256-byte context, which FIPS 204 forbids; the one-byte
+length field cannot express it, so the vector harness counts that case as rejected.
+[Corrected 2026-12-08 (REVIEWER-3): an earlier version of this section claimed pairs could collide.]
