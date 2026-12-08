@@ -141,6 +141,9 @@ pub fn checkpoint_accepted_root(_block: &crate::types::Block) -> Hash {
 ///   set), the unix hour ValidatorRegistryV2 ages evidence by
 ///   ([`crate::clock_epoch`]). Either way it is the committee's
 ///   [`Committee::epoch`] and one value per height.
+///   A verifier outside the node (light client, bridge) MUST recompute it
+///   from the governing block's header; the signatures do not prove it
+///   (docs/consensus/TOK1B_CLOCK_EPOCH_VOTES.md, external verifiers).
 /// * `state_root`: the certified block's committed `state_root`.
 /// * `accepted_root`: its accepted-transactions root
 ///   ([`checkpoint_accepted_root`]).

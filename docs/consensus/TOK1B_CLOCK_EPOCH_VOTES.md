@@ -80,16 +80,48 @@ applied block's timestamp).
 - **Snapshot source (C2-2).** The unbonding invariant assumes a snapshot taken after a token's
   exit finalizes gives it no weight. TOK1B's snapshot read of ValidatorRegistryV2 (C2-2) must keep
   that; it is not built yet.
-- **Late genesis-hash recovery (#548).** `_requireFresh` starts the window no earlier than
-  `genesisHashSetAt`. A governance recovery long after genesis can keep evidence accepted after an
-  exited token's self-stake unlocked. That is a property of the #548 recovery path, not of the
-  label.
+- **Late genesis-hash recovery (#548).** Bounded by the genesis gate below (closed in the
+  VR2 change stacked on #548).
 - **Grant return.** NodeGrantPool returns the granted stake to the pool at `T_exit + 14 d`, which
   can precede the latest evidence expiry by up to one hour. A slash after that still burns the
   self-stake, suspends the token and bars the identity; the grant had already gone where a slash
   sends it (the pool).
 - **TOK1B table empty.** `TOK1B_HARDENED_GENESES` is empty until GEN-S1 adds the TOK1B genesis,
   so the rule is dormant on every chain this build runs today.
+
+## Rule for external certificate verifiers (light clients, bridges, explorers)
+
+A TOK1B certificate's `epoch` is NOT self-authenticating: the signatures prove that the
+committee signed that number, not that the number is the right label. A verifier outside the
+node (a light client, a bridge contract, an explorer, an audit tool) MUST recompute the label
+itself before trusting a certificate or a piece of equivocation evidence:
+
+1. find the snapshot that governs the certified height (`S(E)`, the greatest snapshot height
+   below it on the published schedule; the genesis block when none governs);
+2. read that block's header timestamp `T` from a header chain it has verified;
+3. require `epoch == floor(T / 3600)` (and, off TOK1B, `epoch == S(E)`).
+
+It must also derive the committee itself from the snapshot set, as
+`verify_certificate_against` does inside the node; a certificate's own committee list is never
+trusted. A verifier that skips step 3 can be shown a certificate with a forged label; on chain,
+ValidatorRegistryV2 would then misjudge the evidence window (a label far in the future keeps
+evidence alive longer; one in the past makes it look stale).
+
+## Genesis gate (ValidatorRegistryV2, lead decision 2026-12-08)
+
+`_requireFresh` starts the evidence window no earlier than `genesisHashSetAt`, so a late
+genesis-hash record (the governance recovery) keeps early equivocations slashable. The registry
+bounds what that can cost an exiting validator instead of disabling it:
+
+- `finalizeExit` refuses while the genesis hash is unset (no evidence can land then, and
+  NodeGrantPool.release is the only path to a self-stake unlock);
+- it refuses while `now + unbondingSeconds < genesisHashSetAt + W + EPOCH`, so self-stake unlocks
+  no earlier than `max(T_exit + U, genesisHashSetAt + W + EPOCH)`;
+- recording the genesis hash in blocks 1..256 (while `blockhash(0)` is readable) is a launch
+  requirement; the recovery path exists for a missed record only.
+
+TLA+: `ClockEpochEvidence.tla` models the record time (`GenesisRecordLate`) and the gate
+(`GenesisGate`); `_nogate.negative.cfg` shows the escape without it.
 
 ## Formal model
 

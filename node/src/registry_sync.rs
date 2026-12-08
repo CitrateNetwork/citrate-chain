@@ -359,8 +359,10 @@ impl RegistrySync {
     }
 
     /// The header timestamp of the block at `height` on this node's applied chain, from
-    /// the canonical height index (boot-time recompute only; the live paths pass the
-    /// applied block's own timestamp). `None` when the index or the block is missing.
+    /// the canonical height index (boot paths only; the live paths pass the applied block's
+    /// own timestamp). Reads the stored HEADER first (kept when a body is pruned or was never
+    /// fetched, e.g. after a state sync), the full block only if no header row exists.
+    /// `None` when neither is stored: the set stays untimed (no TOK1B label, fail closed).
     fn canonical_block_timestamp(&self, height: u64) -> Option<u64> {
         let hash = match self.storage.blocks.get_canonical_block_by_height(height) {
             Ok(Some(h)) => h,
@@ -370,6 +372,14 @@ impl RegistrySync {
                 return None;
             }
         };
+        match self.storage.blocks.get_header(&hash) {
+            Ok(Some(h)) if h.height == height => return Some(h.timestamp),
+            Ok(Some(_)) => return None,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("TOK1B clock epoch: header {hash} at {height} unreadable ({e})");
+            }
+        }
         match self.storage.blocks.get_block(&hash) {
             Ok(Some(b)) if b.header.height == height => Some(b.header.timestamp),
             Ok(_) => None,
@@ -555,7 +565,18 @@ impl RegistrySync {
         match self.storage.blocks.get_reward_snapshot() {
             Ok(Some(blob)) => {
                 let (policy, entries, min_stake) = decode_reward_snapshot(&blob)?;
-                let snap_ts = decode_snapshot_time(&blob)?;
+                // Forward compatible: a trailer this binary does not know leaves the set
+                // untimed (then the header fallback below), never a failed boot.
+                let snap_ts = decode_snapshot_time(&blob).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "TOK1B clock epoch: latest snapshot S({}) time trailer not understood \
+                         ({e}); taking the time from the stored header if present",
+                        policy.snapshot_height
+                    );
+                    None
+                });
+                let snap_ts =
+                    snap_ts.or_else(|| self.canonical_block_timestamp(policy.snapshot_height));
                 let n = entries.len();
                 let epoch = policy.epoch;
                 let snap_h = policy.snapshot_height;
@@ -625,10 +646,14 @@ impl RegistrySync {
                         .collect();
                     // An undecodable time trailer leaves the row untimed (no TOK1B label
                     // for that epoch), never a guessed time.
-                    let ts = decode_snapshot_time(&blob).unwrap_or_else(|e| {
-                        tracing::warn!("PSET-EPOCH: snapshot S({s_e}) time trailer refused ({e})");
-                        None
-                    });
+                    let ts = decode_snapshot_time(&blob)
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(
+                                "PSET-EPOCH: snapshot S({s_e}) time trailer not understood ({e})"
+                            );
+                            None
+                        })
+                        .or_else(|| self.canonical_block_timestamp(s_e));
                     self.selector
                         .record_snapshot_at_time(s_e, ts, &mapped, min_stake)
                         .await;

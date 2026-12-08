@@ -24,6 +24,11 @@
 (*               main signs; REVIEWER-2's precondition on #548)            *)
 (*   "local"     each node's own clock hour at signing (not consensus)     *)
 (* DriftCheck FALSE: a producer may stamp past the honest nodes' clocks.   *)
+(* GenesisGate (VR2 finalizeExit, lead decision 2026-12-08): no exit while *)
+(*   the genesis hash is unset, and none while now + U < setAt + W + H.    *)
+(*   The hash may be recorded at any time (a late governance recovery);    *)
+(*   _requireFresh starts the window no earlier than the record (setAt).   *)
+(*   FALSE: the _nogate negative.                                          *)
 (*                                                                         *)
 (* Assumptions:                                                            *)
 (*  - (C2-2 snapshot source) a snapshot taken after the block that         *)
@@ -48,7 +53,7 @@ CONSTANTS
     MaxT,        \* bound on real time (model size)
     MaxSnapGap,  \* max chain time between two snapshot blocks
     Skew,        \* [Nodes -> Nat]: local clock offset (used only by "local")
-    LabelMode, DriftCheck
+    LabelMode, DriftCheck, GenesisGate
 
 ASSUME H > 0 /\ W > 0 /\ MaxAdv >= 1 /\ LabelMode \in {"snapshot", "height", "local"}
 
@@ -57,8 +62,7 @@ SkewSome == [n \in Nodes |-> IF n = CHOOSE m \in Nodes : TRUE THEN 0 ELSE 1]
 SkewNone == [n \in Nodes |-> 0]
 
 Min(a, b) == IF a < b THEN a ELSE b
-Expiry(label) == (label + 1) * H + W
-Accepted(label, t) == t <= Expiry(label)
+Max(a, b) == IF a > b THEN a ELSE b
 
 VARIABLES
     now,         \* real time
@@ -74,10 +78,16 @@ VARIABLES
     signNow,     \* real time at signing
     signSnapTs,  \* the governing snapshot's timestamp at signing
     withdrawn, slashed,
-    escaped      \* ghost: self-stake withdrawn while the evidence was still accepted
+    escaped,     \* ghost: self-stake withdrawn while the evidence was still accepted
+    setAt        \* genesisHashSetAt (0 = the genesis hash is unset)
 
 vars == <<now, tipTs, height, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy,
-          voteTs, signNow, signSnapTs, withdrawn, slashed, escaped>>
+          voteTs, signNow, signSnapTs, withdrawn, slashed, escaped, setAt>>
+
+\* ValidatorRegistryV2._requireFresh: the window starts at the later of the end of the
+\* label's epoch and the genesis-hash record.
+Expiry(label) == Max((label + 1) * H, setAt) + W
+Accepted(label, t) == t <= Expiry(label)
 
 Label(n) ==
     CASE LabelMode = "snapshot" -> snapTs \div H
@@ -95,12 +105,13 @@ Init ==
     /\ equiv = FALSE /\ labelBy = [n \in Nodes |-> 0]
     /\ voteTs = 0 /\ signNow = 0 /\ signSnapTs = 0
     /\ withdrawn = FALSE /\ slashed = FALSE /\ escaped = FALSE
+    /\ setAt = 0
 
 Tick ==
     /\ now < MaxT
     /\ now' = now + 1
     /\ UNCHANGED <<tipTs, height, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy,
-                   voteTs, signNow, signSnapTs, withdrawn, slashed, escaped>>
+                   voteTs, signNow, signSnapTs, withdrawn, slashed, escaped, setAt>>
 
 \* Admissible timestamps of the next block.
 NextTs == (tipTs + 1)..(IF DriftCheck THEN Min(tipTs + MaxAdv, now + D) ELSE tipTs + MaxAdv)
@@ -112,7 +123,7 @@ Block(t) ==
     /\ t \in NextTs /\ InGap(t)
     /\ tipTs' = t /\ height' = NextHeight
     /\ UNCHANGED <<now, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy, voteTs,
-                   signNow, signSnapTs, withdrawn, slashed, escaped>>
+                   signNow, signSnapTs, withdrawn, slashed, escaped, setAt>>
 
 \* A snapshot block S(E): its set governs the heights after it. After the exit is
 \* finalized the token has no weight in it.
@@ -122,7 +133,7 @@ Snapshot(t) ==
     /\ snapTs' = t /\ snapH' = NextHeight
     /\ weighted' = ~exited
     /\ UNCHANGED <<now, exited, exitTs, equiv, labelBy, voteTs, signNow, signSnapTs,
-                   withdrawn, slashed, escaped>>
+                   withdrawn, slashed, escaped, setAt>>
 
 \* The faulty token signs two blocks at the tip height while it carries weight.
 Equivocate ==
@@ -131,37 +142,48 @@ Equivocate ==
     /\ labelBy' = [n \in Nodes |-> Label(n)]
     /\ voteTs' = tipTs /\ signNow' = now /\ signSnapTs' = snapTs
     /\ UNCHANGED <<now, tipTs, height, snapTs, snapH, weighted, exited, exitTs, withdrawn,
-                   slashed, escaped>>
+                   slashed, escaped, setAt>>
 
 \* finalizeExit in a new block stamped t.
 FinalizeExit(t) ==
     /\ ~exited /\ ~slashed
     /\ t \in NextTs /\ InGap(t)
+    /\ GenesisGate => (setAt # 0 /\ t + U >= setAt + W + H)
     /\ tipTs' = t /\ height' = NextHeight
     /\ exited' = TRUE /\ exitTs' = t
     /\ UNCHANGED <<now, snapTs, snapH, weighted, equiv, labelBy, voteTs, signNow, signSnapTs,
-                   withdrawn, slashed, escaped>>
+                   withdrawn, slashed, escaped, setAt>>
 
-\* withdrawSelfStake, executed at the tip's chain time.
+\* recordGenesisHash (or the governance recovery) in a new block stamped t.
+RecordGenesis(t) ==
+    /\ setAt = 0
+    /\ t \in NextTs /\ InGap(t)
+    /\ tipTs' = t /\ height' = NextHeight
+    /\ setAt' = t
+    /\ UNCHANGED <<now, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy, voteTs,
+                   signNow, signSnapTs, withdrawn, slashed, escaped>>
+
+\* withdrawSelfStake, executed at the tip's chain time. While the hash is unset, evidence
+\* can still land after a later record, so a withdrawal then is an escape too.
 Withdraw ==
     /\ exited /\ ~withdrawn /\ ~slashed
     /\ tipTs >= exitTs + U
     /\ withdrawn' = TRUE
-    /\ escaped' = (equiv /\ Accepted(SignedLabel, tipTs))
+    /\ escaped' = (equiv /\ (setAt = 0 \/ Accepted(SignedLabel, tipTs)))
     /\ UNCHANGED <<now, tipTs, height, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy,
-                   voteTs, signNow, signSnapTs, slashed>>
+                   voteTs, signNow, signSnapTs, slashed, setAt>>
 
 \* submitEquivocation, executed at the tip's chain time.
 Submit ==
-    /\ equiv /\ ~slashed /\ ~withdrawn
+    /\ equiv /\ ~slashed /\ ~withdrawn /\ setAt # 0
     /\ Accepted(SignedLabel, tipTs)
     /\ slashed' = TRUE
     /\ UNCHANGED <<now, tipTs, height, snapTs, snapH, weighted, exited, exitTs, equiv, labelBy,
-                   voteTs, signNow, signSnapTs, withdrawn, escaped>>
+                   voteTs, signNow, signSnapTs, withdrawn, escaped, setAt>>
 
 Next ==
     \/ Tick \/ Equivocate \/ Withdraw \/ Submit
-    \/ \E t \in NextTs : Block(t) \/ Snapshot(t) \/ FinalizeExit(t)
+    \/ \E t \in NextTs : Block(t) \/ Snapshot(t) \/ FinalizeExit(t) \/ RecordGenesis(t)
 
 Spec == Init /\ [][Next]_vars
 
