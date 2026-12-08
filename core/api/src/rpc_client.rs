@@ -1,3 +1,124 @@
+//! Per-request JSON-RPC client identity for the TOK1B zero-fee transaction class.
+//!
+//! The zero-fee class (`citrate_sequencer::fee_exempt_guard`) is rate-limited per RPC client,
+//! so the transaction-submitting methods must know which client sent the request.
+//! `jsonrpc-http-server` exposes no TCP peer address, so the client is the rightmost
+//! `X-Forwarded-For` entry that is not a configured trusted proxy (the proxy appends the real
+//! peer; entries a caller sends itself sit to the left and are never used). Without trusted
+//! proxies, or without a usable entry, there is no client: the zero-fee class then refuses the
+//! submission (fail closed). `X-Real-IP` is never read (a proxy that does not overwrite it
+//! passes a caller's value through).
+//!
+//! The client travels as real per-request metadata ([`RpcMeta`], read by a
+//! `MetaExtractor`). The existing methods are metadata-free (`IoHandler`), so
+//! [`with_client_metadata`] wraps each one: the wrapper publishes the request's client for
+//! the duration of that one synchronous call ([`with_client`]) and restores the previous
+//! value before returning. A synchronous method runs to completion inside `call`, on the
+//! calling thread, so it sees its own request's client and no other; an asynchronous method
+//! that reads it after an await sees none (fail closed for the zero-fee class).
+
+use jsonrpc_http_server::hyper;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::net::IpAddr;
+
+/// Per-request metadata: the identified client, if any.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RpcMeta {
+    pub client: Option<IpAddr>,
+}
+
+impl jsonrpc_core::Metadata for RpcMeta {}
+
+/// The client address of a request whose forwarding headers are `headers`: the rightmost
+/// `X-Forwarded-For` entry that is not in `trusted_proxies`. `None` when no proxy is trusted,
+/// the header is absent or empty, every entry is trusted, or the first untrusted entry from
+/// the right does not parse. IPv4-mapped IPv6 entries are read as IPv4.
+pub fn client_ip(headers: &hyper::HeaderMap, trusted_proxies: &HashSet<IpAddr>) -> Option<IpAddr> {
+    if trusted_proxies.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<&str> = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        entries.extend(value.to_str().ok()?.split(','));
+    }
+    for entry in entries.iter().rev() {
+        let ip: IpAddr = entry.trim().parse().ok()?;
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            v4 => v4,
+        };
+        if !trusted_proxies.contains(&ip) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+thread_local! {
+    // Set only for the duration of one synchronous method call (see the module doc).
+    static CURRENT: Cell<Option<IpAddr>> = const { Cell::new(None) };
+}
+
+/// Run `f` with `client` published as the current request's client, restoring the previous
+/// value afterwards.
+pub fn with_client<R>(client: Option<IpAddr>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<IpAddr>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CURRENT.with(|c| c.replace(client)));
+    f()
+}
+
+/// The current request's client (inside a wrapped synchronous method), else `None`.
+pub fn current_client() -> Option<IpAddr> {
+    CURRENT.with(|c| c.get())
+}
+
+/// The mempool ingress source of the current request.
+pub fn source() -> citrate_sequencer::fee_exempt_guard::TxSource {
+    citrate_sequencer::fee_exempt_guard::TxSource::Rpc(current_client())
+}
+
+/// Wrap every method of a metadata-free handler so it runs with its request's client
+/// published ([`with_client`]). Aliases are kept; notifications get the same wrapper.
+pub fn with_client_metadata<S: jsonrpc_core::Middleware<RpcMeta>>(
+    legacy: jsonrpc_core::IoHandler,
+) -> jsonrpc_core::MetaIoHandler<RpcMeta, S>
+where
+    S: Default,
+{
+    let mut io = jsonrpc_core::MetaIoHandler::<RpcMeta, S>::with_middleware(S::default());
+    extend_with_client_metadata(&mut io, legacy);
+    io
+}
+
+/// [`with_client_metadata`] into an existing handler.
+pub fn extend_with_client_metadata<S: jsonrpc_core::Middleware<RpcMeta>>(
+    io: &mut jsonrpc_core::MetaIoHandler<RpcMeta, S>,
+    legacy: jsonrpc_core::IoHandler,
+) {
+    use jsonrpc_core::RemoteProcedure;
+    for (name, procedure) in legacy {
+        match procedure {
+            RemoteProcedure::Method(m) => {
+                io.add_method_with_meta(&name, move |params, meta: RpcMeta| {
+                    with_client(meta.client, || m.call(params, ()))
+                });
+            }
+            RemoteProcedure::Notification(n) => {
+                io.add_notification_with_meta(&name, move |params, meta: RpcMeta| {
+                    with_client(meta.client, || n.execute(params, ()))
+                });
+            }
+            RemoteProcedure::Alias(target) => io.add_alias(&name, &target),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

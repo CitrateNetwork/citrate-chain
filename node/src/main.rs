@@ -514,6 +514,23 @@ fn main() -> Result<()> {
         .block_on(node_main())
 }
 
+/// TOK1B zero-fee class: the ingress source of a transaction from peer `pid`, with its
+/// connection address (for the per-peer and per-/24|/48 limits); `ip: None` (refused for the
+/// zero-fee class) when the peer is no longer connected.
+async fn peer_source(
+    pm: &citrate_network::PeerManager,
+    pid: &citrate_network::PeerId,
+) -> citrate_sequencer::fee_exempt_guard::TxSource {
+    let ip = match pm.get_peer(pid) {
+        Some(peer) => Some(peer.info.read().await.addr.ip()),
+        None => None,
+    };
+    citrate_sequencer::fee_exempt_guard::TxSource::Peer {
+        id: pid.to_string(),
+        ip,
+    }
+}
+
 /// TOK1B zero-fee class: the mempool's outer-call simulator over `executor`'s isolated
 /// `simulate_transaction` at the next height, bounded to 2 s (a timeout counts as a revert).
 fn fee_exempt_simulator(
@@ -4279,9 +4296,7 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                                         .add_transaction_from(
                                             transaction,
                                             TxClass::Standard,
-                                            citrate_sequencer::fee_exempt_guard::TxSource::Peer(
-                                                pid.to_string(),
-                                            ),
+                                            peer_source(&pm_for_rx, &pid).await,
                                         )
                                         .await;
                                 }
@@ -4971,9 +4986,7 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                                     .add_transaction_from(
                                         tx,
                                         TxClass::Standard,
-                                        citrate_sequencer::fee_exempt_guard::TxSource::Peer(
-                                            pid.to_string(),
-                                        ),
+                                        peer_source(&pm_for_rx, &pid).await,
                                     )
                                     .await;
                             }

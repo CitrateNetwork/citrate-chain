@@ -429,6 +429,9 @@ pub struct Mempool {
     /// revert backoff, and the outer-call simulator (none = no zero-fee admission).
     fee_exempt_guard: Arc<crate::fee_exempt_guard::FeeExemptGuard>,
     fee_exempt_simulator: Option<crate::fee_exempt_guard::FeeExemptSimulator>,
+    /// Global cap on simulations running at once (a permit is held for the whole
+    /// simulation; a time bound cannot interrupt a running EVM call).
+    fee_exempt_sims: Arc<tokio::sync::Semaphore>,
 }
 
 /// PBA-L1a-004: most senders held in the temporary ban list.
@@ -465,6 +468,11 @@ impl Mempool {
                 crate::fee_exempt_guard::GuardConfig::default(),
             )),
             fee_exempt_simulator: None,
+            fee_exempt_sims: Arc::new(tokio::sync::Semaphore::new(
+                crate::fee_exempt_guard::GuardConfig::default()
+                    .max_concurrent_simulations
+                    .max(1),
+            )),
         }
     }
 
@@ -481,6 +489,9 @@ impl Mempool {
 
     /// TOK1B zero-fee class: replace the default rate limits and backoff.
     pub fn with_fee_exempt_guard(mut self, cfg: crate::fee_exempt_guard::GuardConfig) -> Self {
+        self.fee_exempt_sims = Arc::new(tokio::sync::Semaphore::new(
+            cfg.max_concurrent_simulations.max(1),
+        ));
         self.fee_exempt_guard = Arc::new(crate::fee_exempt_guard::FeeExemptGuard::new(cfg));
         self
     }
@@ -506,6 +517,12 @@ impl Mempool {
         self.fee_exempt_guard
             .admit(source, &tx.from, std::time::Instant::now())
             .map_err(MempoolError::FeeExemptGuard)?;
+        // Held for the whole simulation; refused (not queued) when every slot is busy.
+        let Ok(_permit) = self.fee_exempt_sims.clone().try_acquire_owned() else {
+            return Err(MempoolError::FeeExemptGuard(
+                crate::fee_exempt_guard::GuardRefusal::SimulationsBusy,
+            ));
+        };
         match sim(tx.clone()).await {
             SimVerdict::Succeeds => Ok(()),
             SimVerdict::Reverts(why) => {

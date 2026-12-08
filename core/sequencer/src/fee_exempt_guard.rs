@@ -8,13 +8,18 @@
 //!   [`FeeExemptSimulator`] (the node wires the executor's isolated `simulate_transaction`)
 //!   and drops a call that would revert. Without a simulator the pool admits no zero-fee
 //!   transaction (fail closed).
-//! * **Rate limits with backoff** ([`FeeExemptGuard`]). A token bucket per ingress source (a
-//!   P2P peer; RPC ingress is bounded per IP by the JSON-RPC limiter) and per sender. A
+//! * **Rate limits with backoff** ([`FeeExemptGuard`]). Token buckets per ingress source (a
+//!   P2P peer id, or an RPC client address), per address range (IPv4 /24, IPv6 /48: peer ids
+//!   and RPC addresses inside one range share it, since ids are free) and per sender. A
+//!   submission whose client cannot be identified is refused (fail closed). A
 //!   simulated revert backs off both the source and the sender exponentially, from
 //!   `backoff_base` up to `backoff_max`; strikes decay after `4 x backoff_max` of quiet. A
 //!   source refusal spends no sender token. Both tables are bounded (`max_entries`): idle
 //!   entries go first, then the least recently seen, so a flood of fresh senders or peers
 //!   cannot grow memory, and an evicted entry only comes back as a fresh (full) bucket.
+//! * **Simulation cap.** At most `max_concurrent_simulations` run at once (the mempool holds a
+//!   permit for the whole simulation); a submission past the cap is refused, because a time
+//!   bound cannot interrupt an EVM call that is already running.
 //!
 //! Policy only: none of this is a block-validity rule, so it changes no consensus outcome.
 
@@ -22,6 +27,7 @@ use citrate_consensus::types::{PublicKey, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,10 +35,48 @@ use std::time::{Duration, Instant};
 /// Where a transaction entered this node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TxSource {
-    /// Local or RPC submission (bounded per client IP by the JSON-RPC rate limiter).
+    /// The node itself (re-admission after a purge); bounded per sender only.
     Local,
-    /// A P2P peer, by its peer id.
-    Peer(String),
+    /// A P2P peer: its id and its connection address (`None` if it is no longer known).
+    Peer { id: String, ip: Option<IpAddr> },
+    /// A JSON-RPC client: its address (`None` when it cannot be identified).
+    Rpc(Option<IpAddr>),
+}
+
+impl TxSource {
+    /// The source bucket key and the client address; `Ok(None)` for `Local`.
+    fn key(&self) -> Result<Option<(String, IpAddr)>, GuardRefusal> {
+        match self {
+            TxSource::Local => Ok(None),
+            TxSource::Peer { id, ip: Some(ip) } => Ok(Some((format!("peer:{id}"), *ip))),
+            TxSource::Rpc(Some(ip)) => Ok(Some((format!("rpc:{}", canonical(*ip)), *ip))),
+            TxSource::Peer { ip: None, .. } | TxSource::Rpc(None) => {
+                Err(GuardRefusal::UnknownClient)
+            }
+        }
+    }
+}
+
+/// An IPv4-mapped IPv6 address as IPv4; any other address unchanged.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// The range an address belongs to: its IPv4 /24 or its IPv6 /48.
+fn range_of(ip: IpAddr) -> String {
+    match canonical(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("v4:{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            format!("v6:{a:x}:{b:x}:{c:x}::/48")
+        }
+    }
 }
 
 /// What the simulator says about the outer call.
@@ -63,8 +107,14 @@ pub struct GuardConfig {
     pub backoff_base: Duration,
     /// Longest backoff.
     pub backoff_max: Duration,
-    /// Most entries per table (sources, senders).
+    /// Most entries per table (sources, ranges, senders).
     pub max_entries: usize,
+    /// Zero-fee transactions one address range (IPv4 /24, IPv6 /48) may submit at once.
+    pub range_burst: u32,
+    /// One more range token per this interval.
+    pub range_refill: Duration,
+    /// Most simulations running at once across the node (enforced by the mempool).
+    pub max_concurrent_simulations: usize,
 }
 
 impl Default for GuardConfig {
@@ -77,6 +127,9 @@ impl Default for GuardConfig {
             backoff_base: Duration::from_secs(2),
             backoff_max: Duration::from_secs(900),
             max_entries: 16_384,
+            range_burst: 256,
+            range_refill: Duration::from_millis(12),
+            max_concurrent_simulations: 8,
         }
     }
 }
@@ -92,6 +145,12 @@ pub enum GuardRefusal {
     SourceBackoff,
     #[error("this sender is backing off after a reverting zero-fee transaction")]
     SenderBackoff,
+    #[error("zero-fee rate limit for this address range")]
+    RangeRate,
+    #[error("the submitting client cannot be identified")]
+    UnknownClient,
+    #[error("too many zero-fee simulations are running; retry later")]
+    SimulationsBusy,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +282,7 @@ impl<K: Eq + Hash + Clone> Table<K> {
 struct Inner {
     cfg: GuardConfig,
     sources: Table<String>,
+    ranges: Table<String>,
     senders: Table<PublicKey>,
 }
 
@@ -236,6 +296,7 @@ impl FeeExemptGuard {
     pub fn new(cfg: GuardConfig) -> Self {
         let inner = Inner {
             sources: Table::new(cfg.source_burst, cfg.source_refill, cfg.max_entries),
+            ranges: Table::new(cfg.range_burst, cfg.range_refill, cfg.max_entries),
             senders: Table::new(cfg.sender_burst, cfg.sender_refill, cfg.max_entries),
             cfg,
         };
@@ -252,16 +313,25 @@ impl FeeExemptGuard {
         sender: &PublicKey,
         now: Instant,
     ) -> Result<(), GuardRefusal> {
+        let client = source.key()?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let max = g.cfg.backoff_max;
-        if let TxSource::Peer(p) = source {
-            let b = g.sources.get(p, max, now);
+        let range = client.as_ref().map(|(_, ip)| range_of(*ip));
+        if let Some((key, _)) = &client {
+            let b = g.sources.get(key, max, now);
             b.last_seen = now;
             if b.cooling(now) {
                 return Err(GuardRefusal::SourceBackoff);
             }
             if b.tokens == 0 {
                 return Err(GuardRefusal::SourceRate);
+            }
+        }
+        if let Some(r) = &range {
+            let b = g.ranges.get(r, max, now);
+            b.last_seen = now;
+            if b.tokens == 0 {
+                return Err(GuardRefusal::RangeRate);
             }
         }
         let s = g.senders.get(sender, max, now);
@@ -273,19 +343,24 @@ impl FeeExemptGuard {
             return Err(GuardRefusal::SenderRate);
         }
         s.tokens = s.tokens.saturating_sub(1);
-        if let TxSource::Peer(p) = source {
-            let b = g.sources.get(p, max, now);
+        if let Some(r) = &range {
+            let b = g.ranges.get(r, max, now);
+            b.tokens = b.tokens.saturating_sub(1);
+        }
+        if let Some((key, _)) = &client {
+            let b = g.sources.get(key, max, now);
             b.tokens = b.tokens.saturating_sub(1);
         }
         Ok(())
     }
 
-    /// A submission from `source` by `sender` simulated as a revert: back both off.
+    /// A submission from `source` by `sender` simulated as a revert: back both off (the range
+    /// is only rate-limited, so one client cannot get its neighbours backed off).
     pub fn record_revert(&self, source: &TxSource, sender: &PublicKey, now: Instant) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (base, max) = (g.cfg.backoff_base, g.cfg.backoff_max);
-        if let TxSource::Peer(p) = source {
-            g.sources.get(p, max, now).strike(base, max, now);
+        if let Ok(Some((key, _))) = source.key() {
+            g.sources.get(&key, max, now).strike(base, max, now);
         }
         g.senders.get(sender, max, now).strike(base, max, now);
     }
