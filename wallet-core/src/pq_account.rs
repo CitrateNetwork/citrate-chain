@@ -14,7 +14,7 @@
 //! - [`factory_salt`] / [`predict_account_address`] = `PQAccountFactory.salt` /
 //!   `getAddress` (Solady ERC-1167 clone, CREATE2);
 //! - [`user_op_hash`] = EntryPoint v0.7 `getUserOpHash`;
-//! - [`encode_signature`] = `abi.encode(PQSig[] pq, bytes ecdsaSig)`.
+//! - [`encode_signature`] = `abi.encode(PQSig[] pq, bytes[] ecdsaSigs)` (per-signer pairs).
 //!
 //! Seeds are sealed at rest (native builds) by [`seal_seed`] with the keystore's
 //! Argon2id + AES-256-GCM path (`citrate_security::Aead`, AAD-bound to the
@@ -173,6 +173,7 @@ impl PqKey {
             index,
             public_key: self.public_key.to_vec(),
             signature: self.sign_digest(ctx, digest)?.to_vec(),
+            ecdsa: Vec::new(),
         })
     }
 }
@@ -212,57 +213,59 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountConfig {
     pub signers: Vec<[u8; 32]>,
+    /// HYBRID: each signer's own classical (secp256k1) key, same order as `signers`
+    /// (a hybrid pair per signer); PQ_ONLY: empty.
+    pub signer_cosigners: Vec<[u8; 20]>,
     pub threshold: u8,
     pub mode: Mode,
-    pub ecdsa_cosigner: [u8; 20],
     pub guardians: Vec<[u8; 32]>,
-    pub guardian_threshold: u8,
-    pub recovery_delay: u32,
     /// D1: each guardian's classical co-signer (same order as `guardians`); a
     /// guardian approval needs its ML-DSA signature AND this key's signature.
     pub guardian_cosigners: Vec<[u8; 20]>,
+    pub guardian_threshold: u8,
+    pub recovery_delay: u32,
 }
 
 /// Contract limits (`PQAccount.MAX_SIGNERS`, `MAX_GUARDIANS`, delays).
 pub const MAX_SIGNERS: usize = 16;
 pub const MAX_GUARDIANS: usize = 16;
-pub const MIN_RECOVERY_DELAY: u32 = 2 * 86_400;
+/// Owner round 5: 14 days minimum.
+pub const MIN_RECOVERY_DELAY: u32 = 14 * 86_400;
 pub const MAX_RECOVERY_DELAY: u32 = 90 * 86_400;
 
 impl AccountConfig {
     /// A single-key account with no guardians. Without guardians a lost key is
     /// unrecoverable: wallets must warn (PQB-12), and a genesis holder is refused
     /// ([`Self::validate_genesis_holder`]).
-    pub fn single(signer: [u8; 32], mode: Mode, ecdsa_cosigner: [u8; 20]) -> Self {
+    pub fn single(signer: [u8; 32], mode: Mode, signer_cosigner: Option<[u8; 20]>) -> Self {
         Self {
             signers: vec![signer],
+            signer_cosigners: signer_cosigner.into_iter().collect(),
             threshold: 1,
             mode,
-            ecdsa_cosigner,
             guardians: Vec::new(),
+            guardian_cosigners: Vec::new(),
             guardian_threshold: 0,
             recovery_delay: 0,
-            guardian_cosigners: Vec::new(),
         }
     }
 
     /// Sort and keep the lists the way `PQAccount` requires (strictly
     /// increasing). Duplicates stay and are refused by [`Self::validate`].
     pub fn normalized(mut self) -> Self {
-        self.signers.sort_unstable();
-        let mut pairs: Vec<([u8; 32], [u8; 20])> = self
-            .guardians
-            .iter()
-            .copied()
-            .zip(self.guardian_cosigners.iter().copied())
-            .collect();
-        if pairs.len() == self.guardians.len() && pairs.len() == self.guardian_cosigners.len() {
-            pairs.sort_unstable_by_key(|p| p.0);
-            self.guardians = pairs.iter().map(|p| p.0).collect();
-            self.guardian_cosigners = pairs.iter().map(|p| p.1).collect();
-        } else {
-            self.guardians.sort_unstable();
+        fn sort_pairs(keys: &mut Vec<[u8; 32]>, cos: &mut Vec<[u8; 20]>) {
+            if cos.len() == keys.len() {
+                let mut pairs: Vec<([u8; 32], [u8; 20])> =
+                    keys.iter().copied().zip(cos.iter().copied()).collect();
+                pairs.sort_unstable_by_key(|p| p.0);
+                *keys = pairs.iter().map(|p| p.0).collect();
+                *cos = pairs.iter().map(|p| p.1).collect();
+            } else {
+                keys.sort_unstable();
+            }
         }
+        sort_pairs(&mut self.signers, &mut self.signer_cosigners);
+        sort_pairs(&mut self.guardians, &mut self.guardian_cosigners);
         self
     }
 
@@ -311,9 +314,22 @@ impl AccountConfig {
         }
         let zero = [0u8; 20];
         match self.mode {
-            Mode::Hybrid if self.ecdsa_cosigner == zero => return bad(4),
-            Mode::PqOnly if self.ecdsa_cosigner != zero => return bad(5),
-            _ => {}
+            Mode::Hybrid => {
+                if self.signer_cosigners.len() != ns {
+                    return bad(4);
+                }
+                if self.signer_cosigners.contains(&zero) {
+                    return bad(13);
+                }
+                let mut seen = self.signer_cosigners.clone();
+                seen.sort_unstable();
+                seen.dedup();
+                if seen.len() != ns {
+                    return bad(15);
+                }
+            }
+            Mode::PqOnly if !self.signer_cosigners.is_empty() => return bad(5),
+            Mode::PqOnly => {}
         }
         let ng = self.guardians.len();
         if ng > MAX_GUARDIANS {
@@ -342,6 +358,11 @@ impl AccountConfig {
             if self.guardian_threshold == 0 || usize::from(self.guardian_threshold) > ng {
                 return bad(8);
             }
+            // Owner round 5: a single guardian (e.g. the opt-in Citrate recovery
+            // service) is never enough.
+            if self.guardian_threshold < 2 {
+                return bad(14);
+            }
             if !(MIN_RECOVERY_DELAY..=MAX_RECOVERY_DELAY).contains(&self.recovery_delay) {
                 return bad(9);
             }
@@ -350,40 +371,50 @@ impl AccountConfig {
     }
 
     /// `PQAccount.configHash(cfg)`: keccak256(abi.encode(CONFIG_TAG, signers,
-    /// threshold, uint8(mode), ecdsaCosigner, guardians, guardianThreshold,
-    /// recoveryDelay, guardianCosigners)).
+    /// signerCosigners, threshold, uint8(mode), guardians, guardianCosigners,
+    /// guardianThreshold, recoveryDelay)).
     pub fn config_hash(&self) -> [u8; 32] {
-        let head_words = 9usize;
-        let signers_off = head_words * 32;
-        // Lists are bounded by MAX_SIGNERS / MAX_GUARDIANS in practice; saturating
-        // arithmetic keeps the encoder total for any input.
-        let guardians_off = signers_off
-            .saturating_add(32usize.saturating_mul(self.signers.len().saturating_add(1)));
-        let cosigners_off = guardians_off
-            .saturating_add(32usize.saturating_mul(self.guardians.len().saturating_add(1)));
-        let mut out = Vec::with_capacity(cosigners_off.saturating_add(
-            32usize.saturating_mul(self.guardian_cosigners.len().saturating_add(1)),
-        ));
+        let b32 = |v: &[[u8; 32]]| {
+            let mut t = word_usize(v.len()).to_vec();
+            for x in v {
+                t.extend_from_slice(x);
+            }
+            t
+        };
+        let addr = |v: &[[u8; 20]]| {
+            let mut t = word_usize(v.len()).to_vec();
+            for x in v {
+                t.extend_from_slice(&word_address(x));
+            }
+            t
+        };
+        let tails = [
+            b32(&self.signers),
+            addr(&self.signer_cosigners),
+            b32(&self.guardians),
+            addr(&self.guardian_cosigners),
+        ];
+        let mut offs = [0usize; 4];
+        let mut off = 9usize * 32;
+        for (k, t) in tails.iter().enumerate() {
+            if let Some(slot) = offs.get_mut(k) {
+                *slot = off;
+            }
+            off = off.saturating_add(t.len());
+        }
+        let [o_s, o_sc, o_g, o_gc] = offs;
+        let mut out = Vec::with_capacity(off);
         out.extend_from_slice(&config_tag());
-        out.extend_from_slice(&word_usize(signers_off));
+        out.extend_from_slice(&word_usize(o_s));
+        out.extend_from_slice(&word_usize(o_sc));
         out.extend_from_slice(&word_u64(u64::from(self.threshold)));
         out.extend_from_slice(&word_u64(self.mode as u64));
-        out.extend_from_slice(&word_address(&self.ecdsa_cosigner));
-        out.extend_from_slice(&word_usize(guardians_off));
+        out.extend_from_slice(&word_usize(o_g));
+        out.extend_from_slice(&word_usize(o_gc));
         out.extend_from_slice(&word_u64(u64::from(self.guardian_threshold)));
         out.extend_from_slice(&word_u64(u64::from(self.recovery_delay)));
-        out.extend_from_slice(&word_usize(cosigners_off));
-        out.extend_from_slice(&word_usize(self.signers.len()));
-        for s in &self.signers {
-            out.extend_from_slice(s);
-        }
-        out.extend_from_slice(&word_usize(self.guardians.len()));
-        for g in &self.guardians {
-            out.extend_from_slice(g);
-        }
-        out.extend_from_slice(&word_usize(self.guardian_cosigners.len()));
-        for c in &self.guardian_cosigners {
-            out.extend_from_slice(&word_address(c));
+        for t in &tails {
+            out.extend_from_slice(t);
         }
         keccak(&out)
     }
@@ -529,11 +560,16 @@ pub struct PqSigPart {
     pub index: u8,
     pub public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    /// HYBRID: the EIP-191 signature of this signer's own classical key over the
+    /// same digest; empty for PQ_ONLY.
+    pub ecdsa: Vec<u8>,
 }
 
-/// `abi.encode(PQSig[] pq, bytes ecdsaSig)`. Parts are sorted by index
-/// (the contract requires strictly increasing indices).
-pub fn encode_signature(parts: &[PqSigPart], ecdsa_sig: &[u8]) -> Vec<u8> {
+/// `abi.encode(PQSig[] pq, bytes[] ecdsaSigs)`. Parts are sorted by index (the
+/// contract requires strictly increasing indices) and each part's `ecdsa` travels in
+/// the same position of `ecdsaSigs`. If every part has an empty `ecdsa` (PQ_ONLY),
+/// `ecdsaSigs` is the empty array.
+pub fn encode_signature(parts: &[PqSigPart]) -> Vec<u8> {
     let mut sorted: Vec<&PqSigPart> = parts.iter().collect();
     sorted.sort_by_key(|p| p.index);
 
@@ -552,27 +588,32 @@ pub fn encode_signature(parts: &[PqSigPart], ecdsa_sig: &[u8]) -> Vec<u8> {
             e
         })
         .collect();
+    let hybrid = sorted.iter().any(|p| !p.ecdsa.is_empty());
+    let ecs: Vec<Vec<u8>> = if hybrid {
+        sorted.iter().map(|p| enc_bytes(&p.ecdsa)).collect()
+    } else {
+        Vec::new()
+    };
 
-    let mut arr = Vec::new();
-    arr.extend_from_slice(&word_usize(elems.len()));
-    let mut off = 32usize.saturating_mul(elems.len());
-    for e in &elems {
-        arr.extend_from_slice(&word_usize(off));
-        off = off.saturating_add(e.len());
-    }
-    for e in &elems {
-        arr.extend_from_slice(e);
-    }
-
-    let mut out = Vec::with_capacity(
-        128usize
-            .saturating_add(arr.len())
-            .saturating_add(ecdsa_sig.len()),
-    );
+    let dyn_array = |items: &[Vec<u8>]| {
+        let mut arr = word_usize(items.len()).to_vec();
+        let mut off = 32usize.saturating_mul(items.len());
+        for e in items {
+            arr.extend_from_slice(&word_usize(off));
+            off = off.saturating_add(e.len());
+        }
+        for e in items {
+            arr.extend_from_slice(e);
+        }
+        arr
+    };
+    let a = dyn_array(&elems);
+    let b = dyn_array(&ecs);
+    let mut out = Vec::with_capacity(64usize.saturating_add(a.len()).saturating_add(b.len()));
     out.extend_from_slice(&word_usize(64));
-    out.extend_from_slice(&word_usize(64usize.saturating_add(arr.len())));
-    out.extend_from_slice(&arr);
-    out.extend_from_slice(&enc_bytes(ecdsa_sig));
+    out.extend_from_slice(&word_usize(64usize.saturating_add(a.len())));
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&b);
     out
 }
 
