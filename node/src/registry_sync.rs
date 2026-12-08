@@ -1703,4 +1703,73 @@ mod tests {
         // The margin on the TOK1B schedule: 21 d - 14 d - 1 h.
         assert_eq!(u - w - 3_600, 7 * 86_400 - 3_600);
     }
+
+    /// Forward compatibility (REVIEWER-3 on #626): a durable snapshot whose trailer this binary
+    /// does not know (a later format) still rehydrates the policy and the set; the set is
+    /// untimed unless the snapshot block's header supplies the time. Boot never fails on it.
+    #[tokio::test]
+    async fn boot_rehydration_survives_an_unknown_snapshot_trailer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = Arc::new(
+            citrate_storage::StorageManager::new(dir.path(), PruningConfig::default())
+                .expect("storage"),
+        );
+        let policy = EpochRewardPolicy {
+            epoch: 3,
+            snapshot_height: 2800,
+            activation_height: ACTIVATION,
+            registry: REG,
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: SHARE_BPS,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let mut blob = encode_reward_snapshot(&policy, &[([0x11u8; 32], 32)], 32);
+        blob.extend_from_slice(&[0x02, 0xAA, 0xBB]); // a future trailer
+        storage.blocks.put_reward_snapshot(&blob).expect("put latest");
+        let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
+        let sel =
+            Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
+        let rs = RegistrySync::new(r, sel.clone(), REG, ACTIVATION, storage);
+        rs.hydrate_on_boot(2900).await.expect("boot does not fail on an unknown trailer");
+        assert_eq!(sel.active_validator_count().await, 1, "set installed");
+        assert_eq!(sel.snapshot_timestamp(2800).await, None, "no header: untimed, never guessed");
+    }
+
+    /// Header fallback (REVIEWER-3 on #626): a node whose durable snapshot carries no time (a
+    /// state-synced or upgraded node) takes T from the stored header of the canonical block at
+    /// S(E), so it can still sign TOK1B votes after a restart.
+    #[tokio::test]
+    async fn untimed_snapshot_takes_its_time_from_the_stored_header() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = Arc::new(
+            citrate_storage::StorageManager::new(dir.path(), PruningConfig::default())
+                .expect("storage"),
+        );
+        let ts = 1_796_100_000u64;
+        let block = BlockBuilder::new()
+            .hash(Hash::new([0x28; 32]))
+            .height(2800)
+            .timestamp(ts)
+            .build_unhashed();
+        storage.blocks.put_block(&block).expect("store S(E) block");
+        let policy = EpochRewardPolicy {
+            epoch: 3,
+            snapshot_height: 2800,
+            activation_height: ACTIVATION,
+            registry: REG,
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: SHARE_BPS,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let blob = encode_reward_snapshot(&policy, &[([0x11u8; 32], 32)], 32);
+        storage.blocks.put_reward_snapshot(&blob).expect("put latest");
+        let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
+        let sel =
+            Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
+        let rs = RegistrySync::new(r, sel.clone(), REG, ACTIVATION, storage);
+        rs.hydrate_on_boot(2900).await.expect("hydrate");
+        assert_eq!(sel.snapshot_timestamp(2800).await, Some(ts));
+    }
 }
