@@ -209,9 +209,12 @@ contract Vr2Handler is Test {
         calls[this.finalizeExit.selector]++;
         i = bound(i, 0, N - 1);
         uint256 t = tokens[i];
+        (NodeGrantPool.Status before,,,,) = pool.bondOf(t);
         try reg.finalizeExit(t) {
             (NodeGrantPool.Status st,,, uint256 self,) = pool.bondOf(t);
-            if (st == NodeGrantPool.Status.Unbonding) {
+            // Only a release made by THIS call sets new unlock times (a later exit cycle on an
+            // already-unbonding bond releases nothing).
+            if (before == NodeGrantPool.Status.Active && st == NodeGrantPool.Status.Unbonding) {
                 (uint64 grantReturnAt, uint64 unbondAt) = pool.exitTimes(t);
                 uint256 clock = uint256(reg.genesisHashSetAt()) + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
                     + E.COMMITTEE_EPOCH_SECONDS;
