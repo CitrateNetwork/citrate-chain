@@ -126,8 +126,15 @@ contract FixturePool {
     /// NodeGrantPool.unbondingSeconds (genesis-builder input; the generated value here).
     uint64 public unbondingSeconds = uint64(E.GRANT_POOL_UNBONDING_SECONDS);
 
+    /// NodeGrantPool.evidenceWindowSeconds (builder input; the generated value here).
+    uint64 public evidenceWindowSeconds = uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS);
+
     function setUnbondingSeconds(uint64 u) external {
         unbondingSeconds = u;
+    }
+
+    function setEvidenceWindowSeconds(uint64 w) external {
+        evidenceWindowSeconds = w;
     }
 
     function release(uint256 id) external {
@@ -921,5 +928,36 @@ contract ValidatorRegistryV2Test is Test {
         vm.warp(reg.exitEffectiveAt(k));
         reg.finalizeExit(k);
         assertEq(stk.released(k), 1);
+    }
+
+    /// ToB review (sharp edge on the genesis gate): the seal refuses a pool whose timing breaks
+    /// the slashing window, so a misbuilt pool can never be bound: unbonding must exceed the
+    /// evidence window plus one clock epoch, and the pool's evidence window must be the one
+    /// the registry ages evidence by.
+    function test_sealRefusesAPoolWhoseTimingBreaksTheSlashingWindow() public {
+        uint256 w = E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
+        uint256 h = E.COMMITTEE_EPOCH_SECONDS;
+        ValidatorRegistryV2 r2 = new ValidatorRegistryV2(address(this), att);
+        FixtureSBT s2 = new FixtureSBT(address(r2));
+        FixturePool p2 = new FixturePool(address(r2));
+        r2.bindMemberSbt(address(s2));
+        r2.bindGrantPool(address(p2));
+        r2.bindGovernor(address(gov));
+        p2.setUnbondingSeconds(uint64(w + h)); // not strictly above W + EPOCH
+        vm.expectRevert(
+            abi.encodeWithSelector(ValidatorRegistryV2.PoolTimingUnsafe.selector, uint64(w + h), uint64(w))
+        );
+        r2.seal();
+        p2.setUnbondingSeconds(uint64(E.GRANT_POOL_UNBONDING_SECONDS));
+        p2.setEvidenceWindowSeconds(uint64(w - 1)); // a different window than the registry's
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ValidatorRegistryV2.PoolTimingUnsafe.selector, uint64(E.GRANT_POOL_UNBONDING_SECONDS), uint64(w - 1)
+            )
+        );
+        r2.seal();
+        p2.setEvidenceWindowSeconds(uint64(w));
+        r2.seal();
+        assertTrue(r2.isSealed());
     }
 }
