@@ -64,6 +64,12 @@ contract Vr2GenesisCheckTest is Test {
         return Vr2GenesisCheck.Book(address(reg), address(sbt), address(stk), address(gov), address(att), address(this));
     }
 
+    /// Block 0 on TOK1B has no code at the verifier precompiles (the oracles are a test fixture).
+    function _noStubs() internal {
+        vm.etch(address(0x0120), "");
+        vm.etch(address(0x0123), "");
+    }
+
     function _expectFail(bytes32 what) internal {
         vm.expectRevert(abi.encodeWithSelector(Vr2GenesisCheck.GenesisCheckFailed.selector, what));
     }
@@ -125,6 +131,7 @@ contract Vr2GenesisCheckTest is Test {
 
     function test_block0PassesOnASealedUnrecordedRegistry() public {
         _sealAll();
+        _noStubs();
         gc.block0(reg, _book());
     }
 
@@ -133,6 +140,7 @@ contract Vr2GenesisCheckTest is Test {
         reg.bindGrantPool(address(stk));
         reg.bindGovernor(address(gov));
         _expectFail("sealed");
+        _noStubs();
         gc.block0(reg, _book());
     }
 
@@ -143,6 +151,7 @@ contract Vr2GenesisCheckTest is Test {
         vm.setBlockhash(0, keccak256("devnet"));
         reg.recordGenesisHash();
         _expectFail("genesisHash");
+        _noStubs();
         gc.block0(reg, _book());
     }
 
@@ -150,6 +159,7 @@ contract Vr2GenesisCheckTest is Test {
         _sealAll();
         vm.store(address(reg), bytes32(Vr2GenesisCheck.GENESIS_HASH_SET_AT_SLOT), bytes32(uint256(1)));
         _expectFail("genesisHashSetAt");
+        _noStubs();
         gc.block0(reg, _book());
     }
 
@@ -168,7 +178,8 @@ contract Vr2GenesisCheckTest is Test {
             if (i == 4) w.attestors = stranger;
             if (i == 5) w.ceremonyDeployer = stranger;
             _expectFail(tags[i]);
-            gc.block0(reg, w);
+            _noStubs();
+        gc.block0(reg, w);
         }
     }
 
@@ -176,10 +187,12 @@ contract Vr2GenesisCheckTest is Test {
         _sealAll();
         stk.setUnbondingSeconds(uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS + E.COMMITTEE_EPOCH_SECONDS));
         _expectFail("pool.unbonding");
+        _noStubs();
         gc.block0(reg, _book());
         stk.setUnbondingSeconds(uint64(E.GRANT_POOL_UNBONDING_SECONDS));
         stk.setEvidenceWindowSeconds(uint64(E.COMMITTEE_EVIDENCE_WINDOW_SECONDS - 1));
         _expectFail("pool.window");
+        _noStubs();
         gc.block0(reg, _book());
     }
 
@@ -189,7 +202,48 @@ contract Vr2GenesisCheckTest is Test {
         // weak terms but the same bound address is impossible, so check the view path directly.
         vm.store(address(gov), bytes32(uint256(0)), bytes32(uint256(1 days)));
         _expectFail("governor.terms");
+        _noStubs();
         gc.block0(reg, _book());
+    }
+
+    /// F-1 (ToB review): a stub left at a verifier precompile address (for example an always-valid
+    /// one from a ceremony devnet without 0x0123) would shadow the precompile in block 0.
+    function test_block0RefusesCodeAtTheVerifierPrecompiles() public {
+        _sealAll();
+        vm.etch(address(0x0120), hex"600160005260206000f3"); // returns 1: an always-valid stub
+        vm.etch(address(0x0123), "");
+        _expectFail("ed25519.code");
+        gc.block0(reg, _book());
+        vm.etch(address(0x0120), "");
+        vm.etch(address(0x0123), hex"600160005260206000f3");
+        _expectFail("mldsa65.code");
+        gc.block0(reg, _book());
+    }
+
+    /// F-2 (ToB review): a token that rotated during the ceremony has a retired key set the
+    /// book does not list; block 0 requires the first and only bind.
+    function test_keySetPqRefusesARotatedCeremonyKey() public {
+        _sealAll();
+        uint256 t = sbt.mint(alice);
+        sbt.set(t, uint64(vm.getBlockTimestamp() + 30 days));
+        stk.set(t, 10_000 ether);
+        bytes32 nk = keys.nodeKey();
+        bytes memory nsig = keys.signNode(reg, nk, t, bytes32(0), 0);
+        vm.prank(alice);
+        bytes32 node = reg.registerNode(nk, nsig, t, bytes32(0), 0);
+        for (uint256 i; i < 2; ++i) {
+            Vr2Signer.Keys memory k = keys.newKeys();
+            Vr2Signer.BindSigs memory s = keys.signDigest(k, keys.tokenDigest(reg, t, node, k));
+            vm.prank(alice);
+            reg.bindKeys(t, node, k.ed, s.edSig, s.vrf, k.bls, k.blsPop, k.pk, s.pop);
+            if (i == 0) {
+                gc.keySet(reg, t);
+                vm.prank(alice);
+                reg.unbindKeys(t);
+            }
+        }
+        _expectFail("keys.nonce");
+        gc.keySet(reg, t);
     }
 
     // ─────────────────────────── key sets ───────────────────────────

@@ -57,6 +57,7 @@ contract Vr2Handler is Test {
         bytes vb;
         bytes sb;
         bytes pb;
+        uint64 epoch;
     }
 
     Evidence[] internal _evidence;
@@ -67,6 +68,7 @@ contract Vr2Handler is Test {
     uint256 public deployerWins;
     uint256 public squatWins;
     uint256 public forgedSlashes;
+    uint256 public missedValid; // genuine, fresh, unused dual evidence that failed to land
     uint256 public earlyUnlocks;
     uint256 public genesisWrites;
     bytes32 public firstGenesisHash;
@@ -250,6 +252,7 @@ contract Vr2Handler is Test {
         Evidence memory e;
         e.who = EVIL;
         e.ed = k.ed;
+        e.epoch = Vr2Votes.epochAt(vm.getBlockTimestamp());
         e.va = _vote(h, keccak256(abi.encode("a", h, j)));
         e.vb = _vote(h, keccak256(abi.encode("b", h, j)));
         (e.sa, e.pa) = signers[EVIL].signVote(k, e.va);
@@ -265,7 +268,12 @@ contract Vr2Handler is Test {
         Evidence memory e = _evidence[n % _evidence.length];
         if (swap) (e.va, e.sa, e.pa, e.vb, e.sb, e.pb) = (e.vb, e.sb, e.pb, e.va, e.sa, e.pa);
         bool slashedBefore = reg.tokenSlashed(tokens[e.who]);
+        uint256 start = (uint256(e.epoch) + 1) * E.COMMITTEE_EPOCH_SECONDS;
+        if (reg.genesisHashSetAt() > start) start = reg.genesisHashSetAt();
+        bool shouldLand = reg.genesisHash() != bytes32(0) && !slashedBefore
+            && vm.getBlockTimestamp() <= start + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS;
         bool ok = _submit(e);
+        if (shouldLand && !ok) missedValid += 1;
         if (ok && slashedBefore) slashEvents[tokens[e.who]] += 100; // a double slash: flagged
         _afterSlashAttempt(e.who, ok, true);
     }
@@ -449,6 +457,12 @@ contract ValidatorRegistryV2Invariant is StdInvariant, Test {
             assertFalse(pool.slashed(t), "honest bond slashed");
         }
         assertEq(h.forgedSlashes(), 0, "a slash from forged evidence");
+    }
+
+    /// Liveness of slashing: genuine dual-signed evidence that is fresh, against an unslashed
+    /// token, after the genesis hash is set, always lands (a regression cannot fail closed silently).
+    function invariant_validEvidenceAlwaysLands() public view {
+        assertEq(h.missedValid(), 0);
     }
 
     /// No slash without valid dual evidence; no double slash.

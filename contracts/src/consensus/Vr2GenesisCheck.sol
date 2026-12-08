@@ -73,6 +73,10 @@ library Vr2GenesisCheck {
             g.timelockDelay() >= E.GOVERNANCE_TIMELOCK_SECONDS && g.quorumBps() >= E.GOVERNANCE_QUORUM_BPS,
             "governor.terms"
         );
+        // The Ed25519 and ML-DSA-65 verifiers are precompiles on TOK1B: a block-0 account with code
+        // there (for example an always-valid stub left from a ceremony devnet) would shadow them.
+        _req(address(0x0120).code.length == 0, "ed25519.code");
+        _req(address(0x0123).code.length == 0, "mldsa65.code");
     }
 
     /// @notice A genesis validator token: a live key set whose full ML-DSA-65 key is stored, is
@@ -81,6 +85,9 @@ library Vr2GenesisCheck {
     function assertKeySetPq(ValidatorRegistryV2 vr, uint256 tokenId) internal view {
         ValidatorRegistryV2.KeySet memory ks = vr.keySetOf(tokenId);
         _req(ks.live, "keys.live");
+        // The block-0 set is the token's first and only bind: no retired ceremony key can exist
+        // that the book does not list (every bound Ed25519 key carries its ML-DSA key).
+        _req(vr.bindNonce(tokenId) == 1, "keys.nonce");
         _pq(vr, ks);
         ValidatorRegistryV2.KeyHolder memory h = vr.keyHolderOf(ks.edKey);
         _req(h.kind == vr.KEY_TOKEN() && h.tokenId == tokenId, "keys.holder");
@@ -90,6 +97,7 @@ library Vr2GenesisCheck {
     function assertInstKeySetPq(ValidatorRegistryV2 vr, bytes32 ownerGroup) internal view {
         ValidatorRegistryV2.KeySet memory ks = vr.institutionKeySetOf(ownerGroup);
         _req(ks.live, "instKeys.live");
+        _req(vr.institutionBindNonce(ownerGroup) == 1, "instKeys.nonce");
         _pq(vr, ks);
         ValidatorRegistryV2.KeyHolder memory h = vr.keyHolderOf(ks.edKey);
         _req(h.kind == vr.KEY_INSTITUTION() && h.ownerGroup == ownerGroup, "instKeys.holder");
