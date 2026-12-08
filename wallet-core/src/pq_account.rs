@@ -318,14 +318,14 @@ impl AccountConfig {
                 if self.signer_cosigners.len() != ns {
                     return bad(4);
                 }
-                if self.signer_cosigners.contains(&zero) {
-                    return bad(13);
-                }
-                let mut seen = self.signer_cosigners.clone();
-                seen.sort_unstable();
-                seen.dedup();
-                if seen.len() != ns {
-                    return bad(15);
+                // One index at a time, as the contract: the first failing index decides.
+                for (i, c) in self.signer_cosigners.iter().enumerate() {
+                    if *c == zero {
+                        return bad(13);
+                    }
+                    if self.signer_cosigners.iter().take(i).any(|p| p == c) {
+                        return bad(15);
+                    }
                 }
             }
             Mode::PqOnly if !self.signer_cosigners.is_empty() => return bad(5),
@@ -335,11 +335,15 @@ impl AccountConfig {
         if ng > MAX_GUARDIANS {
             return bad(6);
         }
-        if !strictly_increasing_nonzero(&self.guardians) {
-            return bad(7);
-        }
-        if self.guardians.iter().any(|g| self.signers.contains(g)) {
-            return bad(10);
+        let mut prev: Option<&[u8; 32]> = None;
+        for g in &self.guardians {
+            if *g == [0u8; 32] || prev.is_some_and(|p| g <= p) {
+                return bad(7);
+            }
+            if self.signers.contains(g) {
+                return bad(10);
+            }
+            prev = Some(g);
         }
         if self.guardian_cosigners.len() != ng {
             return bad(11);
