@@ -149,7 +149,11 @@ contract PQAccountTest is Test {
     }
 
     /// Per-signer EIP-191 co-signatures for the signers at `idx` (same order as `_pq`).
-    function _ecdsas(uint256[] memory order, uint256[] memory idx, bytes32 d) internal pure returns (bytes[] memory out) {
+    function _ecdsas(uint256[] memory order, uint256[] memory idx, bytes32 d)
+        internal
+        pure
+        returns (bytes[] memory out)
+    {
         out = new bytes[](idx.length);
         for (uint256 i = 0; i < idx.length; ++i) {
             (uint8 v, bytes32 r, bytes32 s_) = vm.sign(_signerEcdsaKey(order[idx[i]]), d.toEthSignedMessageHash());
@@ -513,7 +517,9 @@ contract PQAccountTest is Test {
     /// PAIR (ML-DSA + its own classical key, both required per counted signer).
     function test_three_of_five_per_signer_pairs() public {
         uint256[] memory five = new uint256[](5);
-        for (uint256 i = 0; i < 5; ++i) five[i] = 101 + i;
+        for (uint256 i = 0; i < 5; ++i) {
+            five[i] = 101 + i;
+        }
         uint256[] memory three = new uint256[](3);
         (three[0], three[1], three[2]) = (201, 202, 203);
         (PQAccount.Config memory c, uint256[] memory so,) = _cfg(five, 3, PQAccount.Mode.HYBRID, three, 2);
@@ -541,7 +547,11 @@ contract PQAccountTest is Test {
         assertEq(sink.balance, 1 ether);
     }
 
-    function _withSig(PackedUserOperation memory op, bytes memory sig) internal pure returns (PackedUserOperation memory) {
+    function _withSig(PackedUserOperation memory op, bytes memory sig)
+        internal
+        pure
+        returns (PackedUserOperation memory)
+    {
         op.signature = sig;
         return op;
     }

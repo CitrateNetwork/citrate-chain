@@ -10,8 +10,9 @@ import {MLDSA65} from "./MLDSA65.sol";
 /// @notice Design record: ADR_PQ_ACCOUNTS_2026-12-07, section 3.2.
 ///
 ///         - Validation: an M-of-N set of ML-DSA-65 keys signs the UserOp hash
-///           (checked by precompile 0x0123). In HYBRID mode a secp256k1
-///           co-signer must ALSO sign, so the account stays safe if either the
+///           (checked by precompile 0x0123). In HYBRID mode every signer is a
+///           pair: each counted ML-DSA signer must ALSO sign with its own secp256k1
+///           key, so the account stays safe if either the
 ///           lattice or the curve assumption fails.
 ///         - Keys are stored as keccak256(publicKey); the 1952-byte public keys
 ///           travel in the signature.
@@ -25,11 +26,11 @@ import {MLDSA65} from "./MLDSA65.sol";
 ///           implementation, created by `PQAccountFactory`.
 ///
 ///         Signature encoding (UserOp and ERC-1271):
-///           abi.encode(PQSig[] pq, bytes ecdsaSig)
+///           abi.encode(PQSig[] pq, bytes[] ecdsaSigs)
 ///         with `pq` sorted by strictly increasing signer index. Every listed
 ///         PQ signature must verify (a bad one fails the whole check), at least
-///         `threshold` must be present, and in HYBRID `ecdsaSig` must be the
-///         co-signer's EIP-191 signature over the same digest.
+///         `threshold` must be present, and in HYBRID `ecdsaSigs[k]` must be the
+///         EIP-191 signature of `signerCosigners[pq[k].index]` over the same digest.
 contract PQAccount {
     using MessageHashUtils for bytes32;
 
@@ -44,15 +45,18 @@ contract PQAccount {
     /// ML-DSA-65 public keys, each list strictly increasing (sorted, unique).
     struct Config {
         bytes32[] signers;
+        /// HYBRID: the classical (secp256k1) key of each signer, same order as `signers`,
+        /// non-zero and pairwise distinct (a hybrid PAIR per signer, lead 2026-12-08).
+        /// PQ_ONLY: empty.
+        address[] signerCosigners;
         uint8 threshold;
         Mode mode;
-        address ecdsaCosigner;
         bytes32[] guardians;
-        uint8 guardianThreshold;
-        uint32 recoveryDelay;
         /// D1: the classical co-signer of each guardian (same order as `guardians`).
         /// A guardian approval needs its ML-DSA signature AND this key's signature.
         address[] guardianCosigners;
+        uint8 guardianThreshold;
+        uint32 recoveryDelay;
     }
 
     /// One ML-DSA-65 signature: the signer's index in the signer (or guardian)
@@ -77,7 +81,9 @@ contract PQAccount {
 
     uint256 public constant MAX_SIGNERS = 16;
     uint256 public constant MAX_GUARDIANS = 16;
-    uint32 public constant MIN_RECOVERY_DELAY = 2 days;
+    /// Owner round 5: at least 14 days, so the current keys always have two weeks to
+    /// cancel a recovery (including one co-signed by the opt-in Citrate recovery guardian).
+    uint32 public constant MIN_RECOVERY_DELAY = 14 days;
     uint32 public constant MAX_RECOVERY_DELAY = 90 days;
 
     uint256 internal constant SIG_VALIDATION_SUCCESS = 0;
@@ -96,7 +102,7 @@ contract PQAccount {
     bytes32[] private _signers;
     uint8 public threshold;
     Mode public mode;
-    address public ecdsaCosigner;
+    address[] private _signerCosigners;
     bytes32[] private _guardians;
     address[] private _guardianCosigners;
     uint8 public guardianThreshold;
@@ -200,13 +206,13 @@ contract PQAccount {
             abi.encode(
                 CONFIG_TAG,
                 cfg.signers,
+                cfg.signerCosigners,
                 cfg.threshold,
                 uint8(cfg.mode),
-                cfg.ecdsaCosigner,
                 cfg.guardians,
+                cfg.guardianCosigners,
                 cfg.guardianThreshold,
-                cfg.recoveryDelay,
-                cfg.guardianCosigners
+                cfg.recoveryDelay
             )
         );
     }
@@ -217,13 +223,13 @@ contract PQAccount {
             abi.encode(
                 CONFIG_TAG,
                 _signers,
+                _signerCosigners,
                 threshold,
                 uint8(mode),
-                ecdsaCosigner,
                 _guardians,
+                _guardianCosigners,
                 guardianThreshold,
-                recoveryDelay,
-                _guardianCosigners
+                recoveryDelay
             )
         );
     }
@@ -372,19 +378,32 @@ contract PQAccount {
         // PQB-13: malformed bytes are a failed check, never a revert (ERC-4337 and ERC-1271
         // callers expect SIG_VALIDATION_FAILED / 0xffffffff). The decode runs in a self
         // staticcall so an ABI decoding failure is caught.
-        try this.decodeSignature(signature) returns (PQSig[] memory pq, bytes memory ecdsaSig) {
+        try this.decodeSignature(signature) returns (PQSig[] memory pq, bytes[] memory ecdsaSigs) {
             if (!_checkPQ(pq, _signers, threshold, digest, ctx)) return false;
-            if (mode == Mode.HYBRID && !_ecdsaOk(digest, ecdsaSig, ecdsaCosigner)) return false;
+            if (mode == Mode.HYBRID) {
+                // Every counted signer also signs with ITS OWN classical key.
+                if (ecdsaSigs.length != pq.length) return false;
+                for (uint256 i = 0; i < pq.length; ++i) {
+                    if (!_ecdsaOk(digest, ecdsaSigs[i], _signerCosigners[pq[i].index])) return false;
+                }
+            } else if (ecdsaSigs.length != 0) {
+                return false;
+            }
             return true;
         } catch {
             return false;
         }
     }
 
-    /// @notice ABI-decode an account signature `abi.encode(PQSig[], bytes)`. Pure helper,
-    ///         external so `_checkSignature` can catch a decoding failure.
-    function decodeSignature(bytes calldata signature) external pure returns (PQSig[] memory, bytes memory) {
-        return abi.decode(signature, (PQSig[], bytes));
+    /// @notice ABI-decode an account signature `abi.encode(PQSig[], bytes[])` (one classical
+    ///         signature per PQ signature in HYBRID, none in PQ_ONLY). Pure helper, external so
+    ///         `_checkSignature` can catch a decoding failure.
+    function decodeSignature(bytes calldata signature) external pure returns (PQSig[] memory, bytes[] memory) {
+        return abi.decode(signature, (PQSig[], bytes[]));
+    }
+
+    function signerCosigners() external view returns (address[] memory) {
+        return _signerCosigners;
     }
 
     /// EIP-191 secp256k1 signature over `digest` by exactly `expected` (non-zero).
@@ -418,7 +437,7 @@ contract PQAccount {
         _signers = cfg.signers;
         threshold = cfg.threshold;
         mode = cfg.mode;
-        ecdsaCosigner = cfg.ecdsaCosigner;
+        _signerCosigners = cfg.signerCosigners;
         _guardians = cfg.guardians;
         _guardianCosigners = cfg.guardianCosigners;
         guardianThreshold = cfg.guardianThreshold;
@@ -430,10 +449,11 @@ contract PQAccount {
 
     /// Config rules (codes in `InvalidConfig`):
     ///  1 signer count, 2 signer order/zero, 3 threshold,
-    ///  4 HYBRID needs a co-signer, 5 PQ_ONLY must not name one,
+    ///  4 HYBRID needs one classical co-signer per signer, 5 PQ_ONLY must not name any,
     ///  6 guardian count, 7 guardian order/zero, 8 guardian threshold,
     ///  9 recovery delay, 10 a key is both signer and guardian,
-    ///  11 guardian co-signer count differs from guardian count, 12 zero guardian co-signer.
+    ///  11 guardian co-signer count differs from guardian count, 12 zero guardian co-signer,
+    ///  13 zero signer co-signer, 14 guardian threshold below 2, 15 two signers share a classical key.
     function _validateConfig(Config calldata cfg) internal pure {
         uint256 ns = cfg.signers.length;
         if (ns == 0 || ns > MAX_SIGNERS) revert InvalidConfig(1);
@@ -444,8 +464,14 @@ contract PQAccount {
         }
         if (cfg.threshold == 0 || cfg.threshold > ns) revert InvalidConfig(3);
         if (cfg.mode == Mode.HYBRID) {
-            if (cfg.ecdsaCosigner == address(0)) revert InvalidConfig(4);
-        } else if (cfg.ecdsaCosigner != address(0)) {
+            if (cfg.signerCosigners.length != ns) revert InvalidConfig(4);
+            for (uint256 i = 0; i < ns; ++i) {
+                if (cfg.signerCosigners[i] == address(0)) revert InvalidConfig(13);
+                for (uint256 j = 0; j < i; ++j) {
+                    if (cfg.signerCosigners[i] == cfg.signerCosigners[j]) revert InvalidConfig(15);
+                }
+            }
+        } else if (cfg.signerCosigners.length != 0) {
             revert InvalidConfig(5);
         }
         uint256 ng = cfg.guardians.length;
@@ -467,6 +493,9 @@ contract PQAccount {
             if (cfg.recoveryDelay != 0) revert InvalidConfig(9);
         } else {
             if (cfg.guardianThreshold == 0 || cfg.guardianThreshold > ng) revert InvalidConfig(8);
+            // Owner round 5: no single guardian (in particular the opt-in Citrate recovery
+            // service, which holds exactly one guardian) can ever start a recovery alone.
+            if (cfg.guardianThreshold < 2) revert InvalidConfig(14);
             if (cfg.recoveryDelay < MIN_RECOVERY_DELAY || cfg.recoveryDelay > MAX_RECOVERY_DELAY) {
                 revert InvalidConfig(9);
             }
