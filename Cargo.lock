@@ -4509,6 +4509,7 @@ dependencies = [
  "anyhow",
  "axum",
  "citrate-api",
+ "citrate-consensus",
  "citrate-execution",
  "citrate-network",
  "citrate-sequencer",
