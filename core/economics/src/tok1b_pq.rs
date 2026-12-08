@@ -41,8 +41,13 @@
 
 use crate::genesis::{GenesisAccount, GenesisError};
 use citrate_wallet_core::pq_account::{
-    check_genesis_holder, clone_runtime_code, AccountConfig, GenesisHolder, Mode,
+    check_genesis_holder, clone_runtime_code, expected_genesis_storage, AccountConfig,
+    GenesisHolder, Mode,
 };
+
+fn wallet_expected_storage(cfg: &AccountConfig) -> BTreeMap<[u8; 32], [u8; 32]> {
+    expected_genesis_storage(cfg).into_iter().collect()
+}
 use primitive_types::U256;
 use serde::Deserialize;
 use sha3::{Digest, Keccak256};
@@ -321,6 +326,7 @@ pub fn check_pq_holders(
     holders: &BTreeMap<[u8; 20], String>,
     accounts: &[GenesisAccount],
     exempt: &[[u8; 20]],
+    beneficiary_labels: &[&str],
     pins: &PqPins,
 ) -> Result<(), GenesisError> {
     let named = |name: &str| -> Result<[u8; 20], GenesisError> {
@@ -339,6 +345,37 @@ pub fn check_pq_holders(
         .and_then(|a| a.code.as_deref())
         .ok_or_else(|| invalid("the PQAccountFactory has no code"))?;
     pinned_prefix(factory_code, &pins.factory, BOOK_FACTORY)?;
+
+    // wallet-core owns the holder rules (chain#620 @f7906c89): CREATE2 address, genesis shape
+    // incl. distinct co-signers (rules 16/17), the 44-byte clone with only zero bytes after it,
+    // and storage == expected_genesis_storage(config) exactly.
+    let check_holder = |acct: &GenesisAccount, entry: &BookPqAccount| -> Result<(), GenesisError> {
+        let hex_at = format!("0x{}", hex::encode(acct.address.0));
+        let config = entry.config.to_account_config()?;
+        let user_salt = hex_fixed::<32>(&entry.user_salt, "user salt")?;
+        let holder = GenesisHolder {
+            address: acct.address.0,
+            code: acct.code.as_deref().unwrap_or(&[]),
+            storage: &acct.storage,
+            config: &config,
+            user_salt,
+        };
+        check_genesis_holder(
+            &factory,
+            &implementation,
+            impl_code,
+            &pins.implementation.keccak,
+            &holder,
+        )
+        .map_err(|e| invalid(format!("{hex_at} ({}): {e}", entry.label)))?;
+        // Defense in depth: the builder's own layout table agrees with wallet-core's writer.
+        if expected_storage(&config)? != wallet_expected_storage(&config) {
+            return Err(invalid(
+                "the PQAccount storage layout drifted from wallet-core",
+            ));
+        }
+        Ok(())
+    };
 
     // Every funded account other than the emission account is a committed holder.
     let mut seen: HashSet<[u8; 20]> = HashSet::new();
@@ -363,46 +400,43 @@ pub fn check_pq_holders(
                 entry.label
             )));
         }
-        let config = entry.config.to_account_config()?;
-        let user_salt = hex_fixed::<32>(&entry.user_salt, "user salt")?;
-        let code = acct.code.as_deref().unwrap_or(&[]);
-        let clone = code
-            .split_at_checked(CLONE_RUNTIME_LEN)
-            .filter(|(_, tail)| tail.iter().all(|b| *b == 0))
-            .map(|(head, _)| head)
-            .ok_or_else(|| invalid(format!("code at {hex_at} is not the PQAccount clone")))?;
-        let holder = GenesisHolder {
-            address: at,
-            code: clone,
-            config: &config,
-            user_salt,
-        };
-        check_genesis_holder(
-            &factory,
-            &implementation,
-            impl_code,
-            &pins.implementation.keccak,
-            &holder,
-        )
-        .map_err(|e| invalid(format!("{hex_at} ({bucket}): {e}")))?;
-        let want = expected_storage(&config)?;
-        let got: BTreeMap<[u8; 32], [u8; 32]> = acct.storage.iter().copied().collect();
-        if got != want || got.len() != acct.storage.len() {
-            return Err(invalid(format!(
-                "{hex_at} ({bucket}): stored config is not the committed config"
-            )));
-        }
+        check_holder(acct, entry)?;
         seen.insert(at);
     }
-    // Every committed account holds a bucket (no unfunded or stray entries).
+    // Every other committed account is a protocol contract's beneficiary (a block-0 PQAccount
+    // that holds no SALT, e.g. the TEAM_VESTING wallet's), checked by the same holder rules; no
+    // other unfunded or stray entry.
     for (a, e) in pq_accounts {
         let at = hex_fixed::<20>(a, "pq_accounts address")?;
-        if !seen.contains(&at) {
+        if seen.contains(&at) {
+            continue;
+        }
+        if !beneficiary_labels.contains(&e.label.as_str()) {
             return Err(invalid(format!(
                 "pq_accounts {a} ({}) holds no SALT in block 0",
                 e.label
             )));
         }
+        let acct = code_of(accounts, &at)
+            .ok_or_else(|| invalid(format!("{a} ({}): not in the alloc", e.label)))?;
+        if !acct.balance.is_zero() {
+            return Err(invalid(format!(
+                "{a} ({}): a beneficiary holds SALT",
+                e.label
+            )));
+        }
+        if !seen.insert(at) {
+            return Err(invalid(format!("{a}: committed twice")));
+        }
+        check_holder(acct, e)?;
+    }
+    if beneficiary_labels
+        .iter()
+        .any(|l| pq_accounts.values().filter(|e| e.label == *l).count() != 1)
+    {
+        return Err(invalid(
+            "every protocol beneficiary label must be committed exactly once",
+        ));
     }
     // The clone check above already fixes the code; make sure the expected clone is the one
     // wallet-core derives (a drift between the two would refuse every holder).

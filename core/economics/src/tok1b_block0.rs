@@ -10,13 +10,21 @@
 //! * **Funded-address classes.** A funded address is exactly one of: a factory-CREATE2
 //!   PQAccount (PQ-HOLDERS), an allow-listed protocol contract holding exactly its own bucket
 //!   ([`PROTOCOL_HOLDERS`]: the `Treasury` holds `TREASURY`, the `NodeGrantPool` holds
-//!   `NODE_GRANT_POOL`), or the keyless emission account. Anything else is refused. A codeless
-//!   account other than the emission account carries no storage.
+//!   `NODE_GRANT_POOL`, the `TeamVesting` wallet holds `TEAM_VESTING`), or the keyless emission
+//!   account. Anything else is refused. A codeless account other than the emission account
+//!   carries no storage.
+//! * **The TEAM_VESTING wallet** (owner round 6 item 5): `Tok1bTeamVesting` (the reviewed OZ
+//!   `VestingWalletCliff` with the generated 48-month vest and 12-month cliff fixed in code and a
+//!   locked beneficiary). [`check_team_vesting`] validates its block-0 state against the book:
+//!   the `_start`, `_duration` and `_cliff` immutables, the stored beneficiary (and nothing else
+//!   in storage), and that the beneficiary is a committed hybrid PQAccount.
 //! * **Code pins.** Every block-0 book contract other than the PQAccount pair (pinned by
 //!   [`crate::tok1b_pq::PINS`]) runs reviewed code: its runtime matches a compiled
-//!   [`ContractPin`] (length, and keccak256 with the compiler's immutable slots zeroed, so the
-//!   pin is the compiled source and the immutables are ceremony bindings the GenesisCheck run
-//!   validates). A contract with no pin is refused, so until the dry run records the pins
+//!   [`ContractPin`] (length, and keccak256 with the compiler's immutable words zeroed, so the
+//!   pin is the compiled source and the immutables are ceremony bindings). A masked word must be
+//!   the exact 32-byte immediate of a PUSH32 found by walking the opcodes from byte 0, never
+//!   followed by a JUMP/JUMPI, and a pin names at most [`MAX_IMMUTABLE_REFS`] of them, so a
+//!   mis-recorded pin cannot hide opcodes. A contract with no pin is refused, so until the dry run records the pins
 //!   from the ceremony compile ([`BLOCK0_CONTRACT_PINS`] is empty) no real allocation builds.
 //! * **The GenesisCheck result gate.** The ceremony book's GenesisCheck (configs, bindings,
 //!   seals, immutables: chain#566 `Tok1bGenesisCheck`, the CEREMONY_CHECKLIST step-19 views)
@@ -55,11 +63,15 @@ pub struct ProtocolHolder {
     pub bucket: &'static str,
 }
 
+/// Book name of the TEAM_VESTING wallet (`Tok1bTeamVesting`).
+pub const BOOK_TEAM_VESTING: &str = "TeamVesting";
+
 /// The allow-list of funded protocol contracts (owner decision 2026-12-08T15:30Z: Treasury,
-/// NodeGrantPool and every protocol contract hold their funds directly at genesis). Every
-/// other bucket except the emission pool is held by a hybrid PQAccount. Each entry is
-/// mandatory: the bucket's holder must be the book's contract of that name.
-pub const PROTOCOL_HOLDERS: [ProtocolHolder; 2] = [
+/// NodeGrantPool and every protocol contract hold their funds directly at genesis; owner round
+/// 6 item 5, 16:31Z: TEAM_VESTING is held by an on-chain vesting contract). Every other bucket
+/// except the emission pool is held by a hybrid PQAccount. Each entry is mandatory: the
+/// bucket's holder must be the book's contract of that name.
+pub const PROTOCOL_HOLDERS: [ProtocolHolder; 3] = [
     ProtocolHolder {
         book_name: "Treasury",
         bucket: "TREASURY",
@@ -68,6 +80,10 @@ pub const PROTOCOL_HOLDERS: [ProtocolHolder; 2] = [
         book_name: "NodeGrantPool",
         bucket: "NODE_GRANT_POOL",
     },
+    ProtocolHolder {
+        book_name: BOOK_TEAM_VESTING,
+        bucket: "TEAM_VESTING",
+    },
 ];
 
 /// The protocol holder of bucket `id`, if a protocol contract holds it.
@@ -75,18 +91,23 @@ pub fn protocol_holder_of(id: &str) -> Option<&'static ProtocolHolder> {
     PROTOCOL_HOLDERS.iter().find(|p| p.bucket == id)
 }
 
+/// One immutable reference in a pinned runtime: the 32-byte word at `offset` (the compiler's
+/// `deployedBytecode.immutableReferences` start), named after the Solidity variable. An
+/// immutable used several times has one reference per use, all with the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImmutableRef<'a> {
+    pub name: &'a str,
+    pub offset: usize,
+}
+
 /// A compiled pin of one block-0 contract's runtime code: `len` bytes (any later byte zero; a
-/// chain may pad code), whose keccak256 with every `immutables` range `(offset, length)`
-/// zeroed is `masked_keccak`. The ranges come from the compiler output
-/// (`deployedBytecode.immutableReferences`): sorted, disjoint, inside `len`, and each exactly
-/// one 32-byte word (solc writes every immutable as a full word), so a mis-recorded pin cannot
-/// mask arbitrary code.
+/// chain may pad code), whose keccak256 with every immutable word zeroed is `masked_keccak`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractPin<'a> {
     pub name: &'a str,
     pub len: usize,
     pub masked_keccak: [u8; 32],
-    pub immutables: &'a [(usize, usize)],
+    pub immutables: &'a [ImmutableRef<'a>],
 }
 
 /// The compiled pins of every block-0 book contract except `PQAccount` and `PQAccountFactory`
@@ -95,12 +116,51 @@ pub struct ContractPin<'a> {
 /// empty until then, so every book contract is refused (fail closed).
 pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = &[];
 
-/// The length of one immutable reference in solc runtime code.
+/// The length of one immutable reference in solc runtime code (a PUSH32 immediate).
 pub const IMMUTABLE_WORD: usize = 32;
+/// At most this many immutable references per pin (solc emits one per use; the block-0 set
+/// stays far below it). Bounds how much of a runtime a pin can leave unhashed.
+pub const MAX_IMMUTABLE_REFS: usize = 32;
 
-/// `code`'s first `pin.len` bytes with the pin's immutable ranges zeroed, when the rest of
-/// `code` is zero and the masked bytes hash to the pin; otherwise a refusal.
-pub fn check_contract_pin(code: &[u8], pin: &ContractPin<'_>) -> Result<(), GenesisError> {
+const PUSH1: u8 = 0x60;
+const PUSH32: u8 = 0x7f;
+const JUMP: u8 = 0x56;
+const JUMPI: u8 = 0x57;
+
+/// The offsets of every PUSH32 immediate in `code`, walking instructions from byte 0 (a PUSHn
+/// skips its n immediate bytes), each with the opcode that follows the immediate.
+fn push32_immediates(code: &[u8]) -> BTreeMap<usize, Option<u8>> {
+    let mut out = BTreeMap::new();
+    let mut i = 0usize;
+    while let Some(&op) = code.get(i) {
+        let n = if (PUSH1..=PUSH32).contains(&op) {
+            usize::from(op.saturating_sub(PUSH1)).saturating_add(1)
+        } else {
+            0
+        };
+        let imm = i.saturating_add(1);
+        let next = imm.saturating_add(n);
+        if op == PUSH32 && next <= code.len() {
+            out.insert(imm, code.get(next).copied());
+        }
+        i = next;
+    }
+    out
+}
+
+/// The immutable values of a pinned contract, by name.
+pub type ImmutableValues = BTreeMap<String, [u8; 32]>;
+
+/// Checks `code` against `pin` and returns its immutable words by name. Refused: an empty pin,
+/// code shorter than the pin or with a non-zero byte after it, more than
+/// [`MAX_IMMUTABLE_REFS`] references, references not strictly increasing, a reference that is
+/// not the exact immediate of a PUSH32 at an instruction boundary (walking from byte 0) or whose
+/// PUSH32 is followed by JUMP/JUMPI, two uses of one immutable with different words, and a
+/// masked keccak that is not the pin's.
+pub fn check_contract_pin(
+    code: &[u8],
+    pin: &ContractPin<'_>,
+) -> Result<ImmutableValues, GenesisError> {
     let name = pin.name;
     if pin.len == 0 {
         return Err(invalid(format!("{name}: the code pin is empty")));
@@ -117,17 +177,55 @@ pub fn check_contract_pin(code: &[u8], pin: &ContractPin<'_>) -> Result<(), Gene
             pin.len
         )));
     }
+    if pin.immutables.len() > MAX_IMMUTABLE_REFS {
+        return Err(invalid(format!(
+            "{name}: the pin names more than {MAX_IMMUTABLE_REFS} immutable references"
+        )));
+    }
+    let pushes = push32_immediates(head);
     let mut masked = head.to_vec();
-    let mut end = 0usize;
-    for (off, n) in pin.immutables {
-        let stop = off
-            .checked_add(*n)
-            .filter(|s| *off >= end && *n == IMMUTABLE_WORD && *s <= pin.len)
-            .ok_or_else(|| invalid(format!("{name}: the pin's immutable ranges are malformed")))?;
-        if let Some(r) = masked.get_mut(*off..stop) {
-            r.fill(0);
+    let mut values = ImmutableValues::new();
+    let mut prev: Option<usize> = None;
+    for r in pin.immutables {
+        if prev.is_some_and(|p| r.offset <= p) {
+            return Err(invalid(format!(
+                "{name}: the pin's immutable references are not strictly increasing"
+            )));
         }
-        end = stop;
+        prev = Some(r.offset);
+        match pushes.get(&r.offset) {
+            Some(Some(JUMP | JUMPI)) => {
+                return Err(invalid(format!(
+                    "{name}: immutable {} at {} feeds a jump",
+                    r.name, r.offset
+                )))
+            }
+            Some(_) => {}
+            None => {
+                return Err(invalid(format!(
+                    "{name}: immutable {} at {} is not a PUSH32 immediate (a mis-recorded pin \
+                     would hide code)",
+                    r.name, r.offset
+                )))
+            }
+        }
+        let end = r.offset.saturating_add(IMMUTABLE_WORD);
+        let word: [u8; 32] = head
+            .get(r.offset..end)
+            .and_then(|w| <[u8; 32]>::try_from(w).ok())
+            .ok_or_else(|| invalid(format!("{name}: immutable {} out of range", r.name)))?;
+        if values
+            .insert(r.name.to_string(), word)
+            .is_some_and(|w| w != word)
+        {
+            return Err(invalid(format!(
+                "{name}: immutable {} has two different values",
+                r.name
+            )));
+        }
+        if let Some(m) = masked.get_mut(r.offset..end) {
+            m.fill(0);
+        }
     }
     let got: [u8; 32] = Keccak256::digest(&masked).into();
     if got != pin.masked_keccak {
@@ -135,17 +233,18 @@ pub fn check_contract_pin(code: &[u8], pin: &ContractPin<'_>) -> Result<(), Gene
             "{name}: runtime code does not match the reviewed compile (code pin)"
         )));
     }
-    Ok(())
+    Ok(values)
 }
 
 /// Every `book` entry except `skip` (the PQAccount pair, pinned separately) has code matching
-/// its pin in `pins`; a book name with no pin, or a pin listed twice, is refused.
+/// its pin in `pins`; a book name with no pin, or a pin listed twice, is refused. Returns each
+/// contract's immutable values by book name.
 pub fn check_book_code(
     book: &BTreeMap<String, String>,
     accounts: &[GenesisAccount],
     pins: &[ContractPin<'_>],
     skip: &[&str],
-) -> Result<(), GenesisError> {
+) -> Result<BTreeMap<String, ImmutableValues>, GenesisError> {
     for (i, p) in pins.iter().enumerate() {
         if pins
             .iter()
@@ -155,6 +254,7 @@ pub fn check_book_code(
             return Err(invalid(format!("{}: pinned twice", p.name)));
         }
     }
+    let mut out = BTreeMap::new();
     for (name, at) in book {
         if skip.contains(&name.as_str()) {
             continue;
@@ -165,17 +265,113 @@ pub fn check_book_code(
                  the reviewed ceremony compile)"
             ))
         })?;
-        let want = at
-            .strip_prefix("0x")
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+        let want = addr20(at)
             .ok_or_else(|| invalid(format!("{name}: book address {at} is not 20 bytes")))?;
         let code = accounts
             .iter()
             .find(|a| a.address.0 == want)
             .and_then(|a| a.code.as_deref())
             .ok_or_else(|| invalid(format!("{name}: no code at {at}")))?;
-        check_contract_pin(code, pin)?;
+        out.insert(name.clone(), check_contract_pin(code, pin)?);
+    }
+    Ok(out)
+}
+
+fn addr20(s: &str) -> Option<[u8; 20]> {
+    s.strip_prefix("0x")
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+}
+
+/// The ceremony book's TEAM_VESTING entry (allocation section `team_vesting`): the wallet's
+/// beneficiary (a committed hybrid PQAccount) and its vesting start (unix seconds).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BookTeamVesting {
+    pub beneficiary: String,
+    pub start: u64,
+}
+
+/// The `pq_accounts` label of the TEAM_VESTING wallet's beneficiary (committed, holds no SALT).
+pub const TEAM_VESTING_BENEFICIARY_LABEL: &str = "beneficiary:TeamVesting";
+
+/// Immutable names of `Tok1bTeamVesting` (OZ `VestingWallet._start`, `._duration`,
+/// `VestingWalletCliff._cliff`; the dry run names the references from the compile).
+pub const TEAM_VESTING_IMMUTABLES: [&str; 3] = ["_start", "_duration", "_cliff"];
+
+fn u64_word(v: u128) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    for (d, s) in w.iter_mut().skip(16).zip(v.to_be_bytes()) {
+        *d = s;
+    }
+    w
+}
+
+/// GenesisCheck for the TEAM_VESTING wallet (owner round 6 item 5) over the checked
+/// allocation: its immutables are `_start` = the book start, `_duration` = the generated vest
+/// months in seconds, `_cliff` = start + the generated cliff months in seconds; its storage is
+/// exactly `_owner` (slot 0) = the book beneficiary; the beneficiary is the committed
+/// PQAccount labelled [`TEAM_VESTING_BENEFICIARY_LABEL`] (its holder rules are checked by
+/// PQ-HOLDERS).
+pub fn check_team_vesting(
+    book: &BTreeMap<String, String>,
+    tv: &BookTeamVesting,
+    immutables: &BTreeMap<String, ImmutableValues>,
+    accounts: &[GenesisAccount],
+    beneficiary_label_of: &dyn Fn(&[u8; 20]) -> Option<String>,
+) -> Result<(), GenesisError> {
+    use crate::generated::{
+        TEAM_VESTING_CLIFF_MONTHS, TEAM_VESTING_VEST_MONTHS, UNITS_SECONDS_PER_MONTH,
+    };
+    let at = book
+        .get(BOOK_TEAM_VESTING)
+        .and_then(|a| addr20(a))
+        .ok_or_else(|| invalid("the block-0 book has no TeamVesting"))?;
+    let ben = addr20(&tv.beneficiary)
+        .ok_or_else(|| invalid("team_vesting.beneficiary is not a 20-byte address"))?;
+    if tv.start == 0 {
+        return Err(invalid("team_vesting.start is zero"));
+    }
+    let vest = TEAM_VESTING_VEST_MONTHS
+        .checked_mul(UNITS_SECONDS_PER_MONTH)
+        .ok_or_else(|| invalid("vest seconds overflow"))?;
+    let cliff = TEAM_VESTING_CLIFF_MONTHS
+        .checked_mul(UNITS_SECONDS_PER_MONTH)
+        .and_then(|c| c.checked_add(u128::from(tv.start)))
+        .ok_or_else(|| invalid("cliff overflow"))?;
+    let imm = immutables
+        .get(BOOK_TEAM_VESTING)
+        .ok_or_else(|| invalid("TeamVesting has no checked immutables"))?;
+    for (n, want) in [
+        ("_start", u128::from(tv.start)),
+        ("_duration", vest),
+        ("_cliff", cliff),
+    ] {
+        if imm.get(n) != Some(&u64_word(want)) {
+            return Err(invalid(format!(
+                "TeamVesting: immutable {n} is not the book's schedule (start, generated vest and \
+                 cliff)"
+            )));
+        }
+    }
+    let acct = accounts
+        .iter()
+        .find(|a| a.address.0 == at)
+        .ok_or_else(|| invalid("TeamVesting is not in the alloc"))?;
+    let mut owner = [0u8; 32];
+    for (d, s) in owner.iter_mut().skip(12).zip(ben) {
+        *d = s;
+    }
+    if acct.storage.as_slice() != [([0u8; 32], owner)] {
+        return Err(invalid(
+            "TeamVesting: storage is not exactly _owner (slot 0) = the book beneficiary",
+        ));
+    }
+    if beneficiary_label_of(&ben).as_deref() != Some(TEAM_VESTING_BENEFICIARY_LABEL) {
+        return Err(invalid(format!(
+            "TeamVesting: the beneficiary is not the committed PQAccount labelled \
+             {TEAM_VESTING_BENEFICIARY_LABEL}"
+        )));
     }
     Ok(())
 }

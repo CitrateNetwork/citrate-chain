@@ -76,9 +76,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const PROFILE: &str = "tok1b";
 
 /// The allocation format [`config_from_alloc`] reads.
-/// Version 2 (B22): adds the `pq_accounts` section PQ-HOLDERS reads; a version-1 file (bucket
-/// holders as plain contracts) is refused.
-pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/2";
+/// Version 2 (B22): adds the `pq_accounts` section PQ-HOLDERS reads. Version 3 (owner round 6
+/// item 5): adds the `team_vesting` section (the TEAM_VESTING wallet's beneficiary and start).
+/// Earlier versions are refused.
+pub const ALLOC_FORMAT: &str = "tok1b-genesis-alloc/3";
 
 /// The bucket the protocol holds: the node's emission schedule releases it.
 pub const EMISSION_BUCKET: &str = "EMISSION_POOL";
@@ -108,6 +109,8 @@ struct AllocFile {
     /// PQ-HOLDERS). Every funded address except the emission account and the allow-listed
     /// protocol contracts must be here.
     pq_accounts: BTreeMap<String, crate::tok1b_pq::BookPqAccount>,
+    /// The TEAM_VESTING wallet's book entry (beneficiary, start).
+    team_vesting: crate::tok1b_block0::BookTeamVesting,
     accounts: Vec<AllocAccount>,
 }
 
@@ -120,7 +123,7 @@ struct AllocFile {
 /// item 1: the factory and the EntryPoint are the only targets of a bootstrap EOA). The same
 /// list as contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also
 /// asserts the exact equality; this builder refuses anything outside it.
-pub const KEEP_LIST: [&str; 28] = [
+pub const KEEP_LIST: [&str; 29] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -130,6 +133,7 @@ pub const KEEP_LIST: [&str; 28] = [
     "Treasury",
     "Burner",
     "NodeGrantPool",
+    "TeamVesting",
     "StakingTiers",
     "GovernedParameters",
     "FeeRouter",
@@ -324,7 +328,15 @@ fn config_from_alloc_pinned(
         )));
     }
 
-    let holder_set: HashSet<Address> = holders.keys().copied().collect();
+    // Committed PQAccounts that hold no SALT: a protocol contract's beneficiary (code accounts
+    // allowed in block 0, checked by PQ-HOLDERS).
+    let beneficiary_labels = [crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL];
+    let mut holder_set: HashSet<Address> = holders.keys().copied().collect();
+    for (a, e) in &f.pq_accounts {
+        if beneficiary_labels.contains(&e.label.as_str()) {
+            holder_set.insert(address(a)?);
+        }
+    }
 
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
@@ -389,7 +401,7 @@ fn config_from_alloc_pinned(
     }
     check_code_accounts(&f, &accounts, &holder_set)?;
     crate::tok1b_block0::check_codeless_storage(&accounts, &EMISSION_POOL_ADDRESS.0)?;
-    crate::tok1b_block0::check_book_code(
+    let immutables = crate::tok1b_block0::check_book_code(
         &f.contracts,
         &accounts,
         pins.contracts,
@@ -397,6 +409,18 @@ fn config_from_alloc_pinned(
             crate::tok1b_pq::BOOK_IMPLEMENTATION,
             crate::tok1b_pq::BOOK_FACTORY,
         ],
+    )?;
+    let label_of = |a: &[u8; 20]| {
+        f.pq_accounts
+            .get(&format!("0x{}", hex::encode(a)))
+            .map(|e| e.label.clone())
+    };
+    crate::tok1b_block0::check_team_vesting(
+        &f.contracts,
+        &f.team_vesting,
+        &immutables,
+        &accounts,
+        &label_of,
     )?;
     let mut exempt = protocol_held;
     exempt.push(EMISSION_POOL_ADDRESS.0);
@@ -406,6 +430,7 @@ fn config_from_alloc_pinned(
         &held_by,
         &accounts,
         &exempt,
+        &beneficiary_labels,
         &pins.pq,
     )?;
     crate::tok1b_pq::check_registry_sealed(&f.contracts, &accounts)?;
@@ -894,7 +919,7 @@ mod tests {
     const TRANSFERS_PASS: &str = "schema=1\ncases=12\nfailures=0\nresult=PASS\n";
     use serde_json::{json, Value};
 
-    use crate::tok1b_block0::{alloc_sha256, Block0Pins, ContractPin};
+    use crate::tok1b_block0::{alloc_sha256, Block0Pins, ContractPin, ImmutableRef};
     use crate::tok1b_pq::{expected_storage, CodePin, PqPins};
     use citrate_wallet_core::pq_account::{
         clone_runtime_code, predict_account_address, AccountConfig, Mode,
@@ -938,7 +963,89 @@ mod tests {
         c.extend_from_slice(&[0x50, tag, 0x00]);
         c
     }
-    const PROTOCOL_IMMUTABLES: &[(usize, usize)] = &[(3, 32)];
+    const PROTOCOL_IMMUTABLES: &[ImmutableRef<'static>] = &[ImmutableRef {
+        name: "governance",
+        offset: 3,
+    }];
+    /// The TEAM_VESTING wallet: the real `Tok1bTeamVesting` runtime (solc 0.8.36 via-IR, foundry
+    /// default profile, compiled on build host 2 at this PR; immutables zeroed as the compiler
+    /// emits them) and its `immutableReferences` (AST ids 53418 `_start`, 53420 `_duration`,
+    /// 53707 `_cliff`, each a PUSH32 immediate).
+    const TEAM_VESTING_RUNTIME_HEX: &str =
+        include_str!("../tests/fixtures/tok1b/tok1b_team_vesting_runtime.hex");
+    const TEAM_VESTING_REFS: &[ImmutableRef<'static>] = &[
+        ImmutableRef {
+            name: "_start",
+            offset: 389,
+        },
+        ImmutableRef {
+            name: "_cliff",
+            offset: 1123,
+        },
+        ImmutableRef {
+            name: "_duration",
+            offset: 1190,
+        },
+        ImmutableRef {
+            name: "_duration",
+            offset: 1606,
+        },
+        ImmutableRef {
+            name: "_start",
+            offset: 1648,
+        },
+        ImmutableRef {
+            name: "_cliff",
+            offset: 1696,
+        },
+        ImmutableRef {
+            name: "_start",
+            offset: 1894,
+        },
+        ImmutableRef {
+            name: "_duration",
+            offset: 1996,
+        },
+    ];
+    const TEAM_VESTING_AT: &str = "0x00000000000000000000000000000000000000e3";
+    const VEST_START: u64 = 1_800_000_000;
+
+    fn team_vesting_runtime_template() -> Vec<u8> {
+        hex::decode(TEAM_VESTING_RUNTIME_HEX.trim()).expect("fixture hex")
+    }
+
+    fn word_u128(v: u128) -> [u8; 32] {
+        let mut w = [0u8; 32];
+        w[16..].copy_from_slice(&v.to_be_bytes());
+        w
+    }
+
+    /// The deployed TEAM_VESTING runtime for `start`, `duration`, `cliff` (absolute) words.
+    fn team_vesting_code(start: u128, duration: u128, cliff_at: u128) -> Vec<u8> {
+        let mut c = team_vesting_runtime_template();
+        for r in TEAM_VESTING_REFS {
+            let v = match r.name {
+                "_start" => start,
+                "_duration" => duration,
+                _ => cliff_at,
+            };
+            c[r.offset..r.offset + 32].copy_from_slice(&word_u128(v));
+        }
+        c
+    }
+
+    fn vest_seconds() -> u128 {
+        crate::generated::TEAM_VESTING_VEST_MONTHS * crate::generated::UNITS_SECONDS_PER_MONTH
+    }
+
+    fn cliff_seconds() -> u128 {
+        crate::generated::TEAM_VESTING_CLIFF_MONTHS * crate::generated::UNITS_SECONDS_PER_MONTH
+    }
+
+    fn good_team_vesting_code() -> Vec<u8> {
+        let s = u128::from(VEST_START);
+        team_vesting_code(s, vest_seconds(), s + cliff_seconds())
+    }
     const STAND_IN_CODE: &[u8] = &[0x60, 0x80];
 
     fn kk(b: &[u8]) -> [u8; 32] {
@@ -968,9 +1075,27 @@ mod tests {
             masked_keccak: kk(&protocol_code(tag, [0; 20])),
             immutables: PROTOCOL_IMMUTABLES,
         };
-        let mut v = vec![protocol("Treasury", 0xe1), protocol("NodeGrantPool", 0xe2)];
+        let tv = team_vesting_runtime_template();
+        let mut v = vec![
+            protocol("Treasury", 0xe1),
+            protocol("NodeGrantPool", 0xe2),
+            ContractPin {
+                name: "TeamVesting",
+                len: tv.len(),
+                masked_keccak: kk(&tv),
+                immutables: TEAM_VESTING_REFS,
+            },
+        ];
         for name in KEEP_LIST {
-            if !["Treasury", "NodeGrantPool", "PQAccount", "PQAccountFactory"].contains(&name) {
+            if ![
+                "Treasury",
+                "NodeGrantPool",
+                "TeamVesting",
+                "PQAccount",
+                "PQAccountFactory",
+            ]
+            .contains(&name)
+            {
                 v.push(ContractPin {
                     name,
                     len: STAND_IN_CODE.len(),
@@ -1076,6 +1201,22 @@ mod tests {
         let mut buckets = serde_json::Map::new();
         let mut pq = serde_json::Map::new();
         let mut accounts = Vec::new();
+        // TEAM_VESTING: the vesting wallet holds the bucket; its beneficiary is a committed
+        // hybrid PQAccount that holds no SALT.
+        let bcfg = holder_config("TEAM_VESTING_BENEFICIARY", 40);
+        let (ben, bentry) = holder(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL, &bcfg);
+        pq.insert(h(&ben), bentry);
+        accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
+            "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
+        let tvg = bucket_grains("TEAM_VESTING").expect("bucket");
+        buckets.insert("TEAM_VESTING".to_string(), json!(TEAM_VESTING_AT));
+        let mut owner = [0u8; 32];
+        owner[12..].copy_from_slice(&ben);
+        accounts.push(
+            json!({"address": TEAM_VESTING_AT, "balance": format!("0x{tvg:x}"),
+            "nonce": 1, "code": h(&good_team_vesting_code()),
+            "storage": {h(&[0u8; 32]): h(&owner)}}),
+        );
         for (id, at, tag) in [
             ("TREASURY", TREASURY_AT, 0xe1u8),
             ("NODE_GRANT_POOL", NODE_GRANT_POOL_AT, 0xe2),
@@ -1129,7 +1270,9 @@ mod tests {
             "buckets": buckets,
             "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
                 "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT,
-                "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT},
+                "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT,
+                "TeamVesting": TEAM_VESTING_AT},
+            "team_vesting": {"beneficiary": h(&ben), "start": VEST_START},
             "pq_accounts": pq, "accounts": accounts});
         sort_accounts(&mut v);
         v
@@ -1283,8 +1426,8 @@ mod tests {
         assert!(err(&v).contains("not an account-held TOK1B bucket"));
 
         let mut v = fixture();
-        let old = holder_of(&v, "TEAM_VESTING");
-        v["buckets"]["TEAM_VESTING"] = json!(format!("0x{}", "dd".repeat(20)));
+        let old = holder_of(&v, "RESERVE_A");
+        v["buckets"]["RESERVE_A"] = json!(format!("0x{}", "dd".repeat(20)));
         acct_mut(&mut v, &old)["balance"] = json!("0x0");
         assert!(err(&v).contains("not in the alloc"));
     }
@@ -1293,7 +1436,7 @@ mod tests {
     fn the_format_profile_status_and_order_are_checked() {
         let mut v = fixture();
         v["profile"] = json!("r1007");
-        assert!(err(&v).contains("not a tok1b-genesis-alloc/2 file"));
+        assert!(err(&v).contains("not a tok1b-genesis-alloc/3 file"));
 
         let mut v = fixture();
         v["inputs_status"] = json!("placeholder");
@@ -1687,7 +1830,7 @@ mod tests {
     #[test]
     fn a_holder_config_off_the_genesis_shape_is_refused() {
         type Bend = fn(&mut AccountConfig);
-        let bends: [(&str, Bend); 9] = [
+        let bends: [(&str, Bend); 11] = [
             ("mode must be HYBRID", |c| {
                 c.mode = Mode::PqOnly;
                 c.signer_cosigners.clear();
@@ -1717,6 +1860,16 @@ mod tests {
                 let first = c.signer_cosigners[0];
                 c.signer_cosigners[1] = first;
             }),
+            // REVIEWER-H (b724b676) item 3, #620 rules 16/17: two guardians sharing one classical
+            // co-signer, and a classical key that is both a signer's and a guardian's.
+            ("invalid PQ account config (16)", |c| {
+                let first = c.guardian_cosigners[0];
+                c.guardian_cosigners[2] = first;
+            }),
+            ("invalid PQ account config (17)", |c| {
+                let s0 = c.signer_cosigners[0];
+                c.guardian_cosigners[1] = s0;
+            }),
         ];
         for (want, bend) in bends {
             let mut v = fixture();
@@ -1744,19 +1897,19 @@ mod tests {
             .map(|(k, _)| k.clone())
             .expect("a signer word");
         st.insert(k, json!(h(&kk(b"attacker key"))));
-        refused(&v, "stored config is not the committed config");
+        refused(&v, "is not the committed config");
         // One extra word.
         let mut v = fixture();
         let at = holder_of(&v, "RESERVE_B");
         acct_mut(&mut v, &at)["storage"][h(&[0x77; 32])] = json!(h(&[1u8; 32]));
-        refused(&v, "stored config is not the committed config");
+        refused(&v, "is not the committed config");
         // A pending recovery at genesis (slot 6, Config V2 layout).
         let mut v = fixture();
         let at = holder_of(&v, "RESERVE_B");
         let mut six = [0u8; 32];
         six[31] = 6;
         acct_mut(&mut v, &at)["storage"][h(&six)] = json!(h(&[9u8; 32]));
-        refused(&v, "stored config is not the committed config");
+        refused(&v, "is not the committed config");
     }
 
     #[test]
@@ -1817,7 +1970,7 @@ mod tests {
     fn every_funded_address_is_committed_and_every_commitment_funded() {
         // A holder with no pq_accounts entry.
         let mut v = fixture();
-        let at = holder_of(&v, "TEAM_VESTING");
+        let at = holder_of(&v, "RESERVE_B");
         v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
         refused(&v, "is not a committed PQAccount");
         // A committed account that holds nothing.
@@ -1828,7 +1981,7 @@ mod tests {
         refused(&v, "holds no SALT in block 0");
         // A label that is not the bucket held.
         let mut v = fixture();
-        let at = holder_of(&v, "TEAM_VESTING");
+        let at = holder_of(&v, "RESERVE_B");
         v["pq_accounts"][&at]["label"] = json!("RESERVE_A");
         refused(&v, "committed for");
         // The pq_accounts section is required (format 2).
@@ -1838,10 +1991,10 @@ mod tests {
         // A version-1 allocation (bucket holders as plain contracts) is refused.
         let mut v = fixture();
         v["format"] = json!("tok1b-genesis-alloc/1");
-        refused(&v, "not a tok1b-genesis-alloc/2 file");
+        refused(&v, "not a tok1b-genesis-alloc/3 file");
         // Upper-case hex in a committed key hash is refused (one canonical spelling).
         let mut v = fixture();
-        let at = holder_of(&v, "TEAM_VESTING");
+        let at = holder_of(&v, "RESERVE_B");
         let s0 = v["pq_accounts"][&at]["config"]["signers"][0]
             .as_str()
             .expect("hex")
@@ -1973,17 +2126,18 @@ mod tests {
             );
         }
         // The other account-held buckets are PQAccounts.
-        for id in ["TEAM_VESTING", "RESERVE_A", "RESERVE_B", "RESERVE_C"] {
+        for id in ["RESERVE_A", "RESERVE_B", "RESERVE_C"] {
             assert_eq!(v["pq_accounts"][&holder_of(&v, id)]["label"], json!(id));
         }
-        // The allow-list is the owner's: two contracts, each on the keep list, each holding an
-        // account-held bucket of the generated allocation.
+        // The allow-list is the owner's (15:30Z + round 6 item 5): three contracts, each on the
+        // keep list, each holding an account-held bucket of the generated allocation.
         let list = crate::tok1b_block0::PROTOCOL_HOLDERS;
         assert_eq!(
             list.map(|p| (p.book_name, p.bucket)),
             [
                 ("Treasury", "TREASURY"),
-                ("NodeGrantPool", "NODE_GRANT_POOL")
+                ("NodeGrantPool", "NODE_GRANT_POOL"),
+                ("TeamVesting", "TEAM_VESTING")
             ]
         );
         for p in list {
@@ -2040,7 +2194,7 @@ mod tests {
         // A byte outside the immutable slot changed: refused.
         let mut v = fixture();
         let mut c = protocol_code(0xe1, [0xe1; 20]);
-        c[0] ^= 1;
+        c[36] ^= 1; // the byte after POP, outside the immutable word
         acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&c));
         refused(
             &v,
@@ -2094,25 +2248,69 @@ mod tests {
     fn a_pin_with_malformed_immutable_ranges_is_refused() {
         use crate::tok1b_block0::check_contract_pin;
         let code = protocol_code(0xe1, [7; 20]);
-        let pin = |imm: &'static [(usize, usize)]| ContractPin {
+        let pin = |imm: &'static [ImmutableRef<'static>]| ContractPin {
             name: "Treasury",
             len: code.len(),
             masked_keccak: kk(&protocol_code(0xe1, [0; 20])),
             immutables: imm,
         };
-        check_contract_pin(&code, &pin(PROTOCOL_IMMUTABLES)).expect("well formed");
-        for bad in [
-            &[(3usize, 32usize), (10, 32)][..],
-            &[(20, 32)][..],
-            &[(3, 0)][..],
-            &[(3, 20)][..],
-            &[(0, 64)][..],
-            &[(usize::MAX, 32)][..],
+        let vals = check_contract_pin(&code, &pin(PROTOCOL_IMMUTABLES)).expect("well formed");
+        let mut want = [0u8; 32];
+        want[12..].copy_from_slice(&[7; 20]);
+        assert_eq!(
+            vals.get("governance"),
+            Some(&want),
+            "the immutable word is returned"
+        );
+        for (bad, want) in [
+            // Not the PUSH32 immediate: one byte early, one late, on an opcode, beyond the code.
+            (
+                &[ImmutableRef {
+                    name: "x",
+                    offset: 2,
+                }][..],
+                "is not a PUSH32 immediate",
+            ),
+            (
+                &[ImmutableRef {
+                    name: "x",
+                    offset: 4,
+                }][..],
+                "is not a PUSH32 immediate",
+            ),
+            (
+                &[ImmutableRef {
+                    name: "x",
+                    offset: 0,
+                }][..],
+                "is not a PUSH32 immediate",
+            ),
+            (
+                &[ImmutableRef {
+                    name: "x",
+                    offset: usize::MAX,
+                }][..],
+                "is not a PUSH32 immediate",
+            ),
+            // The same reference twice, or out of order.
+            (
+                &[
+                    ImmutableRef {
+                        name: "x",
+                        offset: 3,
+                    },
+                    ImmutableRef {
+                        name: "x",
+                        offset: 3,
+                    },
+                ][..],
+                "not strictly increasing",
+            ),
         ] {
             let e = check_contract_pin(&code, &pin(bad))
-                .expect_err("malformed")
+                .expect_err(want)
                 .to_string();
-            assert!(e.contains("malformed"), "{e}");
+            assert!(e.contains(want), "{want}: {e}");
         }
         let empty = ContractPin {
             name: "Treasury",
@@ -2208,6 +2406,314 @@ mod tests {
             .to_string();
         assert!(e.contains("no GenesisCheck result"), "{e}");
         run(Some(&genesis_check_pass(&fin)), BuildMode::Ceremony, &fin).expect("ceremony PASS");
+    }
+
+    // ── REVIEWER-H (b724b676) item 1: a masked word is a PUSH32 immediate, bounded ──
+
+    fn vesting_pin(
+        refs: &'static [ImmutableRef<'static>],
+        masked: [u8; 32],
+    ) -> ContractPin<'static> {
+        ContractPin {
+            name: "TeamVesting",
+            len: team_vesting_runtime_template().len(),
+            masked_keccak: masked,
+            immutables: refs,
+        }
+    }
+
+    #[test]
+    fn a_real_solc_runtime_with_its_immutable_references_is_accepted() {
+        use crate::tok1b_block0::check_contract_pin;
+        let tv = team_vesting_runtime_template();
+        let vals = check_contract_pin(
+            &good_team_vesting_code(),
+            &vesting_pin(TEAM_VESTING_REFS, kk(&tv)),
+        )
+        .expect("the compiled runtime with its immutableReferences");
+        let s = u128::from(VEST_START);
+        assert_eq!(vals.get("_start"), Some(&word_u128(s)));
+        assert_eq!(vals.get("_duration"), Some(&word_u128(vest_seconds())));
+        assert_eq!(vals.get("_cliff"), Some(&word_u128(s + cliff_seconds())));
+        assert_eq!(vals.len(), 3);
+        // Two uses of one immutable must carry the same word.
+        let mut c = good_team_vesting_code();
+        c[1606 + 31] ^= 1;
+        let e = check_contract_pin(&c, &vesting_pin(TEAM_VESTING_REFS, kk(&tv)))
+            .expect_err("two values")
+            .to_string();
+        assert!(
+            e.contains("immutable _duration has two different values"),
+            "{e}"
+        );
+        // A changed opcode outside the immutables is refused.
+        let mut c = good_team_vesting_code();
+        c[10] ^= 1;
+        let e = check_contract_pin(&c, &vesting_pin(TEAM_VESTING_REFS, kk(&tv)))
+            .expect_err("code changed")
+            .to_string();
+        assert!(e.contains("does not match the reviewed compile"), "{e}");
+    }
+
+    #[test]
+    fn an_every_word_pin_is_refused() {
+        use crate::tok1b_block0::{check_contract_pin, MAX_IMMUTABLE_REFS};
+        // The attack: a pin masking every word hashes to all zeros, so ANY code of the pinned
+        // length would pass. Both the PUSH32 rule and the bound refuse it.
+        let tv = team_vesting_runtime_template();
+        let n = tv.len() / 32;
+        let refs: &'static [ImmutableRef<'static>] = Box::leak(
+            (0..n)
+                .map(|i| ImmutableRef {
+                    name: "w",
+                    offset: i * 32,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut zeroed = tv.clone();
+        zeroed[..n * 32].fill(0);
+        let any_code: Vec<u8> = (0..tv.len()).map(|i| (i * 7) as u8).collect();
+        let e = check_contract_pin(&any_code, &vesting_pin(refs, kk(&zeroed)))
+            .expect_err("every word")
+            .to_string();
+        assert!(
+            e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
+            "{e}"
+        );
+        // Within the bound, the first word is not a PUSH32 immediate.
+        let first: &'static [ImmutableRef<'static>] =
+            Box::leak(refs[..MAX_IMMUTABLE_REFS].to_vec().into_boxed_slice());
+        let e = check_contract_pin(&tv, &vesting_pin(first, kk(&tv)))
+            .expect_err("every word within the bound")
+            .to_string();
+        assert!(e.contains("is not a PUSH32 immediate"), "{e}");
+        // One reference more than the bound, all of them real PUSH32 immediates of a synthetic
+        // runtime: still refused.
+        let mut many = Vec::new();
+        for _ in 0..=MAX_IMMUTABLE_REFS {
+            many.push(0x7f);
+            many.extend_from_slice(&[0u8; 32]);
+            many.push(0x50);
+        }
+        let refs: &'static [ImmutableRef<'static>] = Box::leak(
+            (0..=MAX_IMMUTABLE_REFS)
+                .map(|i| ImmutableRef {
+                    name: "w",
+                    offset: 1 + i * 34,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let pin = ContractPin {
+            name: "TeamVesting",
+            len: many.len(),
+            masked_keccak: kk(&many),
+            immutables: refs,
+        };
+        let e = check_contract_pin(&many, &pin)
+            .expect_err("too many")
+            .to_string();
+        assert!(
+            e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_mis_recorded_pin_cannot_hide_code() {
+        use crate::tok1b_block0::check_contract_pin;
+        // A pin whose reference lands on opcodes (here bytes 100..132 of the real runtime): an
+        // attacker rewrites those 32 code bytes and records the masked hash of the rewrite.
+        let tv = team_vesting_runtime_template();
+        let mut evil = good_team_vesting_code();
+        evil[100..132].copy_from_slice(&[0xff; 32]); // SELFDESTRUCT x32
+        let mut refs = TEAM_VESTING_REFS.to_vec();
+        refs.insert(
+            0,
+            ImmutableRef {
+                name: "hidden",
+                offset: 100,
+            },
+        );
+        let refs: &'static [ImmutableRef<'static>] = Box::leak(refs.into_boxed_slice());
+        let mut zeroed = tv.clone();
+        zeroed[100..132].fill(0);
+        let e = check_contract_pin(&evil, &vesting_pin(refs, kk(&zeroed)))
+            .expect_err("hidden code")
+            .to_string();
+        assert!(
+            e.contains("immutable hidden at 100 is not a PUSH32 immediate"),
+            "{e}"
+        );
+        // A PUSH32 inside another PUSH's data is not an instruction: refused.
+        let code = [0x61, 0x7f, 0x00, 0x50];
+        let pin = ContractPin {
+            name: "x",
+            len: 4,
+            masked_keccak: kk(&code),
+            immutables: &[ImmutableRef {
+                name: "x",
+                offset: 2,
+            }],
+        };
+        assert!(check_contract_pin(&code, &pin).is_err());
+        // A PUSH32 that feeds a JUMP/JUMPI: masking it would choose a jump target.
+        for j in [0x56u8, 0x57] {
+            let mut code = vec![0x7f];
+            code.extend_from_slice(&[0u8; 32]);
+            code.push(j);
+            let pin = ContractPin {
+                name: "x",
+                len: code.len(),
+                masked_keccak: kk(&code),
+                immutables: &[ImmutableRef {
+                    name: "x",
+                    offset: 1,
+                }],
+            };
+            let e = check_contract_pin(&code, &pin)
+                .expect_err("jump")
+                .to_string();
+            assert!(e.contains("feeds a jump"), "{e}");
+        }
+    }
+
+    // ── owner round 6 item 5: TEAM_VESTING held by the on-chain vesting wallet ──
+
+    #[test]
+    fn the_team_vesting_wallet_holds_its_bucket_with_the_book_schedule() {
+        let v = fixture();
+        let cfg = build(&v).expect("builds");
+        let a = cfg
+            .accounts
+            .iter()
+            .find(|a| h(&a.address.0) == TEAM_VESTING_AT)
+            .expect("the vesting wallet");
+        assert_eq!(
+            a.balance,
+            U256::from(bucket_grains("TEAM_VESTING").expect("bucket"))
+        );
+        assert!(
+            v["pq_accounts"].get(TEAM_VESTING_AT).is_none(),
+            "not a PQAccount"
+        );
+        let ben = v["team_vesting"]["beneficiary"]
+            .as_str()
+            .expect("beneficiary");
+        assert_eq!(
+            v["pq_accounts"][ben]["label"],
+            json!(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL)
+        );
+        let b = cfg
+            .accounts
+            .iter()
+            .find(|a| h(&a.address.0) == ben)
+            .expect("beneficiary");
+        assert!(
+            b.balance.is_zero(),
+            "the beneficiary holds nothing in block 0"
+        );
+    }
+
+    #[test]
+    fn the_team_vesting_schedule_must_be_the_book_and_generated_one() {
+        let s = u128::from(VEST_START);
+        let one_month = crate::generated::UNITS_SECONDS_PER_MONTH;
+        for (code, want) in [
+            (
+                team_vesting_code(s + 1, vest_seconds(), s + 1 + cliff_seconds()),
+                "immutable _start",
+            ),
+            (
+                team_vesting_code(s, vest_seconds() - one_month, s + cliff_seconds()),
+                "immutable _duration",
+            ),
+            (team_vesting_code(s, vest_seconds(), s), "immutable _cliff"),
+            (
+                team_vesting_code(s, vest_seconds(), s + cliff_seconds() - one_month),
+                "immutable _cliff",
+            ),
+        ] {
+            let mut v = fixture();
+            acct_mut(&mut v, TEAM_VESTING_AT)["code"] = json!(h(&code));
+            refused(&v, want);
+        }
+        // The book's start moves, the code does not.
+        let mut v = fixture();
+        v["team_vesting"]["start"] = json!(VEST_START + 1);
+        refused(&v, "immutable _start");
+        let mut v = fixture();
+        v["team_vesting"]["start"] = json!(0);
+        refused(&v, "team_vesting.start is zero");
+        let mut v = fixture();
+        v.as_object_mut().expect("alloc").remove("team_vesting");
+        refused(&v, "parse");
+    }
+
+    #[test]
+    fn the_team_vesting_beneficiary_must_be_the_committed_pq_account() {
+        // The stored owner is another address.
+        let mut v = fixture();
+        let mut other = [0u8; 32];
+        other[12..].copy_from_slice(&[0x99; 20]);
+        acct_mut(&mut v, TEAM_VESTING_AT)["storage"] = json!({h(&[0u8; 32]): h(&other)});
+        refused(&v, "storage is not exactly _owner");
+        // An extra storage word (e.g. something already released).
+        let mut v = fixture();
+        acct_mut(&mut v, TEAM_VESTING_AT)["storage"][h(&vr2_slot(1))] = json!(h(&[1u8; 32]));
+        refused(&v, "storage is not exactly _owner");
+        // The book names a company PQAccount (not the beneficiary entry) as beneficiary.
+        let mut v = fixture();
+        let r = holder_of(&v, "RESERVE_A");
+        let mut w = [0u8; 32];
+        w[12..].copy_from_slice(
+            &<[u8; 20]>::try_from(hex::decode(&r[2..]).expect("hex").as_slice()).expect("20"),
+        );
+        v["team_vesting"]["beneficiary"] = json!(r);
+        acct_mut(&mut v, TEAM_VESTING_AT)["storage"] = json!({h(&[0u8; 32]): h(&w)});
+        refused(
+            &v,
+            "not the committed PQAccount labelled beneficiary:TeamVesting",
+        );
+        // The beneficiary entry is missing: its clone is then an unbooked code account.
+        let mut v = fixture();
+        let ben = v["team_vesting"]["beneficiary"]
+            .as_str()
+            .expect("b")
+            .to_string();
+        v["pq_accounts"].as_object_mut().expect("pq").remove(&ben);
+        refused(&v, "neither a bucket holder");
+        // A beneficiary entry that breaks the holder rules (a shared guardian co-signer).
+        let mut v = fixture();
+        let ben = v["team_vesting"]["beneficiary"]
+            .as_str()
+            .expect("b")
+            .to_string();
+        let g0 = v["pq_accounts"][&ben]["config"]["guardian_cosigners"][0].clone();
+        v["pq_accounts"][&ben]["config"]["guardian_cosigners"][1] = g0;
+        assert!(
+            build(&v).is_err(),
+            "a beneficiary is held to the genesis holder rules"
+        );
+        // The beneficiary holds SALT.
+        let mut v = fixture();
+        let ben = v["team_vesting"]["beneficiary"]
+            .as_str()
+            .expect("b")
+            .to_string();
+        acct_mut(&mut v, &ben)["balance"] = json!("0x1");
+        refused(&v, "outside the genesis buckets");
+        // The TEAM_VESTING bucket held by a PQAccount instead of the wallet.
+        let mut v = fixture();
+        v["buckets"]["TEAM_VESTING"] = json!(holder_of(&v, "RESERVE_C"));
+        refused(&v, "must be held by the block-0 TeamVesting contract");
+        // A second beneficiary-labelled entry.
+        let mut v = fixture();
+        let c = holder_config("SPARE", 9);
+        let (spare, entry) = holder(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL, &c);
+        v["pq_accounts"][h(&spare)] = entry;
+        assert!(build(&v).is_err(), "one beneficiary entry only");
     }
 
     // ── per-genesis tables (genesis cut checklist, lead 2026-12-08T14:12:13Z) ──
@@ -2570,9 +3076,11 @@ mod tests {
 
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 28);
+        assert_eq!(KEEP_LIST.len(), 29);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 28, "no name twice");
+        assert_eq!(unique.len(), 29, "no name twice");
+        // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.
+        assert!(KEEP_LIST.contains(&"TeamVesting"));
         // B21 G1/G2 and B22: the STARK verifier and the PQ account set are in, Semaphore is out.
         for inn in [
             "CitrateMembershipVerifierV2",
