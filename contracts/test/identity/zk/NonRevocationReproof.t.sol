@@ -179,8 +179,9 @@ contract NonRevocationReproofTest is Test {
     function test_reproofReplayFails() public {
         uint256 id = _mintA();
         sbt.reprove(id, _rp(N_A, 1, 0, ROOT_1));
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr1 = _rp(N_A, 1, 0, ROOT_1);
         vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
-        sbt.reprove(id, _rp(N_A, 1, 0, ROOT_1));
+        sbt.reprove(id, pr1);
     }
 
     function test_reproofForOtherTokenFails() public {
@@ -188,17 +189,20 @@ contract NonRevocationReproofTest is Test {
         uint256 b = sbt.mint(BOB, P.prove(v, ROOT_1, N_B, v.mintMessage(address(sbt), BOB)), ATTESTOR);
         _replaceRoot(ROOT_1, ROOT_2, t0 + 1, false);
         // A's proof bound to token 2 cannot refresh token 1 (message) nor token 2 (nullifier).
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr2 = _rp(N_A, 2, 0, ROOT_2);
         vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
-        sbt.reprove(a, _rp(N_A, 2, 0, ROOT_2));
+        sbt.reprove(a, pr2);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr3 = _rp(N_A, 2, 0, ROOT_2);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NullifierMismatch.selector, b));
-        sbt.reprove(b, _rp(N_A, 2, 0, ROOT_2));
+        sbt.reprove(b, pr3);
     }
 
     function test_otherHolderCannotReprove() public {
         uint256 id = _mintA();
         _replaceRoot(ROOT_1, ROOT_2, t0 + 1, false);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr4 = _rp(N_B, 1, 0, ROOT_2);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NullifierMismatch.selector, id));
-        sbt.reprove(id, _rp(N_B, 1, 0, ROOT_2));
+        sbt.reprove(id, pr4);
     }
 
     function test_staleReproofFails() public {
@@ -208,26 +212,30 @@ contract NonRevocationReproofTest is Test {
         vm.warp(t1 + 10);
         sbt.reprove(id, _rp(N_A, 1, 0, ROOT_2)); // asOf = t1 + 10
         vm.warp(t1 + 20); // ROOT_1 still in grace, but dated t1 < t1 + 10
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr5 = _rp(N_A, 1, 1, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.StaleReproof.selector, id, t1, t1 + 10));
-        sbt.reprove(id, _rp(N_A, 1, 1, ROOT_1));
+        sbt.reprove(id, pr5);
     }
 
     function test_revokedOrUnknownTokenCannotReprove() public {
         uint256 id = _mintA();
         sbt.revokeToken(id);
         assertEq(uint8(sbt.attestationStatus(id)), uint8(NonRevocationReproof.AttestationStatus.None));
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr6 = _rp(N_A, 1, 0, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, id));
-        sbt.reprove(id, _rp(N_A, 1, 0, ROOT_1));
+        sbt.reprove(id, pr6);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr7 = _rp(N_A, 1, 0, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, 7));
-        sbt.reprove(7, _rp(N_A, 1, 0, ROOT_1));
+        sbt.reprove(7, pr7);
         assertEq(sbt.attestedUntil(7), 0);
     }
 
     function test_removedAttestorCannotReprove() public {
         uint256 id = _mintA();
         roots.setScope(ATTESTOR, KYC, false);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr8 = _rp(N_A, 1, 0, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.AttestorNotInScope.selector, ATTESTOR, KYC));
-        sbt.reprove(id, _rp(N_A, 1, 0, ROOT_1));
+        sbt.reprove(id, pr8);
     }
 
     function test_bindTwiceFails() public {
@@ -255,8 +263,9 @@ contract NonRevocationReproofTest is Test {
         vm.warp(tr + D);
         assertFalse(sbt.isAttested(id), "weight 0 by revocation + d");
         // Past grace the old root is refused outright.
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr9 = _rp(N_A, 1, 1, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.RootExpired.selector, tr));
-        sbt.reprove(id, _rp(N_A, 1, 1, ROOT_1));
+        sbt.reprove(id, pr9);
     }
 
     function test_otherMembersRevocationNeedsFreshProofForPayout() public {
@@ -281,10 +290,12 @@ contract NonRevocationReproofTest is Test {
         _replaceRoot(ROOT_1, ROOT_3_A_REVOKED, tr, true);
         vm.warp(tr + D + 1 days);
         // reprove is pinned to the bound attestor, which does not know ROOT_2
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr10 = _rp(N_A, 1, 0, ROOT_2);
         vm.expectRevert(CitrateMembershipVerifierV2.UnknownRoot.selector);
-        sbt.reprove(id, _rp(N_A, 1, 0, ROOT_2));
+        sbt.reprove(id, pr10);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr11 = _rp(N_A, 1, 0, ROOT_2);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevokedSinceAttestation.selector, id, ATTESTOR));
-        sbt.migrateAttestor(id, ATTESTOR2, _rp(N_A, 1, 0, ROOT_2));
+        sbt.migrateAttestor(id, ATTESTOR2, pr11);
         assertFalse(sbt.isAttested(id));
         assertFalse(sbt.isPayoutEligible(id));
         assertEq(sbt.attestorOf(id), ATTESTOR);
@@ -312,8 +323,9 @@ contract NonRevocationReproofTest is Test {
         uint64 tr = t0 + 1 days;
         _replaceRoot(ROOT_1, ROOT_2, tr, true); // ATTESTOR revoked someone else
         vm.warp(tr + 5);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr12 = _rp(N_A, 1, 0, ROOT_2);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevokedSinceAttestation.selector, id, ATTESTOR));
-        sbt.migrateAttestor(id, ATTESTOR2, _rp(N_A, 1, 0, ROOT_2));
+        sbt.migrateAttestor(id, ATTESTOR2, pr12);
         sbt.reprove(id, _rp(N_A, 1, 0, ROOT_2)); // proves A is still in ATTESTOR's post-revocation root
         sbt.migrateAttestor(id, ATTESTOR2, _rp(N_A, 1, 1, ROOT_2));
         assertEq(sbt.attestorOf(id), ATTESTOR2);
@@ -321,8 +333,9 @@ contract NonRevocationReproofTest is Test {
 
     function test_migrateToSameAttestorFails() public {
         uint256 id = _mintA();
+        CitrateMembershipVerifierV2.MembershipProofV2 memory pr13 = _rp(N_A, 1, 0, ROOT_1);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.SameAttestor.selector, id));
-        sbt.migrateAttestor(id, ATTESTOR, _rp(N_A, 1, 0, ROOT_1));
+        sbt.migrateAttestor(id, ATTESTOR, pr13);
     }
 
     function testFuzz_attestedIffBeforeAsOfPlusD(uint64 dt) public {

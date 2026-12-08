@@ -229,7 +229,7 @@ contract MemberSBTv2Test is Test {
     /// the proof is refused.
     function test_mint_revokedCredentialAfterGrace_reverts() public {
         vm.prank(kycA);
-        reg.revoke(1, _one(7), _d(777)); // at T0
+        reg.revoke(1, _one(7), new bytes(48)); // the set is empty: the empty-tree root // at T0
         vm.warp(T0 + GRACE);
         CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
         vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.RootExpired.selector, T0));
@@ -805,7 +805,7 @@ contract MemberSBTv2Test is Test {
         assertTrue(sbt.isEligible(1));
         // any revocation by the bound attestor makes earlier proofs stale for money paths
         vm.prank(kycA);
-        reg.revoke(1, _one(7), _d(777));
+        reg.revoke(1, _one(7), new bytes(48)); // the set is empty: the empty-tree root
         assertTrue(sbt.isLive(1));
         assertFalse(sbt.isEligible(1));
         vm.warp(T0 + 1 days + 1);
