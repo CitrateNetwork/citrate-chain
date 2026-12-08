@@ -225,7 +225,10 @@ impl Executor {
         // touch accounts and report success with nothing recorded).
         let code = self.resident_account(&Address(registry)).code_hash;
         if code == Hash::default() || code == empty_code_hash() {
-            warn!("TOK1B: genesis-hash recorder 0x{} has no code; not called", hex::encode(registry));
+            warn!(
+                "TOK1B: genesis-hash recorder 0x{} has no code; not called",
+                hex::encode(registry)
+            );
             return false;
         }
         let value_semantics = crate::executor::value_semantics_at(height);
@@ -587,8 +590,8 @@ pub(crate) const RECORD_GENESIS_HASH_SELECTOR: [u8; 4] = [0x31, 0xe0, 0xc6, 0xe5
 /// The caller of the TOK1B genesis-hash system call (EIP-4788 style system address). The
 /// registry's `recordGenesisHash` is permissionless, so the caller carries no authority.
 pub(crate) const GENESIS_RECORD_CALLER: [u8; 20] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xfe,
 ];
 
 /// keccak256 of the empty byte string: the code hash some paths store for an
@@ -607,8 +610,8 @@ mod tests {
     ///   0x00 PUSH1 0 SLOAD ISZERO PUSH1 0x0b JUMPI PUSH1 0 DUP1 REVERT
     ///   0x0b JUMPDEST PUSH1 0 BLOCKHASH PUSH1 0 SSTORE TIMESTAMP PUSH1 1 SSTORE STOP
     const RECORDER_CODE: [u8; 23] = [
-        0x60, 0x00, 0x54, 0x15, 0x60, 0x0b, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00,
-        0x40, 0x60, 0x00, 0x55, 0x42, 0x60, 0x01, 0x55, 0x00,
+        0x60, 0x00, 0x54, 0x15, 0x60, 0x0b, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00, 0x40,
+        0x60, 0x00, 0x55, 0x42, 0x60, 0x01, 0x55, 0x00,
     ];
     const REG: [u8; 20] = [0x5e; 20];
     const G0: [u8; 32] = [0xA7; 32];
@@ -663,9 +666,20 @@ mod tests {
         assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
         assert_eq!(word(&e, 1), U256::from(1_796_083_201u64));
         let root = e.calculate_state_root();
-        assert!(!e.record_genesis_hash(&header(2, 1_796_083_202)), "refused once recorded");
-        assert_eq!(word(&e, 1), U256::from(1_796_083_201u64), "first record kept");
-        assert_eq!(e.calculate_state_root(), root, "a refused call changes no state");
+        assert!(
+            !e.record_genesis_hash(&header(2, 1_796_083_202)),
+            "refused once recorded"
+        );
+        assert_eq!(
+            word(&e, 1),
+            U256::from(1_796_083_201u64),
+            "first record kept"
+        );
+        assert_eq!(
+            e.calculate_state_root(),
+            root,
+            "a refused call changes no state"
+        );
     }
 
     /// A listed address without code (a wrong table entry) is never called: nothing is
@@ -708,7 +722,9 @@ mod tests {
         let src = include_str!("mergeset.rs");
         let at = src.find("pub async fn execute_mergeset(").expect("fn");
         let body = src.get(at..).expect("body");
-        let rec = body.find("self.record_genesis_hash(header);").expect("record call");
+        let rec = body
+            .find("self.record_genesis_hash(header);")
+            .expect("record call");
         let settle = body.find("self.settle_accepting_block(").expect("settle");
         let loop_end = body.find("occurrences.push(Occurrence {").expect("tx loop");
         assert!(loop_end < rec && rec < settle);

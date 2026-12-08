@@ -142,7 +142,10 @@ mod tests {
             );
         }
         let table = [(40204u64, [7u8; 32], [0x42u8; 20])];
-        assert_eq!(recorder_in(&table, 40204, Some(&[7u8; 32])), Some([0x42u8; 20]));
+        assert_eq!(
+            recorder_in(&table, 40204, Some(&[7u8; 32])),
+            Some([0x42u8; 20])
+        );
         assert_eq!(recorder_in(&table, 40204, Some(&[8u8; 32])), None);
         assert_eq!(recorder_in(&table, 40205, Some(&[7u8; 32])), None);
         assert_eq!(recorder_in(&table, 40204, None), None);
