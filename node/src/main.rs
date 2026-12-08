@@ -652,6 +652,8 @@ async fn node_main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             // TOK1B consensus hardening: on only for a listed TOK1B genesis.
             citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
+            // TOK1B bootstrap-only EOA rule: the genesis system table (factory, EntryPoint).
+            citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, g);
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::storage_root_hardening::init_for_genesis(
@@ -1908,6 +1910,17 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         running_genesis.as_ref(),
     ) {
         info!("TOK1B consensus hardening active for this genesis");
+        // Bootstrap-only EOA rule: publish the genesis system table before the
+        // mempool and the executor are built. No table = no transaction admitted.
+        match citrate_consensus::tok1b_eoa::init_for_genesis(
+            config.chain.chain_id,
+            running_genesis.as_ref(),
+        ) {
+            Some(_) => info!("TOK1B bootstrap-only EOA rule active (system table found)"),
+            None => warn!(
+                "TOK1B genesis has no system table: the bootstrap-only EOA rule admits no transaction"
+            ),
+        }
     }
     // Supply-accounting hardening fork height, published before any execution
     // component is built. Not scheduled on 40204 until a release pins it; on a

@@ -48,6 +48,8 @@ pub enum TxAuthError {
     WrongChainId { expected: u64, got: Option<u64> },
     #[error("native signature uses the legacy digest, which does not bind the chain id; sign with the v2 digest")]
     LegacyNativeSignature,
+    #[error("TOK1B bootstrap-only EOA rule: {0}")]
+    Tok1bEoa(crate::tok1b_eoa::EoaRuleError),
 }
 
 /// An EVM-shaped sender: a 20-byte address embedded in the first 20 bytes of
@@ -119,14 +121,28 @@ pub fn authenticate_with_hash(tx: &Transaction) -> Result<Hash, TxAuthError> {
 /// bound to this chain (a tx signed for another chain id is not replayable
 /// here, even though the mempool — which already enforced this — is not on
 /// the import path).
+///
+/// On a TOK1B genesis it also applies the bootstrap-only EOA rule
+/// ([`crate::tok1b_eoa`]); every other genesis is unchanged.
 pub fn verify_for_block(tx: &Transaction, chain_id: u64) -> Result<Hash, TxAuthError> {
+    verify_for_block_with(tx, chain_id, crate::tok1b_eoa::process_policy())
+}
+
+/// [`verify_for_block`] with the EOA policy given by the caller.
+pub fn verify_for_block_with(
+    tx: &Transaction,
+    chain_id: u64,
+    eoa: crate::tok1b_eoa::EoaPolicy,
+) -> Result<Hash, TxAuthError> {
     if tx.chain_id != Some(chain_id) {
         return Err(TxAuthError::WrongChainId {
             expected: chain_id,
             got: tx.chain_id,
         });
     }
-    authenticate_for_block(tx)
+    let id = authenticate_for_block(tx)?;
+    crate::tok1b_eoa::check(tx, eoa).map_err(TxAuthError::Tok1bEoa)?;
+    Ok(id)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -676,6 +692,62 @@ mod tests {
         let v2 = small_order_key_signature(&template, NativeSigVersion::V2).unwrap();
         assert_eq!(verify_for_block(&v2, 40204), Err(TxAuthError::BadSignature));
         assert_eq!(authenticate_for_block(&v2), Err(TxAuthError::BadSignature));
+    }
+
+    /// TOK1B bootstrap-only EOA rule at block import: an authenticated
+    /// transaction is still refused unless it calls the factory or the
+    /// EntryPoint with no value; every other genesis is unchanged.
+    #[test]
+    fn verify_for_block_applies_the_tok1b_eoa_rule() {
+        use crate::tok1b_eoa::{EoaPolicy, EoaRuleError, SystemTable};
+        let factory = [0xfa; 20];
+        let table = SystemTable {
+            pq_account_factory: factory,
+            entry_point: [0xe4; 20],
+        };
+        let on = EoaPolicy::Tok1b(Some(table));
+        let signed = |to: [u8; 20], value: u128| {
+            let mut key = [0u8; 32];
+            key[..20].copy_from_slice(&to);
+            let mut tx = Transaction {
+                to: Some(PublicKey::new(key)),
+                value,
+                gas_limit: 300_000,
+                chain_id: Some(40204),
+                ..Default::default()
+            };
+            let sk = crate::crypto::Ed25519SigningKey::from_bytes(&[1; 32]);
+            crate::crypto::sign_transaction_v2(&mut tx, &sk).expect("sign");
+            tx.hash = native_tx_id(&tx);
+            tx
+        };
+        let ok = signed(factory, 0);
+        assert_eq!(verify_for_block_with(&ok, 40204, on), Ok(ok.hash));
+        assert_eq!(
+            verify_for_block_with(&ok, 40204, EoaPolicy::Tok1b(None)),
+            Err(TxAuthError::Tok1bEoa(EoaRuleError::NoSystemTable))
+        );
+        let elsewhere = signed([0x22; 20], 0);
+        assert_eq!(
+            verify_for_block_with(&elsewhere, 40204, on),
+            Err(TxAuthError::Tok1bEoa(EoaRuleError::TargetNotAllowed))
+        );
+        assert_eq!(
+            verify_for_block_with(&elsewhere, 40204, EoaPolicy::Off),
+            Ok(elsewhere.hash)
+        );
+        let paying = signed(factory, 1);
+        assert_eq!(
+            verify_for_block_with(&paying, 40204, on),
+            Err(TxAuthError::Tok1bEoa(EoaRuleError::ValueTransfer))
+        );
+        // The signature rule still runs first: a bad signature is BadSignature.
+        let mut forged = ok.clone();
+        forged.nonce = 9;
+        assert!(matches!(
+            verify_for_block_with(&forged, 40204, on),
+            Err(TxAuthError::BadSignature | TxAuthError::HashMismatch { .. })
+        ));
     }
 
     #[test]
