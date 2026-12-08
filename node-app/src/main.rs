@@ -24,6 +24,7 @@ use citrate_execution::executor::DEFAULT_CHAIN_ID;
 use citrate_execution::precompiles::inference::InferenceMode;
 use citrate_execution::{Executor, StateDB};
 use citrate_network::peer::{PeerManager, PeerManagerConfig};
+use citrate_sequencer::fee_exempt_guard;
 use citrate_sequencer::mempool::{Mempool, MempoolConfig};
 use citrate_storage::pruning::PruningConfig;
 use citrate_storage::StorageManager;
@@ -197,8 +198,22 @@ async fn main() -> Result<()> {
         inference_mode,
     ));
 
-    // Mempool (default config)
-    let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+    // Mempool (default config).
+    // TOK1B zero-fee class (ADR 5.3): the same outer-call simulator as the node, so this
+    // pool drops a call that reverts against the latest state instead of refusing the whole
+    // class (the guard fails closed without one). Never called off TOK1B.
+    let mempool = Arc::new(
+        Mempool::new(MempoolConfig::default()).with_fee_exempt_simulator(
+            fee_exempt_guard::executor_simulator(
+                executor.clone(),
+                {
+                    let storage = storage.clone();
+                    Arc::new(move || storage.blocks.get_latest_height().unwrap_or(0))
+                },
+                std::time::Duration::from_secs(2),
+            ),
+        ),
+    );
 
     // Network (placeholder manager)
     let peer_manager = Arc::new(PeerManager::new(PeerManagerConfig::default()));
@@ -306,12 +321,20 @@ mod tests {
         let exec = body
             .find("Executor::with_chain_id_and_inference_mode(")
             .expect("node-app builds an executor");
-        let pool = body.find("Mempool::new(").expect("node-app builds a mempool");
-        let sim = body
-            .find(".with_fee_exempt_simulator(fee_exempt_guard::executor_simulator(")
+        let pool = body
+            .find("Mempool::new(")
+            .expect("node-app builds a mempool");
+        let set = body
+            .find(".with_fee_exempt_simulator(")
+            .expect("node-app sets a simulator on its pool");
+        let shared = body
+            .find("fee_exempt_guard::executor_simulator(")
             .expect("node-app wires the shared simulator");
         assert!(exec < pool, "the executor exists when the pool is built");
-        assert!(pool < sim, "the simulator is set on that pool");
+        assert!(
+            pool < set && set < shared,
+            "the shared simulator is set on that pool"
+        );
     }
 
     #[test]

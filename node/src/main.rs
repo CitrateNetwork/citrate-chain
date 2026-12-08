@@ -531,47 +531,6 @@ async fn peer_source(
     }
 }
 
-/// TOK1B zero-fee class: the mempool's outer-call simulator over `executor`'s isolated
-/// `simulate_transaction` at the next height, bounded to 2 s (a timeout counts as a revert).
-fn fee_exempt_simulator(
-    executor: Arc<Executor>,
-    storage: Arc<StorageManager>,
-) -> citrate_sequencer::fee_exempt_guard::FeeExemptSimulator {
-    use citrate_sequencer::fee_exempt_guard::SimVerdict;
-    Arc::new(move |tx: citrate_consensus::types::Transaction| {
-        let executor = executor.clone();
-        let storage = storage.clone();
-        Box::pin(async move {
-            let height = storage
-                .blocks
-                .get_latest_height()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let blk = citrate_consensus::types::BlockBuilder::new()
-                .height(height)
-                .timestamp(timestamp)
-                .build_unhashed();
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                executor.simulate_transaction(&blk, &tx),
-            )
-            .await
-            {
-                Ok(Ok(r)) if r.status => SimVerdict::Succeeds,
-                Ok(Ok(r)) => {
-                    SimVerdict::Reverts(r.revert_reason.unwrap_or_else(|| "reverted".into()))
-                }
-                Ok(Err(e)) => SimVerdict::Reverts(e.to_string()),
-                Err(_) => SimVerdict::Reverts("simulation timed out".into()),
-            }
-        })
-    })
-}
-
 async fn node_main() -> Result<()> {
     // Initialize structured logging
     // Uses LOG_FORMAT env var (json, pretty, compact) and RUST_LOG for levels
@@ -2007,7 +1966,9 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         config.chain.chain_id,
         running_genesis.as_ref(),
     ) {
-        info!("TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path");
+        info!(
+            "TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path"
+        );
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until
@@ -2409,7 +2370,14 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         // TOK1B zero-fee class (owner R6.8, ADR 5.3): drop a call that reverts
         // against the latest state, on the executor's isolated simulation (no
         // shared state touched), bounded in time. Never called off TOK1B.
-        .with_fee_exempt_simulator(fee_exempt_simulator(executor.clone(), storage.clone()))
+        .with_fee_exempt_simulator(citrate_sequencer::fee_exempt_guard::executor_simulator(
+            executor.clone(),
+            {
+                let storage = storage.clone();
+                Arc::new(move || storage.blocks.get_latest_height().unwrap_or(0))
+            },
+            std::time::Duration::from_secs(2),
+        ))
         // Native signatures: from tip H - 1 the pool admits only the chain-bound
         // (v2) digest and evicts legacy ones (`citrate_consensus::native_sig`).
         .with_native_sig_policy(

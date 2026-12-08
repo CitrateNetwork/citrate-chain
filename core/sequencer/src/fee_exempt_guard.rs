@@ -92,6 +92,40 @@ pub enum SimVerdict {
 pub type FeeExemptSimulator =
     Arc<dyn Fn(Transaction) -> Pin<Box<dyn Future<Output = SimVerdict> + Send>> + Send + Sync>;
 
+/// The production [`FeeExemptSimulator`], shared by the node and the RPC binary (node-app) so
+/// both pools judge the zero-fee class the same way: `executor`'s isolated
+/// `simulate_transaction` (no shared state touched) at height `latest_height() + 1` and the
+/// wall-clock time, bounded by `timeout` (a timeout counts as a revert; the mempool's
+/// simulation cap bounds how many run at once).
+pub fn executor_simulator(
+    executor: Arc<citrate_execution::Executor>,
+    latest_height: Arc<dyn Fn() -> u64 + Send + Sync>,
+    timeout: Duration,
+) -> FeeExemptSimulator {
+    Arc::new(move |tx: Transaction| {
+        let executor = executor.clone();
+        let height = latest_height().saturating_add(1);
+        Box::pin(async move {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let blk = citrate_consensus::types::BlockBuilder::new()
+                .height(height)
+                .timestamp(timestamp)
+                .build_unhashed();
+            match tokio::time::timeout(timeout, executor.simulate_transaction(&blk, &tx)).await {
+                Ok(Ok(r)) if r.status => SimVerdict::Succeeds,
+                Ok(Ok(r)) => {
+                    SimVerdict::Reverts(r.revert_reason.unwrap_or_else(|| "reverted".into()))
+                }
+                Ok(Err(e)) => SimVerdict::Reverts(e.to_string()),
+                Err(_) => SimVerdict::Reverts("simulation timed out".into()),
+            }
+        })
+    })
+}
+
 /// Rates and bounds of the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardConfig {
@@ -393,9 +427,10 @@ mod tests {
         };
         let executor = Arc::new(Executor::new(Arc::new(StateDB::new())));
         // PUSH1 0 PUSH1 0 REVERT
-        executor
-            .state_db()
-            .set_code(normalize_address(&key(0xc1)), vec![0x60, 0x00, 0x60, 0x00, 0xfd]);
+        executor.state_db().set_code(
+            normalize_address(&key(0xc1)),
+            vec![0x60, 0x00, 0x60, 0x00, 0xfd],
+        );
         // STOP
         executor
             .state_db()
