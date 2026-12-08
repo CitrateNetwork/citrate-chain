@@ -98,7 +98,7 @@ pub use learning_messages::{
     AdapterOffer, BelnapConfidence, LearningEmbedding, LearningMessage, PerformanceProfile,
 };
 pub use nat::{NatInfo, NatType};
-pub use noise::NoiseKeypair;
+pub use noise::{HandshakeMode, NoiseKeypair};
 pub use peer::{Peer, PeerId, PeerInfo, PeerManager, PeerManagerConfig};
 pub use protocol::{CheckpointSignature, ModelMetadata, NetworkMessage, Protocol, ProtocolVersion};
 pub use relay::{RelayError, RelayService};

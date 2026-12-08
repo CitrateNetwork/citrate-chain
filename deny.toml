@@ -121,6 +121,14 @@ ignore = [
     # security finding filed against it; replacing it (std::time / jiff / time) is a
     # workspace-wide change, tracked with the other REM-21 replacements.
     "RUSTSEC-2026-0543",
+    # proc-macro-error2 unmaintained (RUSTSEC-2026-0173, informational). Reached
+    # only through hax-lib-macros, libcrux's proof tooling; libcrux-ml-kem (TOK1B
+    # hybrid P2P handshake, via citrate-pqc) brings hax-lib, and hax-lib-macros
+    # takes proc-macro-error2 only under `cfg(hax)`, which only the hax
+    # verification toolchain sets: the crate is in the lockfile but never
+    # compiles into a node (no build artifact on the build host). Same ignore
+    # and reason as citrate-pqc's audit.toml. Re-check at each libcrux bump.
+    "RUSTSEC-2026-0173",
     # lru LruCache::pop use-after-free (RUSTSEC-2026-0253, CHAIN-B-E004) —
     # UNSOUND, NOT EXPLOITABLE here. The advisory requires a key whose `Drop`
     # panics while `pop` is unwinding under `catch_unwind`; citrate-chain
@@ -170,4 +178,8 @@ allow-git = [
     # I64-S1: the Tier-1-audited federated/gradient Q16 kernel, consumed by
     # the `citrate-federated` parity crate (dev-deps only; pinned rev).
     "https://github.com/CitrateNetwork/citrate-fed-types",
+    # TOK1B hybrid P2P handshake: the federation PQ crate (X-Wing KEM over
+    # libcrux-ml-kem =0.0.10), consumed by citrate-network at a pinned rev
+    # carried by a citrate-federation [[drift]] row (Rule 12).
+    "https://github.com/CitrateNetwork/citrate-pqc",
 ]
