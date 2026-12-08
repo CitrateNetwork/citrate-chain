@@ -4,7 +4,7 @@
 // genesis (same gate and harness as 0x0123, mldsa65_activation_tok1b.rs).
 //
 // Proves: live from block 0 on a TOK1B genesis (with and without the PBA hardening);
-// a valid AIR_MEMBERSHIP_V1 proof returns 1 at exactly the scheduled gas; every
+// a valid AIR_MEMBERSHIP_V2 proof returns 1 at exactly the scheduled gas; every
 // malformed or mismatched input returns the false word without failing the frame;
 // one gas short fails the frame; the CREATE path sees the same set; neighbours
 // unchanged. The TOK1B flag is process-wide, so this file is its own test binary and
@@ -23,7 +23,9 @@ use citrate_execution::revm_adapter::{
 };
 use citrate_execution::types::Address;
 use citrate_execution::StateDB;
-use citrate_stark::membership::{felts, prove, Statement, Witness, DIGEST, MAX_PROOF_BYTES};
+use citrate_stark::membership::{
+    felts, prove, Statement, Witness, DIGEST, MAX_PROOF_BYTES, PV_MSG, PV_NULL, PV_ROOT, PV_SCOPE,
+};
 use primitive_types::U256;
 
 const PBA_ACTIVATION: u64 = 50;
@@ -39,17 +41,17 @@ fn fixture() -> &'static (Statement, Vec<u8>) {
     static F: OnceLock<(Statement, Vec<u8>)> = OnceLock::new();
     F.get_or_init(|| {
         let w = Witness {
-            s: felts([1, 2, 3, 4, 5, 6, 7, 8]),
+            s: felts([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
             sibs: core::array::from_fn(|i| {
                 felts(core::array::from_fn::<u32, DIGEST, _>(|j| {
-                    (i * 8 + j) as u32 + 100
+                    (i * DIGEST + j) as u32 + 100
                 }))
             }),
             dirs: core::array::from_fn(|i| i % 3 == 1),
         };
         let st = Statement::for_witness(
             &w,
-            felts([11, 22, 33, 44, 55, 66, 77]),
+            felts([11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121]),
             felts([0xC17, 40204, 0, 0, 0, 0, 0, 1]),
         );
         let proof = prove(&w, &st).expect("prove");
@@ -199,7 +201,8 @@ fn mismatched_or_malformed_inputs_return_zero_not_a_failed_frame() {
         ("truncated proof", good[..good.len() - 1].to_vec()),
         ("trailing byte", [good.as_slice(), &[0]].concat()),
     ];
-    for id in [0u32, 2, u32::MAX] {
+    // 1 = AIR_MEMBERSHIP_V1, retired before genesis and never registered.
+    for id in [0u32, 1, 3, u32::MAX] {
         let mut v = good.clone();
         v[..4].copy_from_slice(&id.to_be_bytes());
         cases.push(("unknown AIR id", v));
@@ -213,14 +216,14 @@ fn mismatched_or_malformed_inputs_return_zero_not_a_failed_frame() {
     }
     // Statement changed (each public field).
     for (name, at) in [
-        ("root", 4),
-        ("nullifier", 4 + 32),
-        ("scope", 4 + 64),
-        ("message", 4 + 92),
+        ("root", PV_ROOT),
+        ("nullifier", PV_NULL + 11),
+        ("scope", PV_SCOPE + 10),
+        ("message", PV_MSG),
     ] {
         let mut s2 = st.clone();
         let mut u = s2.to_u32s();
-        u[(at - 4) / 4] = (u[(at - 4) / 4] + 1) % 0x7f00_0001;
+        u[at] = (u[at] + 1) % 0x7f00_0001;
         s2 = Statement::from_u32s(&u).unwrap();
         cases.push((name, stark_verify::encode_membership_input(&s2, proof)));
     }
@@ -237,16 +240,16 @@ fn mismatched_or_malformed_inputs_return_zero_not_a_failed_frame() {
 }
 
 /// Cross-repo golden (B21): a 0x0131 input made by Citrate Core's in-app prover
-/// (crates/citrate-stark/tests/vectors/core_proof_v1.bin, see member_api.rs) verifies
+/// (crates/citrate-stark/tests/vectors/core_proof_v2.bin, see member_api.rs) verifies
 /// through the precompile itself, on the REVM path.
 #[test]
 fn core_made_golden_proof_verifies_through_0x0131() {
     activate();
     let input = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/citrate-stark/tests/vectors/core_proof_v1.bin"
+        "/../../crates/citrate-stark/tests/vectors/core_proof_v2.bin"
     ))
-    .expect("core_proof_v1.bin");
+    .expect("core_proof_v2.bin");
     assert!(stark_verify::verify(&input), "predicate");
     let out = call(ADDR, input.clone(), AFTER_PBA, None);
     assert!(out.success);

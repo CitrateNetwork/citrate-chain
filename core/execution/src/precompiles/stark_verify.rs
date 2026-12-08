@@ -58,7 +58,7 @@ pub const STARK_VERIFY_PER_BYTE_GAS: u64 = 1;
 
 /// Input header: the AIR id as a big-endian u32.
 pub const AIR_ID_LEN: usize = 4;
-/// Public values of AIR_MEMBERSHIP_V1: 31 big-endian u32 limbs.
+/// Public values of AIR_MEMBERSHIP_V2: 43 big-endian u32 limbs.
 pub const MEMBERSHIP_PV_LEN: usize = membership::NUM_PV * 4;
 /// Largest input that can be valid: header + public values + the largest proof.
 pub const MAX_INPUT_LEN: usize = AIR_ID_LEN + MEMBERSHIP_PV_LEN + membership::MAX_PROOF_BYTES;
@@ -76,14 +76,14 @@ fn word(ok: bool) -> Vec<u8> {
     out
 }
 
-/// The verifier configuration and AIR for AIR_MEMBERSHIP_V1, built once per process.
+/// The verifier configuration and AIR for AIR_MEMBERSHIP_V2, built once per process.
 fn membership_verifier() -> &'static (Config, MembershipAir) {
     static V: OnceLock<(Config, MembershipAir)> = OnceLock::new();
     V.get_or_init(|| {
         (
             verifier_config(
                 &PARAMS_B_PROVEN,
-                &AirId::MembershipV1.domain_tag(&PARAMS_B_PROVEN),
+                &AirId::MembershipV2.domain_tag(&PARAMS_B_PROVEN),
             ),
             MembershipAir::new(),
         )
@@ -92,10 +92,12 @@ fn membership_verifier() -> &'static (Config, MembershipAir) {
 
 /// Precompile 0x0131: STARK verification.
 ///
-/// Input: `air_id (u32 BE) || public values || proof`. For `air_id = 1`
-/// (AIR_MEMBERSHIP_V1) the public values are 31 big-endian u32 limbs, each below the
-/// KoalaBear modulus: root (8), nullifier (8), scope (7), message (8); the proof is the
-/// postcard encoding of a `citrate_stark::params::Proof`, at most 1 MiB.
+/// Input: `air_id (u32 BE) || public values || proof`. The only registered id is 2
+/// (AIR_MEMBERSHIP_V2); id 1 (AIR_MEMBERSHIP_V1) was retired before genesis and is never
+/// registered, so it returns the false word like any unknown id. For `air_id = 2` the
+/// public values are 43 big-endian u32 limbs, each below the KoalaBear modulus: root (12),
+/// nullifier (12), scope (11), message (8); the proof is the postcard encoding of a
+/// `citrate_stark::params::Proof`, at most 1 MiB.
 ///
 /// Output: a 32-byte word, `0x…01` if the proof verifies, `0x…00` otherwise (unknown
 /// AIR id, short input, oversize input, non-canonical limb, undecodable proof, wrong
@@ -123,7 +125,7 @@ pub fn verify(input: &[u8]) -> bool {
         return false;
     };
     match AirId::from_u32(u32::from_be_bytes(*id)) {
-        Some(AirId::MembershipV1) => verify_membership(rest),
+        Some(AirId::MembershipV2) => verify_membership(rest),
         None => false,
     }
 }
@@ -143,12 +145,12 @@ fn verify_membership(rest: &[u8]) -> bool {
     membership::verify_with(&st, proof, cfg, air).is_ok()
 }
 
-/// Encodes a 0x0131 input for AIR_MEMBERSHIP_V1 (tests, fuzz seeds, tooling).
+/// Encodes a 0x0131 input for AIR_MEMBERSHIP_V2 (tests, fuzz seeds, tooling).
 pub fn encode_membership_input(st: &Statement, proof: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(
         MAX_INPUT_LEN.min(proof.len().saturating_add(AIR_ID_LEN + MEMBERSHIP_PV_LEN)),
     );
-    v.extend_from_slice(&(AirId::MembershipV1 as u32).to_be_bytes());
+    v.extend_from_slice(&(AirId::MembershipV2 as u32).to_be_bytes());
     for limb in st.to_u32s() {
         v.extend_from_slice(&limb.to_be_bytes());
     }

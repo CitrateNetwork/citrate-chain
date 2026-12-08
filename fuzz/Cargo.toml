@@ -152,8 +152,13 @@ name = "fuzz_mldsa65_verify"
 path = "fuzz_targets/fuzz_mldsa65_verify.rs"
 doc = false
 
-# B21: 0x0131 STARK_VERIFY precompile (AIR_MEMBERSHIP_V1).
+# B21: 0x0131 STARK_VERIFY precompile (AIR_MEMBERSHIP_V2): full verify, and the decode layer.
 [[bin]]
 name = "fuzz_stark_verify"
 path = "fuzz_targets/fuzz_stark_verify.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_stark_decode"
+path = "fuzz_targets/fuzz_stark_decode.rs"
 doc = false

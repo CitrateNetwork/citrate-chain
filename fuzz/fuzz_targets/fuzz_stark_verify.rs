@@ -1,5 +1,5 @@
 #![no_main]
-// B21: the 0x0131 STARK_VERIFY precompile (AIR_MEMBERSHIP_V1).
+// B21: the 0x0131 STARK_VERIFY precompile (AIR_MEMBERSHIP_V2).
 //
 // Properties, on every input:
 //   1. never panics; with unbounded gas it never errors;
@@ -18,11 +18,11 @@ fn valid() -> &'static Vec<u8> {
     static V: OnceLock<Vec<u8>> = OnceLock::new();
     V.get_or_init(|| {
         let w = Witness {
-            s: felts([1, 2, 3, 4, 5, 6, 7, 8]),
-            sibs: core::array::from_fn(|i| felts(core::array::from_fn::<u32, DIGEST, _>(|j| (i * 8 + j) as u32 + 100))),
+            s: felts([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            sibs: core::array::from_fn(|i| felts(core::array::from_fn::<u32, DIGEST, _>(|j| (i * DIGEST + j) as u32 + 100))),
             dirs: core::array::from_fn(|i| i % 3 == 1),
         };
-        let st = Statement::for_witness(&w, felts([11, 22, 33, 44, 55, 66, 77]), felts([1, 2, 3, 4, 5, 6, 7, 8]));
+        let st = Statement::for_witness(&w, felts([11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121]), felts([1, 2, 3, 4, 5, 6, 7, 8]));
         match prove(&w, &st) {
             Ok(p) => stark_verify::encode_membership_input(&st, &p),
             Err(_) => std::process::abort(),
@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
     }
     // Offsets biased to the header and public values half the time.
     let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    let off = if raw & 1 == 0 { (raw >> 1) % 128 } else { (raw >> 1) % base.len() };
+    let off = if raw & 1 == 0 { (raw >> 1) % (4 + stark_verify::MEMBERSHIP_PV_LEN) } else { (raw >> 1) % base.len() };
     let mut m = base.clone();
     for (i, b) in data[4..].iter().enumerate() {
         if let Some(slot) = m.get_mut(off + i) {
