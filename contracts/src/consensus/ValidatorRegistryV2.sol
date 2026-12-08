@@ -57,6 +57,8 @@ interface INodeGrantPool is IValidatorStake {
     function registry() external view returns (address);
     function release(uint256 tokenId) external;
     function slash(uint256 tokenId, bytes32 evidence) external;
+    /// @dev Self-stake unbonding time after release (NodeGrantPool immutable, builder input).
+    function unbondingSeconds() external view returns (uint64);
 }
 
 /// @notice AttestorRegistry (TOK1B I2-2, interface X5).
@@ -296,6 +298,7 @@ contract ValidatorRegistryV2 {
     error UnknownKey(bytes32 edKey);
     error EvidenceUsed(bytes32 evidenceId);
     error GenesisNotRecorded();
+    error UnlockBeforeEvidenceClock(uint256 tokenId, uint256 earliestFinalize);
     error GenesisAlreadyRecorded();
     error GenesisHashUnavailable();
     error EvidenceTooOld(uint64 epoch, uint256 acceptedUntil);
@@ -380,13 +383,28 @@ contract ValidatorRegistryV2 {
 
     /// @notice Permissionless once exitEffectiveAt has passed: releases the bond to the pool's
     ///         unbonding clock (NodeGrantPool.release, INV-G2) when it is still active.
+    ///         Genesis gate (lead decision 2026-12-08, REVIEWER-3 on #626/#548): no exit finalizes
+    ///         while the genesis hash is unset (no evidence can land then), and a release never
+    ///         starts an unlock (now + unbondingSeconds) before genesisHashSetAt + W + EPOCH, the
+    ///         latest expiry of evidence for a vote cast before the hash was recorded (_requireFresh
+    ///         clamps its window start to genesisHashSetAt). So self-stake unlocks no earlier than
+    ///         max(T_exit + U, genesisHashSetAt + W + EPOCH). With the generated U > W + EPOCH the
+    ///         second term never binds once the hash is recorded; the check guards a misconfigured
+    ///         pool. TLA+ specs/tla/tok1b/ClockEpochEvidence.tla (_nogate negative).
     function finalizeExit(uint256 tokenId) external {
         ExitRequest memory x = _exits[tokenId];
         if (!x.pending) revert NoExitPending(tokenId);
         if (block.timestamp < x.effectiveAt) revert ExitNotEffective(tokenId, x.effectiveAt);
-        delete _exits[tokenId];
+        if (genesisHash == bytes32(0)) revert GenesisNotRecorded();
         INodeGrantPool pool = _pool();
         bool released = pool.bondOf(tokenId) == BOND_ACTIVE;
+        if (released) {
+            uint256 clock = uint256(genesisHashSetAt) + E.COMMITTEE_EVIDENCE_WINDOW_SECONDS
+                + E.COMMITTEE_EPOCH_SECONDS;
+            uint256 u = pool.unbondingSeconds();
+            if (block.timestamp + u < clock) revert UnlockBeforeEvidenceClock(tokenId, clock - u);
+        }
+        delete _exits[tokenId];
         if (released) pool.release(tokenId);
         emit ExitFinalized(tokenId, released);
     }
@@ -790,11 +808,13 @@ contract ValidatorRegistryV2 {
     }
 
     /// Evidence-age limit at the registry (defense in depth beside #547's verifier).
-    /// Epoch convention (TOK1B lead decision, owner-confirmed 2026-11-30, TOK-REV-10 P1 on #548): on
-    /// the TOK1B profile a checkpoint vote's epoch is floor(block timestamp / COMMITTEE_EPOCH_SECONDS),
-    /// the one-hour epochs of the economics spec (H.3). The TOK1B node's vote binding must fill the
-    /// epoch that way (C2-2); r1005-r1007 votes, which carry a snapshot height, never reach this
-    /// registry. Evidence is accepted until the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days)
+    /// Epoch convention (TOK1B lead decision, owner-confirmed 2026-11-30, TOK-REV-10 P1 on #548;
+    /// owner decision 2026-12-07 option B, chain#626): on the TOK1B profile a checkpoint vote's epoch
+    /// is floor(T / COMMITTEE_EPOCH_SECONDS), the one-hour epochs of the economics spec (H.3), where
+    /// T is the header timestamp of the block whose validator snapshot governs the vote's height
+    /// (the genesis block for the genesis set): at most one snapshot period before the vote, so the
+    /// window can close up to that period early. r1005-r1007 votes, which carry a snapshot height,
+    /// never reach this registry. Evidence is accepted until the generated COMMITTEE_EVIDENCE_WINDOW_SECONDS (14 days)
     /// after the LATER of the end of the later vote's epoch and genesisHashSetAt, so a late
     /// governance recovery of the genesis hash leaves early equivocations slashable (TOK-REV-10 P2).
     function _requireFresh(bytes calldata voteA, bytes calldata voteB) private view {
