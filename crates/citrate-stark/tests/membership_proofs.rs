@@ -1,4 +1,4 @@
-//! Proof-level tests for AIR_MEMBERSHIP_V1: every forgery must fail BOTH the AIR check and
+//! Proof-level tests for AIR_MEMBERSHIP_V2: every forgery must fail BOTH the AIR check and
 //! a real prove + verify. Most use a fast test parameter set (60 queries, no grinding;
 //! soundness of the AIR does not depend on it); the production path is exercised by
 //! `production_prove_verify` and the wrapper tests. Run in release for speed.
@@ -31,7 +31,7 @@ const FAST: ParamSet = ParamSet {
     max_log_arity: 1,
     cap_height: 0,
 };
-const TAG: &[u8] = b"CITRATE/0x0131/TEST/AIR_MEMBERSHIP_V1";
+const TAG: &[u8] = b"CITRATE/0x0131/TEST/AIR_MEMBERSHIP_V2";
 
 fn fast_prove(rows: &[RowSpec], pv: &[F]) -> Option<Vec<u8>> {
     let air = MembershipAir::with_height(rows.len());
@@ -111,7 +111,7 @@ fn proof_for_one_statement_fails_for_another() {
     let proof = fast_prove(&rows, &st.public_values()).unwrap();
     for (name, f) in [
         ("root", PV_ROOT),
-        ("nullifier", PV_NULL + 7),
+        ("nullifier", PV_NULL + 11),
         ("scope", PV_SCOPE),
         ("message", PV_MSG + 3),
     ] {
@@ -146,7 +146,7 @@ fn message_is_free_at_proving_time_but_bound_after() {
 fn wrong_statement_values_rejected_at_both_layers() {
     let (w, st) = fixture(8);
     let rows = honest_rows(&w, &st.scope);
-    for i in [PV_ROOT, PV_NULL, PV_SCOPE + 6] {
+    for i in [PV_ROOT, PV_NULL, PV_SCOPE + 10] {
         let mut pv = st.public_values();
         pv[i] += F::ONE;
         assert_rejected("statement value", &rows, &pv);
@@ -188,23 +188,23 @@ fn non_boolean_direction_rejected() {
 fn unchained_cur_rejected() {
     let (w, st) = fixture(12);
     let mut rows = honest_rows(&w, &st.scope);
-    let fake = other_secret(99);
-    rows[12].cur = fake;
-    rows[12].input = node_input(&fake, &rows[12].sib, rows[12].dir == F::ONE);
+    let r = row_node_a(6);
+    rows[r].cur = other_secret(99);
+    reset_node_a(&mut rows, r);
     let mut forged = st.clone();
-    forged.root = rechain(&mut rows, 12);
+    rechain_into(&mut rows, r, &mut forged);
     assert_rejected("unchained cur", &rows, &forged.public_values());
 }
 
 #[test]
 fn short_path_rejected() {
+    // Start the path one level up: the first node's left child is the leaf input's rate.
     let (w, st) = fixture(13);
     let mut rows = honest_rows(&w, &st.scope);
-    rows[0].input = [F::ZERO; WIDTH];
-    rows[1].input = leaf_input(&w.s);
-    rows[1].cur = [F::ZERO; DIGEST];
+    rows[ROW_LEAF].input = [F::ZERO; WIDTH];
+    rows[row_node_a(0)].input = leaf_input(&w.s);
     let mut forged = st.clone();
-    forged.root = rechain(&mut rows, 1);
+    rechain_into(&mut rows, row_node_a(0), &mut forged);
     assert_rejected("short path", &rows, &forged.public_values());
 }
 
@@ -218,13 +218,18 @@ fn leaf_without_preimage_rejected() {
     for r in rows.iter_mut() {
         r.s = s2;
     }
-    rows[0].input = [F::ZERO; WIDTH];
-    rows[0].input[..DIGEST].copy_from_slice(&leaf);
-    rows[1].cur = leaf;
-    rows[1].input = node_input(&leaf, &rows[1].sib, rows[1].dir == F::ONE);
-    rows[ROW_NULL].input = null_input(&s2, &st.scope);
+    rows[ROW_LEAF].input = [F::ZERO; WIDTH];
+    rows[ROW_LEAF].input[..DIGEST].copy_from_slice(&leaf);
+    // Node level 0 takes the public leaf as its current digest.
+    let a0 = row_node_a(0);
+    rows[a0].cur = leaf;
+    reset_node_a(&mut rows, a0);
     let mut forged = st.clone();
-    forged.nullifier = nullifier(&s2, &st.scope);
+    rechain_into(&mut rows, a0, &mut forged);
+    assert_eq!(
+        forged.root, st.root,
+        "the forged path still reaches the real root"
+    );
     assert_rejected("leaf without preimage", &rows, &forged.public_values());
 }
 
@@ -232,21 +237,22 @@ fn leaf_without_preimage_rejected() {
 fn secret_switch_between_leaf_and_nullifier_rejected() {
     let (w, st) = fixture(15);
     let s2 = other_secret(4321);
-    let mut forged = st.clone();
-    forged.nullifier = nullifier(&s2, &st.scope);
-    // s column switches at the nullifier row.
+    // s column switches at the nullifier rows.
     let mut rows = honest_rows(&w, &st.scope);
-    for r in rows.iter_mut().skip(ROW_NULL) {
+    for r in rows.iter_mut().skip(ROW_NULL_A) {
         r.s = s2;
     }
-    rows[ROW_NULL].input = null_input(&s2, &st.scope);
+    let mut forged = st.clone();
+    rechain_into(&mut rows, ROW_ROOT, &mut forged);
+    assert_eq!(forged.nullifier, nullifier(&s2, &st.scope));
     assert_rejected("s switch", &rows, &forged.public_values());
     // s column is s2 throughout but the leaf input still uses s1.
     let mut rows = honest_rows(&w, &st.scope);
     for r in rows.iter_mut() {
         r.s = s2;
     }
-    rows[ROW_NULL].input = null_input(&s2, &st.scope);
+    let mut forged = st.clone();
+    rechain_into(&mut rows, ROW_ROOT, &mut forged);
     assert_rejected("s column vs leaf input", &rows, &forged.public_values());
 }
 
@@ -256,9 +262,10 @@ fn nullifier_from_other_secret_rejected() {
     let (w, st) = fixture(24);
     let mut rows = honest_rows(&w, &st.scope);
     let s2 = other_secret(777);
-    rows[ROW_NULL].input = null_input(&s2, &st.scope);
+    rows[ROW_NULL_A].input = null_input_a(&s2);
     let mut forged = st.clone();
-    forged.nullifier = nullifier(&s2, &st.scope);
+    rechain_into(&mut rows, ROW_NULL_A, &mut forged);
+    assert_eq!(forged.nullifier, nullifier(&s2, &st.scope));
     assert_rejected(
         "nullifier from another secret",
         &rows,
@@ -267,13 +274,43 @@ fn nullifier_from_other_secret_rejected() {
 }
 
 #[test]
-fn wrong_domain_tag_on_leaf_rejected() {
+fn wrong_domain_tag_rejected() {
+    // Each hash type computed under another type's IV (capacity) is refused.
     let (w, st) = fixture(16);
+    let pv_for = |rows: &mut Vec<RowSpec>, from: usize| {
+        let mut f = st.clone();
+        rechain_into(rows, from, &mut f);
+        f.public_values()
+    };
     let mut rows = honest_rows(&w, &st.scope);
-    rows[0].input[WIDTH - 1] = F::from_u32(DOM_NULL);
+    rows[ROW_LEAF].input[RATE] = F::from_u32(DOM_NULL);
+    let pv = pv_for(&mut rows, ROW_LEAF);
+    assert_rejected("leaf under the NULL tag", &rows, &pv);
+
+    let mut rows = honest_rows(&w, &st.scope);
+    let a = row_node_a(3);
+    rows[a].input[RATE] = F::from_u32(DOM_LEAF);
+    let pv = pv_for(&mut rows, a);
+    assert_rejected("node under the LEAF tag", &rows, &pv);
+
+    let mut rows = honest_rows(&w, &st.scope);
+    rows[ROW_NULL_A].input[RATE + 1] = F::from_u32(LEN_LEAF);
+    let pv = pv_for(&mut rows, ROW_NULL_A);
+    assert_rejected("nullifier with another length", &rows, &pv);
+}
+
+#[test]
+fn node_absorbing_into_the_capacity_rejected() {
+    // The right child added into a capacity lane instead of the rate.
+    let (w, st) = fixture(27);
+    let mut rows = honest_rows(&w, &st.scope);
+    let (a, b) = (row_node_a(9), row_node_b(9));
+    let (_, right) = mux(&rows[a].cur, &rows[a].sib, rows[a].dir);
+    rows[b].input[0] -= right[0];
+    rows[b].input[RATE] += right[0];
     let mut forged = st.clone();
-    forged.root = rechain(&mut rows, 0);
-    assert_rejected("leaf domain tag", &rows, &forged.public_values());
+    rechain_into(&mut rows, b, &mut forged);
+    assert_rejected("absorb into capacity", &rows, &forged.public_values());
 }
 
 #[test]
@@ -281,21 +318,11 @@ fn poseidon2_fault_on_an_active_row_rejected() {
     // A wrong permutation output on a node row, carried honestly up the path.
     let (w, st) = fixture(18);
     let mut rows = honest_rows(&w, &st.scope);
-    rows[7].fault = Some((100, F::ONE));
-    let out = trunc(
-        citrate_stark::poseidon2::fill_row(rows[7].input, rows[7].fault)
-            [citrate_stark::poseidon2::OFF_OUTPUT..][..WIDTH]
-            .try_into()
-            .unwrap(),
-    );
-    let mut cur = out;
-    for r in 8..=DEPTH {
-        rows[r].cur = cur;
-        rows[r].input = node_input(&cur, &rows[r].sib, rows[r].dir == F::ONE);
-        cur = trunc(citrate_stark::poseidon2::permute(rows[r].input));
-    }
+    let b = row_node_b(3);
+    rows[b].fault = Some((150, F::ONE));
     let mut forged = st.clone();
-    forged.root = cur;
+    rechain_into(&mut rows, b, &mut forged);
+    assert_ne!(forged.root, st.root);
     assert_rejected(
         "poseidon2 fault on node row",
         &rows,
@@ -326,7 +353,7 @@ fn proof_under_another_air_tag_or_parameter_set_rejected() {
     assert!(verify(&st, &proof).is_err());
     // And the production tag differs from the test tag.
     assert_ne!(
-        AirId::MembershipV1.domain_tag(&PARAMS_B_PROVEN),
+        AirId::MembershipV2.domain_tag(&PARAMS_B_PROVEN),
         TAG.to_vec()
     );
 }
@@ -388,7 +415,7 @@ fn nullifier_depends_only_on_secret_and_scope() {
         !mint(&st2),
         "second mint in the same scope must hit the used-nullifier set"
     );
-    let scope3 = felts([9, 9, 9, 9, 9, 9, 9]);
+    let scope3 = felts([9; SCOPE_LIMBS]);
     let st3 = Statement::for_witness(&w, scope3, st.message);
     assert_ne!(st3.nullifier, st.nullifier);
     let pv3 = st3.public_values();
@@ -425,9 +452,9 @@ fn zk_proofs_are_randomized() {
 
 #[test]
 fn zk_hiding_budget_is_enforced() {
-    // HidingFriPcs refuses to commit when N < 2 * (queries + D * points): height 32.
+    // HidingFriPcs refuses to commit when N < 2 * (queries + D * points): height 64.
     let (w, st) = fixture(25);
-    let rows: Vec<RowSpec> = honest_rows(&w, &st.scope).into_iter().take(32).collect();
+    let rows: Vec<RowSpec> = honest_rows(&w, &st.scope).into_iter().take(64).collect();
     assert!(fast_prove(&rows, &st.public_values()).is_none());
 }
 

@@ -1,20 +1,26 @@
-//! The member-facing API of AIR_MEMBERSHIP_V1 (B21): what Citrate Core's in-app prover and the
+//! The member-facing API of AIR_MEMBERSHIP_V2 (B21): what Citrate Core's in-app prover and the
 //! attestor tree service (citrate-identity, ADR M4) call, so that the statement, the tree and the
 //! wire encodings exist once, here, next to the AIR and the verifier 0x0131 runs.
 //!
 //! - [`Secret`]: the member secret, derived from a 32-byte seed by one canonical map
 //!   ([`Secret::from_seed`]), wiped on drop, never cloned, never printed.
 //! - [`tree`]: the attestor's member tree: binary, depth [`DEPTH`], leaves in registry index
-//!   order, a revoked or unused leaf is the zero digest, node = `P2(left || right)[0..8]`.
-//! - Codecs: a digest is one `bytes32` (8 x u32 big-endian, each limb < p); a contract's
-//!   32-byte message and scope map to limbs by their top 240 and 210 bits in 30-bit limbs.
+//!   order, a revoked or unused leaf is the zero digest, node = `H_NODE(left, right)` (the
+//!   AIR's capacity-tagged Poseidon2-24 sponge, 12-limb digests).
+//! - Codecs: a digest travels as 48 bytes (12 x u32 big-endian, each limb < p,
+//!   [`digest_to_bytes`]) and is keyed on chain by `keccak256` of those 48 bytes
+//!   ([`digest_key`]; a 12-limb digest does not fit one 256-bit word). A contract's 32-byte
+//!   message maps to 8 limbs by its top 240 bits, and a 32-byte scope to 11 limbs by all 256
+//!   bits, both in 30-bit limbs ([`message_from_bytes32`], [`scope_from_bytes32`]).
 //! - [`prove`]: refuses before any proving work unless the secret and path give the expected
 //!   root, proves at the pinned parameters, and returns only a proof that passed [`verify`].
-//! - [`precompile_input`]: the exact 0x0131 input, `air_id (u32 BE) || 31 limbs (u32 BE) || proof`.
+//! - [`precompile_input`]: the exact 0x0131 input, `air_id (u32 BE) || 43 limbs (u32 BE) || proof`.
 //!
 //! Wiping boundary: this crate forbids `unsafe`, so the witness copies made here are overwritten
 //! with zeros and passed through `black_box` (a best-effort wipe the optimizer is told it cannot
-//! see through); the seed-derived limbs in [`Secret`] are wiped with `zeroize`. The trace, LDE and
+//! see through); the seed-derived limbs in [`Secret`] are wiped with `zeroize`, and the Keccak
+//! state that absorbs the seed in [`Secret::from_seed`] is a local array wiped after use (PQB-22),
+//! not a library hasher that keeps the seed in an unwiped struct. The trace, LDE and
 //! quotient buffers inside Plonky3's prover are freed without a wipe and are outside this
 //! guarantee, as are stack temporaries in field arithmetic. The prover is not constant time.
 
@@ -23,6 +29,9 @@ use core::hint::black_box;
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use tiny_keccak::{Hasher, Keccak};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Digest bytes on the wire: 12 limbs x 4 bytes.
+pub const DIGEST_BYTES: usize = 4 * DIGEST;
 
 use crate::membership::{self, DIGEST, MSG_LIMBS, NUM_PV, SCOPE_LIMBS, Statement, Witness};
 use crate::params::AirId;
@@ -60,7 +69,39 @@ fn wipe_f(xs: &mut [F]) {
     black_box(xs);
 }
 
-/// The member secret: 8 limbs, each < p.
+/// Keccak-256 (the original padding, as Ethereum) of the concatenation of `parts`, which must
+/// total less than one rate block (136 bytes), computed in the caller's `state` and leaving it
+/// all zero. Used where the input is secret (PQB-22): the whole sponge lives in `state`, so
+/// the caller wipes it by owning it (a `Zeroizing` buffer), unlike a library hasher whose
+/// state outlives the call unwiped.
+pub fn keccak256_in(state: &mut [u64; 25], parts: &[&[u8]]) -> [u8; 32] {
+    const RATE_BYTES: usize = 136;
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    assert!(total < RATE_BYTES, "keccak256_in: one block only");
+    state.zeroize();
+    fn xor_byte(state: &mut [u64; 25], at: usize, b: u8) {
+        state[at / 8] ^= u64::from(b) << (8 * (at % 8));
+    }
+    let mut pos = 0;
+    for p in parts {
+        for &b in p.iter() {
+            xor_byte(state, pos, b);
+            pos += 1;
+        }
+    }
+    xor_byte(state, pos, 0x01);
+    xor_byte(state, RATE_BYTES - 1, 0x80);
+    tiny_keccak::keccakf(state);
+    let mut out = [0u8; 32];
+    for (i, lane) in state.iter().take(4).enumerate() {
+        out[8 * i..8 * i + 8].copy_from_slice(&lane.to_le_bytes());
+    }
+    state.zeroize();
+    black_box(state);
+    out
+}
+
+/// The member secret: 12 limbs, each < p.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Secret {
     limbs: Limbs,
@@ -81,13 +122,12 @@ impl Secret {
         let mut limbs = [0u32; DIGEST];
         let mut filled = 0;
         let mut ctr: u32 = 0;
+        let mut state = Zeroizing::new([0u64; 25]);
         while filled < DIGEST {
-            let mut block = Zeroizing::new([0u8; 32]);
-            let mut h = Keccak::v256();
-            h.update(SEED_DOMAIN);
-            h.update(seed);
-            h.update(&ctr.to_be_bytes());
-            h.finalize(&mut block[..]);
+            let block = Zeroizing::new(keccak256_in(
+                &mut state,
+                &[SEED_DOMAIN, seed, &ctr.to_be_bytes()],
+            ));
             for c in block.chunks_exact(4) {
                 if filled == DIGEST {
                     break;
@@ -140,7 +180,7 @@ impl MerklePath {
     }
 }
 
-/// `P2(left || right)[0..8]`.
+/// `H_NODE(left, right)`, the AIR's node hash.
 pub fn node(left: &Limbs, right: &Limbs) -> Limbs {
     to_u32(&membership::node_hash(&to_f(left), &to_f(right)))
 }
@@ -165,7 +205,7 @@ pub mod tree {
 
     /// Empty-subtree roots: `zeros()[0]` is the empty leaf, `zeros()[DEPTH]` the empty root.
     pub fn zeros() -> [Limbs; DEPTH + 1] {
-        let mut z = [[0u32; 8]; DEPTH + 1];
+        let mut z = [[0u32; super::DIGEST]; DEPTH + 1];
         for i in 0..DEPTH {
             z[i + 1] = node(&z[i], &z[i]);
         }
@@ -210,29 +250,46 @@ pub mod tree {
     }
 }
 
-/// A digest as one `bytes32`: 8 x u32 big-endian.
-pub fn digest_to_bytes32(d: &Limbs) -> [u8; 32] {
-    let mut out = [0u8; 32];
+/// A digest on the wire: 12 x u32 big-endian (48 bytes).
+pub fn digest_to_bytes(d: &Limbs) -> [u8; DIGEST_BYTES] {
+    let mut out = [0u8; DIGEST_BYTES];
     for (i, w) in d.iter().enumerate() {
         out[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
     }
     out
 }
 
-/// The inverse of [`digest_to_bytes32`]; `None` when a limb is not canonical.
-pub fn digest_from_bytes32(b: &[u8; 32]) -> Option<Limbs> {
+/// The inverse of [`digest_to_bytes`]; `None` when a limb is not canonical.
+pub fn digest_from_bytes(b: &[u8; DIGEST_BYTES]) -> Option<Limbs> {
     let d: Limbs = core::array::from_fn(|i| {
         u32::from_be_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
     });
     canonical(&d).then_some(d)
 }
 
+/// The on-chain key of a digest (attestor-registry roots, used nullifiers):
+/// `keccak256(digest_to_bytes(d))`. Injective on canonical digests up to keccak collisions.
+pub fn digest_key(d: &Limbs) -> [u8; 32] {
+    let mut h = Keccak::v256();
+    h.update(&digest_to_bytes(d));
+    let mut out = [0u8; 32];
+    h.finalize(&mut out);
+    out
+}
+
+/// 30-bit limbs of a 256-bit big-endian value, most significant first; bits past 256 read
+/// as zero.
 fn limbs30<const N: usize>(b: &[u8; 32]) -> [u32; N] {
     core::array::from_fn(|i| {
         let mut v: u32 = 0;
         for k in 0..30 {
             let bit = 30 * i + k;
-            v = (v << 1) | u32::from((b[bit / 8] >> (7 - bit % 8)) & 1);
+            let x = if bit < 256 {
+                (b[bit / 8] >> (7 - bit % 8)) & 1
+            } else {
+                0
+            };
+            v = (v << 1) | u32::from(x);
         }
         v
     })
@@ -243,7 +300,8 @@ pub fn message_from_bytes32(b: &[u8; 32]) -> MessageLimbs {
     limbs30::<MSG_LIMBS>(b)
 }
 
-/// A contract's 32-byte scope as 7 limbs: its top 210 bits, 30 bits per limb.
+/// A contract's 32-byte scope as 11 limbs: all 256 bits, 30 bits per limb, zero-padded
+/// (limb 8 holds the last 16 bits shifted up by 14; limbs 9 and 10 are zero). Injective.
 pub fn scope_from_bytes32(b: &[u8; 32]) -> ScopeLimbs {
     limbs30::<SCOPE_LIMBS>(b)
 }
@@ -306,10 +364,10 @@ pub fn prove(
     Ok((st, proof))
 }
 
-/// The 0x0131 input for a membership proof: `air_id (u32 BE) || 31 limbs (u32 BE) || proof`.
+/// The 0x0131 input for a membership proof: `air_id (u32 BE) || 43 limbs (u32 BE) || proof`.
 pub fn precompile_input(st: &Statement, proof: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 4 * NUM_PV + proof.len());
-    out.extend_from_slice(&(AirId::MembershipV1 as u32).to_be_bytes());
+    out.extend_from_slice(&(AirId::MembershipV2 as u32).to_be_bytes());
     for w in st.to_u32s() {
         out.extend_from_slice(&w.to_be_bytes());
     }
@@ -320,7 +378,7 @@ pub fn precompile_input(st: &Statement, proof: &[u8]) -> Vec<u8> {
 /// Decode a 0x0131 membership input and verify it: the same steps the precompile takes.
 pub fn verify_precompile_input(input: &[u8]) -> Result<(), VerifyError> {
     let head = 4 + 4 * NUM_PV;
-    if input.len() < head || input[..4] != (AirId::MembershipV1 as u32).to_be_bytes() {
+    if input.len() < head || input[..4] != (AirId::MembershipV2 as u32).to_be_bytes() {
         return Err(VerifyError::Malformed);
     }
     let limbs: Vec<u32> = input[4..head]

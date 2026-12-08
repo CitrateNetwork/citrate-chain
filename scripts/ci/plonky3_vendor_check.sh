@@ -25,6 +25,8 @@ VENDOR_DIR="third_party/plonky3"
 python3 "$PY" self-test
 python3 "$PY" check "$ROOT"
 python3 "$PY" no-curves citrate-stark
+# Upstream advisories (cargo-audit/deny cannot see vendored path crates; PQB-17).
+python3 "$PY" advisories
 
 if [ "${1:-}" != "--no-test" ]; then
   cargo test --locked --release -p citrate-stark

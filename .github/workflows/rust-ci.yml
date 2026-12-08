@@ -316,7 +316,9 @@ jobs:
             ~/.cargo/git
           key: plonky3-vendor-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: plonky3-vendor-${{ runner.os }}-
-      - name: Vendored Plonky3 gate (self-test, byte pin, no curves, citrate-stark tests)
+      - name: Vendored Plonky3 gate (self-test, byte pin, no curves, upstream advisories, citrate-stark tests)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/ci/plonky3_vendor_check.sh
 
   # B21 M1: delete each of the membership AIR's constraints in turn; every deletion
@@ -341,3 +343,21 @@ jobs:
           restore-keys: stark-mutation-${{ runner.os }}-
       - name: Membership AIR constraint-deletion mutants (all must be killed)
         run: scripts/ci/stark_mutation.sh
+
+  # B21 (REVIEWER-3 c): the STARK verifier must give the same verdicts on arm64 (NEON field
+  # backend) as on x86-64. The suites check frozen Poseidon2 vectors and real proofs, so the
+  # same green run on both architectures is the cross-architecture determinism check.
+  stark-arm64:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Show toolchain and target
+        run: rustc -Vv && cargo -V && uname -m
+      - name: citrate-stark suites on aarch64 (frozen vectors, proofs, AIR negatives)
+        run: cargo test --locked --release -p citrate-stark
