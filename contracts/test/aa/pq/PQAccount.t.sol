@@ -308,6 +308,49 @@ contract PQAccountTest is Test {
         b = _copy(c);
         b.guardianCosigners[1] = address(0);
         _expectInvalid(b, 12);
+        // Two guardians sharing one classical key: the classical half of a 2-guardian
+        // approval would collapse to one key (REVIEWER-C, rule 16).
+        b = _copy(c);
+        b.guardianCosigners[2] = b.guardianCosigners[0];
+        _expectInvalid(b, 16);
+        b = _copy(c);
+        b.guardianCosigners[1] = b.guardianCosigners[2];
+        _expectInvalid(b, 16);
+        // A classical key that is both a signer co-signer and a guardian co-signer (rule 17,
+        // the classical analogue of rule 10).
+        (b,,) = _cfg(_seeds(1, 2, 3), 2, PQAccount.Mode.HYBRID, _seeds(4, 5, 6), 2);
+        b.guardianCosigners[1] = b.signerCosigners[2];
+        _expectInvalid(b, 17);
+    }
+
+    /// Property: a guardian co-signer set validates iff every entry is non-zero, pairwise
+    /// distinct and disjoint from the signer co-signers. Addresses come from a tiny range so
+    /// collisions are frequent.
+    function testFuzz_guardian_cosigners_distinct(uint8 a, uint8 b2, uint8 c2, uint8 s) public {
+        (PQAccount.Config memory c,,) = _cfg(_seeds(1, 2, 3), 2, PQAccount.Mode.HYBRID, _seeds(4, 5, 6), 2);
+        c.signerCosigners[0] = address(uint160(s % 8));
+        if (c.signerCosigners[0] == address(0)) c.signerCosigners[0] = address(0xB0);
+        (c.guardianCosigners[0], c.guardianCosigners[1], c.guardianCosigners[2]) =
+            (address(uint160(a % 8)), address(uint160(b2 % 8)), address(uint160(c2 % 8)));
+        address[3] memory g = [c.guardianCosigners[0], c.guardianCosigners[1], c.guardianCosigners[2]];
+        uint256 expected = 0;
+        if (g[0] == address(0) || g[1] == address(0) || g[2] == address(0)) {
+            expected = 12;
+        } else if (g[0] == g[1] || g[0] == g[2] || g[1] == g[2]) {
+            expected = 16;
+        } else {
+            for (uint256 i = 0; i < 3; ++i) {
+                for (uint256 j = 0; j < 3; ++j) {
+                    if (g[i] == c.signerCosigners[j]) expected = 17;
+                }
+            }
+        }
+        if (expected == 0) {
+            PQAccount acct = factory.createAccount(c, bytes32(uint256(keccak256(abi.encode(a, b2, c2, s)))));
+            assertGt(address(acct).code.length, 0);
+        } else {
+            _expectInvalid(c, expected);
+        }
     }
 
     function _copy(PQAccount.Config memory c) internal pure returns (PQAccount.Config memory b) {
@@ -727,8 +770,8 @@ contract PQAccountTest is Test {
         op.signature = junk;
         bytes32 h = _hash(op);
         vm.prank(address(ep));
-        try a.validateUserOp(op, h, 0) returns (uint256 v) {
-            assertEq(v, 1);
-        } catch {}
+        // PQB-13: no bytes can make validation revert, so a revert is a failure here.
+        uint256 v = a.validateUserOp(op, h, 0);
+        assertEq(v, 1);
     }
 }
