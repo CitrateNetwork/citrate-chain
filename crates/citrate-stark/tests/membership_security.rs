@@ -1,8 +1,9 @@
 //! Soundness of the pinned parameter set for AIR_MEMBERSHIP_V1, from Plonky3's own
-//! calculator (p3-security). Classical bits in the proven (Johnson-bound) regime must
-//! stay at or above 128 (the spike measured 192, capped by the 384-bit collision term).
-//! Quantum: each round-by-round term halved, collision charged at digest_bits / 3
-//! (the spike's conservative accounting); must stay at or above 100.
+//! calculator (p3-security). Grinding is NOT counted (lead decision 1, 2026-12-08): every
+//! grinding site is zero by default. Classical bits in the proven regime must stay at or
+//! above 128. Quantum: each round-by-round term halved, collision charged at
+//! digest_bits / 3 (the spike's conservative accounting); must stay at or above 100.
+//! `CITRATE_STARK_COUNT_GRIND=1` counts grinding, for comparison only.
 
 use citrate_stark::AirId;
 use citrate_stark::membership::MembershipAir;
@@ -27,7 +28,7 @@ fn pinned_parameters_meet_the_security_floor() {
     let air = MembershipAir::new();
     let log_h = AirId::MembershipV1.log_trace_height();
     let fp = fri_parameters_for_analysis(&PARAMS_B_PROVEN);
-    let no_grind = std::env::var("CITRATE_STARK_NO_GRIND").is_ok();
+    let no_grind = std::env::var("CITRATE_STARK_COUNT_GRIND").is_err();
     let grinding = if no_grind {
         GrindingSites::default()
     } else {
@@ -52,8 +53,8 @@ fn pinned_parameters_meet_the_security_floor() {
         num_queries: params.fri_num_queries,
         log_final_poly_len: params.fri_log_final_poly_len,
         max_log_arity: params.fri_max_log_arity,
-        commit_pow_bits: params.fri_commit_proof_of_work_bits,
-        query_pow_bits: params.fri_query_proof_of_work_bits,
+        commit_pow_bits: if no_grind { 0 } else { params.fri_commit_proof_of_work_bits },
+        query_pow_bits: if no_grind { 0 } else { params.fri_query_proof_of_work_bits },
     };
     let airp = StarkAirParams {
         num_constraints: params.num_constraints,
