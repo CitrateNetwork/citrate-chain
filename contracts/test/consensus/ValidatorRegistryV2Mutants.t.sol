@@ -158,6 +158,22 @@ contract ValidatorRegistryV2MutantsTest is Test {
         assertEq(reg.exitEffectiveAt(ka), 0, "the request is consumed");
     }
 
+    /// `if (released)` -> true: the evidence-clock check applies ONLY when this call releases a bond;
+    /// a non-active bond finalizes even when now + U is before setAt + W + EPOCH.
+    function test_evidenceClockCheckOnlyGuardsARealRelease() public {
+        _sealAll();
+        _bind(ka, alice, nodeA);
+        vm.prank(alice);
+        reg.requestExit(ka);
+        _record();
+        vm.warp(reg.exitEffectiveAt(ka));
+        stk.setUnbondingSeconds(1); // after seal: a short U makes now + U < setAt + W + EPOCH
+        stk.setStatus(ka, 2); // already Unbonding at the pool: nothing to release
+        reg.finalizeExit(ka);
+        assertEq(stk.released(ka), 0);
+        assertEq(reg.exitEffectiveAt(ka), 0, "the request is consumed without a clock check");
+    }
+
     // ── bindKeys (TokenNotLive removed) ──
 
     function test_bindKeysRefusesANonLiveTokenWhoseHolderStillResolves() public {
