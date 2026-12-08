@@ -466,9 +466,13 @@ mod tests {
             None
         );
         assert_eq!(true_priority_per_gas(&free, BASE), None);
-        let pool =
-            compute_priority_pool_with(&[free.clone()], &[mk_receipt(true, 21_000)], BASE, tok1b)
-                .expect("fee-exempt pool");
+        let pool = compute_priority_pool_with(
+            std::slice::from_ref(&free),
+            &[mk_receipt(true, 21_000)],
+            BASE,
+            tok1b,
+        )
+        .expect("fee-exempt pool");
         assert_eq!(pool, U256::zero());
         assert!(compute_priority_pool_with(
             &[free],
