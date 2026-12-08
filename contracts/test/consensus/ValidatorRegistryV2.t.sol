@@ -242,6 +242,22 @@ contract ValidatorRegistryV2Test is Test {
     function _ed25519(bool ok) internal {
         vm.mockCall(address(0x0120), bytes(""), abi.encode(uint256(ok ? 1 : 0)));
         vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(1)));
+        vm.mockCall(address(0x0123), bytes(""), abi.encode(uint256(1)));
+    }
+
+    /// ML-DSA-65 key material for the unit tests (the 0x0123 precompile is mocked valid here; the
+    /// adversarial suite ValidatorRegistryV2Pq.t.sol runs the real-framing signature oracles).
+    /// One distinct 1952-byte key per Ed25519 key, since an ML-DSA key binds once, ever.
+    function _pqPk(bytes32 seed) internal pure returns (bytes memory) {
+        return abi.encodePacked(keccak256(abi.encode("mldsa-pk", seed)), new bytes(1920));
+    }
+
+    function _pqPop() internal pure returns (bytes memory) {
+        return new bytes(3309);
+    }
+
+    function _pqSig() internal pure returns (bytes memory) {
+        return new bytes(3309);
     }
 
     uint256 internal consensusKeySeq;
@@ -260,13 +276,13 @@ contract ValidatorRegistryV2Test is Test {
     function _bindTokenKeys(uint256 id, address who, bytes32 node) internal {
         (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
         vm.prank(who);
-        reg.bindKeys(id, node, ed, new bytes(64), vrf, bls, new bytes(96));
+        reg.bindKeys(id, node, ed, new bytes(64), vrf, bls, new bytes(96), _pqPk(ed), _pqPop());
     }
 
     function _bindInstKeys(bytes32 group, address instAdmin, bytes32 node) internal {
         (bytes32 ed, uint256[4] memory vrf, bytes memory bls) = _keyMaterial();
         vm.prank(instAdmin);
-        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, bls, new bytes(96));
+        reg.bindInstitutionKeys(group, node, ed, new bytes(64), vrf, bls, new bytes(96), _pqPk(ed), _pqPop());
     }
 
     /// A live, freshly attested member with stake `mult` x s_min (in 1/100 units).
