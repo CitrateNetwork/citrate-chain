@@ -3,8 +3,9 @@
 //!
 //! PQ-HOLDERS: every account that holds SALT in the TOK1B block 0 is a post-quantum smart
 //! account, except the keyless emission system account ([`crate::tok1b::EMISSION_POOL_ADDRESS`],
-//! no code, no key, debited only by the node's emission rule). For each funded address the
-//! builder requires, failing closed:
+//! no code, no key, debited only by the node's emission rule) and the allow-listed protocol
+//! contracts that hold their own buckets ([`crate::tok1b_block0::PROTOCOL_HOLDERS`], owner
+//! decision 2026-12-08T15:30Z). For each such PQAccount the builder requires, failing closed:
 //!
 //! * the allocation's `pq_accounts` section commits the account's config and CREATE2 user salt,
 //!   under the label of the bucket it holds;
@@ -107,19 +108,22 @@ pub struct BookPqAccount {
     pub config: BookConfig,
 }
 
-/// `PQAccount.Config` as the allocation writes it (hex strings, lowercase, 0x-prefixed).
+/// `PQAccount.Config` V2 as the allocation writes it (hex strings, lowercase, 0x-prefixed;
+/// chain#618 @9cbfd79e, wallet-core #620 @fef04165): a hybrid pair per signer
+/// (`signer_cosigners[i]` is signer i's own secp256k1 address, lead decision 2026-12-08T14:12Z)
+/// and per guardian (owner D1).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BookConfig {
     pub signers: Vec<String>,
+    pub signer_cosigners: Vec<String>,
     pub threshold: u8,
     /// `"hybrid"` or `"pq_only"`.
     pub mode: String,
-    pub ecdsa_cosigner: String,
     pub guardians: Vec<String>,
+    pub guardian_cosigners: Vec<String>,
     pub guardian_threshold: u8,
     pub recovery_delay: u32,
-    pub guardian_cosigners: Vec<String>,
 }
 
 fn invalid(msg: impl Into<String>) -> GenesisError {
@@ -153,19 +157,18 @@ impl BookConfig {
         let words = |v: &[String], what: &str| -> Result<Vec<[u8; 32]>, GenesisError> {
             v.iter().map(|s| hex_fixed::<32>(s, what)).collect()
         };
+        let addrs = |v: &[String], what: &str| -> Result<Vec<[u8; 20]>, GenesisError> {
+            v.iter().map(|s| hex_fixed::<20>(s, what)).collect()
+        };
         Ok(AccountConfig {
             signers: words(&self.signers, "signer key hash")?,
+            signer_cosigners: addrs(&self.signer_cosigners, "signer co-signer")?,
             threshold: self.threshold,
             mode,
-            ecdsa_cosigner: hex_fixed::<20>(&self.ecdsa_cosigner, "ecdsa co-signer")?,
             guardians: words(&self.guardians, "guardian key hash")?,
+            guardian_cosigners: addrs(&self.guardian_cosigners, "guardian co-signer")?,
             guardian_threshold: self.guardian_threshold,
             recovery_delay: self.recovery_delay,
-            guardian_cosigners: self
-                .guardian_cosigners
-                .iter()
-                .map(|s| hex_fixed::<20>(s, "guardian co-signer"))
-                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -234,25 +237,28 @@ fn address_word(a: &[u8; 20]) -> [u8; 32] {
     w
 }
 
-/// The non-zero storage words `PQAccount.initialize(cfg)` leaves in a fresh clone (storage
-/// layout of chain#618 @50dafc3b, `forge inspect PQAccount storageLayout`):
+/// The non-zero storage words `PQAccount.initialize(cfg)` leaves in a fresh clone (Config V2
+/// storage layout of chain#618 @9cbfd79e, `forge inspect PQAccount storageLayout`, recorded
+/// in [`PQ_ACCOUNT_STORAGE_LAYOUT`]):
 ///
 /// | slot | contents |
 /// |---|---|
 /// | 0 | `_signers` length; elements at keccak256(0) + i |
-/// | 1 | `threshold` (byte 0), `mode` (byte 1), `ecdsaCosigner` (bytes 2..22) |
-/// | 2 | `_guardians` length; elements at keccak256(2) + i |
-/// | 3 | `_guardianCosigners` length; elements at keccak256(3) + i |
-/// | 4 | `guardianThreshold` (byte 0), `recoveryDelay` (bytes 1..5), `configNonce` (bytes 5..13) = 1, `_initialized` (byte 13) = 1 |
-/// | 5, 6 | `pendingRecoveryHash`, `recoveryExecuteAfter`: zero |
+/// | 1 | `threshold` (byte 0), `mode` (byte 1) |
+/// | 2 | `_signerCosigners` length; elements at keccak256(2) + i |
+/// | 3 | `_guardians` length; elements at keccak256(3) + i |
+/// | 4 | `_guardianCosigners` length; elements at keccak256(4) + i |
+/// | 5 | `guardianThreshold` (byte 0), `recoveryDelay` (bytes 1..5), `configNonce` (bytes 5..13) = 1, `_initialized` (byte 13) = 1 |
+/// | 6, 7 | `pendingRecoveryHash`, `recoveryExecuteAfter`: zero |
 ///
 /// Byte n is counted from the low-order end of the word, as Solidity packs.
 pub fn expected_storage(cfg: &AccountConfig) -> Result<BTreeMap<[u8; 32], [u8; 32]>, GenesisError> {
     let mut out = BTreeMap::new();
-    let lists: [(u64, Vec<[u8; 32]>); 3] = [
+    let lists: [(u64, Vec<[u8; 32]>); 4] = [
         (0, cfg.signers.clone()),
-        (2, cfg.guardians.clone()),
-        (3, cfg.guardian_cosigners.iter().map(address_word).collect()),
+        (2, cfg.signer_cosigners.iter().map(address_word).collect()),
+        (3, cfg.guardians.clone()),
+        (4, cfg.guardian_cosigners.iter().map(address_word).collect()),
     ];
     for (base, items) in &lists {
         let b = slot(*base);
@@ -265,22 +271,39 @@ pub fn expected_storage(cfg: &AccountConfig) -> Result<BTreeMap<[u8; 32], [u8; 3
             put(&mut out, array_slot(&b, i)?, *item);
         }
     }
-    // Slot 1: threshold (byte 0) | mode (byte 1) | ecdsaCosigner (bytes 2..22).
+    // Slot 1: threshold (byte 0) | mode (byte 1).
     let mut w1 = [0u8; 32];
     w1[31] = cfg.threshold;
     w1[30] = cfg.mode as u8;
-    w1[10..30].copy_from_slice(&cfg.ecdsa_cosigner);
     put(&mut out, slot(1), w1);
-    // Slot 4: guardianThreshold (byte 0) | recoveryDelay (bytes 1..5) | configNonce = 1
+    // Slot 5: guardianThreshold (byte 0) | recoveryDelay (bytes 1..5) | configNonce = 1
     // (bytes 5..13) | _initialized = true (byte 13); byte n is word index 31 - n.
-    let mut w4 = [0u8; 32];
-    w4[31] = cfg.guardian_threshold;
-    w4[27..31].copy_from_slice(&cfg.recovery_delay.to_be_bytes());
-    w4[19..27].copy_from_slice(&1u64.to_be_bytes());
-    w4[18] = 1;
-    put(&mut out, slot(4), w4);
+    let mut w5 = [0u8; 32];
+    w5[31] = cfg.guardian_threshold;
+    w5[27..31].copy_from_slice(&cfg.recovery_delay.to_be_bytes());
+    w5[19..27].copy_from_slice(&1u64.to_be_bytes());
+    w5[18] = 1;
+    put(&mut out, slot(5), w5);
     Ok(out)
 }
+
+/// `forge inspect PQAccount storageLayout` at chain#618 @9cbfd79e (forge 1.9.0, solc 0.8.36),
+/// as (label, slot, byte offset): the positions [`expected_storage`] writes. A layout change
+/// in #618 must change this table and the function together (the dry run re-reads it).
+pub const PQ_ACCOUNT_STORAGE_LAYOUT: [(&str, u64, usize); 12] = [
+    ("_signers", 0, 0),
+    ("threshold", 1, 0),
+    ("mode", 1, 1),
+    ("_signerCosigners", 2, 0),
+    ("_guardians", 3, 0),
+    ("_guardianCosigners", 4, 0),
+    ("guardianThreshold", 5, 0),
+    ("recoveryDelay", 5, 1),
+    ("configNonce", 5, 5),
+    ("_initialized", 5, 13),
+    ("pendingRecoveryHash", 6, 0),
+    ("recoveryExecuteAfter", 7, 0),
+];
 
 /// The block-0 accounts the PQ-HOLDERS check reads, by address.
 fn code_of<'a>(accounts: &'a [GenesisAccount], at: &[u8; 20]) -> Option<&'a GenesisAccount> {
@@ -288,13 +311,16 @@ fn code_of<'a>(accounts: &'a [GenesisAccount], at: &[u8; 20]) -> Option<&'a Gene
 }
 
 /// GenesisCheck PQ-HOLDERS over the parsed allocation (see the module docs). `holders` maps
-/// each funded bucket holder to its bucket; `exempt` is the keyless emission account.
+/// each PQAccount-held bucket holder to its bucket; `exempt` lists the funded addresses that
+/// are not PQAccounts and are checked elsewhere: the keyless emission account and the
+/// allow-listed protocol contracts ([`crate::tok1b_block0::PROTOCOL_HOLDERS`], owner decision
+/// 2026-12-08T15:30Z).
 pub fn check_pq_holders(
     book: &BTreeMap<String, String>,
     pq_accounts: &BTreeMap<String, BookPqAccount>,
     holders: &BTreeMap<[u8; 20], String>,
     accounts: &[GenesisAccount],
-    exempt: &[u8; 20],
+    exempt: &[[u8; 20]],
     pins: &PqPins,
 ) -> Result<(), GenesisError> {
     let named = |name: &str| -> Result<[u8; 20], GenesisError> {
@@ -318,7 +344,7 @@ pub fn check_pq_holders(
     let mut seen: HashSet<[u8; 20]> = HashSet::new();
     for acct in accounts.iter().filter(|a| !a.balance.is_zero()) {
         let at = acct.address.0;
-        if &at == exempt {
+        if exempt.contains(&at) {
             continue;
         }
         let hex_at = format!("0x{}", hex::encode(at));

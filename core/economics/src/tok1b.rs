@@ -3,19 +3,25 @@
 //!
 //! Like r1006 ("genesis from ceremony state"), the contract ceremony (the chain#461/#463
 //! builder, genesis_ceremony.sh) runs on a private devnet and its post-ceremony state is
-//! dumped into an allocation file (`tok1b-genesis-alloc/1`). That file also names, by
+//! dumped into an allocation file (`tok1b-genesis-alloc/2`). That file also names, by
 //! neutral bucket identifier, the block-0 contract holding each genesis bucket (its
 //! CREATE2 address from the ceremony book). [`config_from_alloc`] turns it into a
 //! [`GenesisConfig`] and refuses any allocation that is not the TOK1B distribution
 //! exactly (white paper v0.4 G.2; GenesisCheck.tla INV_S1, INV_S2, INV_T2):
 //!
 //! * every bucket of [`crate::generated::ALLOCATION`] except the emission pool has a
-//!   holder, each holder is a distinct hybrid post-quantum smart account (a `PQAccount` clone
-//!   the block-0 `PQAccountFactory` places at its CREATE2 address, never a key and never a
-//!   plain contract), and it holds exactly its bucket's grains (GenesisCheck PQ-HOLDERS,
-//!   [`crate::tok1b_pq`]; owner policy addendum 2026-12-08: every genesis allocation sits in
-//!   a hybrid PQAccount);
-//! * no other account holds any SALT;
+//!   distinct holder that holds exactly its bucket's grains, and is one of two kinds (owner
+//!   decision 2026-12-08T15:30Z: every protocol- and company-owned account and contract is
+//!   predetermined and live in block 0): the protocol contract the allow-list names for that
+//!   bucket ([`crate::tok1b_block0::PROTOCOL_HOLDERS`]: the `Treasury` and the
+//!   `NodeGrantPool` hold their own buckets), or a hybrid post-quantum smart account (a
+//!   `PQAccount` clone the block-0 `PQAccountFactory` places at its CREATE2 address, never a
+//!   key; GenesisCheck PQ-HOLDERS, [`crate::tok1b_pq`]) for every company bucket;
+//! * no other account holds any SALT, and a codeless account other than the emission account
+//!   carries no storage;
+//! * every block-0 book contract runs reviewed code (a compiled code pin,
+//!   [`crate::tok1b_block0`]), and the builder refuses unless the ceremony book's GenesisCheck
+//!   passed over these exact allocation bytes (configs, bindings, seals, immutables);
 //! * the emission pool is protocol-held: the fixed system account
 //!   [`EMISSION_POOL_ADDRESS`] (no code, no key, not chosen by the alloc) holds exactly its
 //!   grains, and the node's emission debits it, never mints (TOK-EMIT E1, X4). Nothing is
@@ -99,7 +105,8 @@ struct AllocFile {
     #[serde(default)]
     contracts: BTreeMap<String, String>,
     /// Holder address -> its committed `PQAccount` config and CREATE2 user salt (B22
-    /// PQ-HOLDERS). Every funded address except the emission account must be here.
+    /// PQ-HOLDERS). Every funded address except the emission account and the allow-listed
+    /// protocol contracts must be here.
     pq_accounts: BTreeMap<String, crate::tok1b_pq::BookPqAccount>,
     accounts: Vec<AllocAccount>,
 }
@@ -208,14 +215,14 @@ pub fn bucket_grains(id: &str) -> Option<u128> {
 /// (`tok1b-genesis-alloc/1`). Fails closed on anything that is not the generated
 /// distribution exactly (see the module docs).
 pub fn config_from_alloc(alloc_json: &str) -> Result<GenesisConfig, GenesisError> {
-    config_from_alloc_pinned(alloc_json, &crate::tok1b_pq::PINS)
+    config_from_alloc_pinned(alloc_json, &crate::tok1b_block0::BLOCK0_PINS)
 }
 
-/// [`config_from_alloc`] against the PQ-HOLDERS code pins `pins` (the compiled
-/// [`crate::tok1b_pq::PINS`] outside unit tests).
+/// [`config_from_alloc`] against the block-0 code pins `pins` (the compiled
+/// [`crate::tok1b_block0::BLOCK0_PINS`] outside unit tests).
 fn config_from_alloc_pinned(
     alloc_json: &str,
-    pins: &crate::tok1b_pq::PqPins,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
 ) -> Result<GenesisConfig, GenesisError> {
     let f: AllocFile =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
@@ -261,8 +268,11 @@ fn config_from_alloc_pinned(
         });
     }
 
-    // Bucket holders: exactly the generated buckets other than the emission pool.
+    // Bucket holders: exactly the generated buckets other than the emission pool. A bucket on
+    // the protocol allow-list is held by the book's contract of that name (owner decision
+    // 2026-12-08T15:30Z); every other bucket by a PQAccount (checked below).
     let mut holders: HashMap<Address, &str> = HashMap::new();
+    let mut protocol_held: Vec<[u8; 20]> = Vec::new();
     for (id, _, _) in ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET) {
         let a = f
             .buckets
@@ -272,6 +282,29 @@ fn config_from_alloc_pinned(
         if h == EMISSION_POOL_ADDRESS {
             return Err(invalid(format!(
                 "bucket {id}: holder is the emission account"
+            )));
+        }
+        if let Some(p) = crate::tok1b_block0::protocol_holder_of(id) {
+            let booked = f
+                .contracts
+                .get(p.book_name)
+                .map(|b| address(b))
+                .transpose()?;
+            if booked != Some(h) {
+                return Err(invalid(format!(
+                    "bucket {id}: must be held by the block-0 {} contract (protocol allow-list)",
+                    p.book_name
+                )));
+            }
+            protocol_held.push(h.0);
+        } else if f
+            .contracts
+            .values()
+            .any(|b| address(b).is_ok_and(|x| x == h))
+        {
+            return Err(invalid(format!(
+                "bucket {id}: a protocol contract that is not on the allow-list for it holds it \
+                 (company buckets sit in hybrid PQAccounts)"
             )));
         }
         if holders.insert(h, id).is_some() {
@@ -330,7 +363,9 @@ fn config_from_alloc_pinned(
                         "bucket {id}: holder has no code (a bucket is never held by a key)"
                     )));
                 }
-                held_by.insert(acct.address.0, (*id).to_string());
+                if !protocol_held.contains(&acct.address.0) {
+                    held_by.insert(acct.address.0, (*id).to_string());
+                }
                 held = held
                     .checked_add(acct.balance)
                     .ok_or(GenesisError::ExceedsSupply)?;
@@ -353,13 +388,25 @@ fn config_from_alloc_pinned(
         )));
     }
     check_code_accounts(&f, &accounts, &holder_set)?;
+    crate::tok1b_block0::check_codeless_storage(&accounts, &EMISSION_POOL_ADDRESS.0)?;
+    crate::tok1b_block0::check_book_code(
+        &f.contracts,
+        &accounts,
+        pins.contracts,
+        &[
+            crate::tok1b_pq::BOOK_IMPLEMENTATION,
+            crate::tok1b_pq::BOOK_FACTORY,
+        ],
+    )?;
+    let mut exempt = protocol_held;
+    exempt.push(EMISSION_POOL_ADDRESS.0);
     crate::tok1b_pq::check_pq_holders(
         &f.contracts,
         &f.pq_accounts,
         &held_by,
         &accounts,
-        &EMISSION_POOL_ADDRESS.0,
-        pins,
+        &exempt,
+        &pins.pq,
     )?;
     crate::tok1b_pq::check_registry_sealed(&f.contracts, &accounts)?;
     if held != U256::from(MAX_SUPPLY_GRAINS) {
@@ -468,6 +515,7 @@ pub fn build_genesis(
     inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
     transfers_result: Option<&str>,
+    genesis_check_result: Option<&str>,
 ) -> Result<GenesisConfig, GenesisError> {
     build_genesis_pinned(
         alloc_json,
@@ -475,18 +523,20 @@ pub fn build_genesis(
         inputs,
         mode,
         transfers_result,
-        &crate::tok1b_pq::PINS,
+        genesis_check_result,
+        &crate::tok1b_block0::BLOCK0_PINS,
     )
 }
 
-/// [`build_genesis`] against the PQ-HOLDERS code pins `pins`.
+/// [`build_genesis`] against the block-0 code pins `pins`.
 fn build_genesis_pinned(
     alloc_json: &str,
     prior: &[crate::nonce_floor::PriorChainSnapshot],
     _inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
     transfers_result: Option<&str>,
-    pins: &crate::tok1b_pq::PqPins,
+    genesis_check_result: Option<&str>,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
 ) -> Result<GenesisConfig, GenesisError> {
     use crate::nonce_floor as nf;
     let status = serde_json::from_str::<serde_json::Value>(alloc_json)
@@ -506,6 +556,7 @@ fn build_genesis_pinned(
         )));
     }
     let mut cfg = config_from_alloc_pinned(alloc_json, pins)?;
+    crate::tok1b_block0::check_genesis_check_result(alloc_json, genesis_check_result)?;
     check_no_bn254_verifier(&cfg)?;
     check_code_account_transfer_gate(&cfg, transfers_result)?;
     check_no_legacy_membership_stake(&cfg, prior)?;
@@ -624,9 +675,17 @@ pub fn build_genesis_from_env(
     prior: &[crate::nonce_floor::PriorChainSnapshot],
     mode: BuildMode,
     transfers_result: Option<&str>,
+    genesis_check_result: Option<&str>,
 ) -> Result<GenesisConfig, GenesisError> {
     let inputs = crate::tok1b_inputs::CeremonyInputs::read(&|k| std::env::var(k).ok())?;
-    build_genesis(alloc_json, prior, &inputs, mode, transfers_result)
+    build_genesis(
+        alloc_json,
+        prior,
+        &inputs,
+        mode,
+        transfers_result,
+        genesis_check_result,
+    )
 }
 
 /// The per-genesis tables (B21/B22 genesis cut, lead decision 2026-12-08T14:12:13Z) for the
@@ -636,13 +695,13 @@ pub fn genesis_tables(
     alloc_json: &str,
     genesis_hash: [u8; 32],
 ) -> Result<crate::tok1b_pq::Tok1bGenesisTables, GenesisError> {
-    genesis_tables_pinned(alloc_json, genesis_hash, &crate::tok1b_pq::PINS)
+    genesis_tables_pinned(alloc_json, genesis_hash, &crate::tok1b_block0::BLOCK0_PINS)
 }
 
 fn genesis_tables_pinned(
     alloc_json: &str,
     genesis_hash: [u8; 32],
-    pins: &crate::tok1b_pq::PqPins,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
 ) -> Result<crate::tok1b_pq::Tok1bGenesisTables, GenesisError> {
     let cfg = config_from_alloc_pinned(alloc_json, pins)?;
     let f: AllocFile =
@@ -835,6 +894,7 @@ mod tests {
     const TRANSFERS_PASS: &str = "schema=1\ncases=12\nfailures=0\nresult=PASS\n";
     use serde_json::{json, Value};
 
+    use crate::tok1b_block0::{alloc_sha256, Block0Pins, ContractPin};
     use crate::tok1b_pq::{expected_storage, CodePin, PqPins};
     use citrate_wallet_core::pq_account::{
         clone_runtime_code, predict_account_address, AccountConfig, Mode,
@@ -866,13 +926,26 @@ mod tests {
     }
     const IMPL_CODE: &[u8] = b"\x60\x80\x60\x40\x52 PQAccount implementation stand-in";
     const FACTORY_CODE: &[u8] = b"\x60\x80\x60\x40\x52 PQAccountFactory stand-in";
+    /// Block-0 protocol contracts holding their own buckets (owner decision 2026-12-08T15:30Z).
+    const TREASURY_AT: &str = "0x00000000000000000000000000000000000000e1";
+    const NODE_GRANT_POOL_AT: &str = "0x00000000000000000000000000000000000000e2";
+    /// Protocol-contract stand-in runtime: PUSH20 <immutable address> at bytes 3..23 (the
+    /// compiler's immutable slot), the rest fixed. The pin masks the immutable.
+    fn protocol_code(tag: u8, immutable: [u8; 20]) -> Vec<u8> {
+        let mut c = vec![0x60, 0x80, 0x73];
+        c.extend_from_slice(&immutable);
+        c.extend_from_slice(&[0x50, tag, 0x00]);
+        c
+    }
+    const PROTOCOL_IMMUTABLES: &[(usize, usize)] = &[(3, 20)];
+    const STAND_IN_CODE: &[u8] = &[0x60, 0x80];
 
     fn kk(b: &[u8]) -> [u8; 32] {
         use sha3::{Digest, Keccak256};
         Keccak256::digest(b).into()
     }
 
-    fn pins() -> PqPins {
+    fn pq_pins() -> PqPins {
         PqPins {
             implementation: CodePin {
                 len: IMPL_CODE.len(),
@@ -885,24 +958,66 @@ mod tests {
         }
     }
 
+    /// The test pins: the PQAccount pair, the two protocol holders (immutable masked) and the
+    /// 0x6080 stand-in for every other keep-list name.
+    fn contract_pins() -> Vec<ContractPin<'static>> {
+        let protocol = |name: &'static str, tag: u8| ContractPin {
+            name,
+            len: protocol_code(tag, [0; 20]).len(),
+            masked_keccak: kk(&protocol_code(tag, [0; 20])),
+            immutables: PROTOCOL_IMMUTABLES,
+        };
+        let mut v = vec![protocol("Treasury", 0xe1), protocol("NodeGrantPool", 0xe2)];
+        for name in KEEP_LIST {
+            if !["Treasury", "NodeGrantPool", "PQAccount", "PQAccountFactory"].contains(&name) {
+                v.push(ContractPin {
+                    name,
+                    len: STAND_IN_CODE.len(),
+                    masked_keccak: kk(STAND_IN_CODE),
+                    immutables: &[],
+                });
+            }
+        }
+        v
+    }
+
+    fn pins() -> Block0Pins<'static> {
+        Block0Pins {
+            pq: pq_pins(),
+            contracts: Box::leak(contract_pins().into_boxed_slice()),
+        }
+    }
+
+    /// A GenesisCheck PASS for exactly `alloc_json` (the ceremony book's check, run over the
+    /// allocation; test value).
+    fn genesis_check_pass(alloc_json: &str) -> String {
+        format!(
+            "schema=1\nalloc_sha256={}\nchecks=53\nfailures=0\nresult=PASS\n",
+            alloc_sha256(alloc_json)
+        )
+    }
+
     fn h(b: &[u8]) -> String {
         format!("0x{}", hex::encode(b))
     }
 
-    /// The genesis-shape config of bucket `label` (owner round 3 + D1): HYBRID, 3-of-5
-    /// signers, 3 hybrid guardians 2-of-3, 14-day recovery timelock. Test keys only.
+    /// The genesis-shape config of bucket `label` (owner round 3 + D1, lead 14:12Z): HYBRID,
+    /// 3-of-5 signers each a hybrid pair, 3 hybrid guardians 2-of-3, 14-day recovery
+    /// timelock. Test keys only.
     fn holder_config(label: &str, i: u8) -> AccountConfig {
         let key = |kind: &str, j: u8| kk(format!("{label}/{kind}/{j}").as_bytes());
         AccountConfig {
             signers: (0..5).map(|j| key("signer", j)).collect(),
+            signer_cosigners: (0..5)
+                .map(|j| [0x11u8.wrapping_add(i * 5 + j); 20])
+                .collect(),
             threshold: 3,
             mode: Mode::Hybrid,
-            ecdsa_cosigner: [0x11u8.wrapping_add(i); 20],
             guardians: (0..3).map(|j| key("guardian", j)).collect(),
             guardian_threshold: 2,
             recovery_delay: 14 * 86_400,
             guardian_cosigners: (0..3)
-                .map(|j| [0x21u8.wrapping_add(i * 3 + j); 20])
+                .map(|j| [0x81u8.wrapping_add(i * 3 + j); 20])
                 .collect(),
         }
         .normalized()
@@ -911,9 +1026,9 @@ mod tests {
     fn book_config(c: &AccountConfig) -> Value {
         json!({
             "signers": c.signers.iter().map(|x| h(x)).collect::<Vec<_>>(),
+            "signer_cosigners": c.signer_cosigners.iter().map(|x| h(x)).collect::<Vec<_>>(),
             "threshold": c.threshold,
             "mode": if c.mode == Mode::Hybrid { "hybrid" } else { "pq_only" },
-            "ecdsa_cosigner": h(&c.ecdsa_cosigner),
             "guardians": c.guardians.iter().map(|x| h(x)).collect::<Vec<_>>(),
             "guardian_threshold": c.guardian_threshold,
             "recovery_delay": c.recovery_delay,
@@ -952,14 +1067,29 @@ mod tests {
             });
     }
 
-    /// A well-formed allocation: one hybrid PQAccount clone per account-held bucket at its
+    /// A well-formed allocation: the Treasury and NodeGrantPool contracts holding their buckets
+    /// (protocol allow-list), one hybrid PQAccount clone per other account-held bucket at its
     /// factory CREATE2 address, the implementation, factory and EntryPoint (code, no SALT), the
     /// Arachnid factory (code, no SALT) and one zero-balance key.
     fn fixture() -> Value {
         let mut buckets = serde_json::Map::new();
         let mut pq = serde_json::Map::new();
         let mut accounts = Vec::new();
-        let held = ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET);
+        for (id, at, tag) in [
+            ("TREASURY", TREASURY_AT, 0xe1u8),
+            ("NODE_GRANT_POOL", NODE_GRANT_POOL_AT, 0xe2),
+        ] {
+            let grains = bucket_grains(id).expect("bucket");
+            buckets.insert(id.to_string(), json!(at));
+            accounts.push(
+                json!({"address": at, "balance": format!("0x{grains:x}"), "nonce": 1,
+                "code": h(&protocol_code(tag, [tag; 20])),
+                "storage": {h(&vr2_slot(0)): h(&[tag; 32])}}),
+            );
+        }
+        let held = ALLOCATION.iter().filter(|(b, _, _)| {
+            *b != EMISSION_BUCKET && crate::tok1b_block0::protocol_holder_of(b).is_none()
+        });
         for (i, (id, _, grains)) in (0u8..).zip(held) {
             let cfg = holder_config(id, i);
             let (at, entry) = holder(id, &cfg);
@@ -997,7 +1127,8 @@ mod tests {
         let mut v = json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
             "buckets": buckets,
             "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
-                "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT},
+                "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT,
+                "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT},
             "pq_accounts": pq, "accounts": accounts});
         sort_accounts(&mut v);
         v
@@ -1029,7 +1160,16 @@ mod tests {
         mode: BuildMode,
         transfers_result: Option<&str>,
     ) -> Result<GenesisConfig, GenesisError> {
-        build_genesis_pinned(alloc_json, prior, inputs, mode, transfers_result, &pins())
+        let pass = genesis_check_pass(alloc_json);
+        build_genesis_pinned(
+            alloc_json,
+            prior,
+            inputs,
+            mode,
+            transfers_result,
+            Some(&pass),
+            &pins(),
+        )
     }
 
     fn err(v: &Value) -> String {
@@ -1350,11 +1490,13 @@ mod tests {
             );
         }
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let alloc = fixture().to_string();
         let e = build_genesis_from_env(
-            &fixture().to_string(),
+            &alloc,
             &[p],
             BuildMode::Rehearsal,
             Some(TRANSFERS_PASS),
+            Some(&genesis_check_pass(&alloc)),
         )
         .expect_err("no ceremony inputs")
         .to_string();
@@ -1447,20 +1589,33 @@ mod tests {
         });
         bn254_verifier_gate(&cfg, &SEMAPHORE_VERIFIER_RUNTIME_KECCAK)
             .expect("an unrelated runtime is not the Semaphore verifier");
-        // And the builder runs the gate: a book carrying a pairing caller is refused end to end.
+        // And the builder runs the gate: a book carrying a pairing caller is refused end to end,
+        // even when its code is pinned (a code pin never admits a pairing verifier).
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        const PAIRING_CALLER: &[u8] = &[0x60, 0x00, 0x60, 0x08, 0x60, 0x00, 0x5a, 0x5a, 0xfa, 0x00];
         let mut v = with_account(
             fixture(),
             json!({"address": BOOK_AT, "balance": "0x0", "nonce": 1,
-                   "code": "0x6000600860005a5afa00"}),
+                   "code": format!("0x{}", hex::encode(PAIRING_CALLER))}),
         );
         v["contracts"]["SbtGovernor"] = json!(BOOK_AT);
-        let e = build_genesis(
-            &v.to_string(),
+        let mut cp = contract_pins();
+        for pin in cp.iter_mut().filter(|x| x.name == "SbtGovernor") {
+            pin.len = PAIRING_CALLER.len();
+            pin.masked_keccak = kk(PAIRING_CALLER);
+        }
+        let alloc = v.to_string();
+        let e = build_genesis_pinned(
+            &alloc,
             &[p],
             &inputs(),
             BuildMode::Rehearsal,
             Some(TRANSFERS_PASS),
+            Some(&genesis_check_pass(&alloc)),
+            &Block0Pins {
+                pq: pq_pins(),
+                contracts: &cp,
+            },
         )
         .expect_err("refused")
         .to_string();
@@ -1490,10 +1645,12 @@ mod tests {
     }
 
     #[test]
-    fn every_bucket_holder_is_a_factory_clone_with_the_committed_config() {
+    fn every_company_bucket_holder_is_a_factory_clone_with_the_committed_config() {
         let v = fixture();
         let cfg = build(&v).expect("builds");
-        for (id, _, _) in ALLOCATION.iter().filter(|(b, _, _)| *b != EMISSION_BUCKET) {
+        for (id, _, _) in ALLOCATION.iter().filter(|(b, _, _)| {
+            *b != EMISSION_BUCKET && crate::tok1b_block0::protocol_holder_of(b).is_none()
+        }) {
             let at = holder_of(&v, id);
             let a = cfg
                 .accounts
@@ -1513,15 +1670,15 @@ mod tests {
         // The committed config moves (one signer replaced) but the account stays: the
         // address is no longer the factory's for that config.
         let mut v = fixture();
-        let at = holder_of(&v, "TREASURY");
-        let mut c = holder_config("TREASURY", 2);
+        let at = holder_of(&v, "RESERVE_A");
+        let mut c = holder_config("RESERVE_A", 2);
         c.signers[0] = kk(b"another signer");
         let c = c.normalized();
         v["pq_accounts"][&at]["config"] = book_config(&c);
         refused(&v, "is not the factory address");
         // Another salt for the same config: also another address.
         let mut v = fixture();
-        let at = holder_of(&v, "TREASURY");
+        let at = holder_of(&v, "RESERVE_A");
         v["pq_accounts"][&at]["user_salt"] = json!(h(&kk(b"other salt")));
         refused(&v, "is not the factory address");
     }
@@ -1529,21 +1686,36 @@ mod tests {
     #[test]
     fn a_holder_config_off_the_genesis_shape_is_refused() {
         type Bend = fn(&mut AccountConfig);
-        let bends: [(&str, Bend); 6] = [
+        let bends: [(&str, Bend); 9] = [
             ("mode must be HYBRID", |c| {
                 c.mode = Mode::PqOnly;
-                c.ecdsa_cosigner = [0u8; 20];
+                c.signer_cosigners.clear();
             }),
             ("3-of-5", |c| c.threshold = 2),
             ("3-of-5", |c| {
                 c.signers.pop();
+                c.signer_cosigners.pop();
             }),
-            ("3 hybrid guardians", |c| c.guardian_threshold = 1),
+            // Config V2: one guardian is never enough (owner round 5), refused by validate.
+            ("invalid PQ account config (14)", |c| {
+                c.guardian_threshold = 1
+            }),
             ("3 hybrid guardians", |c| {
                 c.guardians.pop();
                 c.guardian_cosigners.pop();
             }),
-            ("14 days", |c| c.recovery_delay = 13 * 86_400),
+            ("14 days", |c| c.recovery_delay = 15 * 86_400),
+            ("invalid PQ account config (9)", |c| {
+                c.recovery_delay = 13 * 86_400
+            }),
+            // A hybrid pair per signer: no missing, zero or shared co-signer.
+            ("invalid PQ account config (4)", |c| {
+                c.signer_cosigners.pop();
+            }),
+            ("invalid PQ account config (15)", |c| {
+                let first = c.signer_cosigners[0];
+                c.signer_cosigners[1] = first;
+            }),
         ];
         for (want, bend) in bends {
             let mut v = fixture();
@@ -1577,12 +1749,12 @@ mod tests {
         let at = holder_of(&v, "RESERVE_B");
         acct_mut(&mut v, &at)["storage"][h(&[0x77; 32])] = json!(h(&[1u8; 32]));
         refused(&v, "stored config is not the committed config");
-        // A pending recovery at genesis (slot 5).
+        // A pending recovery at genesis (slot 6, Config V2 layout).
         let mut v = fixture();
         let at = holder_of(&v, "RESERVE_B");
-        let mut five = [0u8; 32];
-        five[31] = 5;
-        acct_mut(&mut v, &at)["storage"][h(&five)] = json!(h(&[9u8; 32]));
+        let mut six = [0u8; 32];
+        six[31] = 6;
+        acct_mut(&mut v, &at)["storage"][h(&six)] = json!(h(&[9u8; 32]));
         refused(&v, "stored config is not the committed config");
     }
 
@@ -1644,7 +1816,7 @@ mod tests {
     fn every_funded_address_is_committed_and_every_commitment_funded() {
         // A holder with no pq_accounts entry.
         let mut v = fixture();
-        let at = holder_of(&v, "NODE_GRANT_POOL");
+        let at = holder_of(&v, "TEAM_VESTING");
         v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
         refused(&v, "is not a committed PQAccount");
         // A committed account that holds nothing.
@@ -1655,8 +1827,8 @@ mod tests {
         refused(&v, "holds no SALT in block 0");
         // A label that is not the bucket held.
         let mut v = fixture();
-        let at = holder_of(&v, "NODE_GRANT_POOL");
-        v["pq_accounts"][&at]["label"] = json!("TREASURY");
+        let at = holder_of(&v, "TEAM_VESTING");
+        v["pq_accounts"][&at]["label"] = json!("RESERVE_A");
         refused(&v, "committed for");
         // The pq_accounts section is required (format 2).
         let mut v = fixture();
@@ -1668,7 +1840,7 @@ mod tests {
         refused(&v, "not a tok1b-genesis-alloc/2 file");
         // Upper-case hex in a committed key hash is refused (one canonical spelling).
         let mut v = fixture();
-        let at = holder_of(&v, "NODE_GRANT_POOL");
+        let at = holder_of(&v, "TEAM_VESTING");
         let s0 = v["pq_accounts"][&at]["config"]["signers"][0]
             .as_str()
             .expect("hex")
@@ -1680,7 +1852,9 @@ mod tests {
 
     #[test]
     fn the_expected_storage_is_the_packed_layout() {
-        let c = holder_config("TREASURY", 2);
+        // Config V2 layout (chain#618 @9cbfd79e): slot 0 signers, 1 threshold|mode,
+        // 2 signerCosigners, 3 guardians, 4 guardianCosigners, 5 gThreshold|delay|nonce|init.
+        let c = holder_config("RESERVE_A", 2);
         let st = expected_storage(&c).expect("storage");
         let word = |n: u8| {
             let mut w = [0u8; 32];
@@ -1688,33 +1862,52 @@ mod tests {
             w
         };
         assert_eq!(st.get(&word(0)), Some(&word(5)), "5 signers");
-        assert_eq!(st.get(&word(2)), Some(&word(3)), "3 guardians");
-        assert_eq!(st.get(&word(3)), Some(&word(3)), "3 guardian co-signers");
+        assert_eq!(st.get(&word(2)), Some(&word(5)), "5 signer co-signers");
+        assert_eq!(st.get(&word(3)), Some(&word(3)), "3 guardians");
+        assert_eq!(st.get(&word(4)), Some(&word(3)), "3 guardian co-signers");
         let w1 = st.get(&word(1)).expect("slot 1");
         assert_eq!(w1[31], 3, "threshold");
         assert_eq!(w1[30], 1, "HYBRID");
-        assert_eq!(&w1[10..30], &c.ecdsa_cosigner, "co-signer");
-        let w4 = st.get(&word(4)).expect("slot 4");
-        assert_eq!(w4[31], 2, "guardian threshold");
+        assert!(
+            w1[..30].iter().all(|b| *b == 0),
+            "no co-signer in slot 1 (V2)"
+        );
+        let w5 = st.get(&word(5)).expect("slot 5");
+        assert_eq!(w5[31], 2, "guardian threshold");
         assert_eq!(
-            &w4[27..31],
+            &w5[27..31],
             &(14u32 * 86_400).to_be_bytes(),
             "recovery delay"
         );
-        assert_eq!(&w4[19..27], &1u64.to_be_bytes(), "config nonce 1");
-        assert_eq!(w4[18], 1, "initialized");
+        assert_eq!(&w5[19..27], &1u64.to_be_bytes(), "config nonce 1");
+        assert_eq!(w5[18], 1, "initialized");
         assert_eq!(
             st.len(),
-            5 + 5 + 3 + 3,
-            "slots 0-4 and the list elements, no other word"
+            6 + 5 + 5 + 3 + 3,
+            "slots 0-5 and the list elements, no other word"
         );
-        // Signer i sits at keccak256(slot 0) + i, in committed (sorted) order.
-        let base = U256::from_big_endian(&kk(&word(0)));
-        for (i, s) in c.signers.iter().enumerate() {
+        // Signer i sits at keccak256(slot 0) + i, its own co-signer at keccak256(slot 2) + i,
+        // in committed (sorted) order: the pairs stay paired.
+        let at = |slot: u8, i: usize| {
             let mut k = [0u8; 32];
-            (base + U256::from(i)).to_big_endian(&mut k);
-            assert_eq!(st.get(&k), Some(s));
+            (U256::from_big_endian(&kk(&word(slot))) + U256::from(i)).to_big_endian(&mut k);
+            k
+        };
+        for (i, (s, co)) in c.signers.iter().zip(&c.signer_cosigners).enumerate() {
+            assert_eq!(st.get(&at(0, i)), Some(s));
+            let mut w = [0u8; 32];
+            w[12..].copy_from_slice(co);
+            assert_eq!(st.get(&at(2, i)), Some(&w));
         }
+        // The layout table and the writer agree on every slot they share.
+        use crate::tok1b_pq::PQ_ACCOUNT_STORAGE_LAYOUT as L;
+        let slot_of = |label: &str| L.iter().find(|r| r.0 == label).map(|r| r.1);
+        assert_eq!(slot_of("_signers"), Some(0));
+        assert_eq!(slot_of("_signerCosigners"), Some(2));
+        assert_eq!(slot_of("_guardians"), Some(3));
+        assert_eq!(slot_of("_guardianCosigners"), Some(4));
+        assert_eq!(slot_of("_initialized"), Some(5));
+        assert_eq!(slot_of("pendingRecoveryHash"), Some(6));
     }
 
     /// REVIEWER-4 (2026-12-08): the registry is in block 0, sealed, with no genesis hash.
@@ -1746,6 +1939,272 @@ mod tests {
             .expect("acct")
             .remove("code");
         refused(&v, "no code");
+    }
+
+    // ── Owner decision 2026-12-08T15:30Z: protocol contracts hold their funds in block 0,
+    //    and every block-0 state write is validated against the ceremony book ──
+
+    #[test]
+    fn the_treasury_and_node_grant_pool_contracts_hold_their_buckets_in_block_0() {
+        let v = fixture();
+        let cfg = build(&v).expect("builds");
+        for (id, at) in [
+            ("TREASURY", TREASURY_AT),
+            ("NODE_GRANT_POOL", NODE_GRANT_POOL_AT),
+        ] {
+            let a = cfg
+                .accounts
+                .iter()
+                .find(|a| h(&a.address.0) == at)
+                .expect("protocol holder");
+            assert_eq!(
+                a.balance,
+                U256::from(bucket_grains(id).expect("bucket")),
+                "{id}"
+            );
+            assert!(
+                a.code.as_ref().is_some_and(|c| !c.is_empty()),
+                "{id} has code"
+            );
+            assert!(
+                v["pq_accounts"].get(at).is_none(),
+                "{id} is not a PQAccount"
+            );
+        }
+        // The other account-held buckets are PQAccounts.
+        for id in ["TEAM_VESTING", "RESERVE_A", "RESERVE_B", "RESERVE_C"] {
+            assert_eq!(v["pq_accounts"][&holder_of(&v, id)]["label"], json!(id));
+        }
+        // The allow-list is the owner's: two contracts, each on the keep list, each holding an
+        // account-held bucket of the generated allocation.
+        let list = crate::tok1b_block0::PROTOCOL_HOLDERS;
+        assert_eq!(
+            list.map(|p| (p.book_name, p.bucket)),
+            [
+                ("Treasury", "TREASURY"),
+                ("NodeGrantPool", "NODE_GRANT_POOL")
+            ]
+        );
+        for p in list {
+            assert!(KEEP_LIST.contains(&p.book_name));
+            assert!(bucket_grains(p.bucket).is_some() && p.bucket != EMISSION_BUCKET);
+        }
+    }
+
+    #[test]
+    fn a_protocol_bucket_held_by_anything_but_its_contract_is_refused() {
+        // Another contract named as the Treasury bucket's holder.
+        let mut v = fixture();
+        v["buckets"]["TREASURY"] = json!(NODE_GRANT_POOL_AT);
+        refused(&v, "must be held by the block-0 Treasury contract");
+        // A PQAccount holding the Treasury bucket.
+        let mut v = fixture();
+        v["buckets"]["TREASURY"] = json!(holder_of(&v, "RESERVE_A"));
+        refused(&v, "must be held by the block-0 Treasury contract");
+        // No NodeGrantPool in the book.
+        let mut v = fixture();
+        v["contracts"]
+            .as_object_mut()
+            .expect("book")
+            .remove("NodeGrantPool");
+        refused(&v, "must be held by the block-0 NodeGrantPool contract");
+    }
+
+    #[test]
+    fn a_company_bucket_held_by_a_protocol_contract_is_refused() {
+        // Only the allow-listed contract of a bucket may hold it; the company buckets sit in
+        // hybrid PQAccounts.
+        for at in [ENTRY_POINT_AT, VR2_AT, TREASURY_AT] {
+            let mut v = fixture();
+            v["buckets"]["RESERVE_A"] = json!(at);
+            refused(&v, "not on the allow-list for it");
+        }
+    }
+
+    #[test]
+    fn a_funded_address_outside_the_three_classes_is_refused() {
+        // A book contract that is not on the allow-list holds SALT.
+        let mut v = fixture();
+        acct_mut(&mut v, ENTRY_POINT_AT)["balance"] = json!("0x1");
+        refused(&v, "outside the genesis buckets");
+        // An allow-listed contract with one grain more than its bucket.
+        let mut v = fixture();
+        let g = bucket_grains("NODE_GRANT_POOL").expect("ngp") + 1;
+        acct_mut(&mut v, NODE_GRANT_POOL_AT)["balance"] = json!(format!("0x{g:x}"));
+        refused(&v, "bucket NODE_GRANT_POOL: holder balance");
+    }
+
+    #[test]
+    fn every_book_contract_runs_its_pinned_code() {
+        // A byte outside the immutable slot changed: refused.
+        let mut v = fixture();
+        let mut c = protocol_code(0xe1, [0xe1; 20]);
+        c[0] ^= 1;
+        acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&c));
+        refused(
+            &v,
+            "Treasury: runtime code does not match the reviewed compile",
+        );
+        // The immutable slot is a ceremony binding (checked by the GenesisCheck result), not
+        // part of the pin: another value builds.
+        let mut v = fixture();
+        acct_mut(&mut v, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, [0x42; 20])));
+        build(&v).expect("immutables are masked");
+        // Zero padding after the pinned length builds; another byte does not.
+        let mut v = fixture();
+        let mut c = protocol_code(0xe2, [0xe2; 20]);
+        c.extend_from_slice(&[0u8; 9]);
+        acct_mut(&mut v, NODE_GRANT_POOL_AT)["code"] = json!(h(&c));
+        build(&v).expect("zero padding");
+        c.push(1);
+        acct_mut(&mut v, NODE_GRANT_POOL_AT)["code"] = json!(h(&c));
+        refused(&v, "NodeGrantPool: code longer than the pinned");
+        // A non-funded book contract is pinned too.
+        let mut v = fixture();
+        acct_mut(&mut v, VR2_AT)["code"] = json!("0x6081");
+        refused(&v, "ValidatorRegistryV2: runtime code does not match");
+        // A book contract with no pin is refused.
+        let mut few = contract_pins();
+        few.retain(|p| p.name != "EntryPoint");
+        let p = Block0Pins {
+            pq: pq_pins(),
+            contracts: &few,
+        };
+        let e = config_from_alloc_pinned(&fixture().to_string(), &p)
+            .expect_err("no pin")
+            .to_string();
+        assert!(e.contains("EntryPoint: no compiled code pin"), "{e}");
+        // A name pinned twice is refused.
+        let mut twice = contract_pins();
+        twice.push(twice[0]);
+        let p = Block0Pins {
+            pq: pq_pins(),
+            contracts: &twice,
+        };
+        let e = config_from_alloc_pinned(&fixture().to_string(), &p)
+            .expect_err("twice")
+            .to_string();
+        assert!(e.contains("pinned twice"), "{e}");
+        // The compiled pins (empty until the dry run records them) refuse the allocation.
+        assert!(config_from_alloc(&fixture().to_string()).is_err());
+    }
+
+    #[test]
+    fn a_pin_with_malformed_immutable_ranges_is_refused() {
+        use crate::tok1b_block0::check_contract_pin;
+        let code = protocol_code(0xe1, [7; 20]);
+        let pin = |imm: &'static [(usize, usize)]| ContractPin {
+            name: "Treasury",
+            len: code.len(),
+            masked_keccak: kk(&protocol_code(0xe1, [0; 20])),
+            immutables: imm,
+        };
+        check_contract_pin(&code, &pin(PROTOCOL_IMMUTABLES)).expect("well formed");
+        for bad in [
+            &[(3usize, 20usize), (10, 4)][..],
+            &[(20, 10)][..],
+            &[(3, 0)][..],
+            &[(usize::MAX, 2)][..],
+        ] {
+            let e = check_contract_pin(&code, &pin(bad))
+                .expect_err("malformed")
+                .to_string();
+            assert!(e.contains("malformed"), "{e}");
+        }
+        let empty = ContractPin {
+            name: "Treasury",
+            len: 0,
+            masked_keccak: [0; 32],
+            immutables: &[],
+        };
+        let e = check_contract_pin(&code, &empty)
+            .expect_err("empty")
+            .to_string();
+        assert!(e.contains("the code pin is empty"), "{e}");
+    }
+
+    #[test]
+    fn the_compiled_block0_pins_are_empty_or_cover_every_book_name() {
+        let pins = crate::tok1b_block0::BLOCK0_CONTRACT_PINS;
+        for p in pins {
+            assert!(
+                KEEP_LIST.contains(&p.name),
+                "{} is on the keep list",
+                p.name
+            );
+            assert!(p.len > 0);
+        }
+        if !pins.is_empty() {
+            for name in KEEP_LIST
+                .iter()
+                .filter(|n| !["PQAccount", "PQAccountFactory"].contains(n))
+            {
+                assert_eq!(
+                    pins.iter().filter(|p| p.name == *name).count(),
+                    1,
+                    "{name} pinned once"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_codeless_account_with_storage_is_refused() {
+        let mut v = fixture();
+        acct_mut(&mut v, &format!("0x{}", "aa".repeat(20)))["storage"] =
+            json!({h(&vr2_slot(1)): h(&[1u8; 32])});
+        refused(&v, "a codeless account with storage");
+    }
+
+    #[test]
+    fn the_genesis_check_result_binds_the_exact_allocation() {
+        let alloc = fixture().to_string();
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |gc: Option<&str>, mode: BuildMode, a: &str| {
+            build_genesis_pinned(
+                a,
+                std::slice::from_ref(&p),
+                &inputs(),
+                mode,
+                Some(TRANSFERS_PASS),
+                gc,
+                &pins(),
+            )
+        };
+        let pass = genesis_check_pass(&alloc);
+        run(Some(&pass), BuildMode::Rehearsal, &alloc).expect("a PASS for this allocation builds");
+        let e = run(None, BuildMode::Rehearsal, &alloc)
+            .expect_err("none")
+            .to_string();
+        assert!(e.contains("no GenesisCheck result"), "{e}");
+        // A PASS for another allocation (one byte of whitespace differs).
+        let other = genesis_check_pass(&format!("{alloc} "));
+        let e = run(Some(&other), BuildMode::Rehearsal, &alloc)
+            .expect_err("other alloc")
+            .to_string();
+        assert!(e.contains("for another allocation"), "{e}");
+        for (bad, want) in [
+            (pass.replace("failures=0", "failures=1"), "not a PASS"),
+            (pass.replace("checks=53", "checks=0"), "not a PASS"),
+            (pass.replace("result=PASS", "result=FAIL"), "not a PASS"),
+            (pass.replace("schema=1", "schema=2"), "not schema 1"),
+            (format!("{pass}result=PASS\n"), "a repeated key"),
+            (format!("{pass}garbage\n"), "a malformed line"),
+        ] {
+            let e = run(Some(&bad), BuildMode::Rehearsal, &alloc)
+                .expect_err(want)
+                .to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        // The ceremony build has the same gate.
+        let mut f = fixture();
+        f["inputs_status"] = json!("final");
+        let fin = f.to_string();
+        let e = run(None, BuildMode::Ceremony, &fin)
+            .expect_err("none")
+            .to_string();
+        assert!(e.contains("no GenesisCheck result"), "{e}");
+        run(Some(&genesis_check_pass(&fin)), BuildMode::Ceremony, &fin).expect("ceremony PASS");
     }
 
     // ── per-genesis tables (genesis cut checklist, lead 2026-12-08T14:12:13Z) ──
@@ -1786,7 +2245,7 @@ mod tests {
         assert!(e.contains("MemberSBTv2"), "{e}");
         // The allocation is checked first.
         let mut bad = with_registry_and_sbt();
-        let at = holder_of(&bad, "TREASURY");
+        let at = holder_of(&bad, "RESERVE_A");
         bad["pq_accounts"].as_object_mut().expect("pq").remove(&at);
         assert!(genesis_tables_pinned(&bad.to_string(), DRY_HASH, &pins()).is_err());
     }

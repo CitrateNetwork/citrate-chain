@@ -12,6 +12,8 @@ anyhow = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
 sha3 = { workspace = true }
+# The GenesisCheck result binds the allocation file by sha256 (tok1b_block0).
+sha2 = "0.10"
 
 citrate-execution = { path = "../execution" }
 citrate-consensus = { path = "../consensus" }
