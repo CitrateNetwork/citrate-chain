@@ -470,17 +470,30 @@ mod tests {
         assert_eq!(s.in_flight(), 0);
     }
 
-    /// A source already at its own share never evicts anyone.
+    /// A source already at its own share never evicts anyone: fill the cap
+    /// with 4 aggregates x 2 /24s x 8 hosts (each /24 and each /16 full).
     #[test]
     fn a_source_at_its_share_cannot_evict() {
         let s = HandshakeSlots::default();
-        let held = fill(&s, false);
-        // 1.0.0.1 already holds MAX_PER_IP slots.
+        let mut held = Vec::new();
+        for a in 1u8..=4 {
+            for c in 0u8..2 {
+                for host in 1..=u8::try_from(MAX_PER_PREFIX).expect("fits") {
+                    held.push(s.try_acquire(v4(a, 0, c, host)).expect("slot"));
+                }
+            }
+        }
+        assert_eq!(s.in_flight(), MAX_INFLIGHT);
         assert_eq!(
-            s.try_acquire(v4(1, 0, 0, 1)).err(),
-            Some(SlotRefusal::PerIp)
+            s.try_acquire(v4(1, 0, 0, 200)).err(),
+            Some(SlotRefusal::PerPrefix)
+        );
+        assert_eq!(
+            s.try_acquire(v4(1, 0, 9, 1)).err(),
+            Some(SlotRefusal::PerAggregate)
         );
         assert!(held.iter().all(|slot| !slot.is_evicted()));
+        assert_eq!(s.in_flight(), MAX_INFLIGHT);
     }
 
     #[test]
