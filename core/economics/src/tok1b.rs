@@ -944,6 +944,10 @@ mod tests {
     const VR2_SEALED_WORD: &str =
         "0x0000000000000000000000010000000000000000000000000000000000000000";
 
+    /// PQAccount implementation storage: `_initialized` = true (slot 5, byte 13 = word index 18).
+    const IMPL_LOCKED_WORD: &str =
+        "0x0000000000000000000000000000000000000100000000000000000000000000";
+
     fn vr2_slot(n: u8) -> [u8; 32] {
         let mut w = [0u8; 32];
         w[31] = n;
@@ -1254,7 +1258,8 @@ mod tests {
             "code": format!("0x{}", hex::encode(crate::genesis::ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE))}),
         );
         accounts.push(
-            json!({"address": h(&IMPL_AT), "balance": "0x0", "nonce": 1, "code": h(IMPL_CODE)}),
+            json!({"address": h(&IMPL_AT), "balance": "0x0", "nonce": 1, "code": h(IMPL_CODE),
+                "storage": {h(&vr2_slot(5)): IMPL_LOCKED_WORD}}),
         );
         accounts.push(json!({"address": h(&FACTORY_AT), "balance": "0x0", "nonce": 1, "code": h(FACTORY_CODE)}));
         accounts.push(
@@ -1934,6 +1939,36 @@ mod tests {
         *padded.last_mut().expect("byte") = 1;
         acct_mut(&mut v, &at)["code"] = json!(h(&padded));
         refused(&v, "is not the PQAccount clone");
+    }
+
+    #[test]
+    fn the_implementation_must_be_locked_in_block_0() {
+        // PQ-ACCOUNTS sharp-edges (17:23Z): the implementation's constructor locks it.
+        let mut v = fixture();
+        acct_mut(&mut v, &h(&IMPL_AT))
+            .as_object_mut()
+            .expect("acct")
+            .remove("storage");
+        refused(&v, "implementation is not locked");
+        let mut v = fixture();
+        acct_mut(&mut v, &h(&IMPL_AT))["storage"][h(&vr2_slot(0))] = json!(h(&[1u8; 32]));
+        refused(&v, "implementation is not locked");
+        let mut v = fixture();
+        acct_mut(&mut v, &h(&IMPL_AT))["storage"] = json!({h(&vr2_slot(5)):
+            "0x0000000000000000000000000000000000000000000000000000000000000001"});
+        refused(&v, "implementation is not locked");
+    }
+
+    #[test]
+    fn an_uncommitted_pq_account_clone_is_refused() {
+        // A clone of the implementation that no pq_accounts entry commits (PQ-ACCOUNTS
+        // sharp-edges): an unlisted code account.
+        let v = with_account(
+            fixture(),
+            json!({"address": format!("0x{}", "c7".repeat(20)), "balance": "0x0", "nonce": 1,
+                   "code": h(&clone_runtime_code(&IMPL_AT))}),
+        );
+        refused(&v, "neither a bucket holder");
     }
 
     #[test]

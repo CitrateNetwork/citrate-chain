@@ -64,6 +64,10 @@ pub const BOOK_VALIDATOR_REGISTRY: &str = "ValidatorRegistryV2";
 /// Book name of the membership mint contract (the 1 MiB tx-size exemption, SD-3).
 pub const BOOK_MEMBERSHIP_MINT: &str = "MemberSBTv2";
 
+/// `_initialized` of `PQAccount` (Config V2 layout): slot 5, byte 13.
+pub const IMPLEMENTATION_INITIALIZED_SLOT: u64 = 5;
+pub const IMPLEMENTATION_INITIALIZED_BYTE: usize = 13;
+
 /// Length of the Solady ERC-1167 clone runtime the factory deploys at every account.
 pub const CLONE_RUNTIME_LEN: usize = 44;
 
@@ -292,7 +296,7 @@ pub fn expected_storage(cfg: &AccountConfig) -> Result<BTreeMap<[u8; 32], [u8; 3
     Ok(out)
 }
 
-/// `forge inspect PQAccount storageLayout` at chain#618 @9cbfd79e (forge 1.9.0, solc 0.8.36),
+/// `forge inspect PQAccount storageLayout` at chain#618 @9cbfd79e and again @235bcd71 (forge 1.9.0, solc 0.8.36),
 /// as (label, slot, byte offset): the positions [`expected_storage`] writes. A layout change
 /// in #618 must change this table and the function together (the dry run re-reads it).
 pub const PQ_ACCOUNT_STORAGE_LAYOUT: [(&str, u64, usize); 12] = [
@@ -341,6 +345,21 @@ pub fn check_pq_holders(
         .and_then(|a| a.code.as_deref())
         .ok_or_else(|| invalid("the PQAccount implementation has no code"))?;
     let impl_code = pinned_prefix(impl_code, &pins.implementation, BOOK_IMPLEMENTATION)?;
+    // The implementation is locked: its constructor sets `_initialized` (slot 5, byte 13), so
+    // nobody can initialize the implementation itself. An implementation written into block 0
+    // as state rather than deployed by the ceremony would lack it (PQ-ACCOUNTS sharp-edges,
+    // 2026-12-08T17:23Z). Its storage is exactly that word.
+    let impl_storage = code_of(accounts, &implementation)
+        .map(|a| a.storage.as_slice())
+        .unwrap_or(&[]);
+    let mut locked = [0u8; 32];
+    locked[31 - IMPLEMENTATION_INITIALIZED_BYTE] = 1;
+    if impl_storage != [(slot(IMPLEMENTATION_INITIALIZED_SLOT), locked)] {
+        return Err(invalid(
+            "the PQAccount implementation is not locked in block 0 (storage must be exactly \
+             _initialized = true at slot 5 byte 13)",
+        ));
+    }
     let factory_code = code_of(accounts, &factory)
         .and_then(|a| a.code.as_deref())
         .ok_or_else(|| invalid("the PQAccountFactory has no code"))?;
