@@ -676,6 +676,7 @@ async fn handle_inbound(
     let mut reasm = Reassembler::default();
     let (shutdown_r, closed_r) = peer.shutdown_handles();
     let mut msg_count = 0u32;
+    let mut frag_frames = 0u32;
     let mut window_start = std::time::Instant::now();
     const MAX_MSGS_PER_SEC: u32 = 200;
     loop {
@@ -693,12 +694,7 @@ async fn handle_inbound(
         if window_start.elapsed() > std::time::Duration::from_secs(1) {
             window_start = std::time::Instant::now();
             msg_count = 0;
-        }
-        msg_count = msg_count.saturating_add(1);
-        if msg_count > MAX_MSGS_PER_SEC {
-            warn!("rate limit exceeded from {} — closing", addr);
-            peer_manager.remove_peer_if_current(&remote_id, &peer).await;
-            break;
+            frag_frames = 0;
         }
         match frame {
             Ok(bytes) => {
@@ -714,6 +710,20 @@ async fn handle_inbound(
                 } else {
                     bytes.to_vec()
                 };
+                // Rate limit (protocol 1.4): a fragment frame counts against its own budget, a
+                // whole message against MAX_MSGS_PER_SEC, so one fragmented message is one message.
+                let over = if fragment::is_fragment_frame(&plaintext) {
+                    frag_frames = frag_frames.saturating_add(1);
+                    frag_frames > fragment::MAX_FRAGMENT_FRAMES_PER_SEC
+                } else {
+                    msg_count = msg_count.saturating_add(1);
+                    msg_count > MAX_MSGS_PER_SEC
+                };
+                if over {
+                    warn!("rate limit exceeded from {} — closing", addr);
+                    peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                    break;
+                }
                 // SECURITY (C-01 network variant): decode_inbound strips any
                 // peer-asserted `ecdsa_verified` flag at the deserialization
                 // boundary, so a gossiped tx can never claim a verification
@@ -967,6 +977,7 @@ async fn handle_outbound(
         let mut reasm = Reassembler::default();
         let (shutdown_r, closed_r) = peer.shutdown_handles();
         let mut msg_count = 0u32;
+        let mut frag_frames = 0u32;
         let mut window_start = std::time::Instant::now();
         const MAX_MSGS_PER_SEC: u32 = 200;
         loop {
@@ -984,12 +995,7 @@ async fn handle_outbound(
             if window_start.elapsed() > std::time::Duration::from_secs(1) {
                 window_start = std::time::Instant::now();
                 msg_count = 0;
-            }
-            msg_count = msg_count.saturating_add(1);
-            if msg_count > MAX_MSGS_PER_SEC {
-                warn!("rate limit exceeded from {} — closing", addr);
-                peer_manager.remove_peer_if_current(&remote_id, &peer).await;
-                break;
+                frag_frames = 0;
             }
             match frame {
                 Ok(bytes) => {
@@ -1005,6 +1011,20 @@ async fn handle_outbound(
                     } else {
                         bytes.to_vec()
                     };
+                    // Rate limit (protocol 1.4): a fragment frame counts against its own budget, a
+                    // whole message against MAX_MSGS_PER_SEC, so one fragmented message is one message.
+                    let over = if fragment::is_fragment_frame(&plaintext) {
+                        frag_frames = frag_frames.saturating_add(1);
+                        frag_frames > fragment::MAX_FRAGMENT_FRAMES_PER_SEC
+                    } else {
+                        msg_count = msg_count.saturating_add(1);
+                        msg_count > MAX_MSGS_PER_SEC
+                    };
+                    if over {
+                        warn!("rate limit exceeded from {} — closing", addr);
+                        peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                        break;
+                    }
                     // SECURITY (C-01 network variant): sanitize at decode.
                     match inbound_message(&mut reasm, &plaintext) {
                         Ok(Some(msg)) => {

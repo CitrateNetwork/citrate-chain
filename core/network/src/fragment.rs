@@ -30,8 +30,8 @@ use crate::protocol::{NetworkMessage, MAX_INBOUND_MESSAGE_BYTES};
 /// Largest message the reader reassembles (the 1 MiB inbound decode cap).
 pub const MAX_REASSEMBLED_BYTES: usize = MAX_INBOUND_MESSAGE_BYTES as usize;
 
-/// Bytes of a serialized `Fragment` around its data: enum tag (4) + seq (4) + index (2)
-/// + count (2) + total_len (4) + data length prefix (8) = 24 with bincode fixint.
+/// Bytes of a serialized `Fragment` around its data with bincode fixint: the enum tag (4),
+/// seq (4), index (2), count (2), total_len (4) and the data length prefix (8), 24 in all.
 /// Checked against bincode in the tests.
 pub const FRAGMENT_HEADER_LEN: usize = 24;
 
@@ -40,6 +40,35 @@ pub const FRAGMENT_DATA_LEN: usize = MAX_NOISE_PLAINTEXT_LEN - FRAGMENT_HEADER_L
 
 /// Most fragments one message can have.
 pub const MAX_FRAGMENTS: usize = MAX_REASSEMBLED_BYTES.div_ceil(FRAGMENT_DATA_LEN);
+
+/// Most fragment frames a connection may deliver per second (about 10 MiB/s of reassembled
+/// messages, ten full-size ones). Counted apart from the per-connection message limit, so a
+/// fragmented message costs one message there, not up to [`MAX_FRAGMENTS`].
+pub const MAX_FRAGMENT_FRAMES_PER_SEC: u32 = 160;
+
+/// Whether a decrypted plaintext is a [`NetworkMessage::Fragment`] (bincode fixint: the
+/// first 4 bytes are the little-endian variant index).
+pub fn is_fragment_frame(plaintext: &[u8]) -> bool {
+    use std::sync::OnceLock;
+    static TAG: OnceLock<[u8; 4]> = OnceLock::new();
+    let tag = TAG.get_or_init(|| {
+        let probe = NetworkMessage::Fragment {
+            seq: 0,
+            index: 0,
+            count: 0,
+            total_len: 0,
+            data: Vec::new(),
+        };
+        let mut t = [0u8; 4];
+        if let Ok(b) = bincode::serialize(&probe) {
+            if let Some(head) = b.get(..4) {
+                t.copy_from_slice(head);
+            }
+        }
+        t
+    });
+    plaintext.get(..4) == Some(tag.as_slice())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FragmentError {
@@ -153,7 +182,9 @@ impl Reassembler {
             if self.cur.is_some() {
                 return Err(FragmentError::Interleaved);
             }
-            let mut buf = Vec::with_capacity(FRAGMENT_DATA_LEN);
+            // total is checked against MAX_REASSEMBLED_BYTES above, so this reserves at
+            // most 1 MiB once (no doubling past it).
+            let mut buf = Vec::with_capacity(total);
             buf.extend_from_slice(&data);
             self.cur = Some(Partial {
                 seq,
@@ -205,6 +236,15 @@ mod tests {
 
     fn payload(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn fragment_frames_are_recognised_by_tag() {
+        let f = split(&payload(70_000), 3).unwrap();
+        assert!(is_fragment_frame(&bincode::serialize(&f[0]).unwrap()));
+        let ping = NetworkMessage::Ping { nonce: 1 };
+        assert!(!is_fragment_frame(&bincode::serialize(&ping).unwrap()));
+        assert!(!is_fragment_frame(&[]));
     }
 
     #[test]
