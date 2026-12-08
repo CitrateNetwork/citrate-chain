@@ -12,6 +12,27 @@ import {PQAccount} from "../../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../../src/aa/pq/PQAccountFactory.sol";
 import {MLDSA65} from "../../../src/aa/pq/MLDSA65.sol";
 import {MLDSA65TestOracle, PQTestKeys} from "./PQTestKeys.sol";
+import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import {ERC1155} from "@openzeppelin/contracts/token/ERC1155/ERC1155.sol";
+
+contract TestERC721 is ERC721("T", "T") {
+    function safeMintTo(address to, uint256 id) external {
+        _safeMint(to, id);
+    }
+}
+
+contract TestERC1155 is ERC1155("") {
+    function mintTo(address to, uint256 id, uint256 n) external {
+        _mint(to, id, n, "");
+    }
+
+    function mintBatchTo(address to) external {
+        uint256[] memory ids = new uint256[](1);
+        uint256[] memory ns = new uint256[](1);
+        (ids[0], ns[0]) = (8, 2);
+        _mintBatch(to, ids, ns, "");
+    }
+}
 
 /// ADR_PQ_ACCOUNTS_2026-12-07: PQAccount + PQAccountFactory.
 contract PQAccountTest is Test {
@@ -263,6 +284,10 @@ contract PQAccountTest is Test {
         for (uint256 i = 0; i < c.guardians.length; ++i) {
             b.guardians[i] = c.guardians[i];
         }
+        b.guardianCosigners = new address[](c.guardianCosigners.length);
+        for (uint256 i = 0; i < c.guardianCosigners.length; ++i) {
+            b.guardianCosigners[i] = c.guardianCosigners[i];
+        }
     }
 
     function _expectInvalid(PQAccount.Config memory b, uint256 code) internal {
@@ -409,6 +434,40 @@ contract PQAccountTest is Test {
         assertEq(a.isValidSignature(m, raw), bytes4(0xffffffff), "unwrapped hash");
         bytes memory userop = abi.encode(_pq(so, _idx(0), CTX_USEROP, a.erc1271Digest(m)), bytes(""));
         assertEq(a.isValidSignature(m, userop), bytes4(0xffffffff), "UserOp context");
+    }
+
+    /// PQB-13: malformed signature bytes give the ERC-1271 "invalid" word and
+    /// SIG_VALIDATION_FAILED, never a revert.
+    function test_malformed_signature_is_invalid_not_a_revert() public {
+        (PQAccount.Config memory c,,) = _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _none(), 0);
+        PQAccount a = _deploy(c, 0);
+        bytes[3] memory junk = [bytes(""), bytes(hex"0102"), abi.encode(uint256(0x40), uint256(type(uint64).max))];
+        for (uint256 i = 0; i < junk.length; ++i) {
+            assertEq(a.isValidSignature(keccak256("m"), junk[i]), bytes4(0xffffffff));
+            PackedUserOperation memory op = _op(a, "");
+            op.signature = junk[i];
+            assertEq(_validate(a, op), 1);
+        }
+    }
+
+    /// PQB-10: a PQAccount can receive ERC-721 / ERC-1155 safe transfers (SBT mints)
+    /// and reports the interfaces it implements.
+    function test_token_receivers_and_erc165() public {
+        (PQAccount.Config memory c,,) = _cfg(_seeds(1), 1, PQAccount.Mode.HYBRID, _none(), 0);
+        PQAccount a = _deploy(c, 0);
+        TestERC721 nft = new TestERC721();
+        nft.safeMintTo(address(a), 1);
+        assertEq(nft.ownerOf(1), address(a));
+        TestERC1155 multi = new TestERC1155();
+        multi.mintTo(address(a), 7, 3);
+        assertEq(multi.balanceOf(address(a), 7), 3);
+        multi.mintBatchTo(address(a));
+        assertEq(multi.balanceOf(address(a), 8), 2);
+        assertTrue(a.supportsInterface(0x01ffc9a7), "ERC-165");
+        assertTrue(a.supportsInterface(0x150b7a02), "ERC-721 receiver");
+        assertTrue(a.supportsInterface(0x4e2312e0), "ERC-1155 receiver");
+        assertTrue(a.supportsInterface(0x1626ba7e), "ERC-1271");
+        assertFalse(a.supportsInterface(0xffffffff));
     }
 
     // ------------------------------------------------------------ rotation
