@@ -96,6 +96,17 @@ where
     },
     #[error("final polynomial length mismatch: expected {expected}, got {got}")]
     FinalPolyLengthMismatch { expected: usize, got: usize },
+    /// The batching coefficients do not number one per claimed evaluation (CITRATE PATCH 0001).
+    ///
+    /// Both counts derive from the claims the verifier was handed, so reaching this means the
+    /// coefficients and the claims came from different inputs.
+    #[error("batching coefficient count mismatch: expected {expected}, got {got}")]
+    BatchCoefficientCountMismatch {
+        /// Claimed-evaluation count of the claims.
+        expected: usize,
+        /// Coefficient count supplied.
+        got: usize,
+    },
     /// The instance is configured with zero queries.
     ///
     /// - The query loop never runs, so any final polynomial would be accepted.
@@ -515,8 +526,10 @@ impl<M> FriParameters<M> {
 /// - `challenger`: The Fiat-Shamir challenger.
 /// - `commitments_with_opening_points`: A vector of joint commitments to collections of matrices
 ///   and openings of those matrices at a collection of points.
-/// - `alpha`: The challenge batching every claimed opening into one low-degree claim.
-///   The caller draws it, against a transcript that binds the claims it batches.
+/// - `coefficients`: The coefficients batching every claimed opening into one low-degree claim,
+///   one per claimed evaluation in commitment, matrix, point and column order (CITRATE PATCH
+///   0001: independent coefficients instead of the powers of one `alpha`).
+///   The caller draws them, against a transcript that binds the claims they batch.
 ///   This function runs inside a bracket the caller opens around it.
 // The argument list is the protocol's own shape.
 // Grouping any of it into a struct would move the same fields behind another name.
@@ -532,7 +545,7 @@ pub fn verify_fri<Folding, Val, Challenge, InputMmcs, FriMmcs, Challenger>(
         TwoAdicMultiplicativeCoset<Val>,
     >],
     input_mmcs: &InputMmcs,
-    alpha: Challenge,
+    coefficients: &[Challenge],
 ) -> Result<(), FriError<FriMmcs::Error, InputMmcs::Error>>
 where
     Val: TwoAdicField + PrimeField64,
@@ -778,7 +791,7 @@ where
         log_global_max_height,
         &indices,
         &proof.input_openings,
-        alpha,
+        coefficients,
         input_mmcs,
         commitments_with_opening_points,
     )?;
@@ -1128,7 +1141,8 @@ where
 /// global max height, shift the indices down to compensate.
 ///
 /// We combine the functions by mapping each function and opening point pair to `(f(z) - f(x))/(z - x)`
-/// and then combining functions of the same degree using the challenge alpha.
+/// and then combining functions of the same degree with one independent coefficient per
+/// (function, opening point) pair (CITRATE PATCH 0001).
 ///
 /// ## Arguments:
 /// - `params`: The FRI parameters.
@@ -1136,7 +1150,7 @@ where
 /// - `indices`: The index at which to open the functions, one per query.
 /// - `input_openings`: One multi-opening per input batch, containing the opened
 ///   values of every query for a collection of matrices along with one shared proof.
-/// - `alpha`: The challenge used to combine the functions.
+/// - `coefficients`: The coefficients used to combine the functions, one per claimed evaluation.
 /// - `input_mmcs`: The input multi-matrix commitment scheme.
 /// - `commitments_with_opening_points`: A vector of joint commitments to collections of matrices
 ///   and openings of those matrices at a collection of points.
@@ -1147,7 +1161,7 @@ pub fn open_inputs<Val, Challenge, InputMmcs, FriMmcs>(
     log_global_max_height: usize,
     indices: &[usize],
     input_openings: &[BatchMultiOpening<Val, InputMmcs>],
-    alpha: Challenge,
+    coefficients: &[Challenge],
     input_mmcs: &InputMmcs,
     commitments_with_opening_points: &[CommitmentWithOpeningPoints<
         Challenge,
@@ -1317,31 +1331,31 @@ where
     }
     let mut inverse_denominators = batch_multiplicative_inverse(&denominators).into_iter();
 
-    // Within one `log_height`, the powers of `alpha` form a ladder that advances once per opened
-    // column, walking (batch, matrix, point, column) in a fixed order. The column counts come from
-    // the claimed evaluations, which `verify_multi_batch` above has already bound every opened row
-    // to, so the ladder is the same for every query.
+    // CITRATE PATCH 0001: one ladder of coefficients, advancing once per opened column across
+    // every height, walking (batch, matrix, point, column) in a fixed order. The column counts
+    // come from the claimed evaluations, which `verify_multi_batch` above has already bound every
+    // opened row to, so the ladder is the same for every query.
     //
     // Writing `off` for the ladder position at which an opening point starts, that point contributes
     //
-    //     sum_i alpha^(off + i) * (p_i(z) - p_i(x)) / (z - x).
+    //     sum_i c_(off + i) * (p_i(z) - p_i(x)) / (z - x).
     //
     // The `p_i(z)` half depends only on the claimed values, so it is shared across all queries. The
-    // remaining `p_i(x)` half is a dot product of extension-field powers against an authenticated
-    // base-field row. This mirrors how the prover builds the same combination in `TwoAdicFriPcs`.
+    // remaining `p_i(x)` half is a dot product of extension-field coefficients against an
+    // authenticated base-field row. This mirrors how the prover builds the same combination in
+    // `TwoAdicFriPcs`.
     let opening_points = || {
         commitments_with_opening_points.iter().flat_map(
             |CommitmentOpening { matrices: mats, .. }| {
                 mats.iter().flat_map(
                     |MatrixOpening {
-                         domain: mat_domain,
                          points: mat_points_and_values,
+                         ..
                      }| {
-                        let log_height = log2_strict_usize(mat_domain.size()) + params.log_blowup;
                         mat_points_and_values.iter().map(
-                            move |PointOpening {
-                                      values: ps_at_z, ..
-                                  }| (log_height, ps_at_z),
+                            |PointOpening {
+                                 values: ps_at_z, ..
+                             }| ps_at_z,
                         )
                     },
                 )
@@ -1349,24 +1363,24 @@ where
         )
     };
 
-    // The longest ladder over all heights bounds how many powers of alpha are ever needed.
-    let mut ladder_lens = BTreeMap::<usize, usize>::new();
-    for (log_height, ps_at_z) in opening_points() {
-        *ladder_lens.entry(log_height).or_insert(0) += ps_at_z.len();
+    // The ladder must use every coefficient exactly once. Both counts derive from the claims,
+    // so a mismatch is a caller bug; it is rejected rather than indexed out of bounds.
+    let ladder_len: usize = opening_points().map(|ps_at_z| ps_at_z.len()).sum();
+    if ladder_len != coefficients.len() {
+        return Err(FriError::BatchCoefficientCountMismatch {
+            expected: ladder_len,
+            got: coefficients.len(),
+        });
     }
-    let alpha_powers = alpha
-        .powers()
-        .collect_n(ladder_lens.into_values().max().unwrap_or(0));
 
-    // For each opening point, its ladder start and `sum_i alpha^(off + i) * p_i(z)`.
-    let mut ladder_offsets = BTreeMap::<usize, usize>::new();
+    // For each opening point, its ladder start and `sum_i c_(off + i) * p_i(z)`.
+    let mut ladder = 0usize;
     let point_reductions: Vec<(usize, Challenge)> = opening_points()
-        .map(|(log_height, ps_at_z)| {
-            let offset = ladder_offsets.entry(log_height).or_insert(0);
-            let start = *offset;
-            *offset += ps_at_z.len();
+        .map(|ps_at_z| {
+            let start = ladder;
+            ladder += ps_at_z.len();
             let sum_at_z = dot_product(
-                alpha_powers[start..*offset].iter().copied(),
+                coefficients[start..ladder].iter().copied(),
                 ps_at_z.iter().copied(),
             );
             (start, sum_at_z)
@@ -1409,8 +1423,8 @@ where
                         .entry(log_height) // Get a mutable reference to the entry.
                         .or_insert(Challenge::ZERO);
 
-                    // For each opening point, combine this matrix's polynomials with the powers of
-                    // alpha at that point's ladder position, map the combination through
+                    // For each opening point, combine this matrix's polynomials with the
+                    // coefficients at that point's ladder position, map the combination through
                     // `(f(z) - f(x))/(z - x)` and add it to the reduced opening for this log_height.
                     for (
                         point,
@@ -1446,7 +1460,7 @@ where
                         // x, z were sent by the verifier.
                         // ps_at_z was sent to the verifier and we are using fri to prove it is correct.
                         let sum_at_x = Challenge::batched_linear_combination(
-                            &alpha_powers[offset..offset + mat_opening.len()],
+                            &coefficients[offset..offset + mat_opening.len()],
                             mat_opening,
                         );
                         *ro += (sum_at_z - sum_at_x) * quotient;

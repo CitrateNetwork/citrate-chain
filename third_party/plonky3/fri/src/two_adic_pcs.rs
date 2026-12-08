@@ -585,40 +585,27 @@ where
         /*
 
         A quick rundown of the optimizations in this function:
-        We are trying to compute sum_i alpha^i * (p(X) - y)/(X - z),
-        for each z an opening point, y = p(z). Each p(X) is given as evaluations in bit-reversed order
+        We are trying to compute sum_j c_j * (p_j(X) - y_j)/(X - z_j),
+        for each z an opening point, y = p(z), and c_j an independent batching coefficient per
+        (function, opening point) pair (CITRATE PATCH 0001; upstream uses the powers of one alpha).
+        Each p(X) is given as evaluations in bit-reversed order
         in the columns of the matrices. y is computed by barycentric interpolation.
-        X and p(X) are in the base field; alpha, y and z are in the extension.
+        X and p(X) are in the base field; c, y and z are in the extension.
         The primary goal is to minimize extension multiplications.
-
-        - Instead of computing all alpha^i, we just compute alpha^i for i up to the largest width
-        of a matrix, then multiply by an "alpha offset" when accumulating.
-              a^0 x0 + a^1 x1 + a^2 x2 + a^3 x3 + ...
-            = ( a^0 x0 + a^1 x1 ) + a^2 ( a^0 x2 + a^1 x3 ) + ...
-            (see `alpha_pows`, `alpha_pow_offset`, `num_reduced`)
-        For the first point a matrix is opened at, the offset is multiplied into the powers of
-        alpha the matrix is compressed with, so those rows need no separate multiplication.
-            (see `offset_alpha_powers`)
 
         - For each unique point z, we precompute 1/(X-z) for the largest subgroup opened at this point.
         Since we compute it in bit-reversed order, smaller subgroups can simply truncate the vector.
             (see `inv_denoms`)
 
-        - Then, for each matrix (with columns p_i) and opening point z, we want:
+        - Then, for each matrix (with columns p_i), opening point z and that point's coefficients c_i:
             for each row (corresponding to subgroup element X):
-                reduced[X] += alpha_offset * sum_i [ alpha^i * inv_denom[X] * (p_i[X] - y[i]) ]
+                reduced[X] += inv_denom[X] * [ sum_i [ c_i * y[i] ] - sum_i [ c_i * p_i[X] ] ]
 
-            We can factor out inv_denom, and expand what's left:
-                reduced[X] += alpha_offset * inv_denom[X] * sum_i [ alpha^i * p_i[X] - alpha^i * y[i] ]
-
-            And separate the sum:
-                reduced[X] += alpha_offset * inv_denom[X] * [ sum_i [ alpha^i * p_i[X] ] - sum_i [ alpha^i * y[i] ] ]
-
-            And now the last sum doesn't depend on X, so we can precompute that for the matrix, too.
+            The first sum doesn't depend on X, so we precompute it for the matrix and point.
             So the hot loop (that depends on both X and i) is just:
-                sum_i [ alpha^i * p_i[X] ]
+                sum_i [ c_i * p_i[X] ]
 
-            with alpha^i an extension, p_i[X] a base
+            with c_i an extension, p_i[X] a base
 
         */
 
@@ -660,12 +647,11 @@ where
             }
         }
 
-        // Find the maximum height and the maximum width of matrices in the batch.
-        // These do not need to correspond to the same matrix.
-        let (global_max_height, global_max_width) = mats_and_points
+        // Find the maximum height of matrices in the batch.
+        let global_max_height = mats_and_points
             .iter()
-            .flat_map(|(mats, _)| mats.iter().map(|m| (m.height(), m.width())))
-            .reduce(|(hmax, wmax), (h, w)| (hmax.max(h), wmax.max(w)))
+            .flat_map(|(mats, _)| mats.iter().map(|m| m.height()))
+            .max()
             .expect("No Matrices Supplied?");
         let log_global_max_height = log2_strict_usize(global_max_height);
 
@@ -760,53 +746,43 @@ where
         // Bind every claimed evaluation, in commitment, matrix and point order.
         transcript.claimed_openings(&all_opened_values);
 
-        // Grind, then draw the challenge that batches the claims just bound.
+        // Grind, then draw the coefficients that batch the claims just bound.
         //
-        // Why: the witness commits the prover to those openings before it learns the challenge.
-        // Hunting for a challenge that makes a false batched claim look low degree costs
+        // Why: the witness commits the prover to those openings before it learns the coefficients.
+        // Hunting for coefficients that make a false batched claim look low degree costs
         // `2^batch_proof_of_work_bits` work per candidate.
         //
-        // Soundness error: at minimum `k/|EF|`, over the linear combination
+        // CITRATE PATCH 0001 (independent batching coefficients): upstream batches with the
+        // powers of one challenge `alpha`, a degree-(k-1) parameterized curve whose
+        // proximity-gap error carries a factor (k - 1), where `k` counts every
+        // (function, opening point) pair. Here every pair gets its own coefficient:
         //
-        //     sum_i alpha^i * (f_i(zeta) - f_i(x)) / (zeta - x)
+        //     sum_j c_j * (f_j(zeta_j) - f_j(x)) / (zeta_j - x),   c_0 = 1, c_1..c_{k-1} uniform
         //
-        // where `k` counts every (function, opening point) pair.
-        // For a univariate STARK that is twice the trace width plus the quotient chunk count.
-        //
-        // This site's error grows with the batch, unlike the query phase's.
-        // On a wide instance over a small field it is what limits proven soundness.
-        let (alpha, batch_pow_witness) = transcript.batch_phase();
+        // which is a uniform point of an affine space, so the error is that of one line
+        // ([BCI+20] Theorem 1.6), with no factor of the batch size.
+        // The derivation is in docs/precompiles/STARK_SOUNDNESS.md.
+        let (coefficients, batch_pow_witness) = transcript.batch_phase();
         // A zero difficulty still occupies a slot in the proof, keeping its shape fixed.
         let batch_pow_witness = batch_pow_witness.unwrap_or(Val::ZERO);
-
-        // We precompute the packed powers of alpha once, up to the widest matrix. Each matrix
-        // compresses its rows (`rowwise_packed_dot_product`) against a prefix of these powers,
-        // scaled by the alpha offset of the first point it is opened at (see
-        // `offset_alpha_powers`); the per-opening combination below unpacks `alpha`'s powers
-        // lazily via `alpha.powers()`, so we never materialize a full unpacked copy.
-        let packed_alpha_powers =
-            Challenge::ExtensionPacking::packed_ext_powers_capped(alpha, global_max_width)
-                .collect_vec();
 
         // Now that we have sent the openings to the verifier, it remains to prove
         // that those openings are correct.
 
         // Given a low degree polynomial `f(x)` with claimed evaluation `f(zeta)`, we can check
         // that `f(zeta)` is correct by doing a low degree test on `(f(zeta) - f(x))/(zeta - x)`.
-        // We will use `alpha` to batch together both different claimed openings `zeta` and
+        // The coefficients batch together both different claimed openings `zeta` and
         // different polynomials `f` whose evaluation vectors have the same height.
 
-        // TODO: If we allow different polynomials to have different blow_up factors
-        // we may need to revisit this and to ensure it is safe to batch them together.
-
-        // num_reduced records the number of (function, opening point) pairs for each `log_height`.
-        // TODO: This should really be `[0; Val::TWO_ADICITY + 1]` but that runs into issues with generics.
-        let mut num_reduced = [0; 33];
+        // One ladder position per (function, opening point) pair, walked in commitment, matrix,
+        // point and column order across every height. Each position owns one coefficient, so no
+        // coefficient is shared between two pairs, even at different heights.
+        let mut ladder = 0usize;
 
         // For each `log_height` from 2^1 -> 2^32, reduced_openings will contain either `None`
         // if there are no matrices of that height, or `Some(vec)` where `vec` is equal to
         // a weighted sum of `(f(zeta) - f(x))/(zeta - x)` over all `f`'s of that height and
-        // for each `f`, all opening points `zeta`. The sum is weighted by powers of the challenge alpha.
+        // for each `f`, all opening points `zeta`, each weighted by its own coefficient.
         let mut reduced_openings: [_; 33] = core::array::from_fn(|_| None);
 
         for ((mats, points), openings_for_round) in
@@ -826,70 +802,43 @@ where
                     .get_or_insert_with(|| Challenge::zero_vec(mat.height()));
                 debug_assert_eq!(reduced_opening_for_log_height.len(), mat.height());
 
-                // The first point this matrix is opened at weights it by
-                // `alpha^num_reduced[log_height]` (see below). Scaling the powers of alpha by
-                // that offset folds the weight into the compression.
-                let first_alpha_pow_offset = alpha.exp_u64(num_reduced[log_height] as u64);
-                let offset_alpha_powers = packed_alpha_powers
-                    [..mat.width().div_ceil(Val::Packing::WIDTH)]
-                    .iter()
-                    .map(|&power| power * first_alpha_pow_offset)
-                    .collect_vec();
+                for (&point, openings) in points_for_mat.iter().zip(openings_for_mat) {
+                    // This point's own coefficients, one per column.
+                    let coeffs = &coefficients[ladder..ladder + mat.width()];
 
-                // Treating our matrix M as the evaluations of functions f_0, f_1, ...
-                // Compute the evaluations of `first_alpha_pow_offset * Mred(x)` where
-                // `Mred(x) = f_0(x) + alpha*f_1(x) + ...`
-                let mat_compressed = debug_span!("compress mat").in_scope(|| {
-                    // This will be reused for all points z which M is opened at so we collect into a vector.
-                    mat.rowwise_packed_dot_product::<Challenge>(&offset_alpha_powers)
-                        .collect::<Vec<_>>()
-                });
+                    // Pack them for the row-wise dot product. The padded row tail is zero, so the
+                    // padding coefficients are never multiplied by anything but zero.
+                    let packed_coeffs = coeffs
+                        .chunks(Val::Packing::WIDTH)
+                        .map(|chunk| {
+                            let mut lanes = chunk.to_vec();
+                            lanes.resize(Val::Packing::WIDTH, Challenge::ZERO);
+                            Challenge::ExtensionPacking::from_ext_slice(&lanes)
+                        })
+                        .collect_vec();
 
-                for (point_index, (&point, openings)) in
-                    points_for_mat.iter().zip(openings_for_mat).enumerate()
-                {
-                    // If we have multiple matrices at the same height, we need to scale alpha to combine them.
-                    // This means that reduced_openings will contain:
-                    // Mred_0(x) + alpha^{M_0.width()}Mred_1(x) + alpha^{M_0.width() + M_1.width()}Mred_2(x) + ...
-                    // Where M_0, M_1, ... are the matrices of the same height.
-                    let alpha_pow_offset = alpha.exp_u64(num_reduced[log_height] as u64);
+                    // As we have all the openings `f_i(z)`, combine them with the same
+                    // coefficients to get `Mred(z)`.
+                    let weighted_openings: Challenge =
+                        dot_product(coeffs.iter().copied(), openings.iter().copied());
 
-                    // As we have all the openings `f_i(z)`, we can combine them using `alpha`
-                    // in an identical way to before to compute `Mred(z)`.
-                    let reduced_openings: Challenge =
-                        dot_product(alpha.powers(), openings.iter().copied());
-                    let weighted_openings = alpha_pow_offset * reduced_openings;
-
-                    let rows = mat_compressed
-                        .par_iter()
+                    // Map `Mred(x) -> (Mred(z) - Mred(x))/(z - x)` across the evaluation vector,
+                    // where `Mred(x) = sum_i c_i f_i(x)` is this point's row-wise combination.
+                    // inv_denoms contains `1/(z - x)` for `x` in a coset `gK`; as it is bit
+                    // reversed, the evaluations over `gH` for `|H| = mat.height()` are exactly its
+                    // first `mat.height()` entries, so zip truncates to the desired length.
+                    mat.rowwise_packed_dot_product::<Challenge>(&packed_coeffs)
                         .zip(reduced_opening_for_log_height.par_iter_mut())
-                        // inv_denoms contains `1/(z - x)` for `x` in a coset `gK`.
-                        // If `|K| =/= mat.height()` we actually want a subset of this
-                        // corresponding to the evaluations over `gH` for `|H| = mat.height()`.
-                        // As inv_denoms is bit reversed, the evaluations over `gH` are exactly
-                        // the evaluations over `gK` at the indices `0..mat.height()`.
-                        // So zip will truncate to the desired smaller length.
-                        .zip(inv_denoms.get(&point).unwrap().par_iter());
-
-                    // Map the function `Mred(x) -> (Mred(z) - Mred(x))/(z - x)`
-                    // across the evaluation vector of `Mred(x)`, weighted by `alpha_pow_offset`.
-                    // The first point needs no rescale, saving an extension multiplication per row.
-                    if point_index == 0 {
-                        rows.for_each(|((&reduced_row, ro), &inv_denom)| {
+                        .zip(inv_denoms.get(&point).unwrap().par_iter())
+                        .for_each(|((reduced_row, ro), &inv_denom)| {
                             *ro += (weighted_openings - reduced_row) * inv_denom;
                         });
-                    } else {
-                        // `alpha_pow_offset = first_alpha_pow_offset * rescale`, since every
-                        // earlier point of this matrix advanced the offset by `mat.width()`.
-                        let rescale = alpha.exp_u64((point_index * mat.width()) as u64);
-                        rows.for_each(|((&reduced_row, ro), &inv_denom)| {
-                            *ro += (weighted_openings - rescale * reduced_row) * inv_denom;
-                        });
-                    }
-                    num_reduced[log_height] += mat.width();
+
+                    ladder += mat.width();
                 }
             }
         }
+        debug_assert_eq!(ladder, coefficients.len());
 
         drop(inv_denoms);
 
@@ -985,8 +934,8 @@ where
         // A failure poisons the driver on its way out, so dropping it here is silent.
         transcript.claimed_openings(&commitments_with_opening_points)?;
 
-        // Replay the grind and redraw the challenge that batches the claims.
-        let alpha = transcript.batch_phase(Some(proof.batch_pow_witness))?;
+        // Replay the grind and redraw the coefficients that batch the claims (CITRATE PATCH 0001).
+        let coefficients = transcript.batch_phase(Some(proof.batch_pow_witness))?;
 
         let folding: TwoAdicFriFoldingForMmcs<Val, InputMmcs> = TwoAdicFriFolding(PhantomData);
 
@@ -1005,7 +954,7 @@ where
                 challenger,
                 &commitments_with_opening_points,
                 &self.mmcs,
-                alpha,
+                &coefficients,
             )
         });
 
