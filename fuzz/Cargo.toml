@@ -148,3 +148,8 @@ doc = false
 name = "fuzz_hybrid_handshake"
 path = "fuzz_targets/fuzz_hybrid_handshake.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_fragment_reassembly"
+path = "fuzz_targets/fuzz_fragment_reassembly.rs"
+doc = false
