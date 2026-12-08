@@ -415,6 +415,11 @@ pub struct Mempool {
     /// Set once the pooled transactions that the block rule refuses have been
     /// evicted after the tip reached `H - 1` (see `sweep_if_v1_window_closed`).
     native_sig_swept: Arc<std::sync::atomic::AtomicBool>,
+
+    /// TOK1B bootstrap-only EOA rule (`citrate_consensus::tok1b_eoa`), captured
+    /// from the genesis at construction; the block-import rule applies the same
+    /// predicate, so a producer never selects what import would refuse.
+    eoa_policy: citrate_consensus::tok1b_eoa::EoaPolicy,
 }
 
 /// PBA-L1a-004: most senders held in the temporary ban list.
@@ -446,7 +451,18 @@ impl Mempool {
             banned: Arc::new(RwLock::new(HashMap::new())),
             native_sig: None,
             native_sig_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            eoa_policy: citrate_consensus::tok1b_eoa::process_policy(),
         }
+    }
+
+    /// Test-only: run the pool under a given EOA policy.
+    #[cfg(test)]
+    pub(crate) fn with_eoa_policy(
+        mut self,
+        policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    ) -> Self {
+        self.eoa_policy = policy;
+        self
     }
 
     /// PBA-L1a-004: refuse `sender` for `duration` and drop its pooled
@@ -871,6 +887,11 @@ impl Mempool {
                 MAX_TX_DATA_BYTES
             )));
         }
+
+        // TOK1B bootstrap-only EOA rule: the same predicate as block import.
+        citrate_consensus::tok1b_eoa::check(tx, self.eoa_policy).map_err(|e| {
+            MempoolError::InvalidTransaction(format!("TOK1B bootstrap-only EOA rule: {e}"))
+        })?;
 
         // PBA-L1a-004: admit only what the executor's own parser accepts. A
         // payload it rejects fails before a receipt exists (no fee is charged),
@@ -1792,6 +1813,70 @@ mod tests {
             require_valid_signature: false,
             ..Default::default()
         })
+    }
+
+    /// TOK1B bootstrap-only EOA rule at admission: only value-free calls to
+    /// the factory or the EntryPoint enter the pool; other geneses unchanged.
+    #[tokio::test]
+    async fn tok1b_eoa_rule_is_applied_at_admission() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let to = |addr: [u8; 20]| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Some(PublicKey::new(k))
+        };
+        let pool = pba_pool().with_eoa_policy(policy);
+        // Each sender is fresh and the pool has no state reader, so any
+        // first nonce is admissible: draw it at run time (no fixed value).
+        let nonce = || u64::from(rand::random::<u16>());
+
+        let mut ok = pba_native_tx(0x41, nonce(), 0);
+        ok.to = to(factory);
+        pool.add_transaction(ok, TxClass::Standard)
+            .await
+            .expect("a value-free call to the factory is admitted");
+        let mut ok2 = pba_native_tx(0x42, nonce(), 0);
+        ok2.to = to(entry);
+        pool.add_transaction(ok2, TxClass::Standard)
+            .await
+            .expect("a value-free call to the EntryPoint is admitted");
+
+        for (seed, target, value) in [
+            (0x43u8, to([0x22; 20]), 0u128),
+            (0x44, None, 0),
+            (0x45, to(factory), 1),
+            (0x46, to(entry), 10),
+        ] {
+            let mut bad = pba_native_tx(seed, nonce(), 0);
+            bad.to = target;
+            bad.value = value;
+            let err = pool
+                .add_transaction(bad, TxClass::Standard)
+                .await
+                .expect_err("refused under the TOK1B EOA rule");
+            assert!(
+                matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("bootstrap-only EOA")),
+                "{err:?}"
+            );
+        }
+
+        // A TOK1B genesis without a system table admits nothing.
+        let closed = pba_pool().with_eoa_policy(EoaPolicy::Tok1b(None));
+        let mut t = pba_native_tx(0x47, nonce(), 0);
+        t.to = to(factory);
+        assert!(closed.add_transaction(t, TxClass::Standard).await.is_err());
+
+        // Every other genesis: unchanged (the default pool has the rule off).
+        pba_pool()
+            .add_transaction(pba_native_tx(0x48, nonce(), 0), TxClass::Standard)
+            .await
+            .expect("the default pool admits a plain transfer");
     }
 
     /// PBA-L1a-017: a payload larger than any block could carry must not be
