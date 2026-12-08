@@ -4,23 +4,22 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
-import {CitrateMembershipVerifier} from "../../src/identity/zk/CitrateMembershipVerifier.sol";
+import {CitrateMembershipVerifierV2} from "../../src/identity/zk/CitrateMembershipVerifierV2.sol";
 import {NonRevocationReproof} from "../../src/identity/zk/NonRevocationReproof.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
-import {SignalBoundSemaphoreVerifier} from "./fixtures/SignalBoundSemaphoreVerifier.sol";
+import {TestStarkProver as P} from "./zk/fixtures/StarkMembershipOracle.sol";
 import {IPausable} from "../../src/governance/IPausable.sol";
 import {PauseSwitch} from "../helpers/PauseSwitch.sol";
 import {ClassGovernorHarness, SunsetHarness} from "./fixtures/ClassGovernorHarness.sol";
 
 /// @notice TOK1B ID-S3 I3-3. BDD planset 04 F2; invariants INV-I1..I6, INV-I8; ISbtElectorate
 ///         (TOK-GOV, chain#514) conformance; X5 chain-side ABI (codex/LOG.md). Runs the REAL
-///         CitrateMembershipVerifier (chain#525) and NonRevocationReproof (chain#529); only the
-///         Groth16 pairing check underneath is a test fixture.
+///         CitrateMembershipVerifierV2 and NonRevocationReproof; only the 0x0131 STARK precompile
+///         underneath is a test fixture (a binding oracle, zk/fixtures/StarkMembershipOracle.sol).
 contract MemberSBTv2Test is Test {
     AttestorRegistry internal reg;
     MemberSBTv2 internal sbt;
-    CitrateMembershipVerifier internal ver;
-    SignalBoundSemaphoreVerifier internal sem;
+    CitrateMembershipVerifierV2 internal ver;
     ClassGovernorHarness internal regGov; // SbtGovernor stand-in for the registry (Attestor class)
 
     address internal gov = address(0x60F);
@@ -38,9 +37,6 @@ contract MemberSBTv2Test is Test {
     uint256 internal constant ROOT = 99;
     uint256 internal constant N_ALICE = 4242;
     uint256 internal constant N_BOB = 5151;
-    uint256 internal constant DEPTH = 20;
-    uint256 internal constant FIELD =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     function setUp() public {
         vm.warp(T0);
@@ -59,8 +55,8 @@ contract MemberSBTv2Test is Test {
             }),
             init
         );
-        sem = new SignalBoundSemaphoreVerifier();
-        ver = new CitrateMembershipVerifier(sem, reg, GRACE);
+        vm.etch(P.STARK, P.oracleCode());
+        ver = new CitrateMembershipVerifierV2(reg, GRACE);
         sbt = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
         reg.bindGovernor(address(regGov));
         reg.bindSunset(address(new SunsetHarness()));
@@ -75,47 +71,47 @@ contract MemberSBTv2Test is Test {
 
     // ── helpers ────────────────────────────────────────────────────────
 
-    function _commit(address att, uint256 c, uint256 root) internal {
-        uint256[] memory a = new uint256[](1);
-        a[0] = c;
-        vm.prank(att);
-        reg.commit(1, a, root);
+    /// The 48-byte digest standing for test label `x` (a root, commitment or nullifier).
+    function _d(uint256 x) internal pure returns (bytes memory) {
+        return P.digest(string(abi.encodePacked("label-", x)));
     }
 
-    function _h(uint256 x) internal pure returns (uint256) {
-        return uint256(keccak256(abi.encodePacked(x))) >> 8;
+    function _one(uint256 c) internal pure returns (bytes[] memory a) {
+        a = new bytes[](1);
+        a[0] = _d(c);
+    }
+
+    function _commit(address att, uint256 c, uint256 root) internal {
+        vm.prank(att);
+        reg.commit(1, _one(c), _d(root));
     }
 
     function _proofMsg(uint256 root, uint256 n, uint256 message)
         internal
         view
-        returns (CitrateMembershipVerifier.MembershipProof memory p)
+        returns (CitrateMembershipVerifierV2.MembershipProofV2 memory)
     {
-        p.merkleTreeDepth = DEPTH;
-        p.merkleTreeRoot = root;
-        p.nullifier = n;
-        p.scope = ver.sbtScope();
-        p.points[0] = sem.expected([root, n, _h(message), _h(p.scope)], DEPTH);
+        return P.prove(ver, _d(root), _d(n), message);
     }
 
     function _proof(address to, uint256 root, uint256 n)
         internal
         view
-        returns (CitrateMembershipVerifier.MembershipProof memory)
+        returns (CitrateMembershipVerifierV2.MembershipProofV2 memory)
     {
         return _proofMsg(root, n, ver.mintMessage(address(sbt), to));
     }
 
     function _mint(address to, address att, uint256 root, uint256 n) internal returns (uint256) {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
-        return sbt.mint(att, p, to);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(to, root, n);
+        return sbt.mint(to, p, att);
     }
 
     /// Prepares the mint arguments first, then arms expectRevert for the mint call itself.
     function _expectMintRevert(bytes memory err, address to, address att, uint256 root, uint256 n) internal {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(to, root, n);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(to, root, n);
         vm.expectRevert(err);
-        sbt.mint(att, p, to);
+        sbt.mint(to, p, att);
     }
 
     function _mintAlice() internal returns (uint256) {
@@ -160,12 +156,12 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.attestedUntil(1), T0 + WINDOW);
         assertEq(sbt.mintAttestorOf(1), kycA);
         assertEq(sbt.attestorOf(1), kycA);
-        assertEq(sbt.tokenOfNullifier(N_ALICE), 1);
+        assertEq(sbt.tokenOfNullifier(_d(N_ALICE)), 1);
         assertEq(sbt.liveCount(), 1);
         assertEq(sbt.liveByAttestor(kycA), 1);
         assertEq(sbt.totalMinted(), 1);
         assertTrue(sbt.locked(1));
-        assertTrue(reg.isNullifierUsed(1, N_ALICE));
+        assertTrue(reg.isNullifierUsed(1, _d(N_ALICE)));
         (uint256 tid, uint8 st, uint64 until) = sbt.memberOf(alice);
         assertEq(tid, 1);
         assertEq(st, 1);
@@ -177,69 +173,67 @@ contract MemberSBTv2Test is Test {
         vm.expectEmit(true, true, true, true, address(sbt));
         emit MemberSBTv2.Locked(1);
         vm.expectEmit(true, true, true, true, address(sbt));
-        emit MemberSBTv2.Minted(1, alice, kycA, N_ALICE);
+        emit MemberSBTv2.Minted(1, alice, kycA, _d(N_ALICE));
         _mintAlice();
     }
 
     /// BDD F2 "A second SBT for the same person is refused"; INV-I2, INV-I3.
     function test_mint_sameNullifier_reverts() public {
         _mintAlice();
-        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), bob, kycA, ROOT, N_ALICE);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, _d(N_ALICE)), bob, kycA, ROOT, N_ALICE);
     }
 
     /// The same person's credential at a second attestor shares the nullifier: still refused.
     function test_mint_sameNullifierOtherAttestor_reverts() public {
         _mintAlice();
-        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, N_ALICE), bob, kycC, ROOT + 1, N_ALICE);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, _d(N_ALICE)), bob, kycC, ROOT + 1, N_ALICE);
     }
 
     function test_mint_badProof_reverts() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        p.points[0] ^= 1;
-        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
-        sbt.mint(kycA, p, alice);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        p.proof[0] = bytes1(uint8(p.proof[0]) ^ 1);
+        vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
+        sbt.mint(alice, p, kycA);
     }
 
     /// Front-running: a proof built for Alice cannot mint to anyone else.
     function test_mint_proofBoundToRecipient() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
-        sbt.mint(kycA, p, stranger);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
+        sbt.mint(stranger, p, kycA);
     }
 
     /// The nullifier the registry burns is the one the proof covers.
     function test_mint_proofBoundToNullifier() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        p.nullifier = N_ALICE + 1;
-        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
-        sbt.mint(kycA, p, alice);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        p.nullifier = _d(N_ALICE + 1);
+        vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
+        sbt.mint(alice, p, kycA);
     }
 
     /// A re-proof message cannot mint (message domains differ).
     function test_mint_reproofMessageCannotMint() public {
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT, N_ALICE, ver.reproofMessage(address(sbt), 1, 0));
-        vm.expectRevert(CitrateMembershipVerifier.InvalidProof.selector);
-        sbt.mint(kycA, p, alice);
+        vm.expectRevert(CitrateMembershipVerifierV2.InvalidProof.selector);
+        sbt.mint(alice, p, kycA);
     }
 
     function test_mint_unknownRoot_reverts() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, 12345, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.UnknownRoot.selector, uint256(12345)));
-        sbt.mint(kycA, p, alice);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, 12345, N_ALICE);
+        vm.expectRevert(CitrateMembershipVerifierV2.UnknownRoot.selector);
+        sbt.mint(alice, p, kycA);
     }
 
     /// A credential revoked before the mint: its old root is superseded; past the grace window
-    /// the proof is refused (Semaphore model, chain#525).
+    /// the proof is refused.
     function test_mint_revokedCredentialAfterGrace_reverts() public {
-        uint256[] memory a = new uint256[](1);
-        a[0] = 7;
         vm.prank(kycA);
-        reg.revoke(1, a, 777); // at T0
+        reg.revoke(1, _one(7), _d(777)); // at T0
         vm.warp(T0 + GRACE);
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.RootExpired.selector, ROOT, T0));
-        sbt.mint(kycA, p, alice);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.RootExpired.selector, T0));
+        sbt.mint(alice, p, kycA);
     }
 
     /// Within the grace window a superseded root is accepted and the attestation is dated at
@@ -254,26 +248,27 @@ contract MemberSBTv2Test is Test {
 
     /// BDD F2 "An attestor acts only within its scope": a KYB attestor cannot back a member mint.
     function test_mint_outOfScopeAttestor_reverts() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.AttestorNotInScope.selector, kybB, uint8(1)));
-        sbt.mint(kybB, p, alice);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.AttestorNotInScope.selector, kybB, uint8(1)));
+        sbt.mint(alice, p, kybB);
     }
 
-    function test_mint_wrongScopeOrDepth_reverts() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(alice, ROOT, N_ALICE);
-        p.scope = 1;
-        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.WrongScope.selector, uint256(1)));
-        sbt.mint(kycA, p, alice);
+    /// The scope is the verifier's own (not a proof field); digests are exactly 48 bytes.
+    function test_mint_badDigestLength_reverts() public {
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(alice, ROOT, N_ALICE);
+        p.root = bytes.concat(p.root, hex"00");
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.BadDigestLength.selector, uint256(49)));
+        sbt.mint(alice, p, kycA);
         p = _proof(alice, ROOT, N_ALICE);
-        p.merkleTreeDepth = 33;
-        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifier.DepthNotSupported.selector, uint256(33)));
-        sbt.mint(kycA, p, alice);
+        p.nullifier = new bytes(47);
+        vm.expectRevert(abi.encodeWithSelector(CitrateMembershipVerifierV2.BadDigestLength.selector, uint256(47)));
+        sbt.mint(alice, p, kycA);
     }
 
     function test_mint_zeroRecipient_reverts() public {
-        CitrateMembershipVerifier.MembershipProof memory p = _proof(address(0), ROOT, N_ALICE);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p = _proof(address(0), ROOT, N_ALICE);
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        sbt.mint(kycA, p, address(0));
+        sbt.mint(address(0), p, kycA);
     }
 
     /// One token per wallet: a second person's proof cannot pile a second vote into one wallet.
@@ -404,7 +399,7 @@ contract MemberSBTv2Test is Test {
         _mintAlice();
         vm.warp(T0 + 20 days);
         _commit(kycA, 71, ROOT + 9);
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT + 9, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
         vm.prank(stranger);
         sbt.reprove(1, p);
@@ -432,7 +427,7 @@ contract MemberSBTv2Test is Test {
 
     function _reproveNow(uint256 id, uint256 newRoot, uint256 n) internal {
         _commit(kycA, newRoot + 1000, newRoot); // a fresh current root for the bound attestor
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(newRoot, n, ver.reproofMessage(address(sbt), id, sbt.reproofNonce(id)));
         sbt.reprove(id, p);
     }
@@ -554,10 +549,10 @@ contract MemberSBTv2Test is Test {
 
     function test_mint_beforeSeal_reverts() public {
         MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT, N_ALICE, ver.mintMessage(address(fresh), alice));
         vm.expectRevert(MemberSBTv2.NotSealed.selector);
-        fresh.mint(kycA, p, alice);
+        fresh.mint(alice, p, kycA);
     }
 
     /// The real block-0 path: Arachnid CREATE2 factory, real initcodes, every address predicted
@@ -582,10 +577,8 @@ contract MemberSBTv2Test is Test {
             )
         );
         address regAddr = _predict(factory, salt, regCode);
-        bytes memory semCode = type(SignalBoundSemaphoreVerifier).creationCode;
-        address semAddr = _predict(factory, salt, semCode);
         bytes memory verCode =
-            abi.encodePacked(type(CitrateMembershipVerifier).creationCode, abi.encode(semAddr, regAddr, GRACE));
+            abi.encodePacked(type(CitrateMembershipVerifierV2).creationCode, abi.encode(regAddr, GRACE));
         address verAddr = _predict(factory, salt, verCode);
         bytes memory slasherCode = type(ClassGovernorHarness).creationCode; // VR2 stand-in
         address slasherAddr = _predict(factory, keccak256("vr2"), slasherCode);
@@ -595,7 +588,6 @@ contract MemberSBTv2Test is Test {
         address sbtAddr = _predict(factory, salt, sbtCode);
 
         assertEq(_deploy(factory, salt, regCode), regAddr);
-        assertEq(_deploy(factory, salt, semCode), semAddr);
         assertEq(_deploy(factory, salt, verCode), verAddr);
         assertEq(_deploy(factory, salt, sbtCode), sbtAddr);
         assertEq(_deploy(factory, keccak256("vr2"), slasherCode), slasherAddr);
@@ -613,19 +605,12 @@ contract MemberSBTv2Test is Test {
         assertEq(m.slasher(), slasherAddr);
         assertEq(r.minterOf(1), sbtAddr);
 
-        uint256[] memory c = new uint256[](1);
-        c[0] = 7;
         vm.prank(kycA);
-        r.commit(1, c, ROOT);
-        CitrateMembershipVerifier.MembershipProof memory p;
-        p.merkleTreeDepth = DEPTH;
-        p.merkleTreeRoot = ROOT;
-        p.nullifier = N_ALICE;
-        p.scope = CitrateMembershipVerifier(verAddr).sbtScope();
-        p.points[0] = SignalBoundSemaphoreVerifier(semAddr).expected(
-            [ROOT, N_ALICE, _h(CitrateMembershipVerifier(verAddr).mintMessage(sbtAddr, alice)), _h(p.scope)], DEPTH
-        );
-        assertEq(m.mint(kycA, p, alice), 1);
+        r.commit(1, _one(7), _d(ROOT));
+        CitrateMembershipVerifierV2 vv = CitrateMembershipVerifierV2(verAddr);
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
+            P.prove(vv, _d(ROOT), _d(N_ALICE), vv.mintMessage(sbtAddr, alice));
+        assertEq(m.mint(alice, p, kycA), 1);
     }
 
     function _predict(address factory, bytes32 salt, bytes memory initcode) internal pure returns (address) {
@@ -732,7 +717,7 @@ contract MemberSBTv2Test is Test {
         assertEq(sbt.statusOf(1), 2);
         vm.warp(lapsedAt + 1 hours);
         _commit(kycA, 9500, ROOT + 95);
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT + 95, N_ALICE, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NotLive.selector, uint256(1)));
         sbt.reprove(1, p);
@@ -789,21 +774,22 @@ contract MemberSBTv2Test is Test {
 
     // ── X5 addendum for NodeGrantPool (TOK-ECON2, chain#528): identityOf, isEligible ──
 
-    /// identityOf = bytes32(nullifier): fixed at mint, unchanged by a re-proof, zero if unminted,
-    /// distinct for distinct holder secrets.
-    function test_identityOf_isTheNullifier_stableAcrossReproof() public {
+    /// identityOf = identityKey(nullifier48) = keccak256(IDENTITY_TAG || N) (lead decision
+    /// 2026-12-08): fixed at mint, unchanged by a re-proof, zero if unminted, distinct for
+    /// distinct holder secrets.
+    function test_identityOf_isTheNullifierKey_stableAcrossReproof() public {
         assertEq(sbt.identityOf(1), bytes32(0));
         _mintAlice();
         _mint(bob, kycC, ROOT + 1, N_BOB);
-        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
-        assertEq(sbt.identityOf(2), bytes32(N_BOB));
+        assertEq(sbt.identityOf(1), sbt.identityKey(_d(N_ALICE)));
+        assertEq(sbt.identityOf(2), sbt.identityKey(_d(N_BOB)));
         assertTrue(sbt.identityOf(1) != sbt.identityOf(2));
         vm.warp(T0 + 10 days);
         _reproveNow(1, ROOT + 60, N_ALICE);
-        assertEq(sbt.identityOf(1), bytes32(N_ALICE));
+        assertEq(sbt.identityOf(1), sbt.identityKey(_d(N_ALICE)));
         // a re-proof can never change it: another nullifier is refused for this token
         _commit(kycA, 9061, ROOT + 61);
-        CitrateMembershipVerifier.MembershipProof memory p =
+        CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT + 61, N_BOB, ver.reproofMessage(address(sbt), 1, sbt.reproofNonce(1)));
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.NullifierMismatch.selector, uint256(1)));
         sbt.reprove(1, p);
@@ -818,10 +804,8 @@ contract MemberSBTv2Test is Test {
         vm.warp(T0 + 1 days);
         assertTrue(sbt.isEligible(1));
         // any revocation by the bound attestor makes earlier proofs stale for money paths
-        uint256[] memory a = new uint256[](1);
-        a[0] = 7;
         vm.prank(kycA);
-        reg.revoke(1, a, 777);
+        reg.revoke(1, _one(7), _d(777));
         assertTrue(sbt.isLive(1));
         assertFalse(sbt.isEligible(1));
         vm.warp(T0 + 1 days + 1);
@@ -1012,10 +996,9 @@ contract MemberSBTv2Test is Test {
     // ── fuzz ───────────────────────────────────────────────────────────
 
     function testFuzz_mintTwiceWithOneNullifierAlwaysReverts(uint256 n, address to1, address to2) public {
-        n = bound(n, 1, FIELD - 1);
         vm.assume(to1 != address(0) && to2 != address(0) && to1 != to2);
         vm.assume(to1.code.length == 0 && to2.code.length == 0);
         _mint(to1, kycA, ROOT, n);
-        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, n), to2, kycA, ROOT, n);
+        _expectMintRevert(abi.encodeWithSelector(AttestorRegistry.NullifierUsed.selector, _d(n)), to2, kycA, ROOT, n);
     }
 }

@@ -9,7 +9,7 @@ import {InitialAdmin} from "../lib/InitialAdmin.sol";
 import {ISbtElectorate} from "../governance/ISbtElectorate.sol";
 import {MemberEmblem} from "../core_membership/MemberEmblem.sol";
 import {IAttestorRegistry} from "./IAttestorRegistry.sol";
-import {CitrateMembershipVerifier} from "./zk/CitrateMembershipVerifier.sol";
+import {CitrateMembershipVerifierV2} from "./zk/CitrateMembershipVerifierV2.sol";
 import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 
 /// @title MemberSBT v2: one soulbound membership token per nullifier, minted by a ZK proof
@@ -19,9 +19,9 @@ import {NonRevocationReproof} from "./zk/NonRevocationReproof.sol";
 ///         its attestation state (re-proof, attestedUntil, payout eligibility) from TOK-ZK's
 ///         NonRevocationReproof (I3-8, chain#529), so that state has one owner.
 ///
-///         Mint. Anyone may submit a Semaphore v4 membership proof (a relayer included). The
-///         verifier (CitrateMembershipVerifier, I3-1, chain#525; the audited circuit reused
-///         unchanged; immutable here) checks the per-chain scope, the attestor's KYC-individual
+///         Mint. Anyone may submit a STARK membership proof (a relayer included). The verifier
+///         (CitrateMembershipVerifierV2: the 0x0131 STARK_VERIFY precompile, AIR_MEMBERSHIP_V2,
+///         B21 / ADR G2; no BN254; immutable here) checks the per-chain scope, the attestor's KYC-individual
 ///         scope, the root's status in AttestorRegistry and the message, which this contract builds
 ///         from its own address and the recipient, so a proof cannot be redirected. It returns
 ///         `asOf`, the time membership (hence non-revocation) is proven. The registry then burns the
@@ -83,7 +83,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     struct Token {
         uint64 mintedAt;
         address mintAttestor; // the attestor whose tree backed the mint (INV-I8)
-        uint256 nullifier;
+        bytes32 identity; // identityKey(nullifier48), NonRevocationReproof
     }
 
     IAttestorRegistry public immutable registry;
@@ -99,7 +99,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     mapping(uint256 => Token) private _tokens;
     /// Status kept apart from the time fields (Slither incorrect-equality on a mixed struct).
     mapping(uint256 => uint8) private _status;
-    mapping(uint256 => uint256) private _tokenOfNullifier;
+    mapping(bytes32 => uint256) private _tokenOfIdentity;
     mapping(address => uint256) private _tokenOfWallet;
     mapping(address => uint256) private _liveByAttestor;
     uint256 private _live;
@@ -128,7 +128,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
 
     /// @notice ERC-5192: the token is locked (soulbound) from mint.
     event Locked(uint256 tokenId);
-    event Minted(uint256 indexed tokenId, address indexed to, address indexed attestor, uint256 nullifier);
+    event Minted(uint256 indexed tokenId, address indexed to, address indexed attestor, bytes nullifier);
     event Suspended(uint256 indexed tokenId);
     event Unsuspended(uint256 indexed tokenId);
     event Lapsed(uint256 indexed tokenId);
@@ -140,7 +140,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
 
     /// @param registry_        AttestorRegistry; governance must name this contract as the
     ///                         SCOPE minter (`setMinter(1, this)`) before the first mint
-    /// @param verifier_        CitrateMembershipVerifier (I3-1) reading `registry_` as root source
+    /// @param verifier_        CitrateMembershipVerifierV2 (0x0131) reading `registry_` as root source
     /// @param ceremonyDeployer_ the ceremony key (explicit: under CREATE2 msg.sender is the factory)
     /// @param revocationLimit_ d: seconds one proof keeps a token attested
     ///                         (genesis: IDENTITY_REVOCATION_TIME_LIMIT_DAYS x 86400)
@@ -148,7 +148,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     ///                         address); never changeable, so governance can never suspend
     constructor(
         IAttestorRegistry registry_,
-        CitrateMembershipVerifier verifier_,
+        CitrateMembershipVerifierV2 verifier_,
         address ceremonyDeployer_,
         uint64 revocationLimit_,
         address slasher_
@@ -167,9 +167,11 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
 
     // ── mint ───────────────────────────────────────────────────────────
 
-    /// @notice Mints the next token to `to` from a Semaphore v4 membership proof against
-    ///         `attestor`'s KYC-individual tree. Permissionless: the proof's message binds `to`.
-    function mint(address attestor, CitrateMembershipVerifier.MembershipProof calldata p, address to)
+    /// @notice Mints the next token to `to` from a STARK membership proof against `attestor`'s
+    ///         KYC-individual tree. Permissionless: the proof's message binds `to`. ABI posted
+    ///         2026-12-08T14:19Z: mint(address to, (bytes root, bytes nullifier, bytes proof),
+    ///         address attestor), selector 0x0c8e0e23.
+    function mint(address to, CitrateMembershipVerifierV2.MembershipProofV2 calldata p, address attestor)
         external
         returns (uint256 tokenId)
     {
@@ -177,20 +179,21 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         if (to == address(0)) revert ZeroAddress();
         if (_tokenOfWallet[to] != 0) revert WalletHasToken(to);
         uint256 message = membershipVerifier.mintMessage(address(this), to);
-        // scope, attestor scope, root status, Groth16 proof; reverts on any failure
+        // scope, attestor scope, root status, STARK proof (0x0131); reverts on any failure
         uint64 asOf = membershipVerifier.verify(attestor, SCOPE, p, message);
+        bytes32 identity = identityKey(p.nullifier);
 
         tokenId = ++_minted;
         _tokens[tokenId] = Token({
             mintedAt: uint64(block.timestamp),
             mintAttestor: attestor,
-            nullifier: p.nullifier
+            identity: identity
         });
         _status[tokenId] = STATUS_ACTIVE;
-        _tokenOfNullifier[p.nullifier] = tokenId;
+        _tokenOfIdentity[identity] = tokenId;
         _tokenOfWallet[to] = tokenId;
         _enterLive(tokenId, attestor);
-        _bindAttestation(tokenId, p.nullifier, attestor, asOf);
+        _bindAttestation(tokenId, identity, attestor, asOf);
         _mint(to, tokenId); // no receiver callback
         emit Locked(tokenId);
         emit Minted(tokenId, to, attestor, p.nullifier);
@@ -348,13 +351,14 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     }
 
     /// @notice Per-person identity key for NodeGrantPool (X8, INV-G5: a slash is recorded per
-    ///         identity): the token's nullifier N = Poseidon(scope, secret). Fixed at mint; a
+    ///         identity): identityKey(N) = keccak256(IDENTITY_TAG || N) of the token's 48-byte
+    ///         nullifier N (STARK, derived from scope and secret). Fixed at mint; a
     ///         re-proof must carry the same nullifier (NonRevocationReproof.NullifierMismatch), and
     ///         a renewal keeps the holder secret, so it never changes; distinct secrets give
     ///         distinct values. 0 for an unminted token. Not personal data (INV-I1): it is the
     ///         public nullifier the mint already emitted.
     function identityOf(uint256 tokenId) external view returns (bytes32) {
-        return bytes32(_tokens[tokenId].nullifier);
+        return _tokens[tokenId].identity;
     }
 
     /// @notice Grant eligibility for NodeGrantPool (X8): live (Active and attested now) AND the
@@ -370,8 +374,9 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         return _tokens[tokenId].mintAttestor;
     }
 
-    function tokenOfNullifier(uint256 nullifier) external view returns (uint256) {
-        return _tokenOfNullifier[nullifier];
+    /// @notice The token minted with this 48-byte nullifier (0 if none).
+    function tokenOfNullifier(bytes calldata nullifier) external view returns (uint256) {
+        return _tokenOfIdentity[identityKey(nullifier)];
     }
 
     function liveByAttestor(address attestor) external view returns (uint256) {
