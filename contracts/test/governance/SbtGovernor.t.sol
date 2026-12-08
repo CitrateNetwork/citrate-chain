@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
+import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 
 /// @notice Test fixture: an in-memory electorate with status history (test-only; MemberSBT v2
@@ -113,7 +114,7 @@ contract SbtGovernorTest is Test {
     function setUp() public {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         box = new Box();
         sbt.mint(K1, bob);
         sbt.mint(K2, carol);
@@ -330,7 +331,7 @@ contract SbtGovernorTest is Test {
     }
 
     function test_belowQuorumDefeated() public {
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 10);
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 10, address(0), PrivilegedSunset(address(0)));
         uint256 id = _propose(K1, bob); // electorate 3,000, quorum ceil(3) = 3
         _vote(id, K1, bob, FOR, _none());
         _vote(id, K2, carol, FOR, _none());
@@ -360,19 +361,19 @@ contract SbtGovernorTest is Test {
     function test_constructorRejectsZeroParameters() public {
         ISbtElectorate e = ISbtElectorate(address(sbt));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(ISbtElectorate(address(0)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
+        new SbtGovernor(ISbtElectorate(address(0)), VOTING, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, 0, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS);
+        new SbtGovernor(e, 0, REVEAL, TIMELOCK, WINDOW, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, 0, TIMELOCK, WINDOW, QUORUM_BPS);
+        new SbtGovernor(e, VOTING, 0, TIMELOCK, WINDOW, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, REVEAL, 0, WINDOW, QUORUM_BPS);
+        new SbtGovernor(e, VOTING, REVEAL, 0, WINDOW, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, 0, QUORUM_BPS);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, 0, QUORUM_BPS, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 0);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 0, address(0), PrivilegedSunset(address(0)));
         vm.expectRevert(SbtGovernor.BadConfig.selector);
-        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 10_001);
+        new SbtGovernor(e, VOTING, REVEAL, TIMELOCK, WINDOW, 10_001, address(0), PrivilegedSunset(address(0)));
     }
 
     // ---------------------------------------------------------------- G1-5 (INV-V4, G.7)
