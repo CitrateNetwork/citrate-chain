@@ -9,7 +9,7 @@ status: draft (class C evidence for the clock-epoch PR; independent re-run by th
 TLC 1.7.1 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5, the pin in
 scripts/ci/tla_finality.sh), OpenJDK 21.0.13.1 (Temurin, in the run folder), 2 workers, 2 GiB heap, `-deadlock`
 (the model's real-time bound ends every behaviour), build host 2, fresh folder `/root/swarm/clock-epoch`,
-2026-12-07. Module sha256 cc2f22468ef93982cfe02f834e4d6df08df86a682cb9fb29614d094bc3ccb3e3.
+2026-12-07 (re-run after a comment-only edit). Distinct-state counts of the negative witnesses vary with exploration order. Module sha256 4f872bda2c94a8f07e6885bf89a33cefe47b755ab6873d199de70f582c25e753.
 
 Model constants (passing configuration): H 2 (epoch), W 3 (evidence window), U 5 (= W + H, unbonding),
 D 1 (ingress drift), MaxAdv 2, snapshot gap 2, real time 10..24, two nodes.
@@ -17,12 +17,12 @@ D 1 (ingress drift), MaxAdv 2, snapshot gap 2, real time 10..24, two nodes.
 | Config | EXPECT | Result | Distinct states |
 |---|---|---|---:|
 | ClockEpochEvidence.cfg | pass | no error (exit 0) | 483,682 |
-| ClockEpochEvidence_unbond.negative.cfg | violated NoEscape | violated NoEscape (exit 12) | 3,375 |
+| ClockEpochEvidence_unbond.negative.cfg | violated NoEscape | violated NoEscape (exit 12) | 3,484 |
 | ClockEpochEvidence_height.negative.cfg | violated FreshAtSigning | violated FreshAtSigning (exit 12) | 5 |
-| ClockEpochEvidence_local.negative.cfg | violated Agreement | violated Agreement (exit 12) | 21 |
-| ClockEpochEvidence_drift.negative.cfg | violated LabelNotFuture | violated LabelNotFuture (exit 12) | 94 |
+| ClockEpochEvidence_local.negative.cfg | violated Agreement | violated Agreement (exit 12) | 39 |
+| ClockEpochEvidence_drift.negative.cfg | violated LabelNotFuture | violated LabelNotFuture (exit 12) | 107 |
 | ClockEpochEvidence_probe_slash.negative.cfg | violated ProbeNeverSlashed | as expected (exit 12) | 26 |
-| ClockEpochEvidence_probe_withdraw.negative.cfg | violated ProbeNeverWithdrawAfterEquiv | as expected (exit 12) | 9,318 |
+| ClockEpochEvidence_probe_withdraw.negative.cfg | violated ProbeNeverWithdrawAfterEquiv | as expected (exit 12) | 10,125 |
 
 The two probes show the passing configuration reaches a slashed equivocation and an exited equivocator that
 withdraws (after its evidence expired), so NoEscape is checked in such states.

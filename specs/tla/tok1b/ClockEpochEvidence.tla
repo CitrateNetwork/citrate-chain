@@ -15,7 +15,7 @@
 (* T_snap = the header timestamp of the snapshot block whose set governs   *)
 (* the vote's height. Timestamps are consensus-constrained: a block is     *)
 (* stamped strictly after its parent (G9 slots), at most MaxAdv after it   *)
-(* (PBA-L1b-003), and an honest node admits it only once it is at most D   *)
+(* (parent-relative bound), and an honest node admits it once at most D *)
 (* past its own clock (G9 ingress drift). One chain, abstract time units.  *)
 (*                                                                         *)
 (* LabelMode (mutation switch for the negative configs):                   *)
