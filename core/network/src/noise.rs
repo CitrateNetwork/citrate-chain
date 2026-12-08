@@ -43,6 +43,8 @@ const HYBRID_NOISE_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 const HYBRID_PSK_LOCATION: usize = 3;
 /// Domain tag at the start of the hybrid prologue.
 pub const HYBRID_PROLOGUE_TAG: &[u8] = b"citrate-p2p-hybrid/v1";
+/// Length of the hybrid prologue: tag || network id (u32) || genesis hash.
+const HYBRID_PROLOGUE_LEN: usize = HYBRID_PROLOGUE_TAG.len() + 4 + 32;
 /// Tag at the start of the hybrid message-1 payload.
 pub const HYBRID_M1_TAG: &[u8; 4] = b"CPQ1";
 /// Exact length of the hybrid message-1 payload: tag || X-Wing public key.
@@ -73,7 +75,7 @@ impl std::fmt::Debug for HandshakeMode {
 impl HandshakeMode {
     /// The hybrid mode for the network `(network_id, genesis_hash)`.
     pub fn hybrid(network_id: u32, genesis_hash: &[u8; 32]) -> Self {
-        let mut prologue = Vec::with_capacity(HYBRID_PROLOGUE_TAG.len() + 4 + 32);
+        let mut prologue = Vec::with_capacity(HYBRID_PROLOGUE_LEN);
         prologue.extend_from_slice(HYBRID_PROLOGUE_TAG);
         prologue.extend_from_slice(&network_id.to_le_bytes());
         prologue.extend_from_slice(genesis_hash);
@@ -391,15 +393,12 @@ pub async fn handshake_initiator_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         .read_message(&msg2, &mut buf)
         .map_err(|e| transport_err("noise msg2", e))?;
     let m2_payload = buf.get(..n).unwrap_or_default();
-    match &kem_pair {
-        Some((sk, _)) => {
-            let ct = parse_hybrid_m2_payload(m2_payload)?;
-            let ss = kem::decapsulate(sk, &ct).map_err(|e| transport_err("hybrid kem", e))?;
-            hs.set_psk(HYBRID_PSK_LOCATION, ss.as_bytes())
-                .map_err(|e| transport_err("hybrid psk", e))?;
-        }
-        // Classical: unchanged (the message-2 payload is ignored, as before).
-        None => {}
+    // Classical: unchanged (the message-2 payload is ignored, as before).
+    if let Some((sk, _)) = &kem_pair {
+        let ct = parse_hybrid_m2_payload(m2_payload)?;
+        let ss = kem::decapsulate(sk, &ct).map_err(|e| transport_err("hybrid kem", e))?;
+        hs.set_psk(HYBRID_PSK_LOCATION, ss.as_bytes())
+            .map_err(|e| transport_err("hybrid psk", e))?;
     }
 
     // → s, se (, psk)
