@@ -141,3 +141,10 @@ doc = false
 name = "fuzz_ecvrf_soundness"
 path = "fuzz_targets/fuzz_ecvrf_soundness.rs"
 doc = false
+
+# TOK1B hybrid P2P handshake (Noise_XXpsk3 + X-Wing PSK): parsers, attacker
+# initiator, mutated relay.
+[[bin]]
+name = "fuzz_hybrid_handshake"
+path = "fuzz_targets/fuzz_hybrid_handshake.rs"
+doc = false
