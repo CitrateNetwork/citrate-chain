@@ -415,9 +415,8 @@ contract AttestorRegistry is IAttestorRegistry {
         bytes32 h = t.log;
         for (uint256 i; i < n; ++i) {
             (bytes32 hi, bytes16 lo) = _digestParts(commitments[i]);
-            Leaf storage leaf = leaves[hi][lo];
-            if (leaf.added) revert AlreadyCommitted(commitments[i]);
-            leaf.added = true;
+            if (leaves[hi][lo].added) revert AlreadyCommitted(commitments[i]);
+            leaves[hi][lo].added = true;
             h = _logStep(h, hi, lo);
         }
         uint256 first = t.count;
