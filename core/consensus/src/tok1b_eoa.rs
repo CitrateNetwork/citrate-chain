@@ -432,6 +432,45 @@ mod tests {
         );
     }
 
+    // ── E-6 (no SALT at codeless addresses) ──
+
+    #[test]
+    fn e6_exempt_holders_are_exactly_the_burn_address_and_the_precompile_range() {
+        let at = |hi: u8, lo: u8| {
+            let mut a = [0u8; 20];
+            a[18] = hi;
+            a[19] = lo;
+            a
+        };
+        assert!(exempt_holder(&[0u8; 20]), "zero address (burn)");
+        assert!(exempt_holder(&at(0, 0x01)), "ecrecover");
+        assert!(exempt_holder(&at(0x01, 0x23)), "0x0123 ML-DSA-65");
+        assert!(
+            exempt_holder(&at(0x01, 0xff)),
+            "top of the precompile range"
+        );
+        assert!(!exempt_holder(&at(0x02, 0x00)), "just above the range");
+        let mut high = at(0, 0x01);
+        high[0] = 1;
+        assert!(
+            !exempt_holder(&high),
+            "a non-zero high byte is an ordinary address"
+        );
+        assert!(!exempt_holder(&[0x11; 20]));
+        assert!(!exempt_holder(&FACTORY));
+        // The reward minter is a system caller, never a holder.
+        let mut minter = [0u8; 20];
+        minter[16..].copy_from_slice(b"PRIP");
+        assert!(!exempt_holder(&minter));
+    }
+
+    #[test]
+    fn e6_the_holder_rule_is_exactly_the_tok1b_policy() {
+        assert!(holder_rule_active(ON));
+        assert!(holder_rule_active(EoaPolicy::Tok1b(None)));
+        assert!(!holder_rule_active(EoaPolicy::Off));
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;

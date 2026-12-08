@@ -5086,6 +5086,116 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
+    // TOK1B E-6: no transaction leaves SALT at a codeless, non-exempt address.
+    // ─────────────────────────────────────────────────────────────────────
+
+    fn tok1b_on() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+        citrate_consensus::tok1b_eoa::EoaPolicy::Tok1b(None)
+    }
+
+    /// A value transfer to a codeless address reverts on TOK1B: the recipient
+    /// gets nothing, the sender keeps its value, the nonce advances. Every
+    /// other genesis is unchanged.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_a_codeless_address_reverts() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let bob = PublicKey::new([2; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        let bob_addr = Address::from_public_key(&bob);
+        let funds = U256::from(1_000_000_000_000_000u128);
+        state_db.accounts.set_balance(alice_addr, funds);
+        let mut tx = create_test_tx(alice, Some(bob), 1000, 0);
+        tx.gas_price = 0;
+
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("a revert is a receipt");
+        assert!(!receipt.status, "E-6 reverts the transfer");
+        assert!(
+            receipt
+                .revert_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("E-6")),
+            "{:?}",
+            receipt.revert_reason
+        );
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&alice_addr), funds);
+        assert_eq!(state_db.accounts.get_nonce(&alice_addr), 1);
+
+        // Every other genesis: the same transfer lands.
+        let mut tx2 = create_test_tx(alice, Some(bob), 1000, 1);
+        tx2.gas_price = 0;
+        let receipt = executor
+            .execute_transaction(&create_test_block(), &tx2)
+            .await
+            .expect("receipt");
+        assert!(receipt.status);
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::from(1000));
+    }
+
+    /// A value transfer to an address that holds code is not affected.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_an_account_with_code_lands() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        state_db
+            .accounts
+            .set_balance(alice_addr, U256::from(1_000_000_000_000_000u128));
+        // A contract that accepts value: STOP.
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&[0xc0; 20]);
+        let account = PublicKey::new(k);
+        let account_addr = Address::from_public_key(&account);
+        executor.set_code(&account_addr, vec![0x00]);
+        let mut tx = create_test_tx(alice, Some(account), 1000, 0);
+        tx.gas_price = 0;
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("receipt");
+        assert!(receipt.status, "{:?}", receipt.revert_reason);
+        assert_eq!(
+            state_db.accounts.get_balance(&account_addr),
+            U256::from(1000)
+        );
+    }
+
+    /// The coinbase must hold code on TOK1B: a basic reward to a codeless
+    /// coinbase is not credited (it burns); elsewhere it is credited.
+    #[tokio::test]
+    async fn tok1b_e6_reward_to_a_codeless_coinbase_burns() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let codeless = Address([0x44; 20]);
+        let with_code = Address([0x45; 20]);
+        executor.set_code(&with_code, vec![0x00]);
+        let credits = [(codeless, U256::from(7u64)), (with_code, U256::from(9u64))];
+        with_eoa_policy(
+            tok1b_on(),
+            executor.settle_block_rewards(1, codeless.0, [0; 32], 0, &[], &[], &credits),
+        )
+        .await
+        .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&with_code), U256::from(9u64));
+        executor
+            .settle_block_rewards(2, codeless.0, [0; 32], 0, &[], &[], &credits)
+            .await
+            .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::from(7u64));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
     // EXECUTE-ON-RECEIVE — apply_block atom (docs/consensus/EXECUTE_ON_RECEIVE_*).
     // ─────────────────────────────────────────────────────────────────────
 
