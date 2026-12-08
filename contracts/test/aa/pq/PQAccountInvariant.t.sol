@@ -9,9 +9,11 @@ import {PQAccountFactory} from "../../../src/aa/pq/PQAccountFactory.sol";
 import {MLDSA65} from "../../../src/aa/pq/MLDSA65.sol";
 import {MLDSA65TestOracle, PQTestKeys} from "./PQTestKeys.sol";
 
-/// Attacker handler: holds the ECDSA co-signer key and guardian keys BELOW the
-/// threshold, but never the account's ML-DSA key. Every path it can reach must
-/// leave the account's funds and configuration unchanged.
+/// Attacker handler. It holds (a) the ECDSA co-signer key, (b) separately, the
+/// account's ML-DSA signer key (a stolen PQ half), and (c) the ML-DSA keys of the FULL
+/// guardian threshold but none of the guardians' classical halves (D1: guardians
+/// sign hybrid). It never holds both halves of anything. Every path it can reach,
+/// including re-initialisation, must leave funds and configuration unchanged.
 contract PQAttacker is Test {
     EntryPoint public ep;
     PQAccount public acct;
@@ -66,15 +68,17 @@ contract PQAttacker is Test {
         n.signers = new bytes32[](1);
         n.signers[0] = PQTestKeys.pkHash(5000 + (newSeed % 1000));
         n.threshold = 1;
+        n.mode = PQAccount.Mode.HYBRID;
+        n.ecdsaCosigner = address(this);
         bytes32 d = acct.recoveryDigest(acct.configHash(n));
         PQAccount.PQSig[] memory g = new PQAccount.PQSig[](1);
         g[0] = PQAccount.PQSig(
             0, PQTestKeys.pk(guardianSeed), PQTestKeys.sign(guardianSeed, "citrate-pq-account/v1/recovery", d)
         );
         // Index 0 may not be this guardian's slot; both cases must fail.
-        try acct.initiateRecovery(n, g) {} catch {}
+        try acct.initiateRecovery(n, g, new bytes[](1)) {} catch {}
         g[0].index = 1;
-        try acct.initiateRecovery(n, g) {} catch {}
+        try acct.initiateRecovery(n, g, new bytes[](1)) {} catch {}
     }
 
     /// Direct calls to self-only and EntryPoint-only entry points.
@@ -87,6 +91,55 @@ contract PQAttacker is Test {
         try acct.execute(address(this), 1 ether, "") {} catch {}
         try acct.cancelRecovery() {} catch {}
         try acct.finalizeRecovery(n) {} catch {}
+    }
+
+    /// A stolen ML-DSA signer key plus the attacker's own ECDSA key (not the co-signer).
+    function drainWithStolenMldsa(uint256 attackerKey) external {
+        AaUserOp memory op = _op(abi.encodeCall(PQAccount.execute, (address(this), 1 ether, "")));
+        bytes32 h = ep.getUserOpHash(op);
+        uint256 k = attackerKey % 1000 + 7;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(k, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h)));
+        PQAccount.PQSig[] memory pq = new PQAccount.PQSig[](1);
+        pq[0] = PQAccount.PQSig(0, PQTestKeys.pk(1), PQTestKeys.sign(1, "citrate-pq-account/v1/userop", h));
+        op.signature = abi.encode(pq, abi.encodePacked(r, s, v));
+        AaUserOp[] memory ops = new AaUserOp[](1);
+        ops[0] = op;
+        vm.prank(address(this), address(this));
+        try ep.handleOps(ops, payable(address(this))) {} catch {}
+    }
+
+    /// The full guardian ML-DSA threshold with classical halves from the wrong keys.
+    function recoverWithGuardianMldsaOnly(uint256 newSeed, uint256 attackerKey) external {
+        PQAccount.Config memory n;
+        n.signers = new bytes32[](1);
+        n.signers[0] = PQTestKeys.pkHash(5000 + (newSeed % 1000));
+        n.threshold = 1;
+        n.mode = PQAccount.Mode.HYBRID;
+        n.ecdsaCosigner = address(this);
+        bytes32 d = acct.recoveryDigest(acct.configHash(n));
+        bytes32[] memory gs = acct.guardians();
+        PQAccount.PQSig[] memory g = new PQAccount.PQSig[](2);
+        bytes[] memory ec = new bytes[](2);
+        for (uint256 i = 0; i < 2; ++i) {
+            uint256 seed = PQTestKeys.pkHash(21) == gs[i] ? 21 : 22;
+            g[i] = PQAccount.PQSig(
+                uint8(i), PQTestKeys.pk(seed), PQTestKeys.sign(seed, "citrate-pq-account/v1/recovery", d)
+            );
+            (uint8 v, bytes32 r, bytes32 s) =
+                vm.sign(attackerKey % 1000 + 11 + i, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", d)));
+            ec[i] = abi.encodePacked(r, s, v);
+        }
+        try acct.initiateRecovery(n, g, ec) {} catch {}
+        try acct.initiateRecovery(n, g, new bytes[](2)) {} catch {}
+    }
+
+    /// Re-initialisation of the live clone with an attacker config.
+    function reinitialize(uint256 x) external {
+        PQAccount.Config memory n;
+        n.signers = new bytes32[](1);
+        n.signers[0] = bytes32(x | 1);
+        n.threshold = 1;
+        try acct.initialize(n) {} catch {}
     }
 
     receive() external payable {}
@@ -118,6 +171,8 @@ contract PQAccountInvariantTest is Test {
         (c.guardians[0], c.guardians[1]) = g1 < g2 ? (g1, g2) : (g2, g1);
         c.guardianThreshold = 2;
         c.recoveryDelay = 7 days;
+        c.guardianCosigners = new address[](2);
+        (c.guardianCosigners[0], c.guardianCosigners[1]) = (vm.addr(0x6A1), vm.addr(0x6A2));
 
         acct = factory.createAccount(c, 0);
         vm.deal(address(acct), FUNDS);
