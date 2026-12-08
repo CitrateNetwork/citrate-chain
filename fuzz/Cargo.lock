@@ -1227,6 +1227,7 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "tiny-keccak",
+ "zeroize",
 ]
 
 [[package]]
