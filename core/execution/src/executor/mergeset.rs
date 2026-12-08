@@ -523,6 +523,107 @@ fn empty_code_hash() -> Hash {
 mod tests {
     use super::*;
 
+    /// A stand-in registry: if slot 0 is zero, store BLOCKHASH(0) in slot 0 and TIMESTAMP in
+    /// slot 1; otherwise revert (recordGenesisHash's once-only rule).
+    ///   0x00 PUSH1 0 SLOAD ISZERO PUSH1 0x0b JUMPI PUSH1 0 DUP1 REVERT
+    ///   0x0b JUMPDEST PUSH1 0 BLOCKHASH PUSH1 0 SSTORE TIMESTAMP PUSH1 1 SSTORE STOP
+    const RECORDER_CODE: [u8; 23] = [
+        0x60, 0x00, 0x54, 0x15, 0x60, 0x0b, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00,
+        0x40, 0x60, 0x00, 0x55, 0x42, 0x60, 0x01, 0x55, 0x00,
+    ];
+    const REG: [u8; 20] = [0x5e; 20];
+    const G0: [u8; 32] = [0xA7; 32];
+
+    fn slot(n: u8) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[31] = n;
+        k
+    }
+
+    fn word(e: &Executor, n: u8) -> U256 {
+        e.state_db
+            .get_storage(&Address(REG), &slot(n))
+            .map(|v| U256::from_big_endian(&v))
+            .unwrap_or_default()
+    }
+
+    fn executor(recorder: Option<[u8; 20]>) -> Executor {
+        let e = Executor::new(std::sync::Arc::new(crate::StateDB::new()))
+            .with_genesis_hash_recorder(recorder);
+        e.set_code(&Address(REG), RECORDER_CODE.to_vec());
+        let mut hashes = std::collections::HashMap::new();
+        hashes.insert(0u64, G0);
+        e.set_block_context(crate::revm_adapter::BlockContext {
+            block_hashes: hashes,
+            ..Default::default()
+        });
+        e
+    }
+
+    fn header(height: u64, ts: u64) -> BlockHeader {
+        citrate_consensus::types::BlockBuilder::new()
+            .height(height)
+            .timestamp(ts)
+            .build_unhashed()
+            .header
+    }
+
+    #[test]
+    fn selector_is_record_genesis_hash() {
+        use sha3::{Digest, Keccak256};
+        let h = Keccak256::digest(b"recordGenesisHash()");
+        assert_eq!(h.get(..4), Some(&RECORD_GENESIS_HASH_SELECTOR[..]));
+    }
+
+    /// TOK1B: block 1 records blockhash(0) and its own timestamp; later blocks call again and
+    /// the registry refuses (no state change); the record is the first block's.
+    #[test]
+    fn tok1b_records_the_genesis_hash_in_the_first_block() {
+        let e = executor(Some(REG));
+        assert!(e.record_genesis_hash(&header(1, 1_796_083_201)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+        assert_eq!(word(&e, 1), U256::from(1_796_083_201u64));
+        assert!(!e.record_genesis_hash(&header(2, 1_796_083_202)), "refused once recorded");
+        assert_eq!(word(&e, 1), U256::from(1_796_083_201u64), "first record kept");
+    }
+
+    /// Only heights 1..=256 (BLOCKHASH(0) is readable there); never at genesis or later.
+    #[test]
+    fn the_record_window_is_heights_one_to_256() {
+        let e = executor(Some(REG));
+        assert!(!e.record_genesis_hash(&header(0, 10)));
+        assert!(!e.record_genesis_hash(&header(257, 10)));
+        assert_eq!(word(&e, 0), U256::zero());
+        assert!(e.record_genesis_hash(&header(256, 11)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+    }
+
+    /// Off TOK1B (no recorder) nothing is called, whatever the height.
+    #[test]
+    fn no_recorder_no_call() {
+        let e = executor(None);
+        let root = e.calculate_state_root();
+        for h in [1u64, 2, 256] {
+            assert!(!e.record_genesis_hash(&header(h, 10)));
+        }
+        assert_eq!(word(&e, 0), U256::zero());
+        assert_eq!(e.calculate_state_root(), root, "state untouched");
+    }
+
+    /// Wiring tripwire: execute_mergeset makes the call after the transactions and before
+    /// settlement.
+    #[test]
+    fn execute_mergeset_makes_the_record_call_before_settlement() {
+        let src = include_str!("mergeset.rs");
+        let at = src.find("pub async fn execute_mergeset(").expect("fn");
+        let body = src.get(at..).expect("body");
+        let rec = body.find("self.record_genesis_hash(header);").expect("record call");
+        let settle = body.find("self.settle_accepting_block(").expect("settle");
+        let loop_end = body.find("occurrences.push(Occurrence {").expect("tx loop");
+        assert!(loop_end < rec && rec < settle);
+    }
+
+
     #[test]
     fn split_gives_the_remainder_to_the_first_share_and_sums_to_total() {
         let s = split_equally(U256::from(10u64), 3);

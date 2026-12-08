@@ -72,6 +72,25 @@ mod tests {
     }
 
     #[test]
+    fn no_release_genesis_records_a_genesis_hash() {
+        for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            assert_eq!(
+                recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *chain_id, Some(genesis)),
+                None
+            );
+        }
+        // Every recorder entry is a hardened genesis (one table cannot drift from the other).
+        for (c, h, _) in TOK1B_GENESIS_HASH_RECORDERS {
+            assert!(listed_in(TOK1B_HARDENED_GENESES, *c, Some(h)));
+        }
+        let table = [(40204u64, [7u8; 32], [0x42u8; 20])];
+        assert_eq!(recorder_in(&table, 40204, Some(&[7u8; 32])), Some([0x42u8; 20]));
+        assert_eq!(recorder_in(&table, 40204, Some(&[8u8; 32])), None);
+        assert_eq!(recorder_in(&table, 40205, Some(&[7u8; 32])), None);
+        assert_eq!(recorder_in(&table, 40204, None), None);
+    }
+
+    #[test]
     fn a_listed_genesis_matches_on_chain_id_and_hash_only() {
         let table = [(40204u64, [7u8; 32])];
         assert!(listed_in(&table, 40204, Some(&[7u8; 32])));
