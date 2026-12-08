@@ -85,12 +85,9 @@ pub fn source() -> citrate_sequencer::fee_exempt_guard::TxSource {
 
 /// Wrap every method of a metadata-free handler so it runs with its request's client
 /// published ([`with_client`]). Aliases are kept; notifications get the same wrapper.
-pub fn with_client_metadata<S: jsonrpc_core::Middleware<RpcMeta>>(
+pub fn with_client_metadata<S: jsonrpc_core::Middleware<RpcMeta> + Default>(
     legacy: jsonrpc_core::IoHandler,
-) -> jsonrpc_core::MetaIoHandler<RpcMeta, S>
-where
-    S: Default,
-{
+) -> jsonrpc_core::MetaIoHandler<RpcMeta, S> {
     let mut io = jsonrpc_core::MetaIoHandler::<RpcMeta, S>::with_middleware(S::default());
     extend_with_client_metadata(&mut io, legacy);
     io
