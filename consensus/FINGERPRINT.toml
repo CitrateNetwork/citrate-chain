@@ -4,14 +4,14 @@
 version = 1
 
 [digest]
-"genesis.default" = "0x04d87fc69231f39a611306b646ce4c03b3425dd333c5c1b7e0acd58b821195da"
-"genesis.mainnet" = "0xb3ebfd6d84d9cecc11db0cffaa2d0206f5c0a7194dfda98df8cd54b3bbd3af4f"
-"genesis.r1006" = "0x9117cf5b0da0bea2a44f5d29321826644f8ffe1c01c5f92a8beecad93bb249b2"
-"genesis.r1007" = "0x7c6e9a44db46c0dd2b6f968bee7740c0216cdc96b67c2d5824c99878593346ce"
-"genesis.team_testnet" = "0x99e7c6e018f5860ed105e961df3e09136befbdd2cf52d12ded6a8c43bc2b4f32"
-"genesis.testnet_beta" = "0x2ed61859599c5ff023e6ff4a147b912ead4ced751d1888cb131b0855e6fd6440"
+"genesis.default" = "0x3c388d52a29318c905a700845b68ab0464d73e1032bf682abb4807ee3a27ddcb"
+"genesis.mainnet" = "0xbe27324fa431e706ee3c2984f2e80f06f261eded1dff2db8d55074cac0b39c65"
+"genesis.r1006" = "0x025cc14e66a16aea3b8ec651a08047e3a8aa5fc57e0987500cfbec2817852692"
+"genesis.r1007" = "0x95481b0d9206e80377c2b4e664347723d900277ea40f8ce8834b6df2c2e38212"
+"genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
+"genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
 params = "0x3a765dab8a2356b51f37c352bd1f2a2dfe7933d3f69d37b9e665bc4710751f0a"
-source = "0xb35be67388f176bc9a02b0387f49779702f577604eb79a4f26f0ff661d337a38"
+source = "0x20751a3f595d251a87022d176d0b0babe44b74d43d85157390c0364894ef5ae2"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -19,7 +19,7 @@ vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164
   "block_hash=0x679a62e8cd9617821e2f921322a07c74bfa3f93ac90b4ce3e7f9c09e70bdc4a5",
   "state_root=0x1d974381544e6977bf3994ae29f9e9bf55247ca9e37939544d1d66dc31c23d35",
   "timestamp=1767225600",
-  "chain_id=40204",
+  "chain_id=1337",
   "accounts=9",
   "alloc_sha3=0x7d69d785c36ec96a68c84d51e92570b50ed62ddcde02ce89dfde97b8ee0abbac",
   "mining_pool_max=500000000000000000000000000",
@@ -27,43 +27,19 @@ vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164
   "release_genesis_pinned=false",
 ]
 "genesis.mainnet" = [
-  "block_hash=0xba93d716ab8b005f1d7e61d369a65fc1d6a358d6a479e11b640815c74388ab01",
-  "state_root=0xd185586ffcbd76c6fcc76d93f5d528d22cadb20798633af20affdce5534436a0",
-  "timestamp=1767225600",
-  "chain_id=1",
-  "accounts=3",
-  "alloc_sha3=0xe56247d39d2546d11c9a156c8697a592b9bfb0ac575bbebed13d2c248ee8d21c",
-  "mining_pool_max=500000000000000000000000000",
-  "total_preallocation=Some(350000000000000000000000000)",
-  "release_genesis_pinned=true",
+  "retired=true",
 ]
 "genesis.r1006" = [
-  "block_hash=0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4",
-  "state_root=0x0271622d19be2e85671db2e324abadc1296e14425e865fe1899bd962f2827f91",
-  "timestamp=1767225600",
-  "chain_id=40204",
-  "accounts=94",
-  "alloc_sha3=0xdf2d9672a4c7902511cbd9522414f62d0414550d96499d109ab27f2a9a2fd16d",
-  "mining_pool_max=414999775200000000000000000000",
-  "total_preallocation=Some(585000224800000000000000000000)",
-  "release_genesis_pinned=true",
+  "retired=true",
 ]
 "genesis.r1007" = [
-  "block_hash=0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631",
-  "state_root=0xe420bab29e967c1e680f8741e8ae574f7c51970939e1e98e093b05e09ab690a0",
-  "timestamp=1794492000",
-  "chain_id=40204",
-  "accounts=94",
-  "alloc_sha3=0x99946ce03d9bfc07130c6d770f50d2c13a305ea2355a5fd275c8f9520c1f07bf",
-  "mining_pool_max=414999775200000000000000000000",
-  "total_preallocation=Some(585000224800000000000000000000)",
-  "release_genesis_pinned=true",
+  "retired=true",
 ]
 "genesis.team_testnet" = [
   "block_hash=0x90044175c36a6491309d769bd0fa684afbf7b90b64136446db8e2e6ff0927553",
   "state_root=0xe9f20295a33119136596b06a0d4545c1ca8fabec7810682043a653632fe9fd6d",
   "timestamp=1767225600",
-  "chain_id=40204",
+  "chain_id=1337",
   "accounts=17",
   "alloc_sha3=0x3eafc0f4ff38cb6cf0021eb7aa2257f9edb761c7d4e52fcc9f8e0fe84ad19406",
   "mining_pool_max=500000000000000000000000000",
@@ -71,15 +47,7 @@ vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164
   "release_genesis_pinned=true",
 ]
 "genesis.testnet_beta" = [
-  "block_hash=0x1dcfc4909dd9fdcb0f03c823d627e4b2032cc86bef5fc4561030d6c64b9775f1",
-  "state_root=0x01f184a07c7937bb703493f7b1f147f5327320a35473b7baf21c3d41ef6ba8cc",
-  "timestamp=1767225600",
-  "chain_id=40204",
-  "accounts=11",
-  "alloc_sha3=0x7b4191a75b6c2af6833bc14c1f97a8450ddf0f4dc4c6f4ed0087c8e58fcd8b09",
-  "mining_pool_max=414840000000000000000000000000",
-  "total_preallocation=Some(585160000000000000000000000000)",
-  "release_genesis_pinned=true",
+  "retired=true",
 ]
 params = [
   "chain_params.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=1000",
@@ -136,7 +104,7 @@ params = [
 ]
 source = [
   "crates=citrate-commd,citrate-commd-fold,citrate-commd-verify,citrate-consensus,citrate-economics,citrate-execution,citrate-network,citrate-sequencer,citrate-signing,citrate-storage",
-  "files=290",
+  "files=291",
   "lock=0x819110a13f696e9af670a4123cdc57c41c8fe34a02737836070efdcd5305bec1",
   "toolchain=1.96.0",
 ]
