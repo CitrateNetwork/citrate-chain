@@ -1832,13 +1832,16 @@ mod tests {
             Some(PublicKey::new(k))
         };
         let pool = pba_pool().with_eoa_policy(policy);
+        // Each sender is fresh and the pool has no state reader, so any
+        // first nonce is admissible: draw it at run time (no fixed value).
+        let nonce = || u64::from(rand::random::<u16>());
 
-        let mut ok = pba_native_tx(0x41, 0, 0);
+        let mut ok = pba_native_tx(0x41, nonce(), 0);
         ok.to = to(factory);
         pool.add_transaction(ok, TxClass::Standard)
             .await
             .expect("a value-free call to the factory is admitted");
-        let mut ok2 = pba_native_tx(0x42, 0, 0);
+        let mut ok2 = pba_native_tx(0x42, nonce(), 0);
         ok2.to = to(entry);
         pool.add_transaction(ok2, TxClass::Standard)
             .await
@@ -1850,7 +1853,7 @@ mod tests {
             (0x45, to(factory), 1),
             (0x46, to(entry), 10),
         ] {
-            let mut bad = pba_native_tx(seed, 0, 0);
+            let mut bad = pba_native_tx(seed, nonce(), 0);
             bad.to = target;
             bad.value = value;
             let err = pool
@@ -1865,13 +1868,13 @@ mod tests {
 
         // A TOK1B genesis without a system table admits nothing.
         let closed = pba_pool().with_eoa_policy(EoaPolicy::Tok1b(None));
-        let mut t = pba_native_tx(0x47, 0, 0);
+        let mut t = pba_native_tx(0x47, nonce(), 0);
         t.to = to(factory);
         assert!(closed.add_transaction(t, TxClass::Standard).await.is_err());
 
         // Every other genesis: unchanged (the default pool has the rule off).
         pba_pool()
-            .add_transaction(pba_native_tx(0x48, 0, 0), TxClass::Standard)
+            .add_transaction(pba_native_tx(0x48, nonce(), 0), TxClass::Standard)
             .await
             .expect("the default pool admits a plain transfer");
     }
