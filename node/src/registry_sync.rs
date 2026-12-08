@@ -1751,14 +1751,23 @@ mod tests {
         };
         let mut blob = encode_reward_snapshot(&policy, &[([0x11u8; 32], 32)], 32);
         blob.extend_from_slice(&[0x02, 0xAA, 0xBB]); // a future trailer
-        storage.blocks.put_reward_snapshot(&blob).expect("put latest");
+        storage
+            .blocks
+            .put_reward_snapshot(&blob)
+            .expect("put latest");
         let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
         let sel =
             Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
         let rs = RegistrySync::new(r, sel.clone(), REG, ACTIVATION, storage);
-        rs.hydrate_on_boot(2900).await.expect("boot does not fail on an unknown trailer");
+        rs.hydrate_on_boot(2900)
+            .await
+            .expect("boot does not fail on an unknown trailer");
         assert_eq!(sel.active_validator_count().await, 1, "set installed");
-        assert_eq!(sel.snapshot_timestamp(2800).await, None, "no header: untimed, never guessed");
+        assert_eq!(
+            sel.snapshot_timestamp(2800).await,
+            None,
+            "no header: untimed, never guessed"
+        );
     }
 
     /// Header fallback (REVIEWER-3 on #626): a node whose durable snapshot carries no time (a
@@ -1789,7 +1798,10 @@ mod tests {
             staker_of: std::collections::HashMap::new(),
         };
         let blob = encode_reward_snapshot(&policy, &[([0x11u8; 32], 32)], 32);
-        storage.blocks.put_reward_snapshot(&blob).expect("put latest");
+        storage
+            .blocks
+            .put_reward_snapshot(&blob)
+            .expect("put latest");
         let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
         let sel =
             Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
