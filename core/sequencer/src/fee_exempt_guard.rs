@@ -471,7 +471,82 @@ mod tests {
             range_burst: 16,
             range_refill: Duration::from_millis(100),
             max_concurrent_simulations: 4,
+            revert_window: Duration::from_secs(60),
+            revert_min_samples: 4,
+            revert_ratio_permille: 500,
         }
+    }
+
+    fn rpc(ip: &str) -> TxSource {
+        TxSource::Rpc(Some(ip.parse().expect("ip")))
+    }
+
+    /// REVIEWER-W2 (#636 @07074cb8): a tx that passed simulation at the relaying node can
+    /// revert here because state moved (two bundlers racing one UserOp nonce, or an attacker
+    /// timing it). The relaying PEER is never backed off for that: its next honest tx is
+    /// admitted, and it stays rate- and range-limited.
+    #[test]
+    fn a_relaying_peer_is_never_backed_off_for_reverts() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        for i in 0..6u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 300);
+            assert_eq!(g.admit(&peer("relay"), &sender(100 + i), t), Ok(()));
+            g.record_revert(&peer("relay"), &sender(100 + i), t);
+        }
+        let t = t0 + Duration::from_secs(2);
+        assert_eq!(
+            g.admit(&peer("relay"), &sender(200), t),
+            Ok(()),
+            "the relay's next honest tx is admitted"
+        );
+        // Still rate-limited: the burst is spent, then refused, never backed off.
+        let mut refused = None;
+        for i in 0..32u32 {
+            if let Err(e) = g.admit(&peer("relay"), &sender(300 + i), t) {
+                refused = Some(e);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(GuardRefusal::SourceRate));
+    }
+
+    /// A bundler (one RPC client, one EOA) that loses an occasional race is not muted: its
+    /// reverts stay under the ratio, so neither its address nor its sender backs off.
+    #[test]
+    fn a_bundler_with_occasional_race_reverts_is_not_muted() {
+        let mut c = cfg();
+        c.sender_burst = 64;
+        c.sender_refill = Duration::from_millis(250);
+        let g = FeeExemptGuard::new(c);
+        let t0 = Instant::now();
+        let bundler = rpc("203.0.113.7");
+        let eoa = sender(42);
+        for i in 0..40u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 300);
+            assert_eq!(g.admit(&bundler, &eoa, t), Ok(()), "submission {i}");
+            if i % 4 == 3 {
+                // One lost race in four.
+                g.record_revert(&bundler, &eoa, t);
+            }
+        }
+    }
+
+    /// An RPC client or sender whose submissions mostly revert is backed off.
+    #[test]
+    fn an_rpc_client_whose_calls_mostly_revert_backs_off() {
+        let g = FeeExemptGuard::new(cfg());
+        let t0 = Instant::now();
+        let bad = rpc("198.51.100.9");
+        for i in 0..4u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 300);
+            assert_eq!(g.admit(&bad, &sender(500 + i), t), Ok(()));
+            g.record_revert(&bad, &sender(500 + i), t);
+        }
+        assert_eq!(
+            g.admit(&bad, &sender(600), t0 + Duration::from_millis(1_300)),
+            Err(GuardRefusal::SourceBackoff)
+        );
     }
 
     fn sender(i: u32) -> PublicKey {
@@ -633,44 +708,51 @@ mod tests {
     }
 
     #[test]
-    fn a_revert_backs_off_source_and_sender_exponentially_up_to_the_cap() {
+    fn repeated_reverts_back_off_rpc_client_and_sender_exponentially_up_to_the_cap() {
         let g = FeeExemptGuard::new(cfg());
         let t0 = Instant::now();
+        let src = rpc("192.0.2.1");
         let s = sender(7);
-        g.record_revert(&peer("p"), &s, t0);
-        // 2 s backoff for both the peer and the sender.
+        // Under the minimum sample count: no backoff yet.
+        for _ in 0..3 {
+            g.record_revert(&src, &s, t0);
+        }
+        assert_eq!(g.admit(&src, &sender(8), t0), Ok(()));
+        // The fourth revert (4 of 4): 2 s backoff for both the client and the sender.
+        g.record_revert(&src, &s, t0);
         assert_eq!(
-            g.admit(&peer("p"), &sender(8), t0 + Duration::from_secs(1)),
+            g.admit(&src, &sender(8), t0 + Duration::from_secs(1)),
             Err(GuardRefusal::SourceBackoff)
         );
         assert_eq!(
-            g.admit(&peer("q"), &s, t0 + Duration::from_secs(1)),
+            g.admit(&rpc("192.0.2.2"), &s, t0 + Duration::from_secs(1)),
             Err(GuardRefusal::SenderBackoff)
         );
         let t1 = t0 + Duration::from_secs(2);
-        assert_eq!(g.admit(&peer("p"), &sender(8), t1), Ok(()));
-        // Second strike: 4 s; third: 8 s.
-        g.record_revert(&peer("p"), &sender(8), t1);
+        assert_eq!(g.admit(&src, &sender(9), t1), Ok(()));
+        // Second strike: 4 s.
+        g.record_revert(&src, &sender(9), t1);
         assert_eq!(
-            g.admit(&peer("p"), &sender(9), t1 + Duration::from_secs(3)),
+            g.admit(&src, &sender(10), t1 + Duration::from_secs(3)),
             Err(GuardRefusal::SourceBackoff)
         );
         assert_eq!(
-            g.admit(&peer("p"), &sender(9), t1 + Duration::from_secs(4)),
+            g.admit(&src, &sender(10), t1 + Duration::from_secs(4)),
             Ok(())
         );
         // Many strikes saturate at backoff_max.
+        let other = rpc("192.0.2.3");
         let mut t = t1 + Duration::from_secs(4);
         for _ in 0..40 {
-            g.record_revert(&peer("r"), &sender(10), t);
+            g.record_revert(&other, &sender(10), t);
             t += Duration::from_millis(1);
         }
         assert_eq!(
-            g.admit(&peer("r"), &sender(11), t + Duration::from_secs(59)),
+            g.admit(&other, &sender(11), t + Duration::from_secs(59)),
             Err(GuardRefusal::SourceBackoff)
         );
         assert_eq!(
-            g.admit(&peer("r"), &sender(11), t + Duration::from_secs(61)),
+            g.admit(&other, &sender(11), t + Duration::from_secs(61)),
             Ok(())
         );
     }
@@ -679,15 +761,23 @@ mod tests {
     fn strikes_decay_after_a_quiet_period() {
         let g = FeeExemptGuard::new(cfg());
         let t0 = Instant::now();
-        for i in 0..5 {
-            g.record_revert(&peer("p"), &sender(i), t0);
+        let src = rpc("192.0.2.4");
+        for i in 0..6 {
+            g.record_revert(&src, &sender(i), t0);
         }
-        // Quiet for 4 x backoff_max: the next strike is a first strike again.
+        // Quiet for 4 x backoff_max: the window and the strikes are reset, so the next
+        // strike is a first strike again (2 s, not 16 s).
         let later = t0 + Duration::from_secs(240);
-        assert_eq!(g.admit(&peer("p"), &sender(50), later), Ok(()));
-        g.record_revert(&peer("p"), &sender(51), later);
+        assert_eq!(g.admit(&src, &sender(50), later), Ok(()));
+        for i in 0..4 {
+            g.record_revert(&src, &sender(51 + i), later);
+        }
         assert_eq!(
-            g.admit(&peer("p"), &sender(52), later + Duration::from_secs(2)),
+            g.admit(&src, &sender(60), later + Duration::from_secs(1)),
+            Err(GuardRefusal::SourceBackoff)
+        );
+        assert_eq!(
+            g.admit(&src, &sender(60), later + Duration::from_secs(2)),
             Ok(())
         );
     }
