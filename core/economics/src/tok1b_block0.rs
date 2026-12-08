@@ -78,7 +78,9 @@ pub fn protocol_holder_of(id: &str) -> Option<&'static ProtocolHolder> {
 /// A compiled pin of one block-0 contract's runtime code: `len` bytes (any later byte zero; a
 /// chain may pad code), whose keccak256 with every `immutables` range `(offset, length)`
 /// zeroed is `masked_keccak`. The ranges come from the compiler output
-/// (`deployedBytecode.immutableReferences`), sorted and disjoint, inside `len`.
+/// (`deployedBytecode.immutableReferences`): sorted, disjoint, inside `len`, and each exactly
+/// one 32-byte word (solc writes every immutable as a full word), so a mis-recorded pin cannot
+/// mask arbitrary code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractPin<'a> {
     pub name: &'a str,
@@ -92,6 +94,9 @@ pub struct ContractPin<'a> {
 /// compile (`DeployTok1bGenesis`, foundry.toml default profile) and landed by a reviewed PR;
 /// empty until then, so every book contract is refused (fail closed).
 pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = &[];
+
+/// The length of one immutable reference in solc runtime code.
+pub const IMMUTABLE_WORD: usize = 32;
 
 /// `code`'s first `pin.len` bytes with the pin's immutable ranges zeroed, when the rest of
 /// `code` is zero and the masked bytes hash to the pin; otherwise a refusal.
@@ -117,7 +122,7 @@ pub fn check_contract_pin(code: &[u8], pin: &ContractPin<'_>) -> Result<(), Gene
     for (off, n) in pin.immutables {
         let stop = off
             .checked_add(*n)
-            .filter(|s| *off >= end && *n > 0 && *s <= pin.len)
+            .filter(|s| *off >= end && *n == IMMUTABLE_WORD && *s <= pin.len)
             .ok_or_else(|| invalid(format!("{name}: the pin's immutable ranges are malformed")))?;
         if let Some(r) = masked.get_mut(*off..stop) {
             r.fill(0);

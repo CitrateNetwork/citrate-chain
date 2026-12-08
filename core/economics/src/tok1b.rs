@@ -929,15 +929,16 @@ mod tests {
     /// Block-0 protocol contracts holding their own buckets (owner decision 2026-12-08T15:30Z).
     const TREASURY_AT: &str = "0x00000000000000000000000000000000000000e1";
     const NODE_GRANT_POOL_AT: &str = "0x00000000000000000000000000000000000000e2";
-    /// Protocol-contract stand-in runtime: PUSH20 <immutable address> at bytes 3..23 (the
-    /// compiler's immutable slot), the rest fixed. The pin masks the immutable.
+    /// Protocol-contract stand-in runtime: PUSH32 <immutable word, an address in its low 20
+    /// bytes> at bytes 3..35 (the compiler's immutable slot), the rest fixed. The pin masks it.
     fn protocol_code(tag: u8, immutable: [u8; 20]) -> Vec<u8> {
-        let mut c = vec![0x60, 0x80, 0x73];
+        let mut c = vec![0x60, 0x80, 0x7f];
+        c.extend_from_slice(&[0u8; 12]);
         c.extend_from_slice(&immutable);
         c.extend_from_slice(&[0x50, tag, 0x00]);
         c
     }
-    const PROTOCOL_IMMUTABLES: &[(usize, usize)] = &[(3, 20)];
+    const PROTOCOL_IMMUTABLES: &[(usize, usize)] = &[(3, 32)];
     const STAND_IN_CODE: &[u8] = &[0x60, 0x80];
 
     fn kk(b: &[u8]) -> [u8; 32] {
@@ -2101,10 +2102,12 @@ mod tests {
         };
         check_contract_pin(&code, &pin(PROTOCOL_IMMUTABLES)).expect("well formed");
         for bad in [
-            &[(3usize, 20usize), (10, 4)][..],
-            &[(20, 10)][..],
+            &[(3usize, 32usize), (10, 32)][..],
+            &[(20, 32)][..],
             &[(3, 0)][..],
-            &[(usize::MAX, 2)][..],
+            &[(3, 20)][..],
+            &[(0, 64)][..],
+            &[(usize::MAX, 32)][..],
         ] {
             let e = check_contract_pin(&code, &pin(bad))
                 .expect_err("malformed")
