@@ -32,17 +32,19 @@
 //!
 //! # Soundness
 //!
-//! The batching challenge `alpha` collapses every claimed opening into one low-degree claim.
+//! The batching coefficients collapse every claimed opening into one low-degree claim.
+//! CITRATE PATCH 0001: each claimed evaluation gets its own independent coefficient
+//! (upstream draws one `alpha` and uses its powers).
 //!
 //! ```text
-//!     sum_i alpha^i * (f_i(x) - y_i) / (x - z_i)
+//!     sum_i c_i * (f_i(x) - y_i) / (x - z_i),   c_0 = 1, c_1 .. c_{n-1} uniform and independent
 //! ```
 //!
-//! A prover who learns `alpha` before committing to the `y_i` picks them to fit.
-//! Every claimed evaluation is therefore absorbed before the challenge is drawn.
+//! A prover who learns the coefficients before committing to the `y_i` picks them to fit.
+//! Every claimed evaluation is therefore absorbed before any coefficient is drawn.
 //!
 //! ```text
-//!     absorb y_0 .. y_n   ->   grind   ->   draw alpha
+//!     absorb y_0 .. y_n   ->   grind   ->   draw c_1 .. c_{n-1}
 //! ```
 //!
 //! The grinding step in between prices each retry at `2^batch_pow_bits`.
@@ -73,8 +75,9 @@ const CLAIMED_EVALUATIONS: &str = "claimed_evaluations";
 /// Step label of the grinding step guarding the batching challenge.
 const BATCH_POW: &str = "batch_pow";
 
-/// Step label of the batching challenge.
-const ALPHA: &str = "alpha";
+/// Step label of the batching coefficients (CITRATE PATCH 0001: one independent coefficient per
+/// claimed evaluation after the first, replacing upstream's single `alpha` challenge).
+const BATCH_COEFFICIENTS: &str = "batch_coefficients";
 
 /// Step label of the bracket around the delegated low-degree test.
 const LOW_DEGREE_TEST: &str = "low_degree_test";
@@ -175,6 +178,21 @@ impl PcsShape {
             .sum()
     }
 
+    /// Number of batching coefficients this shape needs: one per claimed evaluation, that is one
+    /// per (function, opening point) pair across every commitment, matrix and point.
+    ///
+    /// The first is fixed to one; the rest are drawn ([`Self::num_drawn_coefficients`]).
+    #[must_use]
+    pub fn num_batch_coefficients(&self) -> usize {
+        self.widths().sum()
+    }
+
+    /// Number of batching coefficients drawn from the transcript: all but the first.
+    #[must_use]
+    pub fn num_drawn_coefficients(&self) -> usize {
+        self.num_batch_coefficients().saturating_sub(1)
+    }
+
     /// Every opening's claimed-evaluation count, flattened into transcript order.
     fn widths(&self) -> impl Iterator<Item = usize> + '_ {
         self.claimed_evaluation_counts
@@ -196,7 +214,7 @@ impl PcsShape {
         F: PrimeField64,
         EF: ExtensionField<F>,
     {
-        // One step per opening, then the grind, the challenge, and the bracket.
+        // One step per opening, then the grind, the coefficients, and the bracket.
         let mut steps = Vec::with_capacity(self.num_openings() + 4);
 
         // Every opening is one step of its own width.
@@ -222,13 +240,18 @@ impl PcsShape {
             ));
         }
 
-        // One challenge collapses every claim into a single low-degree claim.
-        steps.push(Interaction::algebra::<F, EF>(
-            Hierarchy::Atomic,
-            Kind::Challenge,
-            ALPHA,
-            Length::Scalar,
-        ));
+        // Independent coefficients collapse every claim into a single low-degree claim.
+        //
+        // One step of fixed length: the count is fixed by the shape, so the seed covers it.
+        // A single claim needs no draw (its coefficient is one).
+        if self.num_drawn_coefficients() > 0 {
+            steps.push(Interaction::algebra::<F, EF>(
+                Hierarchy::Atomic,
+                Kind::Challenge,
+                BATCH_COEFFICIENTS,
+                Length::Fixed(self.num_drawn_coefficients()),
+            ));
+        }
 
         // The bracket records that a sub-protocol runs here.
         //
@@ -321,22 +344,32 @@ where
         }
     }
 
-    /// Grind, then draw the challenge that batches every claim.
+    /// Grind, then draw the coefficients that batch every claim.
     ///
     /// # Returns
     ///
-    /// - The batching challenge.
+    /// - The batching coefficients, one per claimed evaluation in transcript order; the first
+    ///   is one and the rest are independent uniform draws.
     /// - The grinding witness, when the difficulty is positive.
-    pub fn batch_phase(&mut self) -> (EF, Option<F>) {
+    pub fn batch_phase(&mut self) -> (Vec<EF>, Option<F>) {
         let witness = (self.shape.batch_pow_bits > 0)
             .then(|| self.state.observe_pow(BATCH_POW, self.shape.batch_pow_bits));
 
-        let alpha = self
-            .state
-            .challenge_extension::<F, EF, FieldToFieldCodec<F>>(ALPHA)
-            .into_inner();
+        let drawn = self.shape.num_drawn_coefficients();
+        let mut coefficients = Vec::with_capacity(drawn + 1);
+        if self.shape.num_batch_coefficients() > 0 {
+            coefficients.push(EF::ONE);
+        }
+        if drawn > 0 {
+            coefficients.extend(
+                self.state
+                    .challenge_extensions::<F, EF, FieldToFieldCodec<F>>(BATCH_COEFFICIENTS, drawn)
+                    .into_iter()
+                    .map(|c| c.into_inner()),
+            );
+        }
 
-        (alpha, witness)
+        (coefficients, witness)
     }
 
     /// Lend the sponge to the low-degree test, bracketed as a sub-protocol.
@@ -453,13 +486,13 @@ where
         Ok(())
     }
 
-    /// Replay the grind, then redraw the challenge that batches every claim.
+    /// Replay the grind, then redraw the coefficients that batch every claim.
     ///
     /// # Errors
     ///
     /// - The run carries no witness for a described grinding step.
     /// - The witness misses the required difficulty.
-    pub fn batch_phase(&mut self, witness: Option<F>) -> Result<EF, PcsTranscriptFailure> {
+    pub fn batch_phase(&mut self, witness: Option<F>) -> Result<Vec<EF>, PcsTranscriptFailure> {
         if self.shape.batch_pow_bits > 0 {
             // With no witness the described step cannot be played at all.
             //
@@ -477,10 +510,20 @@ where
                 })?;
         }
 
-        Ok(self
-            .state
-            .challenge_extension::<F, EF, FieldToFieldCodec<F>>(ALPHA)
-            .into_inner())
+        let drawn = self.shape.num_drawn_coefficients();
+        let mut coefficients = Vec::with_capacity(drawn + 1);
+        if self.shape.num_batch_coefficients() > 0 {
+            coefficients.push(EF::ONE);
+        }
+        if drawn > 0 {
+            coefficients.extend(
+                self.state
+                    .challenge_extensions::<F, EF, FieldToFieldCodec<F>>(BATCH_COEFFICIENTS, drawn)
+                    .into_iter()
+                    .map(|c| c.into_inner()),
+            );
+        }
+        Ok(coefficients)
     }
 
     /// Lend the sponge to the low-degree test, bracketed as a sub-protocol.

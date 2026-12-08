@@ -16,12 +16,16 @@ Run: python3 -m unittest discover -s scripts/ops/tests -p 'test_*.py' -v
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -90,6 +94,122 @@ class DiskAlertTest(unittest.TestCase):
         self.assertEqual(r.stdout.count("ok "), 1, r.stdout)
 
 
+class HealthAlertTest(unittest.TestCase):
+    """B20: the per-minute alert for a stale head, a silent RPC and memory pressure."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="citrate-health-")
+        self.alert = Path(self.tmp) / "citrate-health-alert"
+        out = run("print-health-alert")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.alert.write_text(out.stdout)
+        self.alert.chmod(0o755)
+        self.cg = Path(self.tmp) / "cg"
+        self.cg.mkdir()
+        self.set_cgroup(full_avg60="0.00", anon=2 * 2**30, max_bytes=6656 * 2**20)
+        self.head_ts = int(time.time())
+        test = self
+
+        class Rpc(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 (http.server API)
+                n = int(self.headers.get("content-length", "0"))
+                req = json.loads(self.rfile.read(n) or b"{}")
+                test.assertEqual(req.get("method"), "eth_getBlockByNumber")
+                body = json.dumps({"jsonrpc": "2.0", "id": 1,
+                                   "result": {"number": "0x1", "timestamp": hex(test.head_ts)}}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a: object) -> None:
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Rpc)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.rpc = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def set_cgroup(self, full_avg60: str, anon: int, max_bytes: int) -> None:
+        (self.cg / "memory.pressure").write_text(
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"
+            f"full avg10=0.00 avg60={full_avg60} avg300=0.00 total=1\n")
+        (self.cg / "memory.stat").write_text(f"anon {anon}\nfile 3000000000\n")
+        (self.cg / "memory.max").write_text(f"{max_bytes}\n")
+
+    def alert_run(self, rpc: str | None = None) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "CITRATE_HEALTH_RPC": rpc or self.rpc,
+            "CITRATE_NODE_CGROUP": str(self.cg),
+            "CITRATE_ALERT_HOOK": str(Path(self.tmp) / "no-hook"),
+            "CITRATE_HEALTH_ALERT_SYSLOG": "0",  # never write to this host's journal
+        }
+        return subprocess.run([str(self.alert)], capture_output=True, text=True, env=env, timeout=30)
+
+    def test_healthy_producer_is_quiet(self) -> None:  # negative control
+        r = self.alert_run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("HEALTH ALERT", r.stderr)
+
+    def test_stale_head_alerts(self) -> None:
+        self.head_ts = int(time.time()) - 600
+        r = self.alert_run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("head block is", r.stderr)
+
+    def test_millisecond_timestamps_are_read_as_seconds(self) -> None:
+        self.head_ts = int(time.time() * 1000)
+        self.assertEqual(self.alert_run().returncode, 0)
+
+    def test_silent_rpc_alerts(self) -> None:
+        # A memory-throttled node's RPC never answers.
+        r = self.alert_run(rpc="http://127.0.0.1:9")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gave no latest block", r.stderr)
+
+    def test_memory_pressure_alerts(self) -> None:
+        self.set_cgroup(full_avg60="99.60", anon=2 * 2**30, max_bytes=6656 * 2**20)
+        r = self.alert_run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("memory.pressure full avg60=99%", r.stderr)
+
+    def test_anon_near_the_hard_limit_alerts(self) -> None:
+        self.set_cgroup(full_avg60="0.00", anon=6000 * 2**20, max_bytes=6656 * 2**20)
+        r = self.alert_run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("of MemoryMax", r.stderr)
+
+    def test_hook_receives_the_alert(self) -> None:
+        log = Path(self.tmp) / "hook.log"
+        hook = Path(self.tmp) / "hook.sh"
+        hook.write_text(f'#!/bin/sh\nprintf "%s|%s\\n" "$1" "$2" >> {log}\n')
+        hook.chmod(0o755)
+        self.head_ts = int(time.time()) - 600
+        env_hook = {"CITRATE_ALERT_HOOK": str(hook)}
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "CITRATE_HEALTH_RPC": self.rpc,
+            "CITRATE_NODE_CGROUP": str(self.cg),
+            "CITRATE_HEALTH_ALERT_SYSLOG": "0",
+            **env_hook,
+        }
+        r = subprocess.run([str(self.alert)], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("head block is", log.read_text())
+
+    def test_bad_threshold_is_refused(self) -> None:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CITRATE_HEAD_MAX_AGE_SECS": "1m",
+               "CITRATE_HEALTH_ALERT_SYSLOG": "0"}
+        r = subprocess.run([str(self.alert)], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 2)
+
+
 class UnitTemplateTest(unittest.TestCase):
     def template(self) -> str:
         r = run("print-unit")
@@ -111,8 +231,21 @@ class UnitTemplateTest(unittest.TestCase):
 
     def test_unit_caps_node_memory_for_an_8gb_host(self) -> None:
         t = self.template()
-        for line in ("MemoryHigh=6G", "MemoryMax=6656M", "MemorySwapMax=1G", "Environment=MALLOC_ARENA_MAX=2"):
+        for line in (
+            "MemoryHigh=infinity",
+            "MemoryMax=6656M",
+            "MemorySwapMax=0",
+            "OOMPolicy=stop",
+            "Restart=always",
+            "Environment=MALLOC_ARENA_MAX=2",
+        ):
             self.assertIn(line + "\n", t)
+
+    def test_unit_has_no_throttle_below_the_hard_limit(self) -> None:
+        # B20: MemoryHigh below MemoryMax holds a growing node in the reclaim
+        # throttle without ever reaching the limit that restarts it.
+        highs = [l for l in self.template().splitlines() if l.startswith("MemoryHigh=")]
+        self.assertEqual(highs, ["MemoryHigh=infinity"])
 
     def test_unit_matches_gen_node_config(self) -> None:
         if not GEN.exists():
@@ -626,12 +759,13 @@ class ApplyStepsTest(ShimTestCase):
         self.assertEqual([c for c in self.sb.calls("ufw") if "enable" in c or "default" in c], [])
 
     def test_changed_tracks_piped_files(self) -> None:
-        r = self.sb.run('apply_disk_alert >/dev/null; apply_unit_template >/dev/null; printf "%s\\n" "${CHANGED[@]}"')
+        r = self.sb.run('apply_disk_alert >/dev/null; apply_health_alert >/dev/null; apply_unit_template >/dev/null; printf "%s\\n" "${CHANGED[@]}"')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         changed = r.stdout.splitlines()
         self.assertIn("/usr/local/sbin/citrate-disk-alert", changed)
+        self.assertIn("/usr/local/sbin/citrate-health-alert", changed)
         self.assertIn("/etc/systemd/system/citrate-node.service", changed)
-        r = self.sb.run('apply_disk_alert >/dev/null; apply_unit_template >/dev/null; echo "n=${#CHANGED[@]}"')
+        r = self.sb.run('apply_disk_alert >/dev/null; apply_health_alert >/dev/null; apply_unit_template >/dev/null; echo "n=${#CHANGED[@]}"')
         self.assertIn("n=0", r.stdout)  # negative control: second run changes nothing
 
     def test_dispatch_refuses_a_test_root(self) -> None:

@@ -316,7 +316,9 @@ jobs:
             ~/.cargo/git
           key: plonky3-vendor-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: plonky3-vendor-${{ runner.os }}-
-      - name: Vendored Plonky3 gate (self-test, byte pin, no curves, citrate-stark tests)
+      - name: Vendored Plonky3 gate (self-test, byte pin, no curves, upstream advisories, citrate-stark tests)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/ci/plonky3_vendor_check.sh
 
   # B21 M1: delete each of the membership AIR's constraints in turn; every deletion
