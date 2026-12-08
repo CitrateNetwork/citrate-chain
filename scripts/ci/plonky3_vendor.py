@@ -20,6 +20,12 @@ Modes
       Fail if any vendored manifest names an elliptic-curve or pairing crate, or if
       `cargo metadata` (normal + build dependencies) of the given packages reaches one.
       Packages default to the STARK crates (STARK_PACKAGES below).
+  advisories
+      Fail on any published security advisory for the vendored code that is not in
+      VENDOR.toml [advisories] reviewed: GitHub security advisories of Plonky3/Plonky3 and
+      RustSec advisory-db entries for every vendored p3-* crate. cargo-audit and cargo-deny
+      cannot see path crates, so this is their check (PQB-17). Network or API errors fail
+      closed. Uses GH_TOKEN / GITHUB_TOKEN when set.
   self-test
       Prove the curve matcher and the manifest check still detect their classes.
 """
@@ -297,6 +303,55 @@ def no_curves(root: str, packages: list[str]) -> int:
     return 1 if hits else 0
 
 
+def _gh_get(path: str):
+    """GET api.github.com/<path> as JSON; raises on any error (fail closed)."""
+    import urllib.request
+    req = urllib.request.Request(f"https://api.github.com/{path}",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": "citrate-plonky3-vendor"})
+    tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if tok:
+        req.add_header("Authorization", f"Bearer {tok}")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def _reviewed(root: str) -> set[str]:
+    with open(os.path.join(root, VENDOR_REL, "VENDOR.toml"), encoding="utf-8") as fh:
+        text = fh.read()
+    m = re.search(r"^\[advisories\]$.*?^reviewed\s*=\s*\[(.*?)^\]", text, re.M | re.S)
+    return set(re.findall(r'"([^"]+)"', m.group(1))) if m else set()
+
+
+def advisories(root: str) -> int:
+    import urllib.error
+    reviewed = _reviewed(root)
+    found: list[str] = []
+    try:
+        for adv in _gh_get("repos/Plonky3/Plonky3/security-advisories?state=published&per_page=100"):
+            found.append(f"{adv.get('ghsa_id')} (Plonky3/Plonky3: {adv.get('summary', '')[:80]})")
+        for c in sorted(ALLOWED_CRATES):
+            try:
+                entries = _gh_get(f"repos/rustsec/advisory-db/contents/crates/p3-{c}")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    continue  # no advisory for this crate
+                raise
+            for ent in entries:
+                name = ent.get("name", "")
+                if name.endswith(".md"):
+                    found.append(f"{name[:-3]} (RustSec p3-{c})")
+    except Exception as e:  # noqa: BLE001 - fail closed on anything
+        print(f"advisories: cannot query advisories ({type(e).__name__}: {e}); failing closed")
+        return 1
+    new = [f for f in found if f.split(" ", 1)[0] not in reviewed]
+    for f in new:
+        print(f"advisories: NEW advisory for vendored Plonky3 @ {PLONKY3_REV[:12]}: {f}")
+    if not new:
+        print(f"advisories: OK ({len(found)} published, all reviewed)")
+    return 1 if new else 0
+
+
 def self_test() -> int:
     ok = True
     for n in ["ark-bn254", "halo2_proofs", "k256", "blst", "p3-bn254", "curve25519-dalek",
@@ -351,6 +406,8 @@ def main(argv: list[str]) -> int:
         return no_curves(here, rest)
     if mode == "self-test":
         return self_test()
+    if mode == "advisories":
+        return advisories(here)
     print(__doc__)
     return 2
 

@@ -37,3 +37,16 @@ transitive = ["mds", "monty-31", "poseidon1", "util"]
 # (Least Authority, 2024); it is in scope of the B21 M7 independent review.
 # Updating the pin: a reviewed PR that re-runs the steps above at the new rev, with
 # the upstream diff summarised in the PR body. Never edit a vendored file in place.
+
+[advisories]
+# Published advisories reviewed against this rev (GHSA ids of Plonky3/Plonky3, RustSec ids
+# of p3-* crates), each with a note on why the pinned rev is not affected or how it is
+# mitigated. scripts/ci/plonky3_vendor.py advisories fails on any id not listed here.
+reviewed = [
+  # 2026-12-08 STARK-CHAIN, against rev 0d803737 (v0.8.0+224, 2026-10-26):
+  "GHSA-vj64-rjf3-w3v7",  # p3-challenger MultiField32Challenger, vuln < 0.4.3 / < 0.5.3; pin is 0.8.0, and we use SerializingChallenger32 (not MultiField32)
+  "GHSA-3g92-f9ch-qjcm",  # sponge construction, vuln < 0.6; pin is 0.8.0
+  "GHSA-f69f-5fx9-w9r9",  # FRI final polynomial degree check, vuln <= ad4fd24c (2025-05-21); ad4fd24c is an ancestor of the pin, fix is in
+  "GHSA-m23j-cj9m-ppg9",  # FRI size checks, fixed in 367f7613 (2025-03-28), an ancestor of the pin
+  "GHSA-vrmm-4mm5-38vm",  # opened values not in transcript, fixed in b5ec4d96 (2025-01-27), an ancestor of the pin
+]
