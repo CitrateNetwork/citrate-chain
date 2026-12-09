@@ -131,7 +131,41 @@ impl InclusionColor {
 /// repeats neither a tx hash nor a (sender, nonce) pair. `Err` names the
 /// first violation. Signature, chain-id and tx-root checks live with the
 /// existing PBA body rules.
+///
+/// B21: on a TOK1B genesis it also applies the transaction-data and block-size rules of
+/// [`crate::tx_size`] (`class_a_violation_at`).
 pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Result<(), String> {
+    class_a_violation_at(
+        txs,
+        base_fee,
+        crate::tok1b_hardening::active(),
+        crate::tx_size::TOK1B_MEMBERSHIP_MINT,
+    )
+}
+
+/// B21: on a TOK1B genesis a block whose full serialization exceeds one block message
+/// ([`crate::tx_size::MAX_BLOCK_WIRE_BYTES`]) is invalid, so a block valid by consensus
+/// always propagates. Off TOK1B there is no such rule.
+pub fn block_wire_violation(block: &crate::types::Block) -> Result<(), String> {
+    block_wire_violation_at(block, crate::tok1b_hardening::active())
+}
+
+/// [`block_wire_violation`] with the TOK1B flag given explicitly (tests).
+pub fn block_wire_violation_at(block: &crate::types::Block, tok1b: bool) -> Result<(), String> {
+    crate::tx_size::block_wire_violation_at(block, tok1b)
+}
+
+/// [`class_a_violation`] with the TOK1B flag and mint contract given explicitly (tests): the
+/// B21 size rules on a TOK1B genesis, then the class-A rules under this process's EOA policy.
+pub fn class_a_violation_at(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    tok1b: bool,
+    mint: Option<[u8; 20]>,
+) -> Result<(), String> {
+    if tok1b {
+        crate::tx_size::block_size_violation(txs, mint)?;
+    }
     class_a_violation_with(txs, base_fee, crate::tok1b_eoa::process_policy())
 }
 
@@ -206,6 +240,48 @@ mod tests {
     fn class_a_accepts_a_clean_list() {
         let txs = vec![tx(1, 1, 0, 21_000, 10), tx(2, 1, 1, 21_000, 10)];
         assert!(class_a_violation(&txs, 10).is_ok());
+    }
+
+    /// B21: the size rules bind only on a TOK1B genesis.
+    #[test]
+    fn class_a_size_rules_are_tok1b_only() {
+        let mut t = tx(1, 1, 0, 21_000, 10);
+        t.data = vec![0u8; crate::tx_size::MAX_TX_DATA_BYTES + 1];
+        let txs = vec![t];
+        assert!(
+            class_a_violation_at(&txs, 10, false, None).is_ok(),
+            "off TOK1B: no consensus size rule"
+        );
+        assert!(
+            class_a_violation_at(&txs, 10, true, None).is_err(),
+            "TOK1B: 128 KiB + 1 to a plain target"
+        );
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&crate::tx_size::STARK_VERIFY);
+        let mut big = tx(2, 2, 0, 21_000, 10);
+        big.to = Some(PublicKey::new(k));
+        big.data = vec![0u8; 600_000];
+        assert!(
+            class_a_violation_at(&[big], 10, true, None).is_ok(),
+            "TOK1B: 0x0131 call may be large"
+        );
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
+        assert!(class_a_violation(&txs, 10).is_ok());
+    }
+
+    /// B21: the whole-block size rule binds only on a TOK1B genesis.
+    #[test]
+    fn block_wire_rule_is_tok1b_only() {
+        let mut b = crate::types::BlockBuilder::new().height(1).build_unhashed();
+        assert!(block_wire_violation_at(&b, true).is_ok());
+        b.learning_embedding = Some(vec![0.0f32; crate::tx_size::MAX_BLOCK_WIRE_BYTES / 4]);
+        assert!(
+            block_wire_violation_at(&b, true).is_err(),
+            "TOK1B: a block over one message is invalid"
+        );
+        assert!(block_wire_violation_at(&b, false).is_ok(), "off TOK1B");
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
+        assert!(block_wire_violation(&b).is_ok());
     }
 
     #[test]

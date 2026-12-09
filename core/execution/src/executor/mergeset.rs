@@ -431,6 +431,9 @@ impl Executor {
         ) {
             return Err(ExecutionError::InvalidBlockBody(e));
         }
+        if let Err(e) = citrate_consensus::acceptance::block_wire_violation(block) {
+            return Err(ExecutionError::InvalidBlockBody(e));
+        }
         let model_job_generation = self.state_db.model_job_generation();
         let snapshot = self.state_db.snapshot();
         let prev_ctx = self.get_block_context();

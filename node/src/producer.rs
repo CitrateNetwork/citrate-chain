@@ -3434,6 +3434,12 @@ impl BlockProducer {
             tamper(&mut block);
         }
 
+        // B21: never seal a block that cannot travel in one block message. The window
+        // keeps transactions under MAX_BLOCK_BYTES; this bounds the whole block (header,
+        // roots, sidecars, signatures) before it is hashed, signed or persisted. Ending
+        // the round here drops `round_state` uncommitted, as for the pre-seal check.
+        seal_size_guard(&block, citrate_consensus::tok1b_hardening::active())?;
+
         // C-05: Compute canonical block hash from ALL fields including commitment roots.
         // This must happen AFTER execution AND rewards so state_root is final.
         block.header.block_hash = block.compute_hash();
@@ -4514,7 +4520,16 @@ pub(crate) const PRODUCER_BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub(crate) const MAX_BLOCK_TXS: usize = 5_000;
 
 /// Serialized-size cap of one block's transactions (1 MB, the transport limit).
-pub(crate) const MAX_BLOCK_BYTES: usize = 1_000_000;
+pub(crate) const MAX_BLOCK_BYTES: usize = citrate_consensus::tx_size::MAX_BLOCK_TX_BYTES;
+
+/// B21: the producer's whole-block guard. On a TOK1B genesis (`tok1b`) a block whose
+/// serialization exceeds the block message cap
+/// (`citrate_consensus::tx_size::MAX_BLOCK_WIRE_BYTES`) is refused before it is sealed;
+/// peers would reject it under the same consensus rule. Off TOK1B: no guard.
+pub(crate) fn seal_size_guard(block: &Block, tok1b: bool) -> anyhow::Result<()> {
+    citrate_consensus::tx_size::block_wire_violation_at(block, tok1b)
+        .map_err(|e| anyhow::anyhow!("producer: refusing to seal over the block message cap: {e}"))
+}
 
 /// Most candidates one block considers (bounds selection and execution work
 /// for a large pool).
@@ -4549,9 +4564,20 @@ impl CandidateWindow {
         self.count >= self.max_count
     }
 
+    /// Bytes `tx` takes in the block. On a TOK1B genesis the exact wire size, the measure
+    /// the consensus block rule uses (`citrate_consensus::tx_size`), so a built block never
+    /// fails it; elsewhere the mempool's estimate, as before.
+    fn size_of(tx: &Transaction) -> usize {
+        if citrate_consensus::tok1b_hardening::active() {
+            citrate_consensus::tx_size::wire_size(tx)
+        } else {
+            Mempool::tx_size(tx)
+        }
+    }
+
     /// Whether `tx` fits the remaining count, bytes and its sender's slots.
     pub(crate) fn fits(&self, tx: &Transaction) -> bool {
-        let size = Mempool::tx_size(tx);
+        let size = Self::size_of(tx);
         self.count < self.max_count
             && self.bytes.saturating_add(size) <= self.max_bytes
             && self.per_sender.get(&tx.from).copied().unwrap_or(0) < self.max_per_sender
@@ -4559,7 +4585,7 @@ impl CandidateWindow {
 
     pub(crate) fn record(&mut self, tx: &Transaction) {
         self.count = self.count.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(Mempool::tx_size(tx));
+        self.bytes = self.bytes.saturating_add(Self::size_of(tx));
         let per_sender = self.per_sender.entry(tx.from).or_insert(0);
         *per_sender = per_sender.saturating_add(1);
     }
@@ -5861,6 +5887,30 @@ mod tests {
         w.record(&b);
         assert!(!w.fits(&b), "byte cap");
         assert!(!CandidateWindow::new(0, 10_000, 10).fits(&b));
+    }
+
+    /// B21 (REVIEWER-3 on #627): the producer never seals a TOK1B block whose full
+    /// serialization exceeds the block message cap, whatever its transactions total.
+    #[test]
+    fn producer_never_seals_a_block_over_the_message_cap() {
+        use citrate_consensus::tx_size::{block_wire_size, MAX_BLOCK_WIRE_BYTES};
+        let mut block = citrate_consensus::types::BlockBuilder::new()
+            .height(1)
+            .build_unhashed();
+        assert!(seal_size_guard(&block, true).is_ok());
+        block.learning_embedding = Some(Vec::new());
+        let room = MAX_BLOCK_WIRE_BYTES - block_wire_size(&block);
+        block.learning_embedding = Some(vec![0.0f32; room / 4]);
+        assert!(block_wire_size(&block) <= MAX_BLOCK_WIRE_BYTES);
+        assert!(
+            seal_size_guard(&block, true).is_ok(),
+            "exactly at the cap seals"
+        );
+        block.learning_embedding = Some(vec![0.0f32; room / 4 + 1]);
+        let e = seal_size_guard(&block, true).unwrap_err().to_string();
+        assert!(e.contains("message cap"), "{e}");
+        // Off TOK1B the producer keeps its existing behaviour.
+        assert!(seal_size_guard(&block, false).is_ok());
     }
 
     /// AI operations beyond the slice never re-enter through the standard pass.
