@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
-import {BasePaymaster} from "@account-abstraction/core/BasePaymaster.sol";
+import {IPaymaster} from "@account-abstraction/interfaces/IPaymaster.sol";
 import {IEntryPoint} from "@account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "@account-abstraction/interfaces/PackedUserOperation.sol";
 import {_packValidationData} from "@account-abstraction/core/Helpers.sol";
@@ -20,12 +20,18 @@ import {MLDSA65} from "./MLDSA65.sol";
 ///         gas, [52:58] validUntil, [58:64] validAfter, [64:2016] the sponsor's 1952-byte ML-DSA
 ///         public key, [2016:5325] its 3309-byte signature over `sponsorDigest`.
 ///
-///         Validation reads only this contract's own storage and calls a precompile (ERC-7562).
-///         Fail-closed: a paused paymaster, a wrong length, a cost over `maxCostPerOp` revert; a
-///         key that is not the sponsor's or a bad signature returns SIG_VALIDATION_FAILED. The
-///         owner (a protocol PQAccount) may rotate the sponsor key, change the cap, pause, and
-///         withdraw the deposit; nothing else is privileged.
-contract Tok1bVerifyingPaymaster is BasePaymaster {
+///         Validation reads only this contract's own storage and calls a precompile (ERC-7562;
+///         public bundlers additionally need it staked). Fail-closed: a paused paymaster, a wrong
+///         length, a cost over `maxCostPerOp` revert; a key that is not the sponsor's or a bad
+///         signature returns SIG_VALIDATION_FAILED.
+///
+///         Powers (REVIEWER-GEN, 2026-12-09): the OWNER (role:PaymasterOwner, a protocol PQAccount)
+///         runs it: rotates the sponsor key, changes the per-op cap, pauses, adds stake. Only
+///         GOVERNANCE (the SbtGovernor, every call of which waits out the governance timelock)
+///         moves value out (withdraw the deposit, unlock and withdraw the stake) or replaces the
+///         owner. Neither role can be the other. No Ownable: BasePaymaster's withdraw is
+///         owner-only and cannot be gated, so this implements IPaymaster directly.
+contract Tok1bVerifyingPaymaster is IPaymaster {
     bytes public constant SPONSOR_CONTEXT = "citrate-paymaster/v1";
     uint256 internal constant VALID_UNTIL_OFFSET = 52;
     uint256 internal constant VALID_AFTER_OFFSET = 58;
@@ -34,6 +40,12 @@ contract Tok1bVerifyingPaymaster is BasePaymaster {
     uint256 internal constant SIG_OFFSET = PK_OFFSET + PK_LEN; // 2016
     uint256 internal constant SIG_LEN = 3309;
     uint256 public constant PAYMASTER_DATA_LENGTH = SIG_OFFSET + SIG_LEN; // 5325
+
+    IEntryPoint public immutable entryPoint;
+    /// @notice The SbtGovernor: the only path for value out of the paymaster.
+    address public immutable governance;
+    /// @notice role:PaymasterOwner, the protocol PQAccount that runs the paymaster.
+    address public owner;
 
     /// @notice keccak256 of the sponsor's ML-DSA-65 public key (the sponsorship service's key).
     bytes32 public sponsorPkHash;
@@ -44,23 +56,83 @@ contract Tok1bVerifyingPaymaster is BasePaymaster {
     event SponsorKeySet(bytes32 indexed pkHash);
     event MaxCostPerOpSet(uint256 maxCost);
     event PausedSet(bool paused);
+    event OwnerSet(address indexed owner);
 
     error ZeroValue();
+    error NotOwner(address caller);
+    error NotGovernance(address caller);
+    error NotEntryPoint();
+    error RoleOverlap(address account);
     error Paused();
     error BadPaymasterDataLength(uint256 length);
     error CostAboveCap(uint256 maxCost, uint256 cap);
 
-    /// @param owner_ the protocol PQAccount that owns the paymaster (role:PaymasterOwner)
-    constructor(IEntryPoint entryPoint_, address owner_, bytes32 sponsorPkHash_, uint256 maxCostPerOp_)
-        BasePaymaster(entryPoint_)
-    {
-        // Under the Arachnid CREATE2 factory msg.sender (Ownable's first owner) is the factory.
-        _transferOwnership(InitialAdmin.check(owner_));
+    /// @param owner_ the protocol PQAccount that runs the paymaster (role:PaymasterOwner)
+    /// @param governance_ the SbtGovernor (value out and owner changes, under its timelock)
+    constructor(
+        IEntryPoint entryPoint_,
+        address owner_,
+        address governance_,
+        bytes32 sponsorPkHash_,
+        uint256 maxCostPerOp_
+    ) {
+        if (address(entryPoint_) == address(0)) revert ZeroValue();
+        entryPoint = entryPoint_;
+        owner = InitialAdmin.check(owner_);
+        governance = InitialAdmin.check(governance_);
+        if (owner_ == governance_) revert RoleOverlap(owner_);
         if (sponsorPkHash_ == bytes32(0) || maxCostPerOp_ == 0) revert ZeroValue();
+        emit OwnerSet(owner_);
         sponsorPkHash = sponsorPkHash_;
         maxCostPerOp = maxCostPerOp_;
         emit SponsorKeySet(sponsorPkHash_);
         emit MaxCostPerOpSet(maxCostPerOp_);
+    }
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner(msg.sender);
+        _;
+    }
+
+    modifier onlyGovernance() {
+        if (msg.sender != governance) revert NotGovernance(msg.sender);
+        _;
+    }
+
+    // ── governance: value out, owner changes (under the governance timelock) ──
+
+    function setOwner(address owner_) external onlyGovernance {
+        if (owner_ == governance) revert RoleOverlap(owner_);
+        owner = InitialAdmin.check(owner_);
+        emit OwnerSet(owner_);
+    }
+
+    function withdrawTo(address payable to, uint256 amount) external onlyGovernance {
+        entryPoint.withdrawTo(to, amount);
+    }
+
+    function unlockStake() external onlyGovernance {
+        entryPoint.unlockStake();
+    }
+
+    function withdrawStake(address payable to) external onlyGovernance {
+        entryPoint.withdrawStake(to);
+    }
+
+    // ── anyone: fund it ──
+
+    function deposit() external payable {
+        entryPoint.depositTo{value: msg.value}(address(this));
+    }
+
+    function getDeposit() external view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    // ── owner: run it ──
+
+    function addStake(uint32 unstakeDelaySec) external payable onlyOwner {
+        entryPoint.addStake{value: msg.value}(unstakeDelaySec);
     }
 
     function setSponsorKey(bytes32 pkHash) external onlyOwner {
@@ -100,12 +172,12 @@ contract Tok1bVerifyingPaymaster is BasePaymaster {
         );
     }
 
-    function _validatePaymasterUserOp(PackedUserOperation calldata op, bytes32, uint256 maxCost)
-        internal
+    function validatePaymasterUserOp(PackedUserOperation calldata op, bytes32, uint256 maxCost)
+        external
         view
-        override
         returns (bytes memory context, uint256 validationData)
     {
+        if (msg.sender != address(entryPoint)) revert NotEntryPoint();
         if (paused) revert Paused();
         bytes calldata pmd = op.paymasterAndData;
         if (pmd.length != PAYMASTER_DATA_LENGTH) revert BadPaymasterDataLength(pmd.length);
@@ -116,5 +188,10 @@ contract Tok1bVerifyingPaymaster is BasePaymaster {
         bool ok = keccak256(pk) == sponsorPkHash
             && MLDSA65.verify(pk, pmd[SIG_OFFSET:PAYMASTER_DATA_LENGTH], SPONSOR_CONTEXT, sponsorDigest(op));
         return ("", _packValidationData(!ok, validUntil, validAfter));
+    }
+
+    /// @dev Never called: validation returns an empty context.
+    function postOp(PostOpMode, bytes calldata, uint256, uint256) external view {
+        if (msg.sender != address(entryPoint)) revert NotEntryPoint();
     }
 }

@@ -113,6 +113,9 @@ library Tok1bCeremony {
     string internal constant ROLE_PAYMASTER_OWNER = "role:PaymasterOwner";
     /// The seven producer coinbases (owner round 7 item 8a): "producer:0" .. "producer:6".
     uint256 internal constant PRODUCERS = 7;
+    /// The most TREASURY may put in the paymaster's genesis deposit (REVIEWER-GEN: a fixed cap,
+    /// = core tok1b_block0::PAYMASTER_DEPOSIT_MAX_GRAINS): 1,000,000 SALT, 0.1% of the supply.
+    uint256 internal constant PAYMASTER_DEPOSIT_MAX = 1_000_000 * 1e18;
     /// keccak256("emission.topup_trigger_floor"): the GovernedParameters id of the E4 floor.
     bytes32 internal constant TOPUP_TRIGGER_FLOOR = keccak256("emission.topup_trigger_floor");
 
@@ -410,7 +413,6 @@ library Tok1bCeremony {
         // names it is built (D6).
         _deployAccounts(p, r);
         _assignRoles(p, r);
-        _deployPaymaster(p, r);
         r.attestors = _deploy(
             r,
             "Genesis.AttestorRegistry",
@@ -500,6 +502,7 @@ library Tok1bCeremony {
         _bindPauseAndSeal(r, r.feeRouter, "FeeRouter (TOK-ECON2 #542)");
         _deployTeamVesting(p, r);
         _deployV060(p, r);
+        _deployPaymaster(p, r);
     }
 
     /// The V060 keep-list contracts in the TOK1B book (lead decision D5, soak): governance is the
@@ -562,13 +565,13 @@ library Tok1bCeremony {
             "Genesis.Paymaster",
             abi.encodePacked(
                 type(Tok1bVerifyingPaymaster).creationCode,
-                abi.encode(r.entryPoint, r.holders[o], p.paymasterSponsorPkHash, p.paymasterMaxCostPerOp)
+                abi.encode(r.entryPoint, r.holders[o], r.governor, p.paymasterSponsorPkHash, p.paymasterMaxCostPerOp)
             ),
-            "Tok1bVerifyingPaymaster(EntryPoint, role:PaymasterOwner, sponsor key, cap)"
+            "Tok1bVerifyingPaymaster(EntryPoint, role:PaymasterOwner, SbtGovernor, sponsor key, cap)"
         );
         if (r.paymaster == address(0)) return;
-        if (p.paymasterDeposit == 0) {
-            r.failure = "paymaster: the genesis deposit is zero";
+        if (p.paymasterDeposit == 0 || p.paymasterDeposit > PAYMASTER_DEPOSIT_MAX) {
+            r.failure = "paymaster: the genesis deposit must be in (0, PAYMASTER_DEPOSIT_MAX]";
             return;
         }
         (bool ok,) = r.entryPoint.call{value: p.paymasterDeposit}(

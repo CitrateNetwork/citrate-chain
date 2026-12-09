@@ -240,8 +240,18 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     }
 
     /// @notice MODE_ATTESTOR: an active KYC-individual attestor mints the next token to `to` for
-    ///         the person behind `personTag` (the identity service's dedup tag). Authorisation is
-    ///         msg.sender (a PQAccount attestor); the attestation is dated now.
+    ///         the person behind `personTag`. Authorisation is msg.sender (a PQAccount attestor);
+    ///         the attestation is dated now.
+    /// @dev    `personTag` is PUBLIC calldata, so it MUST be a keyed PRF output, never a plain hash
+    ///         of identity data (a dictionary over names and dates of birth would invert a hash):
+    ///         the identity service's TOPRF dedup tag (ADR_BN254 section 5.4; citrate-identity
+    ///         test/spike/toprf-dedup-tag), personTag = TOPRF_k(normalized identity attributes).
+    ///         KEY CUSTODY: k exists only as threshold shares on the identity service's TOPRF
+    ///         nodes (no single node, no attestor and no Citrate operator holds k); the attestor
+    ///         obtains the tag through the OPRF protocol without learning k. Rotating k re-tags
+    ///         every person, so a rotation is a governed migration, never silent. This contract
+    ///         cannot check PRF-ness; the attestor's onboarding (and GenesisCheck for the initial
+    ///         attestor) rely on that service.
     function mintByAttestor(address to, bytes32 personTag) external returns (uint256 tokenId) {
         if (membershipMode != MODE_ATTESTOR) revert WrongMode(membershipMode);
         if (!isSealed) revert NotSealed();

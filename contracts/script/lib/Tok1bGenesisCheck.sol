@@ -228,6 +228,7 @@ contract Tok1bGenesisCheck {
         _roles(r, i);
         _producersAndPaymaster(r, i);
         _genesisTime(r, i);
+        _exclusive(r, i);
         _floor(r, i);
         _v060(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
@@ -305,12 +306,53 @@ contract Tok1bGenesisCheck {
         address owner_ = _roleAt(i, Tok1bCeremony.ROLE_PAYMASTER_OWNER);
         _c(r, owner_ != address(0) && pm.owner() == owner_, "paymaster.owner");
         _c(r, address(pm.entryPoint()) == i.run.entryPoint, "paymaster.entryPoint");
+        _c(r, pm.governance() == i.run.governor, "paymaster.governance==governor (value out under the timelock)");
+        _c(r, i.paymasterDeposit <= Tok1bCeremony.PAYMASTER_DEPOSIT_MAX, "paymaster.deposit<=cap");
         _c(
             r,
             i.paymasterDeposit != 0 && EntryPoint(payable(i.run.entryPoint)).balanceOf(address(pm)) == i.paymasterDeposit,
             "paymaster.deposit"
         );
         _c(r, !pm.paused() && pm.sponsorPkHash() != bytes32(0) && pm.maxCostPerOp() != 0, "paymaster.config");
+    }
+
+    /// REVIEWER-GEN: every power has exactly its intended holder among every known actor of block
+    /// 0 (each committed PQAccount, each book contract, the ceremony deployer, the factories).
+    /// AccessControl roles are not enumerable on chain, so exclusivity is proven against that
+    /// actor set here and against unknown accounts by replaying the ceremony on a second host and
+    /// comparing the allocation hash and state root (CEREMONY_CHECKLIST step 22c).
+    function _exclusive(Result memory r, Input memory i) private view {
+        Tok1bCeremony.Run memory b = i.run;
+        address[19] memory a = Tok1bCeremony.addresses(b);
+        address[6] memory va = Tok1bCeremony.v060Addresses(b);
+        address[] memory actors = new address[](b.holders.length + 19 + 6 + 3);
+        uint256 k;
+        for (uint256 j; j < b.holders.length; ++j) actors[k++] = b.holders[j];
+        for (uint256 j; j < 19; ++j) actors[k++] = a[j];
+        for (uint256 j; j < 6; ++j) actors[k++] = va[j];
+        actors[k++] = i.ceremonyDeployer;
+        actors[k++] = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+        actors[k++] = b.pqFactory;
+        ModelRegistry mr = ModelRegistry(b.modelRegistry);
+        InferenceRouter ir = InferenceRouter(b.inferenceRouter);
+        AttestorRegistry ar = AttestorRegistry(b.attestors);
+        uint256[5] memory count;
+        address attestor = _roleAt(i, Tok1bCeremony.ROLE_INITIAL_ATTESTOR);
+        for (uint256 j; j < actors.length; ++j) {
+            address x = actors[j];
+            if (mr.hasRole(0x00, x)) ++count[0];
+            if (mr.hasRole(mr.OPERATOR_ROLE(), x)) ++count[1];
+            if (ir.hasRole(0x00, x)) ++count[2];
+            if (ir.hasRole(ir.OPERATOR_ROLE(), x)) ++count[3];
+            if (ar.isActive(x)) ++count[4];
+        }
+        _c(r, count[0] == 1 && mr.hasRole(0x00, b.governor), "exclusive.modelRegistry.admin");
+        _c(r, count[1] == 1 && mr.hasRole(mr.OPERATOR_ROLE(), b.governor), "exclusive.modelRegistry.operator");
+        _c(r, count[2] == 1 && ir.hasRole(0x00, b.governor), "exclusive.inferenceRouter.admin");
+        _c(r, count[3] == 1 && ir.hasRole(ir.OPERATOR_ROLE(), b.governor), "exclusive.inferenceRouter.operator");
+        _c(r, count[4] == 1 && attestor != address(0) && ar.isActive(attestor), "exclusive.attestors (only role:InitialAttestor)");
+        _c(r, MemberSBTv2(b.memberSbt).totalMinted() == 0, "exclusive.sbt.noTokens");
+        _c(r, ValidatorRegistryV2(b.validatorRegistry).tokenCount() == 0, "exclusive.vr2.noValidatorTokens");
     }
 
     /// GENESIS-NODE T-1: block 0's time is at or before go time and never before a block-0
