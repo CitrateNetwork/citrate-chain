@@ -857,7 +857,9 @@ contract Tok1bBlock0IntegrationTest is Test {
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
             membershipMode: 1,
-            paymasterDeposit: PM_DEPOSIT
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "the policy holds");
@@ -951,7 +953,9 @@ contract Tok1bBlock0IntegrationTest is Test {
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
             membershipMode: 2,
-            paymasterDeposit: PM_DEPOSIT
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours
         });
         Tok1bGenesisCheck.Result memory res = c.run(i);
         assertEq(res.failed, "", "GenesisCheck passes on the fallback cut");
@@ -1049,7 +1053,9 @@ contract Tok1bBlock0IntegrationTest is Test {
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
             membershipMode: 1,
-            paymasterDeposit: PM_DEPOSIT
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         emit log_named_uint("genesischeck.checks", r.checks); // the step 22b minimum tracks this
