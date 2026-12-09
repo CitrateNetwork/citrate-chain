@@ -3824,7 +3824,18 @@ mod tests {
         assert_eq!(
             h(&create_address(&ep, 1)),
             "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c"
-        );
+        );        // Nonces at and above 0x80 are RLP strings, not single bytes (differential review: the
+        // earlier encoding aliased them). Vectors: `cast compute-address --nonce n`.
+        for (n, want) in [
+            (127u64, "0x06d9a77f5e4b311bae8d559db9cdb4df94104aa0"),
+            (128, "0x08e190dcb7b73f5fcdabb43e102215c83659a76d"),
+            (255, "0x3ef7c1a519e4b4431e317d7839340e3139b03c65"),
+            (256, "0x3837c1ae70354f670550c746580199ac6a73cb0a"),
+            (65_535, "0x65260eecff4edebabe134f76f1f39a91defde56c"),
+            (16_777_216, "0x2f7e0b32826965de88a6febf0f35f55fdc22b262"),
+        ] {
+            assert_eq!(h(&create_address(&s, n)), want, "nonce {n}");
+        }
     }
 
     #[test]
@@ -3833,7 +3844,7 @@ mod tests {
         // The EntryPoint's second CREATE child, the factory's, a protocol contract's: never
         // admitted by a generic child rule.
         for (parent, n) in [
-            (ep, 2u8),
+            (ep, 2u64),
             (ep, 1),
             (FACTORY_AT, 1),
             (addr20(TREASURY_AT), 1),
