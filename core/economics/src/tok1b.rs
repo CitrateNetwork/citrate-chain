@@ -146,7 +146,7 @@ struct AllocFile {
 /// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
 /// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
 /// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
-pub const KEEP_LIST: [&str; 31] = [
+pub const KEEP_LIST: [&str; 36] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -178,27 +178,31 @@ pub const KEEP_LIST: [&str; 31] = [
     "WorkAttestations",
     "ModelRegistry",
     "InferenceRouter",
+    // Owner round 8 (2026-12-09T16:55:19Z): the soak is the full system. The six V060
+    // contracts' block-0 dependencies (lead decisions 2026-12-09): the OZ TimelockController
+    // their governance routes through (proposer/executor = SbtGovernor, canceller =
+    // GuardianCancellerV2, no admin), the FederatedRoundLedger (CUTOVER G-7; FLRoundVerifier),
+    // GuardianRecoveryModule v1 (GuardianRecoveryModuleV2), OrganizationSBT (OrgBudgets) and
+    // AgentSBT (WorkAttestations).
+    "GovernanceTimelock",
+    "FederatedRoundLedger",
+    "GuardianRecoveryModule",
+    "OrganizationSBT",
+    "AgentSBT",
 ];
 
-/// The six V060 contracts that have no ceremony phase yet and are NOT in the SOAK block 0
-/// (lead decision 2026-12-09T09:18Z item 1). They stay on [`KEEP_LIST`], which is the FINAL
-/// profile; the soak profile is [`KEEP_LIST`] without them.
-pub const SOAK_EXCLUDED: [&str; 6] = [
-    "WorkMarket",
-    "FLRoundVerifier",
-    "GuardianCancellerV2",
-    "GuardianRecoveryModuleV2",
-    "OrgBudgets",
-    "WorkAttestations",
-];
+/// Contracts on [`KEEP_LIST`] left out of the SOAK block 0. Empty since owner round 8
+/// (2026-12-09T16:55:19Z: the soak is the full system), which superseded the 09:18Z exclusion
+/// of six V060 contracts. The profile switch stays explicit; today soak == final.
+pub const SOAK_EXCLUDED: [&str; 0] = [];
 
 /// Which block-0 contract set the ceremony book commits to: its `keep_profile`, `soak` or
 /// `final`, written explicitly by the ceremony and never inferred from what is booked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepProfile {
-    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (25 names).
+    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (all 36 since owner round 8).
     Soak,
-    /// The final genesis: the whole [`KEEP_LIST`] (31 names).
+    /// The final genesis: the whole [`KEEP_LIST`] (36 names).
     Final,
 }
 
@@ -732,7 +736,7 @@ fn check_code_accounts(
 }
 
 /// A ceremony genesis carries the whole block-0 set of its profile: its book (`contracts`)
-/// names exactly [`KeepProfile::keep_list`] (31 for `final`, 25 for `soak`), no more and no
+/// names exactly [`KeepProfile::keep_list`] (36 for both since owner round 8), no more and no
 /// fewer (REVIEWER-H 84ead25b; lead 2026-12-09T09:18Z; a rehearsal may book a subset).
 fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
     let v: serde_json::Value =
@@ -1541,7 +1545,13 @@ mod tests {
     /// The soak config of a role or producer label (lead decision 2026-12-09, citrate-pqc#30):
     /// `role:InitialAttestor` has one hybrid signer pair; every other label is 3-of-5.
     fn role_config(label: &str, i: u8) -> AccountConfig {
-        if label == "role:InitialAttestor" {
+        if [
+            "role:InitialAttestor",
+            "role:FLCoordinator",
+            "role:FLCommitter",
+        ]
+        .contains(&label)
+        {
             one_signer_config(label, i)
         } else {
             holder_config(label, i)
@@ -2264,15 +2274,18 @@ mod tests {
     /// have fewer than 3-of-5.
     #[test]
     fn only_the_initial_attestor_may_be_one_of_one() {
-        build(&fixture()).expect("the soak attestor, 1-of-1");
-        // The attestor at 3-of-5 is refused: its shape is exact.
-        let mut v = fixture();
-        relabel(
-            &mut v,
+        build(&fixture()).expect("the soak attestor and the two FL roles, 1-of-1");
+        // Each single-signer role at 3-of-5 is refused: its shape is exact (the attestor, and
+        // CUTOVER G-16 / pqc#31: role:FLCoordinator, role:FLCommitter).
+        for (i, label) in (23u8..).zip([
             "role:InitialAttestor",
-            &holder_config("role:InitialAttestor", 23),
-        );
-        refused(&v, "1 hybrid signer");
+            "role:FLCoordinator",
+            "role:FLCommitter",
+        ]) {
+            let mut v = fixture();
+            relabel(&mut v, label, &holder_config(label, i));
+            refused(&v, "1 hybrid signer");
+        }
         // Any other label at 1-of-1 is refused.
         for (i, label) in (1u8..).zip([
             "role:Guardian",
@@ -3962,40 +3975,43 @@ mod tests {
         run(&r, BuildMode::Rehearsal).expect("rehearsal subset");
     }
 
-    /// [`final_fixture`] cut for the SOAK (lead decision 2026-12-09T09:18Z item 1): the six
-    /// V060 contracts without a ceremony phase are not booked and have no account.
+    /// [`final_fixture`] as the SOAK cut: owner round 8 (2026-12-09T16:55:19Z) puts every
+    /// keep-list contract in the soak block 0, so it is the final book under `keep_profile: soak`.
     fn soak_final_fixture() -> Value {
         let mut v = final_fixture();
         v["keep_profile"] = json!("soak");
-        for name in SOAK_EXCLUDED {
-            let at = v["contracts"][name].as_str().expect("booked").to_string();
-            v["contracts"].as_object_mut().expect("c").remove(name);
-            v["accounts"]
-                .as_array_mut()
-                .expect("a")
-                .retain(|a| a["address"] != at.as_str());
-        }
         v
     }
 
+    /// The block-0 contracts the six V060 contracts need (owner round 8 item 2, CUTOVER G-7).
+    const ROUND8_DEPENDENCIES: [&str; 5] = [
+        "GovernanceTimelock",
+        "FederatedRoundLedger",
+        "GuardianRecoveryModule",
+        "OrganizationSBT",
+        "AgentSBT",
+    ];
+    const V060_SIX: [&str; 6] = [
+        "FLRoundVerifier",
+        "WorkMarket",
+        "WorkAttestations",
+        "GuardianRecoveryModuleV2",
+        "OrgBudgets",
+        "GuardianCancellerV2",
+    ];
+
+    /// Owner round 8 item 2 (supersedes the 09:18Z exclusion): the soak block 0 is the full
+    /// list; the profile switch stays explicit, and soak == final.
     #[test]
-    fn the_soak_keep_list_is_the_full_list_without_the_six_v060_contracts() {
-        assert_eq!(SOAK_EXCLUDED.len(), 6);
-        for name in [
-            "FLRoundVerifier",
-            "WorkMarket",
-            "WorkAttestations",
-            "GuardianRecoveryModuleV2",
-            "OrgBudgets",
-            "GuardianCancellerV2",
-        ] {
-            assert!(SOAK_EXCLUDED.contains(&name), "{name} is out of the soak");
-            assert!(KEEP_LIST.contains(&name), "{name} stays in the final list");
+    fn the_soak_keep_list_is_the_full_list() {
+        assert!(
+            SOAK_EXCLUDED.is_empty(),
+            "nothing is excluded from the soak"
+        );
+        for name in V060_SIX.iter().chain(ROUND8_DEPENDENCIES.iter()) {
+            assert!(KEEP_LIST.contains(name), "{name} is in block 0");
         }
-        let soak = KeepProfile::Soak.keep_list();
-        assert_eq!(soak.len(), 25);
-        assert!(SOAK_EXCLUDED.iter().all(|n| !soak.contains(n)));
-        assert!(soak.iter().all(|n| KEEP_LIST.contains(n)));
+        assert_eq!(KeepProfile::Soak.keep_list(), KEEP_LIST.to_vec());
         assert_eq!(KeepProfile::Final.keep_list(), KEEP_LIST.to_vec());
     }
 
@@ -4016,7 +4032,7 @@ mod tests {
     }
 
     #[test]
-    fn a_soak_ceremony_books_exactly_the_soak_list_and_refuses_the_six() {
+    fn a_soak_ceremony_books_every_keep_list_contract() {
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
         let run = |v: &Value| {
             build_genesis(
@@ -4027,37 +4043,18 @@ mod tests {
                 Some(TRANSFERS_PASS),
             )
         };
-        run(&soak_final_fixture()).expect("the soak list, in Ceremony mode");
-        // The same 25-name book under the FINAL profile is short of the six.
-        let mut v = soak_final_fixture();
-        v["keep_profile"] = json!("final");
-        let e = run(&v).expect_err("final needs all").to_string();
-        assert!(e.contains("is missing"), "{e}");
-        // The full book under the SOAK profile: each of the six is refused, in either mode.
-        let mut v = final_fixture();
-        v["keep_profile"] = json!("soak");
-        let e = run(&v).expect_err("soak refuses the six").to_string();
-        assert!(e.contains("excluded from the soak block 0"), "{e}");
-        for name in SOAK_EXCLUDED {
+        run(&soak_final_fixture()).expect("the full list under soak, Ceremony mode");
+        // A soak book short of any one of the six or of their dependencies is refused.
+        for name in V060_SIX.iter().chain(ROUND8_DEPENDENCIES.iter()) {
             let mut v = soak_final_fixture();
-            let at = format!("0xf1{}{:02x}", "00".repeat(18), name.len());
-            v["contracts"][name] = json!(at.clone());
+            let at = v["contracts"][name].as_str().expect("booked").to_string();
+            v["contracts"].as_object_mut().expect("c").remove(*name);
             v["accounts"]
                 .as_array_mut()
                 .expect("a")
-                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
-            sort_accounts(&mut v);
-            let e = run(&v).expect_err("excluded").to_string();
-            assert!(
-                e.contains(&format!("{name} is excluded from the soak block 0")),
-                "{e}"
-            );
-            let mut r = v.clone();
-            r["inputs_status"] = json!("rehearsal");
-            let e = config_from_alloc_pinned(&r.to_string(), &pins())
-                .expect_err("excluded in a rehearsal too")
-                .to_string();
-            assert!(e.contains("excluded from the soak block 0"), "{e}");
+                .retain(|a| a["address"] != at.as_str());
+            let e = run(&v).expect_err("short").to_string();
+            assert!(e.contains(&format!("{name} is missing")), "{e}");
         }
     }
 
@@ -4352,13 +4349,15 @@ mod tests {
     #[test]
     fn every_role_is_a_committed_unfunded_pq_account() {
         assert_eq!(
-            crate::tok1b_block0::ROLE_LABELS,
-            [
+            crate::tok1b_block0::ROLE_LABELS.to_vec(),
+            vec![
                 "role:Guardian",
                 "role:Emergency",
                 "role:Orchestrator",
                 "role:InitialAttestor",
-                "role:PaymasterOwner"
+                "role:PaymasterOwner",
+                "role:FLCoordinator",
+                "role:FLCommitter"
             ]
         );
         build(&fixture()).expect("four role PQAccounts, unfunded, validated");
@@ -4637,9 +4636,14 @@ mod tests {
 
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 31);
+        assert_eq!(KEEP_LIST.len(), 36);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 31, "no name twice");
+        assert_eq!(unique.len(), 36, "no name twice");
+        // Owner round 8 item 2 / item 4 (CUTOVER G-7): the six V060 contracts' block-0
+        // dependencies are kept too.
+        for inn in ROUND8_DEPENDENCIES {
+            assert!(KEEP_LIST.contains(&inn), "{inn} is a block-0 contract");
+        }
         // Owner round 7 item 8b: the verifying paymaster is a block-0 contract.
         assert!(KEEP_LIST.contains(&"Paymaster"));
         // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
