@@ -86,7 +86,7 @@ class Commit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
             run("init", "-q")
-            p = Path(d) / g.CHECK_SOURCES[-1]
+            p = Path(d) / "scripts/genesis/tok1b_genesischeck_result.py"
             p.parent.mkdir(parents=True)
             p.write_text("v1\n")
             run("add", "-A")
