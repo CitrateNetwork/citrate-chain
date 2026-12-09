@@ -357,7 +357,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// The whole ceremony completes: deploy (CREATE2, real init codes), bind, seal.
     function test_00_ceremonyCompletes() public {
         if (!_ready()) return;
-        address[17] memory a = Tok1bCeremony.addresses(run);
+        address[18] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < a.length; ++i) {
             assertTrue(a[i] != address(0) && a[i].code.length != 0, Tok1bCeremony.names()[i]);
         }
@@ -776,6 +776,75 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(uint256(tv.cliff()), uint256(VEST_START) + tv.CLIFF_SECONDS(), "12-month cliff fixed in code");
     }
 
+    /// Every funded block-0 address (the allocation's non-zero balances; the dry run reads them
+    /// from the allocation file).
+    function _funded() internal view returns (address[] memory f) {
+        f = new address[](7);
+        (f[0], f[1], f[2], f[3]) = (address(treasury), address(pool), run.teamVesting, 0x000000000000000000000000000000c17a7eE001);
+        (f[4], f[5], f[6]) = (run.holders[0], run.holders[1], run.holders[2]);
+    }
+
+    /// REVIEWER-X on #566: the holder-account policy. Every funded address is a factory PQAccount
+    /// of the book, an allow-listed protocol contract holding its bucket, or the emission
+    /// account; the funded list covers the whole supply, so none is left out.
+    function test_09f_genesisCheckHolderAccountPolicy() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        address[] memory f = _funded();
+        uint256[7] memory want = [
+            E.ALLOCATION_TREASURY_GRAINS,
+            E.ALLOCATION_NODE_GRANT_POOL_GRAINS,
+            E.ALLOCATION_TEAM_VESTING_GRAINS,
+            E.ALLOCATION_EMISSION_POOL_GRAINS,
+            E.ALLOCATION_RESERVE_A_GRAINS,
+            E.ALLOCATION_RESERVE_B_GRAINS,
+            E.ALLOCATION_RESERVE_C_GRAINS
+        ];
+        for (uint256 k; k < 7; ++k) {
+            vm.deal(f[k], want[k]);
+        }
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: true,
+            funded: f
+        });
+        Tok1bGenesisCheck.Result memory r = c.run(i);
+        assertEq(r.failed, "", "the policy holds");
+        // A key (an EOA) holding SALT is refused by name.
+        address[] memory f2 = new address[](8);
+        for (uint256 k; k < 7; ++k) {
+            f2[k] = f[k];
+        }
+        f2[7] = address(0xE0A);
+        vm.deal(f2[7], 1);
+        vm.deal(f[0], want[0] - 1); // the supply stays the cap
+        i.funded = f2;
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "funded.policy"), r.failed);
+        // A protocol contract that is not on the allow-list holding SALT is refused.
+        vm.deal(f2[7], 0);
+        f2[7] = address(router);
+        vm.deal(address(router), 1);
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "funded.policy"), r.failed);
+        // A funded address left out of the list: the listed balances fall short of the supply.
+        vm.deal(address(router), 0);
+        vm.deal(f[0], want[0]);
+        address[] memory f3 = new address[](6);
+        for (uint256 k; k < 6; ++k) {
+            f3[k] = f[k];
+        }
+        i.funded = f3;
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "funded.sum==cap"), r.failed);
+    }
+
     /// The ONE GenesisCheck the dry run and the ceremony run (script/Tok1bGenesisCheck.s.sol over a
     /// node started from the allocation) passes on this ceremony once the allocation step has
     /// placed every bucket, and names what it refuses.
@@ -797,7 +866,8 @@ contract Tok1bBlock0IntegrationTest is Test {
             ceremonyDeployer: deployer,
             teamVestingStart: VEST_START,
             latestGm: BACKSTOP,
-            checkBalances: true
+            checkBalances: true,
+            funded: _funded()
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "no failing check");
@@ -914,14 +984,25 @@ contract Tok1bBlock0IntegrationTest is Test {
         DeployTok1bGenesis script = new DeployTok1bGenesis();
         string memory book = script.bookJson(deployer, run);
         assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
-        string[17] memory n = Tok1bCeremony.names();
-        address[17] memory a = Tok1bCeremony.addresses(run);
+        string[18] memory n = Tok1bCeremony.names();
+        address[18] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < n.length; ++i) {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
         }
         assertFalse(vm.keyExistsJson(book, ".contracts.SemaphoreVerifier"), "no Semaphore verifier (ADR G1)");
-        assertEq(vm.parseJsonKeys(book, ".contracts").length, 17, "exactly the TOK1B set");
+        assertEq(vm.parseJsonKeys(book, ".contracts").length, 18, "exactly the TOK1B set");
         _assertCoreShape(book);
+    }
+
+    /// Lead decision D: EntryPoint v0.7's SenderCreator is the EntryPoint's CREATE at nonce 1, has
+    /// code, and is the only child the ceremony leaves in block 0 (vm.computeCreateAddress agrees).
+    function test_10f_theSenderCreatorIsTheEntryPointsFirstChild() public {
+        if (!_ready()) return;
+        address sc = Tok1bCeremony.senderCreatorOf(run.entryPoint);
+        assertEq(sc, vm.computeCreateAddress(run.entryPoint, 1), "CREATE(EntryPoint, 1)");
+        assertTrue(sc.code.length != 0, "the EntryPoint deployed it");
+        assertEq(vm.getNonce(run.entryPoint), 2, "the EntryPoint created exactly one child");
+        assertEq(vm.computeCreateAddress(run.entryPoint, 2).code.length, 0, "no second child");
     }
 
     /// The script refuses any backstop but 1830297599 (2027-12-31T23:59:59Z).
@@ -957,12 +1038,12 @@ contract Tok1bBlock0IntegrationTest is Test {
         return string(out);
     }
 
-    /// Keep list = TOK1B (the ceremony phase, 17) + the V060GenesisSpec set +
+    /// Keep list = TOK1B (the ceremony phase, 18) + the V060GenesisSpec set +
     /// ModelRegistry + InferenceRouter (lead decision 08:04Z), read from the specs themselves.
     function test_11a_theKeepListIsTheLeadDecision() public pure {
         string[] memory k = Tok1bBlock0Book.keepList();
-        assertEq(k.length, 29, "17 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
-        string[17] memory phase = Tok1bCeremony.names();
+        assertEq(k.length, 30, "18 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
+        string[18] memory phase = Tok1bCeremony.names();
         for (uint256 i; i < phase.length; ++i) {
             assertTrue(Tok1bBlock0Book.isKept(phase[i]), phase[i]);
         }
@@ -1069,8 +1150,8 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_11e_theCeremonyPhaseFitsTheKeepList() public {
         if (!_ready()) return;
         (string[] memory n, address[] memory a) = _fullSet();
-        string[17] memory phase = Tok1bCeremony.names();
-        address[17] memory pa = Tok1bCeremony.addresses(run);
+        string[18] memory phase = Tok1bCeremony.names();
+        address[18] memory pa = Tok1bCeremony.addresses(run);
         for (uint256 i; i < phase.length; ++i) {
             assertEq(n[i], phase[i], "the keep list starts with the ceremony phase, in order");
             a[i] = pa[i];
