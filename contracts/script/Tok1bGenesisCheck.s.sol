@@ -71,6 +71,7 @@ contract Tok1bGenesisCheckScript is Script {
         i.paymasterDeposit = vm.envUint("TOK1B_PAYMASTER_GENESIS_DEPOSIT");
         i.genesisTimestamp = uint64(vm.envUint("TOK1B_GENESIS_TIMESTAMP"));
         i.goTime = uint64(vm.envUint("TOK1B_GO_TIME"));
+        i.rootGrace = uint64(vm.envUint("TOK1B_ROOT_GRACE_SECONDS"));
         i.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         i.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         string memory alloc = vm.readFile(vm.envString("TOK1B_ALLOC"));

@@ -894,6 +894,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -994,6 +995,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(r2),
             bookAddrs: _bookAddrs(r2),
@@ -1099,6 +1101,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1180,7 +1183,8 @@ contract Tok1bBlock0IntegrationTest is Test {
                 paymasterDeposit: PM_DEPOSIT,
                 genesisTimestamp: uint64(block.timestamp),
                 goTime: uint64(block.timestamp) + 1 hours,
-                keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+                rootGrace: GRACE,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
                 bookNames: _bookNames(r2),
                 bookAddrs: _bookAddrs(r2),
                 codeAccounts: _codeAccounts(r2)
@@ -1239,6 +1243,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1457,6 +1462,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1496,6 +1502,58 @@ contract Tok1bBlock0IntegrationTest is Test {
         i.keepProfile = 0;
         r = c.run(i);
         assertTrue(vm.contains(r.failed, "keep.profile"), r.failed);
+    }
+
+    function _rootGraceEnv(string memory v) internal {
+        vm.setEnv("DEPLOYER_ADDRESS", vm.toString(deployer));
+        vm.setEnv("TOK1B_GAS_FUNDER", vm.toString(gasFunder));
+        vm.setEnv("GENESIS_MAINNET_BACKSTOP_TIMESTAMP", "1830297599");
+        vm.setEnv("TOK1B_INITIAL_ATTESTOR_CAP", "100");
+        vm.setEnv("TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS", "3300");
+        vm.setEnv("TOK1B_ROOT_GRACE_SECONDS", v);
+    }
+
+    /// Lead decision 2026-12-09: the soak book sets TOK1B_ROOT_GRACE_SECONDS = 3600; the deploy
+    /// script refuses anything under 900 s and over the verifier's 1-day maximum before deploying.
+    function test_10m_theScriptBoundsTheRootGrace() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        _rootGraceEnv("899");
+        vm.expectRevert(bytes("TOK1B_ROOT_GRACE_SECONDS: at least 900 s and at most 86400 s (lead 2026-12-09)"));
+        script.params();
+        _rootGraceEnv("86401");
+        vm.expectRevert(bytes("TOK1B_ROOT_GRACE_SECONDS: at least 900 s and at most 86400 s (lead 2026-12-09)"));
+        script.params();
+    }
+
+    /// GenesisCheck asserts the verifier's rootGrace is the book's value (and within the bounds).
+    function test_09p_genesisCheckAssertsTheRootGrace() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: false,
+            funded: new address[](0),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
+        });
+        assertEq(c.run(i).failed, "");
+        i.rootGrace = GRACE + 1;
+        assertTrue(vm.contains(c.run(i).failed, "V2.rootGrace==book"), "another book value is refused");
     }
 
     /// The phase book refuses a ceremony that did not complete (an absent phase contract).

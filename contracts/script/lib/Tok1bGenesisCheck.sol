@@ -81,6 +81,8 @@ contract Tok1bGenesisCheck {
         /// The book's block-0 timestamp and the planned go time (GENESIS-NODE T-1).
         uint64 genesisTimestamp;
         uint64 goTime;
+        /// The book's TOK1B_ROOT_GRACE_SECONDS (lead 2026-12-09: 3600 in the soak, >= 900).
+        uint64 rootGrace;
         /// The book's keep profile (Tok1bBlock0Book.PROFILE_SOAK / PROFILE_FINAL; lead decision
         /// 2026-12-09T09:18Z item 1), its names and addresses (every `contracts` entry).
         uint8 keepProfile;
