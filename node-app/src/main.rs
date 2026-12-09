@@ -188,7 +188,10 @@ async fn main() -> Result<()> {
     // published from the same genesis table as the node so eth_call and gas
     // estimation see the same precompile set as block execution.
     let tok1b = citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref());
-    info!("TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}", tok1b);
+    info!(
+        "TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}",
+        tok1b
+    );
     // Supply hardening fork height, same resolver as the node, so eth_call
     // applies the same fee accounting as block execution.
     let (supply_height, supply_source) =

@@ -178,8 +178,8 @@ pub fn build_with_inputs(
         .map_err(|e| anyhow!("TOK1B builder refused the allocation: {e}"))?;
     // Block 0's timestamp is the book's `genesis_timestamp` (the builder checks it is set, at or
     // before go time and not before any deployedAt; #561 a92f06f9, GENESIS-NODE T-1).
-    let genesis_timestamp = tok1b::genesis_timestamp(&alloc)
-        .map_err(|e| anyhow!("TOK1B genesis timestamp: {e}"))?;
+    let genesis_timestamp =
+        tok1b::genesis_timestamp(&alloc).map_err(|e| anyhow!("TOK1B genesis timestamp: {e}"))?;
     let ceremony_block = block0(&config, genesis_timestamp)?;
     let ceremony_equivalent_hash = *ceremony_block.header.block_hash.as_bytes();
     // A rehearsal block 0 carries the rehearsal note, so its hash is never the ceremony's.
@@ -245,7 +245,7 @@ pub fn producer_coinbase(book: &[(String, [u8; 20])], label: &str) -> Result<[u8
     if !is_producer_label(label) {
         bail!(
             "producer {label:?}: a producer coinbase is a book PQAccount labelled \
-             {PRODUCER_LABEL_PREFIX}<index> (never a reserve, role or vesting account)"
+             producer:<0..6> (never a reserve, role or vesting account)"
         );
     }
     let mut hits = book.iter().filter(|(l, _)| l == label);
@@ -256,15 +256,10 @@ pub fn producer_coinbase(book: &[(String, [u8; 20])], label: &str) -> Result<[u8
     }
 }
 
-/// The ceremony book's label prefix for the producer coinbase PQAccounts (`producer:0` ..
-/// `producer:6`, GENESIS-BUILDER interface 2026-12-09T04:57:07Z).
-pub const PRODUCER_LABEL_PREFIX: &str = "producer:";
-
-/// Whether `label` is a producer coinbase label: the prefix and a decimal index.
+/// Whether `label` is one of the builder's compiled producer coinbase labels
+/// (`citrate_economics::tok1b_block0::PRODUCER_LABELS`, `producer:0` .. `producer:6`).
 pub fn is_producer_label(label: &str) -> bool {
-    label
-        .strip_prefix(PRODUCER_LABEL_PREFIX)
-        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+    citrate_economics::tok1b_block0::PRODUCER_LABELS.contains(&label)
 }
 
 /// On a rehearsal TOK1B genesis the coinbase must be one of the book's producer PQAccounts,
@@ -278,7 +273,7 @@ pub fn check_coinbase_in_book(book: &[(String, [u8; 20])], coinbase: [u8; 20]) -
     }
     bail!(
         "TOK1B rehearsal: coinbase 0x{} is not a producer PQAccount of the ceremony book \
-         ({PRODUCER_LABEL_PREFIX}<index>); set [chain.tok1b_rehearsal] producer",
+         (producer:<0..6>); set [chain.tok1b_rehearsal] producer",
         hex::encode(coinbase)
     )
 }
@@ -561,8 +556,10 @@ mod tests {
         "#;
         let s: Tok1bRehearsalConfig = toml::from_str(ok).expect("full section");
         assert_eq!(s.prior.len(), 1);
-        assert!(toml::from_str::<Tok1bRehearsalConfig>(&ok.replace("prior = [\"p.json\"]", ""))
-            .is_err());
+        assert!(
+            toml::from_str::<Tok1bRehearsalConfig>(&ok.replace("prior = [\"p.json\"]", ""))
+                .is_err()
+        );
         // Block 0's timestamp comes from the book, never from the node config.
         assert!(toml::from_str::<Tok1bRehearsalConfig>(&format!(
             "{ok}\ngenesis_timestamp = 1830297600"
@@ -748,6 +745,7 @@ mod tests {
                 factory: [0x43; 20],
                 entry_point: [0x44; 20],
                 exempt_holders: vec![tok1b::EMISSION_POOL_ADDRESS.0],
+                producer_coinbases: vec![],
             },
             ceremony_equivalent_hash: *ceremony.header.block_hash.as_bytes(),
             book_pq_accounts: vec![],

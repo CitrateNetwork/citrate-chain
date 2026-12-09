@@ -5,7 +5,7 @@
 # that receives SALT (it is written only after a green run, so failures is 0).
 # Do not edit by hand.
 schema=1
-sources_sha256=77ccdb07f1beb02f2d284c9bb9680b56f135152c30549011101a93edad02cd41
+sources_sha256=74f4f1e1a5ba3945eb8c639b116b9d7c5838574658308e99b20654c9521aad17
 cases=13
 case_names=receive_reverts,receive_records,fallback_only,no_receive_or_fallback,precompiles_vs_revm,identity_bn254_by_name,plain_account,simulation,empty_receive,event_only_receive,sender_gated_receive,eip7702_delegated_eoa,legacy_pinned
 failures=0
