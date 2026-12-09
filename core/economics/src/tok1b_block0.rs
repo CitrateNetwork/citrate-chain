@@ -351,12 +351,16 @@ pub const PRODUCER_LABELS: [&str; 7] = [
     "producer:6",
 ];
 
-pub const ROLE_LABELS: [&str; 5] = [
+pub const ROLE_LABELS: [&str; 7] = [
     "role:Guardian",
     "role:Emergency",
     "role:Orchestrator",
     "role:InitialAttestor",
     "role:PaymasterOwner",
+    // CUTOVER G-16 (lead 2026-12-09, citrate-pqc#31): the FL coordinator service's two hot,
+    // limited-authority keys, 1-of-1 like the attestor (wallet-core GENESIS_SINGLE_SIGNER_LABELS).
+    "role:FLCoordinator",
+    "role:FLCommitter",
 ];
 
 /// The most TREASURY may put in the paymaster's genesis deposit (REVIEWER-GEN, 2026-12-09: an
