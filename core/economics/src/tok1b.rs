@@ -1190,6 +1190,9 @@ mod tests {
     ];
     const TEAM_VESTING_AT: &str = "0x00000000000000000000000000000000000000e3";
     const VEST_START: u64 = 1_800_000_000;
+    /// The block-0 timestamp of the fixtures (before the vesting start, which stays inside
+    /// Tok1bTeamVesting): GENESIS-NODE T-1.
+    const GENESIS_TS: u64 = 1_797_000_000;
 
     fn team_vesting_runtime_template() -> Vec<u8> {
         hex::decode(TEAM_VESTING_RUNTIME_HEX.trim()).expect("fixture hex")
@@ -1551,6 +1554,7 @@ mod tests {
                 "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT,
                 "TeamVesting": TEAM_VESTING_AT},
             "team_vesting": {"beneficiary": h(&ben), "start": VEST_START},
+            "genesis_timestamp": GENESIS_TS, "go_time": GENESIS_TS + 3600,
             "immutables": {"Treasury": governance_binding(0xe1),
                 "NodeGrantPool": governance_binding(0xe2)},
             "pq_accounts": pq, "accounts": accounts});
@@ -4239,6 +4243,42 @@ mod tests {
         assert!(build(&v).is_err());
         // Zero deposit: refused (a paymaster in block 0 is funded).
         assert!(err(&with_paymaster(0)).contains("paymaster deposit"));
+    }
+
+    // ── GENESIS-NODE T-1 (lead 2026-12-09): block 0's timestamp comes from the book ──
+
+    #[test]
+    fn the_genesis_timestamp_is_the_books_and_not_after_go_time() {
+        let v = fixture();
+        build(&v).expect("genesis_timestamp <= go_time");
+        assert_eq!(genesis_timestamp(&v.to_string()).expect("ts"), GENESIS_TS);
+        // Later than go time: producers would wait for it.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(GENESIS_TS + 3601);
+        assert!(err(&w).contains("go time"), "{}", err(&w));
+        // Zero or missing: refused.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(0);
+        assert!(err(&w).contains("genesis_timestamp"), "{}", err(&w));
+        let mut w = fixture();
+        w.as_object_mut().expect("o").remove("genesis_timestamp");
+        assert!(build(&w).is_err());
+        // Never before a contract's ceremony deploy time (a deployedAt immutable).
+        let mut w = fixture();
+        let mut imm = [0u8; 20];
+        imm[12..].copy_from_slice(&(GENESIS_TS + 1).to_be_bytes());
+        acct_mut(&mut w, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, imm)));
+        w["immutables"]["Treasury"] = json!({"governance": {"uint": (GENESIS_TS + 1).to_string()}});
+        // The stand-in names its immutable `governance`; rename the pin's name to deployedAt.
+        let mut cp = contract_pins();
+        for pin in cp.iter_mut().filter(|x| x.name == "Treasury") {
+            pin.immutables = &[ImmutableRef { name: "deployedAt", offset: 3 }];
+        }
+        w["immutables"]["Treasury"] = json!({"deployedAt": {"uint": (GENESIS_TS + 1).to_string()}});
+        let e = config_from_alloc_pinned(&w.to_string(), &Block0Pins { pq: pq_pins(), contracts: &cp })
+            .expect_err("deployed after genesis")
+            .to_string();
+        assert!(e.contains("deployedAt"), "{e}");
     }
 
     #[test]
