@@ -349,12 +349,27 @@ pub const PRODUCER_LABELS: [&str; 7] = [
     "producer:6",
 ];
 
-pub const ROLE_LABELS: [&str; 4] = [
+pub const ROLE_LABELS: [&str; 5] = [
     "role:Guardian",
     "role:Emergency",
     "role:Orchestrator",
     "role:InitialAttestor",
+    "role:PaymasterOwner",
 ];
+
+/// Book name of the verifying paymaster (owner round 7 item 8b).
+pub const BOOK_PAYMASTER: &str = "Paymaster";
+
+/// The EntryPoint's recorded deposit for `paymaster`: `StakeManager.deposits` is storage slot 0
+/// (EntryPoint v0.7: StakeManager, NonceManager, ReentrancyGuard in that order), and
+/// `DepositInfo.deposit` is the first word of the entry.
+pub fn entry_point_deposit_slot(paymaster: &[u8; 20]) -> [u8; 32] {
+    let mut b = [0u8; 64];
+    for (d, s) in b.iter_mut().skip(12).zip(paymaster.iter()) {
+        *d = *s;
+    }
+    Keccak256::digest(b).into()
+}
 
 /// Immutable names of `Tok1bTeamVesting` (OZ `VestingWallet._start`, `._duration`,
 /// `VestingWalletCliff._cliff`; the dry run names the references from the compile).

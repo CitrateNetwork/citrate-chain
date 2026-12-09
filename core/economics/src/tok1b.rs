@@ -120,6 +120,10 @@ struct AllocFile {
     /// holds no key set at block 0).
     #[serde(default)]
     validators: Vec<crate::tok1b_validators::BookValidator>,
+    /// Grains of TREASURY deposited in the EntryPoint for the booked Paymaster (owner round 7
+    /// item 8b; a ceremony input, decimal). Required exactly when a Paymaster is booked.
+    #[serde(default)]
+    paymaster_deposit: Option<String>,
     accounts: Vec<AllocAccount>,
 }
 
@@ -134,7 +138,7 @@ struct AllocFile {
 /// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
 /// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
 /// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
-pub const KEEP_LIST: [&str; 30] = [
+pub const KEEP_LIST: [&str; 31] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -153,6 +157,7 @@ pub const KEEP_LIST: [&str; 30] = [
     "PQAccountFactory",
     "EntryPoint",
     "SenderCreator",
+    "Paymaster",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -354,6 +359,54 @@ fn config_from_alloc_pinned(
         }
     }
 
+    // Owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY into the
+    // EntryPoint, bound three ways: the book's D == the EntryPoint's balance == its recorded
+    // deposits[paymaster].deposit, and Treasury holds TREASURY - D.
+    let pm_entry = match (
+        f.contracts.get(crate::tok1b_block0::BOOK_PAYMASTER),
+        f.paymaster_deposit.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(pm), Some(d)) => {
+            let pm = address(pm)?;
+            let ep = f
+                .contracts
+                .get(crate::tok1b_pq::BOOK_ENTRY_POINT)
+                .map(|a| address(a))
+                .transpose()?
+                .ok_or_else(|| invalid("a Paymaster is booked without an EntryPoint"))?;
+            let d = U256::from_dec_str(d).map_err(|_| invalid("paymaster deposit: not decimal"))?;
+            if d.is_zero() {
+                return Err(invalid(
+                    "paymaster deposit: zero (the block-0 paymaster is funded)",
+                ));
+            }
+            let ep_acct = accounts
+                .iter()
+                .find(|a| a.address == ep)
+                .ok_or_else(|| invalid("the EntryPoint is not in the alloc"))?;
+            let slot = crate::tok1b_block0::entry_point_deposit_slot(&pm.0);
+            let recorded = ep_acct
+                .storage
+                .iter()
+                .find(|(k, _)| *k == slot)
+                .map(|(_, v)| U256::from_big_endian(v))
+                .unwrap_or_default();
+            if ep_acct.balance != d || recorded != d {
+                return Err(invalid(
+                    "paymaster deposit: the book, the EntryPoint balance and deposits[paymaster] \
+                     must all equal D",
+                ));
+            }
+            Some((ep, d))
+        }
+        _ => {
+            return Err(invalid(
+                "paymaster deposit: given exactly when a Paymaster is booked",
+            ))
+        }
+    };
+
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
     let mut held = U256::zero();
@@ -379,8 +432,16 @@ fn config_from_alloc_pinned(
         }
         match holders.remove(&acct.address) {
             Some(id) => {
-                let want = bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?;
-                if acct.balance != U256::from(want) {
+                let mut want =
+                    U256::from(bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?);
+                if id == "TREASURY" {
+                    if let Some((_, d)) = pm_entry {
+                        want = want.checked_sub(d).ok_or_else(|| {
+                            invalid("paymaster deposit: larger than the TREASURY bucket")
+                        })?;
+                    }
+                }
+                if acct.balance != want {
                     return Err(invalid(format!(
                         "bucket {id}: holder balance {} is not {want} grains",
                         acct.balance
@@ -394,6 +455,11 @@ fn config_from_alloc_pinned(
                 if !protocol_held.contains(&acct.address.0) {
                     held_by.insert(acct.address.0, (*id).to_string());
                 }
+                held = held
+                    .checked_add(acct.balance)
+                    .ok_or(GenesisError::ExceedsSupply)?;
+            }
+            None if pm_entry.is_some_and(|(ep, d)| ep == acct.address && acct.balance == d) => {
                 held = held
                     .checked_add(acct.balance)
                     .ok_or(GenesisError::ExceedsSupply)?;
@@ -458,6 +524,10 @@ fn config_from_alloc_pinned(
     )?;
     let mut exempt = protocol_held;
     exempt.push(EMISSION_POOL_ADDRESS.0);
+    if let Some((ep, _)) = pm_entry {
+        // Funded only with the verified paymaster deposit (checked above).
+        exempt.push(ep.0);
+    }
     crate::tok1b_pq::check_pq_holders(
         &f.contracts,
         &f.pq_accounts,
@@ -1309,6 +1379,11 @@ mod tests {
             v["accounts"].as_array_mut().expect("accounts").push(acct);
         }
         sort_accounts(&mut v);
+        let pm = v["contracts"]["Paymaster"]
+            .as_str()
+            .expect("pm")
+            .to_string();
+        fund_paymaster(&mut v, &pm, 10u128.pow(24));
         v
     }
 
@@ -4112,24 +4187,34 @@ mod tests {
             json!({"address": PAYMASTER_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
         );
         v["contracts"]["Paymaster"] = json!(PAYMASTER_AT);
+        fund_paymaster(&mut v, PAYMASTER_AT, d);
+        v
+    }
+
+    /// Deposit `d` grains of TREASURY for the paymaster at `pm` in the fixture's EntryPoint.
+    fn fund_paymaster(v: &mut Value, pm: &str, d: u128) {
         v["paymaster_deposit"] = json!(d.to_string());
         let mut key = [0u8; 64];
-        key[12..32].copy_from_slice(&addr20(PAYMASTER_AT));
+        key[12..32].copy_from_slice(&addr20(pm));
         let slot = kk(&key); // StakeManager.deposits (slot 0)[paymaster].deposit
         let mut w = [0u8; 32];
         w[16..].copy_from_slice(&d.to_be_bytes());
-        acct_mut(&mut v, ENTRY_POINT_AT)["balance"] = json!(format!("0x{d:x}"));
-        acct_mut(&mut v, ENTRY_POINT_AT)["storage"] = json!({h(&slot): h(&w)});
-        let t = holder_of(&v, "TREASURY");
+        acct_mut(v, ENTRY_POINT_AT)["balance"] = json!(format!("0x{d:x}"));
+        acct_mut(v, ENTRY_POINT_AT)["storage"] = if d == 0 {
+            json!({})
+        } else {
+            json!({h(&slot): h(&w)})
+        };
+        let t = holder_of(v, "TREASURY");
         let tb = bucket_grains("TREASURY").expect("bucket");
-        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - d));
-        v
+        acct_mut(v, &t)["balance"] = json!(format!("0x{:x}", tb - d));
     }
 
     #[test]
     fn the_paymaster_deposit_is_carved_from_treasury_and_bound_three_ways() {
         let d = 1_000_000u128 * 10u128.pow(18);
-        build(&with_paymaster(d)).expect("Treasury - D, EntryPoint D, deposits[paymaster] = D, book D");
+        build(&with_paymaster(d))
+            .expect("Treasury - D, EntryPoint D, deposits[paymaster] = D, book D");
         // The book's D differs.
         let mut v = with_paymaster(d);
         v["paymaster_deposit"] = json!((d + 1).to_string());
@@ -4141,11 +4226,15 @@ mod tests {
         // Treasury not reduced: the supply is over the cap.
         let mut v = with_paymaster(d);
         let t = holder_of(&v, "TREASURY");
-        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", bucket_grains("TREASURY").expect("b")));
+        acct_mut(&mut v, &t)["balance"] =
+            json!(format!("0x{:x}", bucket_grains("TREASURY").expect("b")));
         assert!(build(&v).is_err(), "the deposit comes out of TREASURY");
         // A funded EntryPoint without a booked paymaster is SALT outside the buckets.
         let mut v = with_paymaster(d);
-        v["contracts"].as_object_mut().expect("c").remove("Paymaster");
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("Paymaster");
         v.as_object_mut().expect("o").remove("paymaster_deposit");
         assert!(build(&v).is_err());
         // Zero deposit: refused (a paymaster in block 0 is funded).
