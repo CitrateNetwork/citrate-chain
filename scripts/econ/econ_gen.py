@@ -32,6 +32,13 @@ from pathlib import Path
 
 TOML_REL = "economics/salt-economics.toml"
 BPS = 10_000
+SCALAR_SECTIONS = ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
+                   "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
+                   "genesis", "tla")
+BOOL_SCALARS = {"fees.base_fee_burned"}
+STRING_SCALARS = {"units.calendar", "weight.stake_factor_curve",
+                  "weight.institution_pool_clamp", "weight.total_weight_basis",
+                  "committee.full_set_rule"}
 
 
 class EconError(Exception):
@@ -51,10 +58,37 @@ def _req_int(d: dict, key: str, where: str, minimum: int = 0) -> int:
     return v
 
 
+# Replaced by committee.quorum_bps and committee.full_set_rule (TOK-REV-6). Refused outright:
+# the Rust and JSON emitters would publish them while TLA+ would not.
+RETIRED_COMMITTEE_KEYS = ("quorum_num", "quorum_den", "full_set_below_multiple")
+
+# Oracle v2 keys (ADR fed#745): (key, minimum, maximum or None). Checked as integers once set.
+ORACLE_V2_INT_KEYS = (
+    ("min_update_interval_seconds", 1, None),
+    ("max_report_lag_seconds", 1, None),
+    ("quote_twap_window_seconds", 1, None),
+    ("max_venue_dispersion_bps", 1, BPS),
+    ("committee_min_members", 1, None),
+    ("committee_quorum_bps", 1, BPS),
+    ("committee_min_quorum_count", 1, None),
+    ("committee_max_term_seconds", 1, None),
+)
+
+
 def validate(cfg: dict) -> None:
     """Fail on anything that would make a consumer wrong. Each check names its invariant."""
     if cfg.get("schema_version") != 1:
         raise EconError("schema_version: expected 1")
+    # The generated constant emitters skip floats, while canonical JSON would retain them.
+    # Reject booleans in integer slots as well; only declared boolean keys may emit as bool.
+    for sec in SCALAR_SECTIONS:
+        for key, value in cfg.get(sec, {}).items():
+            if isinstance(value, float):
+                raise EconError(f"{sec}.{key}: must be an integer; floating point scalar would be omitted from generated constants")
+            if isinstance(value, bool) and f"{sec}.{key}" not in BOOL_SCALARS:
+                raise EconError(f"{sec}.{key}: must be an integer; boolean scalar in an integer slot")
+            if isinstance(value, str) and f"{sec}.{key}" not in STRING_SCALARS:
+                raise EconError(f"{sec}.{key}: must be an integer; string scalar would be omitted from generated constants")
     u = cfg["units"]
     for k in ("decimals", "seconds_per_day", "seconds_per_year", "seconds_per_month"):
         _req_int(u, k, "units", 1)
@@ -109,6 +143,9 @@ def validate(cfg: dict) -> None:
         raise EconError("fees.base_fee_burned must be true (INV-F3)")
 
     tiers = cfg["staking"]["tier"]
+    for i, tier in enumerate(tiers):
+        for key in ("lock_months", "multiplier_bps"):
+            _req_int(tier, key, f"staking.tier[{i}]")
     locks = [t["lock_months"] for t in tiers]
     mults = [t["multiplier_bps"] for t in tiers]
     if locks != sorted(set(locks)) or mults != sorted(mults) or mults[0] != BPS:
@@ -118,6 +155,9 @@ def validate(cfg: dict) -> None:
     if not 1 <= w["stake_factor_min"] < w["stake_factor_max"]:
         raise EconError("weight: need 1 <= stake_factor_min < stake_factor_max (INV-W2)")
     caps = w["institution_cap"]
+    for i, cap in enumerate(caps):
+        for key in ("min_institutions", "cap_bps"):
+            _req_int(cap, key, f"weight.institution_cap[{i}]")
     if [c["min_institutions"] for c in caps] != sorted({c["min_institutions"] for c in caps}) \
             or caps[0]["min_institutions"] != 0:
         raise EconError("weight.institution_cap: thresholds must start at 0 and increase (INV-W4)")
@@ -131,6 +171,10 @@ def validate(cfg: dict) -> None:
         raise EconError("committee: quorum_bps must be above 2/3 (>= 6,667) and below 10,000 (INV-C2)")
     if c.get("full_set_rule") != "count_below_size":
         raise EconError('committee.full_set_rule: only "count_below_size" is defined (INV-C1, Q6)')
+    retired = sorted(set(c) & set(RETIRED_COMMITTEE_KEYS))
+    if retired:
+        raise EconError(f"committee.{retired[0]}: retired key (one quorum_bps, one full_set_rule); "
+                        "remove it so every consumer reads the same rule (INV-C1, INV-C2)")
 
     g = cfg["governance"]
     if _req_int(g, "delegation_cap_floor", "governance", 1) < 1:
@@ -171,13 +215,27 @@ def validate_owner_values(cfg: dict) -> None:
         _req_int(g, k, "governance", 1)
     if not 0 < _req_int(g, "quorum_bps", "governance", 1) < _req_int(a, "governance_share_cap_bps", "attestor", 1) <= BPS:
         raise EconError("governance.quorum_bps must sit below attestor.governance_share_cap_bps (INV-I8)")
+    if 3 * a["governance_share_cap_bps"] >= BPS:
+        raise EconError("attestor.governance_share_cap_bps must stay below one third (<= 3,333 bps) (INV-I8)")
     if not _req_int(f, "marketplace_fee_min_bps", "fees") <= f["marketplace_fee_bps"] \
             or not 0 < _req_int(f, "marketplace_fee_step_bps", "fees", 1) <= f["marketplace_fee_max_bps"]:
         raise EconError("fees: marketplace fee below its lower bound or step outside (0, max] (INV-P1, INV-P3)")
+    # X20: block-0 marketplace amounts are grains and never round to zero (SALT SUPPLY SCALE).
+    for k in ("model_registration_fee_grains", "inference_provider_min_stake_grains"):
+        _req_int(f, k, "fees", 1)
     o = cfg["oracle"]
+    _req_int(o, "min_venues", "oracle", 1)
     for k in ("staleness_seconds", "max_move_bps_per_update"):
         _req_int(o, k, "oracle", 1)
     # Oracle v2 constraints (ADR fed#745 s4, s9), checked once the owner sets the values.
+    # Each set value must be an integer in range first: _flat emits only ints, so a float
+    # would vanish from Rust while canonical.json still carried it.
+    for k, lo, hi in ORACLE_V2_INT_KEYS:
+        if k not in o:
+            continue
+        v = _req_int(o, k, "oracle", lo)
+        if hi is not None and v > hi:
+            raise EconError(f"oracle.{k}: must be <= {hi}, got {v}")
     if "max_report_lag_seconds" in o and not 0 < o["max_report_lag_seconds"] < o["staleness_seconds"]:
         raise EconError("oracle.max_report_lag_seconds must be below oracle.staleness_seconds (INV-O2)")
     if "committee_min_members" in o and o["committee_min_members"] < 3:
@@ -227,6 +285,27 @@ def validate_open(cfg: dict) -> None:
             raise EconError(f"{where}: name must start with a section name and '_'")
         if key.upper() in flat or key[len(sec) + 1:] in cfg[sec]:
             raise EconError(f"{where}: {sec} already sets this constant; an open key cannot shadow it")
+    validate_treasury(cfg)
+
+
+# The treasury delay is governance.timelock_seconds (lead decision 2026-11-30): the controller IS
+# the governance timelock. A name match alone would let a delay through under another name
+# (spend_wait, cooldown, ...), so every [treasury] scalar and every treasury_* open key must be
+# on these allowlists; adding a treasury constant is a reviewed change to this file.
+TREASURY_SCALAR_ALLOWLIST: frozenset[str] = frozenset()
+TREASURY_OPEN_KEY_ALLOWLIST: frozenset[str] = frozenset()
+_TREASURY_REFUSAL = ("is not on the treasury allowlist in econ_gen.py; no separate treasury delay "
+                     "(it is governance.timelock_seconds)")
+
+
+def validate_treasury(cfg: dict) -> None:
+    for k in open_keys(cfg):
+        if k.startswith("treasury_") and (k not in TREASURY_OPEN_KEY_ALLOWLIST
+                                          or "timelock" in k or "delay" in k):
+            raise EconError(f"open.key.{k}: {_TREASURY_REFUSAL}")
+    for k in cfg.get("treasury", {}):
+        if k not in TREASURY_SCALAR_ALLOWLIST or "timelock" in k or "delay" in k:
+            raise EconError(f"treasury.{k}: {_TREASURY_REFUSAL}")
 
 
 def salt_amounts(cfg: dict) -> dict[str, int]:
@@ -264,9 +343,7 @@ def emission_schedule(cfg: dict, epochs: int = 6) -> list[dict]:
 def _flat(cfg: dict) -> list[tuple[str, object]]:
     """(SECTION_KEY, value) for every scalar, in file order, skipping tables handled elsewhere."""
     out = []
-    for sec in ("units", "supply", "emission", "beta", "grant_pool", "weight", "identity",
-                "committee", "fees", "staking", "governance", "oracle", "attestor", "treasury",
-                "genesis", "tla"):
+    for sec in SCALAR_SECTIONS:
         for k, v in cfg.get(sec, {}).items():
             if isinstance(v, (bool, int)):
                 out.append((f"{sec}_{k}".upper(), v))
@@ -494,8 +571,90 @@ def emit_json(cfg: dict, src: str) -> str:
     return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
-# Registered consumers. E0-2-sol adds ("contracts/src/lib/SaltEconomics.sol", emit_solidity).
+def emit_solidity(cfg: dict, src: str) -> str:
+    """contracts/src/lib/SaltEconomics.sol (TOK1B E0-2, Solidity half). Same names as the Rust
+    constants; tables become per-row constants plus a bounds-checked pure getter, since Solidity
+    has no constant arrays. Every integer is uint256; open items are never emitted."""
+    grain = 10 ** cfg["units"]["decimals"]
+    max_salt = cfg["supply"]["max_supply_salt"]
+    alloc = cfg["allocation"]
+    tiers = cfg["staking"]["tier"]
+    caps = cfg["weight"]["institution_cap"]
+    sched = emission_schedule(cfg)
+    ind = "    "
+    hdr = header(src, "//")
+    out = ["// SPDX-License-Identifier: Apache-2.0", hdr.rstrip("\n"), "pragma solidity ^0.8.26;", "",
+           "/// @title SaltEconomics: TOK1B economic constants for the 1B SALT genesis",
+           "/// @notice Generated from economics/salt-economics.toml; the parity tripwire",
+           "///         (scripts/ci/econ_parity_tripwire.sh) fails CI if this file differs from it.",
+           "///         Amounts in grains (10^-18 SALT) unless the name says SALT; shares in basis",
+           "///         points; durations in the unit the name says. Constants the sources do not",
+           "///         fix are absent, so a consumer that needs one cannot compile against a guess.",
+           "///         No contract reads this library yet; the genesis PR wires it in (owner merge).",
+           "library SaltEconomics {",
+           f"{ind}/// @notice A table getter was asked for a row it does not have.",
+           f"{ind}error IndexOutOfRange(uint256 index);", "",
+           f"{ind}uint256 internal constant SCHEMA_VERSION = {cfg['schema_version']};",
+           f"{ind}uint256 internal constant GRAINS_PER_SALT = {_rs_int(grain)};",
+           f"{ind}/// @notice INV-S1: {max_salt:,} SALT.",
+           f"{ind}uint256 internal constant MAX_SUPPLY_GRAINS = {_rs_int(max_salt * grain)};", ""]
+    for name, v in _flat(cfg):
+        if isinstance(v, bool):
+            out.append(f"{ind}bool internal constant {name} = {'true' if v else 'false'};")
+        else:
+            out.append(f"{ind}uint256 internal constant {name} = {_rs_int(v)};")
+    out += ["", f"{ind}// Genesis buckets (INV-S2): basis points of max supply and grains; they sum to",
+            f"{ind}// 10,000 bps and MAX_SUPPLY_GRAINS. Neutral identifiers, amounts only.",
+            f"{ind}uint256 internal constant ALLOCATION_COUNT = {len(alloc)};"]
+    for k, bps in alloc.items():
+        out.append(f"{ind}uint256 internal constant ALLOCATION_{k}_BPS = {_rs_int(bps)};")
+        out.append(f"{ind}uint256 internal constant ALLOCATION_{k}_GRAINS = {_rs_int(max_salt * bps // BPS * grain)};")
+    v = cfg["vesting"]["TEAM_VESTING"]
+    out += ["", f"{ind}// INV-V1.",
+            f"{ind}uint256 internal constant TEAM_VESTING_VEST_MONTHS = {v['vest_months']};",
+            f"{ind}uint256 internal constant TEAM_VESTING_CLIFF_MONTHS = {v['cliff_months']};", "",
+            f"{ind}// Staking tiers (INV-F5): lock months and multiplier bps, by index.",
+            f"{ind}uint256 internal constant STAKING_TIER_COUNT = {len(tiers)};", "",
+            f"{ind}// Per beneficial owner institution cap (INV-W4), by registered institution count.",
+            f"{ind}uint256 internal constant INSTITUTION_CAP_COUNT = {len(caps)};", "",
+            f"{ind}// Base emission per halving epoch in whole SALT (INV-E1, INV-E3; paper G.6): the listed",
+            f"{ind}// rows, then the floor epoch amount for every later epoch.",
+            f"{ind}uint256 internal constant EMISSION_SCHEDULE_COUNT = {len(sched)};",
+            f"{ind}uint256 internal constant EMISSION_FLOOR_EPOCH_SALT = "
+            f"{_rs_int(cfg['emission']['floor_salt_per_year'] * (cfg['emission']['halving_period_months'] // 12))};", ""]
+
+    def getter(sig: str, rets: str, rows: list[str]) -> list[str]:
+        body = [f"{ind}function {sig} internal pure returns ({rets}) {{"]
+        body += [f"{ind}{ind}{r}" for r in rows]
+        body += [f"{ind}{ind}revert IndexOutOfRange(i);", f"{ind}}}"]
+        return body
+
+    out += [f"{ind}/// @notice Bucket i in genesis order: (neutral identifier, bps, grains)."]
+    out += getter("allocation(uint256 i)", "bytes32 name, uint256 bps, uint256 grains",
+                  [f'if (i == {n}) return ("{k}", ALLOCATION_{k}_BPS, ALLOCATION_{k}_GRAINS);'
+                   for n, k in enumerate(alloc)])
+    out += ["", f"{ind}/// @notice Staking tier i: (lock months, multiplier bps)."]
+    out += getter("stakingTier(uint256 i)", "uint256 lockMonths, uint256 multiplierBps",
+                  [f"if (i == {n}) return ({t['lock_months']}, {_rs_int(t['multiplier_bps'])});"
+                   for n, t in enumerate(tiers)])
+    out += ["", f"{ind}/// @notice Base emission of halving epoch i, whole SALT (INV-E1, INV-E3). Past the rows",
+            f"{ind}///         listed, emission continues at the floor epoch amount; stopping at pool",
+            f"{ind}///         exhaustion (INV-E4) is the emission executor's job, not this table's.",
+            f"{ind}function emissionScheduleSalt(uint256 i) internal pure returns (uint256) {{"]
+    out += [f"{ind}{ind}if (i == {n}) return {_rs_int(r['base_salt'])};" for n, r in enumerate(sched)]
+    out += [f"{ind}{ind}return EMISSION_FLOOR_EPOCH_SALT;", f"{ind}}}"]
+    out += ["", f"{ind}/// @notice INV-W4 cap in bps of total weight for a beneficial owner when",
+            f"{ind}///         nInstitutions institutions are registered.",
+            f"{ind}function institutionCapBps(uint256 nInstitutions) internal pure returns (uint256) {{"]
+    for c in reversed(caps[1:]):
+        out.append(f"{ind}{ind}if (nInstitutions >= {_rs_int(c['min_institutions'])}) return {c['cap_bps']};")
+    out += [f"{ind}{ind}return {caps[0]['cap_bps']};", f"{ind}}}", "}", ""]
+    return "\n".join(out)
+
+
+# Registered consumers.
 EMITTERS = [
+    ("contracts/src/lib/SaltEconomics.sol", emit_solidity),
     ("core/economics/src/generated.rs", emit_rust),
     ("specs/tla/tok1b/generated/EconConstants.tla", emit_tla),
     ("economics/generated/constants.md", emit_md),

@@ -207,3 +207,45 @@ fn too_few_participants_is_caught() {
         .iter()
         .any(|m| m.contains("below the minimum")));
 }
+
+// FL_ROUND_V2 (SEC6-01): a round config with a per-member L2 clip bound. Every participant's
+// delta must be inside it; the v1 fixture above still replays byte-identically.
+
+#[test]
+fn a_v2_round_reports_a_delta_above_its_clip_bound() {
+    let mut b = load_bundle(&fixture());
+    b.config.clip_l2 = Some(1);
+    let rep = run(
+        &b,
+        &fixture().join("deltas"),
+        &read("start.gguf"),
+        &read("merged.gguf"),
+        Some(rules()),
+    );
+    for i in 0..3 {
+        let want = format!("participant {i}: delta above the round's clip bound");
+        assert!(rep.mismatches.contains(&want), "{:?}", rep.mismatches);
+    }
+    // The bound is in the config hash, so the v1 hash no longer follows either.
+    assert!(rep
+        .mismatches
+        .contains(&"config hash does not follow from the config".to_string()));
+}
+
+#[test]
+fn a_v2_bound_every_delta_meets_reports_no_clip_mismatch() {
+    let mut b = load_bundle(&fixture());
+    b.config.clip_l2 = Some(u64::MAX);
+    let rep = run(
+        &b,
+        &fixture().join("deltas"),
+        &read("start.gguf"),
+        &read("merged.gguf"),
+        Some(rules()),
+    );
+    assert!(
+        !rep.mismatches.iter().any(|m| m.contains("clip bound")),
+        "{:?}",
+        rep.mismatches
+    );
+}

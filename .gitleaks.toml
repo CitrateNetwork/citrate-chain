@@ -30,3 +30,12 @@ description = "Public Ethereum trie test vector (ethereum/tests TrieTests/triete
 # a key-like name is still reported, in every file.
 regexTarget = "secret"
 regexes = ['''^0123456789012345678901234567890123456789Very_Long$''']
+
+[[allowlists]]
+description = "Crate name libcrux-sha3 in Cargo.lock dependency lists"
+# Cargo.lock lists "libcrux-secrets" (a key-like name) right above "libcrux-sha3" in
+# libcrux-ml-dsa's dependency array (0x0123 ML-DSA-65 precompile), and the generic-api-key
+# rule reads the crate name as the secret. Only this exact crate name is allowed; any other
+# value next to a key-like name is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^libcrux-sha3$''']

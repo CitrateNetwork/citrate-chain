@@ -212,7 +212,13 @@ impl Executor {
         {
             return Some(SkipReason::Invalid);
         }
-        if tx.gas_price < base_fee {
+        // The base-fee rule; waived on a TOK1B genesis, where every
+        // transaction is fee-exempt (tok1b_eoa E-4).
+        if !citrate_consensus::acceptance::pays_base_fee(
+            tx,
+            base_fee,
+            citrate_consensus::tok1b_eoa::process_policy(),
+        ) {
             return Some(SkipReason::Invalid);
         }
         // B3: the remaining ACCEPT budget.

@@ -33,13 +33,16 @@ jobs:
           - fuzz_block_deser
           - fuzz_bridge_attestation
           - fuzz_bridge_oracle
+          - fuzz_checkpoint_inbound
           - fuzz_checkpoint_vote
           - fuzz_config_toml
           - fuzz_dag_operations
+          - fuzz_ecvrf_soundness
           - fuzz_gossip_validation
           - fuzz_json_rpc
           - fuzz_mempool_admission
           - fuzz_mempool_logic
+          - fuzz_mldsa65_verify
           - fuzz_network_message
           - fuzz_precompile_inputs
           - fuzz_rlp_decoder

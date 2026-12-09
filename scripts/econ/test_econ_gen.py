@@ -3,6 +3,7 @@
 Run: python3 -m unittest scripts/econ/test_econ_gen.py
 """
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -149,10 +150,53 @@ class EconConfig(unittest.TestCase):
                      "oracle_committee_min_members", "oracle_committee_quorum_bps",
                      "oracle_committee_min_quorum_count", "oracle_committee_max_term_seconds"}
         self.assertEqual(set(eg.open_keys(c)), {"emission_topup_trigger_floor_min",
-                                                "emission_topup_trigger_floor_max",
-                                                "treasury_timelock_seconds"} | oracle_v2)
+                                                "emission_topup_trigger_floor_max"} | oracle_v2)
         for k in ("topup_trigger_floor_min", "topup_trigger_floor_max"):
             self.assertNotIn(k, c["emission"])
+
+    # X20 (owner L5 Q2, SALT SUPPLY SCALE): block-0 marketplace amounts are exactly 1/1000 of the
+    # 1T-era values and nonzero.
+    def test_block0_marketplace_amounts_scaled(self):
+        f = self.cfg["fees"]
+        grain = 10 ** self.cfg["units"]["decimals"]
+        self.assertEqual(f["model_registration_fee_grains"] * 1000, grain // 10)        # was 0.1 SALT
+        self.assertEqual(f["inference_provider_min_stake_grains"] * 1000, 100 * grain)  # was 100 SALT
+        self.assertGreater(f["model_registration_fee_grains"], 0)
+        self.assertGreater(f["inference_provider_min_stake_grains"], 0)
+
+    # Lead decision 2026-11-30: the treasury delay is governance.timelock_seconds.
+    def test_separate_treasury_delay_refused(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertNotIn("treasury_timelock_seconds", self.cfg["open"]["key"])
+        self.bad(lambda c: c["open"]["key"].update(treasury_timelock_seconds=dict(meta)), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(timelock_seconds=1), "no separate treasury delay")
+        self.bad(lambda c: c["treasury"].update(delay_seconds=1), "no separate treasury delay")
+
+    # TOK-REV-9 P3 on #565: the delay guard is an allowlist, not a name match, so a delay under
+    # any other name (spend_wait, cooldown, ...) is refused too.
+    def test_treasury_keys_need_an_allowlist_entry(self):
+        meta = {"unit": "seconds", "invariants": "INV-T2", "meaning": "m", "consumers": "c"}
+        self.assertEqual(eg.TREASURY_SCALAR_ALLOWLIST, frozenset())
+        self.assertEqual(eg.TREASURY_OPEN_KEY_ALLOWLIST, frozenset())
+        for name in ("treasury_spend_wait_seconds", "treasury_cooldown_seconds", "treasury_x"):
+            self.bad(lambda c, n=name: c["open"]["key"].update({n: dict(meta)}), "not on the treasury allowlist")
+        for name, value in (("spend_wait_seconds", 1), ("cooldown_blocks", 10)):
+            self.bad(lambda c, n=name, v=value: c["treasury"].update({n: v}), "not on the treasury allowlist")
+        # A bool or string is refused too (since #588 the type check may refuse it first).
+        for name, value in (("enabled", True), ("label", "x")):
+            cfg = copy.deepcopy(self.cfg)
+            cfg["treasury"][name] = value
+            with self.assertRaises(eg.EconError):
+                eg.validate(cfg)
+        # The allowlist is the only way in: an allowlisted name passes the guard.
+        cfg = copy.deepcopy(self.cfg)
+        cfg["treasury"]["spend_wait_seconds"] = 1
+        orig = eg.TREASURY_SCALAR_ALLOWLIST
+        try:
+            eg.TREASURY_SCALAR_ALLOWLIST = frozenset({"spend_wait_seconds"})
+            eg.validate_treasury(cfg)
+        finally:
+            eg.TREASURY_SCALAR_ALLOWLIST = orig
 
     def test_owner_value_relations_bite(self):
         cases = [
@@ -169,10 +213,73 @@ class EconConfig(unittest.TestCase):
             (lambda c: c["oracle"].update(committee_min_members=2), ">= 3"),
             (lambda c: c["oracle"].update(committee_quorum_bps=5_000), "strict majority"),
             (lambda c: c["oracle"].update(committee_min_members=4, committee_min_quorum_count=2), "over half"),
+            (lambda c: c["fees"].update(model_registration_fee_grains=0), "must be >= 1"),
+            (lambda c: c["fees"].pop("inference_provider_min_stake_grains"), "inference_provider_min_stake_grains: missing"),
         ]
         for mutate, needle in cases:
             with self.subTest(needle=needle):
                 self.bad(mutate, needle)
+
+    # Codex static review @41f91103 P2: retired committee keys are refused, not emitted.
+    def test_retired_committee_keys_refused(self):
+        for key, value in (("quorum_num", 2), ("quorum_den", 3), ("full_set_below_multiple", 10)):
+            with self.subTest(key=key):
+                self.bad(lambda c: c["committee"].update({key: value}), f"committee.{key}: retired key")
+
+    # Codex static review @41f91103 P2: INV-I8 keeps the attestor share strictly below 1/3.
+    def test_attestor_share_cap_below_one_third(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["attestor"]["governance_share_cap_bps"] = 3_333
+        eg.validate(cfg)
+        self.bad(lambda c: c["attestor"].update(governance_share_cap_bps=3_334), "below one third")
+        self.bad(lambda c: c["attestor"].update(governance_share_cap_bps=5_000), "below one third")
+
+    # Codex static review @41f91103 P2: an oracle v2 key that graduates from [open] must be an
+    # integer in range, and the value must reach Rust and canonical JSON (not vanish).
+    def test_oracle_v2_graduation_integers_only(self):
+        def graduate(c, value):
+            c["open"]["key"].pop("oracle_max_report_lag_seconds")
+            c["oracle"]["max_report_lag_seconds"] = value
+
+        self.bad(lambda c: graduate(c, 60.5), "oracle.max_report_lag_seconds: must be an integer")
+        self.bad(lambda c: graduate(c, True), "must be an integer")
+        self.bad(lambda c: graduate(c, 0), "must be >= 1")
+        self.bad(lambda c: c["oracle"].update(max_venue_dispersion_bps=10_001), "must be <= 10000")
+        self.bad(lambda c: c["oracle"].update(committee_quorum_bps=5_000.5), "must be an integer")
+
+        cfg = copy.deepcopy(self.cfg)
+        graduate(cfg, 60)
+        eg.validate(cfg)
+        rust = eg.emit_rust(cfg, self.src)
+        self.assertIn("pub const ORACLE_MAX_REPORT_LAG_SECONDS: u128 = 60;", rust)
+        self.assertNotIn("ORACLE_MAX_REPORT_LAG_SECONDS: Option<u128> = None", rust)
+        self.assertEqual(json.loads(eg.emit_json(cfg, self.src))["config"]["oracle"]["max_report_lag_seconds"], 60)
+
+    def test_oracle_min_venues_is_an_integer_before_emission(self):
+        self.bad(lambda c: c["oracle"].update(min_venues=3.5), "oracle.min_venues: must be an integer")
+        self.bad(lambda c: c["oracle"].update(min_venues=True), "oracle.min_venues: must be an integer")
+
+    def test_emitted_scalar_types_cannot_silently_diverge(self):
+        for section, key in (("weight", "fleet_q_frac_bits"),
+                             ("committee", "committee_size"), ("genesis", "chain_id")):
+            with self.subTest(section=section, key=key):
+                self.bad(lambda c, s=section, k=key: c[s].update({k: 3.5}),
+                         "floating point scalar")
+                self.bad(lambda c, s=section, k=key: c[s].update({k: True}),
+                         "boolean scalar")
+                self.bad(lambda c, s=section, k=key: c[s].update({k: "3"}),
+                         "string scalar")
+        eg.validate(self.cfg)  # fees.base_fee_burned is the declared boolean scalar.
+
+    def test_nested_tier_and_cap_fields_are_integers(self):
+        self.bad(lambda c: c["staking"]["tier"][1].update(lock_months=3.5),
+                 "staking.tier[1].lock_months: must be an integer")
+        self.bad(lambda c: c["staking"]["tier"][1].update(multiplier_bps=11000.5),
+                 "staking.tier[1].multiplier_bps: must be an integer")
+        self.bad(lambda c: c["weight"]["institution_cap"][1].update(min_institutions=200.5),
+                 "weight.institution_cap[1].min_institutions: must be an integer")
+        self.bad(lambda c: c["weight"]["institution_cap"][1].update(cap_bps=50.5),
+                 "weight.institution_cap[1].cap_bps: must be an integer")
 
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
