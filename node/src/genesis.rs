@@ -754,6 +754,47 @@ mod tests {
         assert!(!COMPILED_GENESIS_PROFILES.contains(&tok1b));
     }
 
+    /// N1-4 (GENESIS-NODE) keeps X17: with no rehearsal registered (a production build, and
+    /// this test binary), the `tok1b` profile builds no block 0 on any chain id and the refusal
+    /// names the gate, so an operator sees why.
+    #[tokio::test]
+    async fn the_tok1b_profile_without_a_rehearsal_is_refused_under_x17() {
+        let tok1b = citrate_economics::tok1b::PROFILE;
+        for chain in [40204, crate::config::DEV_CHAIN_ID] {
+            let e = build_with_profile(chain, Some(tok1b))
+                .await
+                .expect_err("tok1b is not compiled before the network cut (X17)");
+            let e = format!("{e:#}");
+            assert!(e.contains("X17"), "{chain}: {e}");
+        }
+        assert_eq!(compiled_genesis_for_profile(Some(tok1b)), None);
+    }
+
+    /// N1-4 (GENESIS-NODE): a node configured for the `tok1b` profile runs only on a TOK1B
+    /// block 0 (compiled, or the rehearsal this process built and registered); any other
+    /// block 0 under that profile is refused before a component is built. Other profiles are
+    /// not this guard's concern.
+    #[test]
+    fn tok1b_boot_guard_cases() {
+        let tok1b = Some(citrate_economics::tok1b::PROFILE);
+        let mine = [0x5a; 32];
+        let is_tok1b = |c: u64, g: Option<&[u8; 32]>| c == 40204 && g == Some(&mine);
+        assert!(tok1b_boot_guard(40204, tok1b, Some(&mine), is_tok1b).is_ok());
+        for run in [
+            Some(&citrate_consensus::hardening::R1007_GENESIS),
+            Some(&[0x5b; 32]),
+            None,
+        ] {
+            let e = tok1b_boot_guard(40204, tok1b, run, is_tok1b)
+                .expect_err("tok1b profile on a non-TOK1B block 0")
+                .to_string();
+            assert!(e.contains("not a TOK1B genesis"), "{e}");
+        }
+        assert!(tok1b_boot_guard(1337, tok1b, Some(&mine), is_tok1b).is_err());
+        assert!(tok1b_boot_guard(1337, Some("default"), Some(&[0x5b; 32]), is_tok1b).is_ok());
+        assert!(tok1b_boot_guard(40204, None, None, is_tok1b).is_ok());
+    }
+
     /// Negative control: the dev profiles, and no profile at all, still build on a devnet
     /// chain id (X19).
     #[tokio::test]

@@ -275,4 +275,34 @@ mod tests {
             );
         }
     }
+
+    /// N1-4 (GENESIS-NODE): a registered rehearsal TOK1B genesis carries its own system table
+    /// (the block-0 PQAccountFactory and EntryPoint from the builder's tables), for its own
+    /// (chain id, hash) only; a compiled row always wins.
+    #[test]
+    fn a_rehearsal_genesis_publishes_its_own_system_table() {
+        let r = crate::tok1b_hardening::RehearsalGenesis {
+            chain_id: 40204,
+            genesis_hash: [0x5a; 32],
+            genesis_hash_recorder: [0x42; 20],
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+        };
+        let want = SystemTable {
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+        };
+        assert_eq!(table_with(&[], Some(&r), 40204, Some(&[0x5a; 32])), Some(want));
+        assert_eq!(table_with(&[], Some(&r), 40204, Some(&[0x5b; 32])), None);
+        assert_eq!(table_with(&[], Some(&r), 1337, Some(&[0x5a; 32])), None);
+        assert_eq!(table_with(&[], None, 40204, Some(&[0x5a; 32])), None);
+        let compiled = SystemTable {
+            pq_account_factory: [0x01; 20],
+            entry_point: [0x02; 20],
+        };
+        assert_eq!(
+            table_with(&[(40204, [0x5a; 32], compiled)], Some(&r), 40204, Some(&[0x5a; 32])),
+            Some(compiled)
+        );
+    }
 }

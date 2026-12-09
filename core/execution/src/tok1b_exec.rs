@@ -77,4 +77,22 @@ mod tests {
             assert_ne!(*g, R1007_GENESIS);
         }
     }
+
+    /// N1-4 (GENESIS-NODE): the TOK1B execution rule is on for a registered rehearsal TOK1B
+    /// genesis, for its own (chain id, hash) only.
+    #[test]
+    fn a_rehearsal_tok1b_genesis_runs_the_execution_rule() {
+        let r = citrate_consensus::tok1b_hardening::RehearsalGenesis {
+            chain_id: 40204,
+            genesis_hash: [0x5a; 32],
+            genesis_hash_recorder: [0x42; 20],
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+        };
+        assert!(rule_for_genesis_with(Some(&r), 40204, Some(&[0x5a; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 40204, Some(&[0x5b; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 1337, Some(&[0x5a; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 40204, None));
+        assert!(!rule_for_genesis_with(None, 40204, Some(&[0x5a; 32])));
+    }
 }

@@ -1267,4 +1267,34 @@ mod tests {
             );
         }
     }
+
+    /// N1-4 (GENESIS-NODE): the TOK1B genesis runs every genesis-keyed rule from 0 (the r1007
+    /// schedule; the MPT state root from block 0 itself), and a registered rehearsal TOK1B
+    /// genesis resolves to exactly those rules for its own (chain id, hash) only.
+    #[test]
+    fn a_rehearsal_tok1b_genesis_runs_the_tok1b_schedule() {
+        for (name, h) in TOK1B_ACTIVATIONS.entries() {
+            assert_eq!(h, Some(0), "TOK1B rule {name} runs from block 0");
+        }
+        let r = crate::tok1b_hardening::RehearsalGenesis {
+            chain_id: 40204,
+            genesis_hash: [0x5a; 32],
+            genesis_hash_recorder: [0x42; 20],
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+        };
+        assert_eq!(
+            rules_for_genesis_with(Some(&r), 40204, &[0x5a; 32]),
+            Some(TOK1B_ACTIVATIONS)
+        );
+        assert_eq!(rules_for_genesis_with(Some(&r), 40204, &[0x5b; 32]), None);
+        assert_eq!(rules_for_genesis_with(Some(&r), 1337, &[0x5a; 32]), None);
+        // A compiled entry always wins over a rehearsal (which cannot name it anyway).
+        assert_eq!(
+            rules_for_genesis_with(Some(&r), 40204, &R1007_GENESIS),
+            Some(R1007_ACTIVATIONS)
+        );
+        // No rehearsal registered in this test binary: the public resolver is unchanged.
+        assert_eq!(rules_for_genesis(40204, &[0x5a; 32]), None);
+    }
 }

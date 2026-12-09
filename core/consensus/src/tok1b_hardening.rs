@@ -168,4 +168,73 @@ mod tests {
         assert!(!listed_in(&table, 40204, Some(&[8u8; 32])));
         assert!(!listed_in(&table, 40204, None));
     }
+
+    fn rehearsal(hash: [u8; 32]) -> RehearsalGenesis {
+        RehearsalGenesis {
+            chain_id: 40204,
+            genesis_hash: hash,
+            genesis_hash_recorder: [0x42; 20],
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+        }
+    }
+
+    /// N1-4 (GENESIS-NODE): a rehearsal TOK1B genesis turns the TOK1B tables on for its own
+    /// (chain id, block-0 hash) and nothing else: another hash, another chain id, or no
+    /// genesis keeps every rule off.
+    #[test]
+    fn a_rehearsal_genesis_matches_its_own_chain_and_hash_only() {
+        let r = rehearsal([0x5a; 32]);
+        assert_eq!(rehearsal_in(Some(&r), 40204, Some(&[0x5a; 32])), Some(r));
+        assert_eq!(rehearsal_in(Some(&r), 40204, Some(&[0x5b; 32])), None);
+        assert_eq!(rehearsal_in(Some(&r), 1337, Some(&[0x5a; 32])), None);
+        assert_eq!(rehearsal_in(Some(&r), 40204, None), None);
+        assert_eq!(rehearsal_in(None, 40204, Some(&[0x5a; 32])), None);
+    }
+
+    /// No release genesis, no genesis with compiled activations, no compiled TOK1B genesis and
+    /// the zero hash can ever be registered as a rehearsal: a rehearsal never changes the
+    /// rules of a block 0 this release already knows.
+    #[test]
+    fn known_geneses_cannot_be_registered_as_rehearsals() {
+        for (_, g) in crate::hardening::RELEASE_GENESIS {
+            let e = check_rehearsal(&rehearsal(*g)).expect_err("a release genesis is refused");
+            assert!(e.contains("release genesis"), "{e}");
+        }
+        for (_, g, _) in crate::hardening::GENESIS_ACTIVATIONS {
+            assert!(check_rehearsal(&rehearsal(*g)).is_err());
+        }
+        for (_, g) in TOK1B_HARDENED_GENESES {
+            assert!(check_rehearsal(&rehearsal(*g)).is_err());
+        }
+        assert!(check_rehearsal(&rehearsal([0; 32])).is_err());
+        let mut zero_recorder = rehearsal([0x5a; 32]);
+        zero_recorder.genesis_hash_recorder = [0; 20];
+        assert!(check_rehearsal(&zero_recorder).is_err());
+        let mut zero_factory = rehearsal([0x5a; 32]);
+        zero_factory.pq_account_factory = [0; 20];
+        assert!(check_rehearsal(&zero_factory).is_err());
+        let mut zero_ep = rehearsal([0x5a; 32]);
+        zero_ep.entry_point = [0; 20];
+        assert!(check_rehearsal(&zero_ep).is_err());
+        assert_eq!(check_rehearsal(&rehearsal([0x5a; 32])), Ok(()));
+    }
+
+    /// The opt-in is the exact value "1"; anything else (unset, empty, "true", " 1") is off.
+    #[test]
+    fn the_rehearsal_opt_in_is_exactly_one() {
+        assert!(RehearsalOptIn::from_value(Some("1")).is_some());
+        for v in [None, Some(""), Some("0"), Some("true"), Some(" 1"), Some("1 "), Some("yes")] {
+            assert!(RehearsalOptIn::from_value(v).is_none(), "{v:?}");
+        }
+    }
+
+    /// With no rehearsal registered in this process (the test binary never registers one),
+    /// nothing is a TOK1B genesis and no recorder resolves: the default is off.
+    #[test]
+    fn no_rehearsal_is_registered_by_default() {
+        assert_eq!(registered_rehearsal(), None);
+        assert!(!is_tok1b_genesis(40204, Some(&[0x5a; 32])));
+        assert_eq!(resolve_recorder(40204, Some(&[0x5a; 32])), None);
+    }
 }
