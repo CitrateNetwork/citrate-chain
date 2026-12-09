@@ -232,10 +232,13 @@ mod tests {
             pq_account_factory: factory,
             entry_point: entry,
         }));
+        // Class A does not judge nonces beyond (sender, nonce) repeats: any nonce, drawn at
+        // run time (no fixed value).
+        let nonce = rand::random::<u64>();
         let call = |h: u8, from: u8, to: [u8; 20], gas: u64| {
             let mut k = [0u8; 32];
             k[..20].copy_from_slice(&to);
-            let mut t = tx(h, from, 0, gas, 0);
+            let mut t = tx(h, from, nonce, gas, 0);
             t.to = Some(PublicKey::new(k));
             t
         };
@@ -269,7 +272,7 @@ mod tests {
     #[test]
     fn pays_base_fee_is_waived_only_on_tok1b() {
         use crate::tok1b_eoa::EoaPolicy;
-        let t = tx(1, 1, 0, 21_000, 0);
+        let t = tx(1, 1, rand::random::<u64>(), 21_000, 0);
         assert!(pays_base_fee(&t, 0, EoaPolicy::Off));
         assert!(!pays_base_fee(&t, 1, EoaPolicy::Off));
         assert!(pays_base_fee(&t, 1_000_000_000, EoaPolicy::Tok1b(None)));
