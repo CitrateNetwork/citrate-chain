@@ -27,6 +27,7 @@ import {Tok1bBlock0Book} from "../../script/lib/Tok1bBlock0Book.sol";
 import {V060GenesisSpec} from "../../script/lib/V060GenesisSpec.sol";
 import {V060GovernanceSpec} from "../../script/lib/V060GovernanceSpec.sol";
 import {DeployTok1bGenesis} from "../../script/DeployTok1bGenesis.s.sol";
+import {Tok1bGenesisCheckScript} from "../../script/Tok1bGenesisCheck.s.sol";
 
 /// @title TOK1B block-0 INTEGRATION test (GEN-S1 N1-3 part 2; internal audit A2C-03, P1)
 /// @notice The block-0 contracts were each tested against stand-ins of the others. This test
@@ -1003,6 +1004,52 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(sc.code.length != 0, "the EntryPoint deployed it");
         assertEq(vm.getNonce(run.entryPoint), 2, "the EntryPoint created exactly one child");
         assertEq(vm.computeCreateAddress(run.entryPoint, 2).code.length, 0, "no second child");
+    }
+
+    /// The K3 holder file the dry run and the sitting feed DeployTok1bGenesis (public halves) is
+    /// parsed into exactly the committed configs (the dry run found `.holders.length` is not a
+    /// Foundry JSONPath).
+    function test_10g_theScriptReadsTheHolderFile() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        Tok1bCeremony.Params memory p = _params();
+        string memory json = "{\"holders\":[";
+        for (uint256 i; i < p.holders.length; ++i) {
+            PQAccount.Config memory c = p.holders[i].config;
+            string memory o = "h";
+            o = vm.serializeString(o, "label", p.holders[i].label);
+            o = vm.serializeBytes32("h", "userSalt", p.holders[i].userSalt);
+            o = vm.serializeBytes32("h", "signers", c.signers);
+            o = vm.serializeAddress("h", "signerCosigners", c.signerCosigners);
+            o = vm.serializeUint("h", "threshold", c.threshold);
+            o = vm.serializeUint("h", "mode", uint256(c.mode));
+            o = vm.serializeBytes32("h", "guardians", c.guardians);
+            o = vm.serializeAddress("h", "guardianCosigners", c.guardianCosigners);
+            o = vm.serializeUint("h", "guardianThreshold", c.guardianThreshold);
+            o = vm.serializeUint("h", "recoveryDelay", c.recoveryDelay);
+            json = string.concat(json, i == 0 ? "" : ",", o);
+        }
+        json = string.concat(json, "]}");
+        Tok1bCeremony.Holder[] memory h = script.holdersFrom(json);
+        assertEq(h.length, p.holders.length, "every holder");
+        for (uint256 i; i < h.length; ++i) {
+            assertEq(h[i].label, p.holders[i].label);
+            assertEq(h[i].userSalt, p.holders[i].userSalt);
+            assertEq(keccak256(abi.encode(h[i].config)), keccak256(abi.encode(p.holders[i].config)), h[i].label);
+        }
+    }
+
+    /// The GenesisCheck script's funded list is every allocation account with a non-zero balance.
+    function test_10h_theCheckScriptReadsTheFundedAccounts() public {
+        Tok1bGenesisCheckScript s = new Tok1bGenesisCheckScript();
+        string memory alloc = string.concat(
+            '{"accounts":[{"address":"0x00000000000000000000000000000000000000a1","balance":"0x0","nonce":1},',
+            '{"address":"0x00000000000000000000000000000000000000a2","balance":"0x2a","nonce":1},',
+            '{"address":"0x000000000000000000000000000000c17a7ee001","balance":"0x19d971e4fe8401e74000000","nonce":0}]}'
+        );
+        address[] memory f = s.fundedFrom(alloc);
+        assertEq(f.length, 2, "zero balances are not funded");
+        assertEq(f[0], address(0xa2));
+        assertEq(f[1], 0x000000000000000000000000000000c17a7eE001);
     }
 
     /// The script refuses any backstop but 1830297599 (2027-12-31T23:59:59Z).
