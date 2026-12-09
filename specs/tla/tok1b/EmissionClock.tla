@@ -28,9 +28,10 @@
 \* pool, the participation share is RESERVED in it (owner 2026-11-30 05:20Z, Q16). The
 \* recipient of a block is an account without code ("eoa"), a contract that accepts the
 \* value through its own code ("code_accepts"), or one that refuses it ("code_refuses"): an
-\* account with code is paid by an EVM call, so its accounting records every grain it gets,
-\* and a refused consensus share stays in the pool as FORFEITED, a total kept apart from the
-\* participation reserve. The release is limited by the pool minus both totals, so neither
+\* account with code is paid by an EVM call, so its accounting records every grain it gets;
+\* an account without code may not hold SALT on the TOK1B genesis (owner R6.9), so it is
+\* never paid. A refused or codeless consensus share stays in the pool as FORFEITED, a total
+\* kept apart from the participation reserve. The release is limited by the pool minus both totals, so neither
 \* is released twice. (The executor also limits the release by the allocation minus
 \* everything released, which only binds after a value is sent into the pool; this model
 \* has no such inflow, so that bound never binds here.) Mutations:
@@ -42,12 +43,15 @@
 \*                       more than the pool is released          -> PaidMatchesOwed
 \*   mixed_reserve     : a refused consensus share is added to the participation reserve
 \*                       (one total for both; TOK-REV-9 on chain#576) -> ReserveIsParticipation
+\*   pay_codeless      : an account without code is paid by a balance write (the rule before
+\*                       owner R6.9)                                 -> NoCodelessPayout
 EXTENDS Naturals, Sequences, FiniteSets, EconConstants
 
 CONSTANTS InitialPool, Window, MaxTime, Drift, Mutation, Kinds
 ASSUME Kinds \subseteq {"eoa", "code_accepts", "code_refuses"} /\ Kinds # {}
 ASSUME Mutation \in {"none", "early_clock", "raw_timestamp", "mint", "balance_write",
-                     "pay_participation", "reserve_recycled", "mixed_reserve"}
+                     "pay_participation", "reserve_recycled", "mixed_reserve",
+                     "pay_codeless"}
 ASSUME Window \in Nat /\ Window % 2 = 1
 
 \* mainnet: whether T0 has been set; t0: its value (meaningful only when mainnet).
@@ -55,11 +59,12 @@ ASSUME Window \in Nat /\ Window % 2 = 1
 \* reserved: the participation share, kept in the pool; forfeited: consensus shares not paid,
 \* kept in the pool; credited: what recipients' own accounting recorded (an account without
 \* code records its balance; a contract records what its code saw); consReleased: a history
-\* variable, the consensus shares released so far.
+\* variable, the consensus shares released so far; codelessPaid: what accounts without code
+\* received (owner R6.9: always 0).
 VARIABLES now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
-          forfeited, credited, consReleased
+          forfeited, credited, consReleased, codelessPaid
 vars == <<now, stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
-          forfeited, credited, consReleased>>
+          forfeited, credited, consReleased, codelessPaid>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
@@ -94,13 +99,14 @@ Init ==
     /\ pool = InitialPool
     /\ paidBeta = 0 /\ paidBase = 0
     /\ paidOut = 0 /\ reserved = 0 /\ forfeited = 0 /\ credited = 0 /\ consReleased = 0
+    /\ codelessPaid = 0
 
 \* Real time advances.
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
     /\ UNCHANGED <<stamps, clock, mainnet, t0, pool, paidBeta, paidBase, paidOut, reserved,
-                   forfeited, credited, consReleased>>
+                   forfeited, credited, consReleased, codelessPaid>>
 
 \* A block with producer timestamp ts within Drift of real time, whose recipient is of kind k;
 \* releases the schedule delta and pays its consensus share.
@@ -116,7 +122,9 @@ Produce(ts, k) ==
         cons == IF Mutation = "pay_participation" THEN rel
                 ELSE (rel * ConsensusShareBps) \div 10000
         \* What leaves the pool, and what the recipient's own accounting records.
-        out == IF k = "code_refuses" /\ Mutation # "balance_write" THEN 0 ELSE cons
+        out == IF k = "code_refuses" /\ Mutation # "balance_write" THEN 0
+               ELSE IF k = "eoa" /\ Mutation # "pay_codeless" THEN 0
+               ELSE cons
         rec == IF k # "eoa" /\ Mutation = "balance_write" THEN 0 ELSE out
     IN /\ stamps' = s2
        /\ clock' = c2
@@ -129,6 +137,7 @@ Produce(ts, k) ==
        /\ forfeited' = IF Mutation = "mixed_reserve" THEN forfeited ELSE forfeited + (cons - out)
        /\ consReleased' = consReleased + cons
        /\ credited' = credited + rec
+       /\ codelessPaid' = codelessPaid + (IF k = "eoa" THEN out ELSE 0)
        /\ UNCHANGED <<now, mainnet, t0>>
 
 \* Mainnet activation at admission: T0 is the emission clock at that moment (INV-E2).
@@ -136,7 +145,7 @@ Activate ==
     /\ ~mainnet /\ clock >= BetaDurationMinMonths
     /\ mainnet' = TRUE /\ t0' = clock
     /\ UNCHANGED <<now, stamps, clock, pool, paidBeta, paidBase, paidOut, reserved, forfeited,
-                   credited, consReleased>>
+                   credited, consReleased, codelessPaid>>
 
 Next ==
     \/ Tick
@@ -147,7 +156,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ pool \in Nat /\ paidBeta \in Nat /\ paidBase \in Nat /\ clock \in Nat
           /\ paidOut \in Nat /\ reserved \in Nat /\ forfeited \in Nat /\ credited \in Nat
-          /\ consReleased \in Nat
+          /\ consReleased \in Nat /\ codelessPaid \in Nat
 
 \* INV-S1 (pool part) / INV-S3: every grain paid out left the pool; none was created.
 PoolConservation == pool + paidOut = InitialPool
@@ -162,6 +171,8 @@ ForfeitIsConsensusOnly == paidOut + forfeited = consReleased
 \* Payout rule: every grain that left the pool is recorded by its recipient's own accounting
 \* (no reward stranded in a contract that cannot account for it).
 NoStrandedPayout == credited = paidOut
+\* Owner R6.9: an account without code is never paid; the pool keeps its share.
+NoCodelessPayout == codelessPaid = 0
 \* INV-E1, INV-E3, INV-E7 refinement: what was paid is exactly the schedule at the clock,
 \* limited by the pool (so per-block payments neither double-pay nor skip time).
 PaidMatchesOwed == paidBeta + paidBase = Min(BetaOwed(clock, mainnet, t0) + BaseOwed(clock, mainnet, t0), InitialPool)

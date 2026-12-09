@@ -86,3 +86,28 @@ Spec negatives to tests (core/economics/tests/tok1b_emission_wiring.rs, the real
 | mint | PoolConservation | emission_is_debited_from_the_pool_and_never_minted |
 
 Mutation runs of the Rust settlement at chain#576 77470ea7 (host 2): paying a code account by a balance write fails exactly the two payout tests; dropping the supply-cap check and limiting the release by the whole pool fails exactly the cap and exhaustion tests; adding forfeits to the participation reserve fails the refusing-contract test.
+
+## Owner R6.9 in the wired step (chain#576, lead decision 2026-12-09)
+
+On the TOK1B genesis an account without code may not hold SALT, so `settle_tok1b` never pays one: its consensus share is never debited and stays in the pool as FORFEITED (the same accounting as a refusing contract). The model follows: the `eoa` kind now pays nothing; the history variable `codelessPaid` and the invariant `NoCodelessPayout == codelessPaid = 0` are new, and the mutation `pay_codeless` (the rule before R6.9: a balance write to a codeless account) is checked by the new negative `EmissionClock_codeless.negative.cfg`. The single-kind configs that exercised paid recipients with `{"eoa"}` now use `{"code_accepts"}`; every passing and negative config also checks `NoCodelessPayout`.
+
+TLC 1.7.1 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5), Temurin Java 21.0.13.1+2, 8 workers, `-deadlock`, build host 2 (fresh folder, deleted), 2026-12-09. Module sha256 f2cf10510d8594044817b1b401f31ff0a030208cc35fb4c48f88a4ae3afbd4b1; EconConstants.tla sha256 b423462e62549213a825aed14ec52bbaeaca24fd9f718549b247e6acf10b52a4 (main's generated file).
+
+| Config | Kinds | EXPECT | Result | Distinct states |
+|---|---|---|---|---|
+| EmissionClock.cfg | code_accepts | pass | no error | 2,843,919 |
+| EmissionClock_payout.cfg (MaxTime 12) | all three | pass | no error | 797,307 |
+| EmissionClock_exhaust.cfg (small pool) | code_accepts | pass | no error | 2,843,307 |
+| EmissionClock_exhaust_refuse.cfg (small pool) | code_refuses | pass | no error | 2,843,307 |
+| EmissionClock_codeless.negative.cfg (new) | all three | violated NoCodelessPayout | violated NoCodelessPayout | 49 |
+| EmissionClock_strand.negative.cfg | all three | violated NoStrandedPayout | violated NoStrandedPayout | 71 |
+| EmissionClock_participation.negative.cfg | all three | violated ConsensusOnly | violated ConsensusOnly | 49 |
+| EmissionClock_mixed.negative.cfg | all three | violated ReserveIsParticipation | violated ReserveIsParticipation | 47 |
+| EmissionClock_recycle.negative.cfg (small pool) | code_accepts | violated PaidMatchesOwed | violated PaidMatchesOwed | 614,843 |
+| EmissionClock_mint.negative.cfg | all three | violated PoolConservation | violated PoolConservation | 71 |
+| EmissionClock_early.negative.cfg | all three | violated NoBaseBeforeT0 | violated NoBaseBeforeT0 | 48 |
+| EmissionClock_rawts.negative.cfg | all three | violated PaidMatchesOwed | violated PaidMatchesOwed | 99 |
+| EmissionClock_exhaust_probe.negative.cfg | code_accepts | violated PoolNeverEmpty | violated PoolNeverEmpty | 618,609 |
+| EmissionClock_halving_probe.negative.cfg | code_accepts | violated NeverPastFirstHalving | violated NeverPastFirstHalving | 1,026,974 |
+
+Negative to test: `pay_codeless` / NoCodelessPayout -> `a_codeless_coinbase_keeps_its_share_in_the_pool` (tok1b_supply_cap.rs), `a_codeless_coinbase_is_never_paid_and_the_pool_keeps_the_share` (tok1b_emission_wiring.rs), and the per-block property invariant in both `supply_stays_exactly_the_cap_*` proptests.
