@@ -16,7 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod membership;
 pub mod params;
+pub mod poseidon2;
 pub mod transcript;
 
 pub use params::{AirId, PARAMS_B_PROVEN, PLONKY3_REV, ParamSet};
