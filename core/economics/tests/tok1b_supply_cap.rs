@@ -547,3 +547,116 @@ fn a_codeless_coinbase_keeps_its_share_in_the_pool() {
         "the share was released and kept as forfeited"
     );
 }
+
+/// Spec review D2: the priority-fee vest is the one mint the TOK1B settlement can make
+/// (`creditReward`, bounded by the priority fees the block's senders paid). With a §R' reward
+/// policy active, an accepting block whose member carries fee-paying transactions vests a
+/// share; total supply never rises above the cap, and the tracked bound is exactly
+/// cap + vest - priority fees and stays an upper bound of the real total.
+#[test]
+fn the_priority_fee_vest_with_a_reward_policy_never_lifts_supply_past_the_cap() {
+    use citrate_consensus::types::Signature;
+    use citrate_execution::block_rewards::{
+        compute_priority_pool, EpochRewardPolicy, CANONICAL_BASE_FEE_PER_GAS, REWARD_MINTER_ADDRESS,
+    };
+    let _l = lock();
+    let _r = Reset;
+    install(None);
+    let e = genesis_executor();
+    const REGISTRY: [u8; 20] = [0x99; 20];
+    const SHARE_BPS: u64 = 2_500;
+    let proposer = [0x10u8; 32]; // the first blue member's proposer (tag 0x10)
+    let mut staker_of = std::collections::HashMap::new();
+    staker_of.insert(proposer, RECORDER);
+    *e.reward_policy_handle().write() = Some(EpochRewardPolicy {
+        epoch: 0,
+        snapshot_height: 0,
+        activation_height: 0,
+        registry: REGISTRY,
+        reward_minter: REWARD_MINTER_ADDRESS,
+        priority_fee_share_bps: SHARE_BPS,
+        block_subsidy: U256::zero(),
+        staker_of,
+    });
+    // Two senders funded out of the rest of block 0, so the total stays exactly the cap.
+    let senders = [PublicKey::new([0x21; 32]), PublicKey::new([0x22; 32])];
+    let to = PublicKey::new([0x23; 32]);
+    let fund: u128 = 1_000_000_000_000_000_000_000; // 1,000 SALT each
+    let addr = citrate_execution::address_utils::normalize_address;
+    for s in &senders {
+        e.set_balance(&addr(s), U256::from(fund));
+    }
+    e.set_balance(&Address(REST), U256::from(cap() - allocation() - 2 * fund));
+    let mut extra: Vec<[u8; 20]> = senders.iter().map(|s| addr(s).0).collect();
+    extra.extend([addr(&to).0, REGISTRY, REWARD_MINTER_ADDRESS]);
+    let total = |e: &Executor| -> u128 {
+        let rest = cap() - allocation() - 2 * fund;
+        let mut t = total_supply(e) - balance(e, REST) + rest;
+        assert_eq!(balance(e, REST), rest);
+        for a in &extra {
+            t += balance(e, *a);
+        }
+        t
+    };
+    assert_eq!(total(&e), cap(), "block 0 sits at the cap");
+
+    let txs: Vec<Transaction> = senders
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let tip = 1_000_000_000u64 * (u64::try_from(i).expect("fits") + 1);
+            let mut h = [0u8; 32];
+            h[0] = 0xF0 + u8::try_from(i).expect("fits");
+            let mut tx = Transaction {
+                hash: Hash::new(h),
+                nonce: 0,
+                from: *s,
+                to: Some(to),
+                value: 1_000,
+                gas_limit: 100_000,
+                gas_price: CANONICAL_BASE_FEE_PER_GAS + tip,
+                data: vec![],
+                signature: Signature::new([0u8; 64]),
+                tx_type: None,
+                eth_tx_type: 2,
+                max_fee_per_gas: Some(CANONICAL_BASE_FEE_PER_GAS + tip),
+                max_priority_fee_per_gas: Some(tip),
+                ..Default::default()
+            };
+            tx.determine_type();
+            tx
+        })
+        .collect();
+    let mut member = member_block(0x10, 1, BETA_START + month(), RECORDER);
+    member.transactions = txs;
+    let mut c = member_block(0x60, 2, BETA_START + month(), ACCEPTING_COINBASE);
+    c.header.base_fee_per_gas = CANONICAL_BASE_FEE_PER_GAS;
+    let members = [AcceptedBlock {
+        block: &member,
+        color: InclusionColor::SelectedParent,
+    }];
+    let out =
+        block_on(e.execute_mergeset(&c.header, &members, &legacy_emission, Default::default()))
+            .expect("the accepting block settles with the policy active");
+    assert_eq!(out.receipts.len(), 2, "both fee-paying transactions ran");
+
+    let priority = compute_priority_pool(&out.executed, &out.receipts, CANONICAL_BASE_FEE_PER_GAS)
+        .expect("priority pool")
+        .as_u128();
+    let vest = balance(&e, REGISTRY);
+    assert!(priority > 0, "the transactions paid priority fees");
+    assert!(vest > 0, "the share vested (non-vacuous)");
+    assert!(vest <= priority, "the vest never exceeds the fees burned");
+    let tracked = slot_value(&e, slot::TRACKED_SUPPLY).expect("tracked written");
+    assert_eq!(
+        tracked,
+        cap() + vest - priority,
+        "tracked = cap + minted - burned"
+    );
+    let real = total(&e);
+    assert!(real <= cap(), "real total supply {real} above the cap");
+    assert!(
+        real <= tracked,
+        "the tracked bound is an upper bound of the real total"
+    );
+}
