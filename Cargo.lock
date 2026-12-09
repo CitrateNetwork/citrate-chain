@@ -1326,6 +1326,7 @@ dependencies = [
  "citrate-commd",
  "citrate-commd-verify",
  "citrate-consensus",
+ "citrate-stark",
  "criterion",
  "dashmap",
  "ed25519-dalek",
