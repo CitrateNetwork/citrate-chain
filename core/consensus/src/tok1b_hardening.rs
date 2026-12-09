@@ -13,7 +13,10 @@
 //! devnet profile) has no entry, so those rules stay exactly as they were. The table is
 //! keyed by (chain id, block-0 hash) like [`crate::hardening::GENESIS_ACTIVATIONS`],
 //! because r1005..r1007 and the TOK1B genesis all run chain id 40204. There is no env or
-//! config override: a node that switched the rules on by itself would fork from its peers.
+//! config override for any release, compiled or activated genesis: a node that switched the
+//! rules on by itself would fork from its peers. The one opt-in (N1-4, below) applies only to
+//! a rehearsal block 0 the node itself built, whose state carries a rehearsal note, so its
+//! hash is never a ceremony hash.
 //!
 //! The TOK1B genesis entry is added by GEN-S1 (the block-0 builder) together with its other
 //! per-genesis tables. Until then [`TOK1B_HARDENED_GENESES`] is empty.
@@ -73,9 +76,9 @@ pub fn is_tok1b_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
 /// section) before it may register a rehearsal TOK1B genesis.
 pub const REHEARSAL_OPT_IN_ENV: &str = "CITRATE_TOK1B_REHEARSAL";
 
-/// Proof that the operator opted in to a rehearsal TOK1B genesis: constructible only from the
-/// exact value `1` of [`REHEARSAL_OPT_IN_ENV`], so no code path registers a rehearsal without
-/// it.
+/// The operator's opt-in to a rehearsal TOK1B genesis: the exact value `1` of
+/// [`REHEARSAL_OPT_IN_ENV`]. [`register_rehearsal_genesis`] takes it and also re-reads the env,
+/// so no code path registers a rehearsal in a process that was not opted in.
 #[derive(Debug)]
 pub struct RehearsalOptIn(());
 
@@ -158,10 +161,18 @@ pub fn check_rehearsal(r: &RehearsalGenesis) -> Result<(), String> {
 /// Register the rehearsal TOK1B genesis for this process, before [`init_for_genesis`] and
 /// before any component that reads a TOK1B table is built. Once per process: registering the
 /// same rehearsal again is a no-op; a different one is refused.
+///
+/// The env opt-in is re-read here as well, so a token minted from a raw value cannot register a
+/// rehearsal in a process the operator did not opt in.
 pub fn register_rehearsal_genesis(
     r: RehearsalGenesis,
     _opt_in: &RehearsalOptIn,
 ) -> Result<(), String> {
+    if RehearsalOptIn::from_env().is_none() {
+        return Err(format!(
+            "a rehearsal TOK1B genesis needs {REHEARSAL_OPT_IN_ENV}=1 in this process"
+        ));
+    }
     check_rehearsal(&r)?;
     let got = REHEARSAL.get_or_init(|| r);
     if *got != r {

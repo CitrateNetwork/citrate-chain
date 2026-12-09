@@ -175,11 +175,22 @@ async fn main() -> Result<()> {
         .ok()
         .flatten()
         .map(|h| *h.as_bytes());
+    // N1-4: this RPC server does not rebuild a TOK1B REHEARSAL block 0 (the node does), so a
+    // rehearsal data directory is refused rather than served under other rules.
+    if data_dir.join("TOK1B_REHEARSAL_GENESIS").exists() {
+        anyhow::bail!(
+            "{} holds a TOK1B rehearsal genesis; serve it through the rehearsal node's own RPC",
+            data_dir.display()
+        );
+    }
     // TOK1B consensus hardening (strict 0x0120, and the 0x0123 ML-DSA-65 precompile),
     // published from the same genesis table as the node so eth_call and gas
     // estimation see the same precompile set as block execution.
     let tok1b = citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref());
-    info!("TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}", tok1b);
+    info!(
+        "TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}",
+        tok1b
+    );
     // Supply hardening fork height, same resolver as the node, so eth_call
     // applies the same fee accounting as block execution.
     let (supply_height, supply_source) =

@@ -19,9 +19,14 @@
 //! a `[chain.tok1b_rehearsal]` section naming the ceremony outputs, an allocation whose
 //! `inputs_status` is `rehearsal` (a `final` allocation is refused on this path), and the exact
 //! env opt-in `CITRATE_TOK1B_REHEARSAL=1`
-//! (`citrate_consensus::tok1b_hardening::RehearsalOptIn`). The node then registers ONLY the
-//! block 0 it has just built; on every restart it rebuilds it and refuses a data directory whose
-//! block 0 differs.
+//! (`citrate_consensus::tok1b_hardening::RehearsalOptIn`). A rehearsal block 0 carries the
+//! rehearsal note ([`REHEARSAL_NOTE_ADDRESS`]), so its hash is never the hash of a ceremony
+//! block 0 built from the same allocation (the command prints both). The node then registers
+//! ONLY the block 0 it has just built; on every restart it rebuilds it and refuses a data
+//! directory whose block 0 differs, and a node (or `citrate-node-app`) that opens a rehearsal
+//! data directory without that registration is refused ([`DATA_DIR_MARKER`]). Rehearsals use
+//! test keys and test ceremony inputs only: the chain id is 40204, so a transaction signed for
+//! a rehearsal is a valid 40204 transaction.
 //!
 //! Data sources: the files named in `[chain.tok1b_rehearsal]` (or the command's flags), the
 //! ceremony-input env, and the compiled builder (code pins, keep list, generated economics).
@@ -71,6 +76,41 @@ pub struct BuiltTok1bGenesis {
     pub state_root: [u8; 32],
     /// The per-genesis table rows (`tok1b-genesis-tables/1`) for this block 0.
     pub tables: Tok1bGenesisTables,
+    /// The block-0 hash the same builder output has WITHOUT the rehearsal note: what a ceremony
+    /// with this allocation would build. Equal to `genesis_hash` in ceremony mode; never equal
+    /// to it in rehearsal mode ([`REHEARSAL_NOTE_ADDRESS`]).
+    pub ceremony_equivalent_hash: [u8; 32],
+}
+
+/// Where a REHEARSAL TOK1B block 0 carries its note (a Solidity `string` at slot 0 of an
+/// account with no code, nonce 1 and no balance, the r1006/r1007 note layout):
+/// `0x000000000000000000000000000000C17A7E1B4E`. A rehearsal block 0 therefore never has the
+/// hash of a ceremony block 0 built from the same allocation, and the builder refuses
+/// code-less storage in any allocation, so no ceremony block 0 can carry it.
+pub const REHEARSAL_NOTE_ADDRESS: [u8; 20] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC1, 0x7A, 0x7E, 0x1B, 0x4E,
+];
+
+/// The rehearsal note (part of the rehearsal block 0's state, so of its hash).
+pub const REHEARSAL_NOTE: &str = "Citrate TOK1B: REHEARSAL genesis, not a release network";
+
+/// `cfg` with the rehearsal note added (refused when the address already holds an account).
+pub fn with_rehearsal_note(mut cfg: EconomicsGenesisConfig) -> Result<EconomicsGenesisConfig> {
+    use citrate_execution::types::Address;
+    let note = Address(REHEARSAL_NOTE_ADDRESS);
+    if cfg.accounts.iter().any(|a| a.address == note) {
+        bail!("the TOK1B allocation already holds an account at the rehearsal note address");
+    }
+    cfg.accounts
+        .push(citrate_economics::genesis::GenesisAccount {
+            address: note,
+            balance: Default::default(),
+            nonce: 1,
+            code: None,
+            storage: citrate_economics::r1006::solidity_string_slots(REHEARSAL_NOTE),
+        });
+    cfg.accounts.sort_by_key(|a| a.address.0);
+    Ok(cfg)
 }
 
 impl BuiltTok1bGenesis {
@@ -122,8 +162,24 @@ pub fn build_with_inputs(
         .collect::<Result<Vec<_>>>()?;
     let config = tok1b::build_genesis(&alloc, &prior, inputs, mode, Some(&transfers), Some(&check))
         .map_err(|e| anyhow!("TOK1B builder refused the allocation: {e}"))?;
-    let block = block0(&config, src.genesis_timestamp)?;
+    if src.genesis_timestamp == 0 {
+        bail!("the TOK1B genesis timestamp must be set (unix seconds, chosen by the ceremony)");
+    }
+    let ceremony_block = block0(&config, src.genesis_timestamp)?;
+    let ceremony_equivalent_hash = *ceremony_block.header.block_hash.as_bytes();
+    // A rehearsal block 0 carries the rehearsal note, so its hash is never the ceremony's.
+    let (config, block) = match mode {
+        BuildMode::Ceremony => (config, ceremony_block),
+        BuildMode::Rehearsal => {
+            let marked = with_rehearsal_note(config)?;
+            let b = block0(&marked, src.genesis_timestamp)?;
+            (marked, b)
+        }
+    };
     let genesis_hash = *block.header.block_hash.as_bytes();
+    if mode == BuildMode::Rehearsal && genesis_hash == ceremony_equivalent_hash {
+        bail!("the rehearsal note did not change the block-0 hash");
+    }
     let tables = tok1b::genesis_tables(&alloc, genesis_hash)
         .map_err(|e| anyhow!("TOK1B genesis tables: {e}"))?;
     if tables.chain_id != config.chain_id {
@@ -139,6 +195,7 @@ pub fn build_with_inputs(
         state_root: *block.state_root.as_bytes(),
         config,
         tables,
+        ceremony_equivalent_hash,
     })
 }
 
@@ -237,17 +294,52 @@ pub fn prepare_rehearsal(
     Ok(Some(hash))
 }
 
-/// The `citrate genesis hash` report: the block-0 hash, its state root and the
-/// `tok1b-genesis-tables/1` rows the network cut pastes into the compiled tables.
+/// The `citrate genesis hash` report: the block-0 hash, its state root, the hash the same
+/// allocation builds as a ceremony block 0, and the `tok1b-genesis-tables/1` rows the network
+/// cut pastes into the compiled tables.
 pub fn hash_report(b: &BuiltTok1bGenesis) -> String {
     format!(
-        "TOK1B_GENESIS_HASH=0x{}\nBLOCK0_STATE_ROOT=0x{}\nGENESIS_TIMESTAMP={}\nCHAIN_ID={}\nTABLES={}\n",
+        "TOK1B_GENESIS_HASH=0x{}\nBLOCK0_STATE_ROOT=0x{}\nCEREMONY_EQUIVALENT_HASH=0x{}\n\
+         GENESIS_TIMESTAMP={}\nCHAIN_ID={}\nTABLES={}\n",
         hex::encode(b.genesis_hash),
         hex::encode(b.state_root),
+        hex::encode(b.ceremony_equivalent_hash),
         b.timestamp,
         b.config.chain_id,
         b.tables.to_json()
     )
+}
+
+/// The file a rehearsal node writes into its data directory (the block-0 hash, hex): a node
+/// that later opens that directory without rebuilding and registering the same rehearsal is
+/// refused instead of running the rehearsal block 0 without the TOK1B rules.
+pub const DATA_DIR_MARKER: &str = "TOK1B_REHEARSAL_GENESIS";
+
+/// Refuse a data directory that holds a rehearsal block 0 unless this process registered that
+/// same rehearsal (`registered`).
+pub fn check_data_dir_marker(data_dir: &Path, registered: Option<[u8; 32]>) -> Result<()> {
+    let path = data_dir.join(DATA_DIR_MARKER);
+    let marked = match std::fs::read_to_string(&path) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("{}: {e}", path.display()),
+    };
+    match registered {
+        Some(h) if marked == hex::encode(h) => Ok(()),
+        _ => bail!(
+            "{} holds the TOK1B rehearsal genesis 0x{marked}; this node did not rebuild and \
+             register it (it needs genesis_profile = \"tok1b\", [chain.tok1b_rehearsal] and \
+             {REHEARSAL_OPT_IN_ENV}=1). Refusing to run it without the TOK1B rules.",
+            data_dir.display()
+        ),
+    }
+}
+
+/// Record the rehearsal block 0 in its data directory (see [`DATA_DIR_MARKER`]).
+pub fn write_data_dir_marker(data_dir: &Path, genesis: [u8; 32]) -> Result<()> {
+    let path = data_dir.join(DATA_DIR_MARKER);
+    std::fs::write(&path, hex::encode(genesis))
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -367,5 +459,170 @@ mod tests {
             ..src
         };
         assert!(build_with_inputs(&none, BuildMode::Rehearsal, &inputs).is_err());
+    }
+
+    /// A rehearsal block 0 carries the rehearsal note: refused when the address is taken,
+    /// and the note changes the state (so the hash) of any configuration.
+    #[test]
+    fn the_rehearsal_note_is_added_once() {
+        use citrate_execution::types::Address;
+        let cfg = EconomicsGenesisConfig::default();
+        let n = cfg.accounts.len();
+        let marked = with_rehearsal_note(cfg).expect("note added");
+        assert_eq!(marked.accounts.len(), n + 1);
+        let note = marked
+            .accounts
+            .iter()
+            .find(|a| a.address == Address(REHEARSAL_NOTE_ADDRESS))
+            .expect("note account");
+        assert!(note.balance.is_zero() && note.code.is_none() && note.nonce == 1);
+        assert!(!note.storage.is_empty());
+        assert!(
+            with_rehearsal_note(marked).is_err(),
+            "a second note is refused"
+        );
+    }
+
+    /// The data-directory marker: absent is fine; present needs the same registered rehearsal.
+    #[test]
+    fn a_rehearsal_data_dir_needs_its_registered_rehearsal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(check_data_dir_marker(dir.path(), None).is_ok());
+        write_data_dir_marker(dir.path(), [0x5a; 32]).expect("marker");
+        assert!(check_data_dir_marker(dir.path(), Some([0x5a; 32])).is_ok());
+        let e = check_data_dir_marker(dir.path(), None)
+            .expect_err("unregistered")
+            .to_string();
+        assert!(e.contains(REHEARSAL_OPT_IN_ENV), "{e}");
+        assert!(check_data_dir_marker(dir.path(), Some([0x5b; 32])).is_err());
+    }
+
+    /// The child-process switch for [`rehearsal_child_parity`] (it registers the process-wide
+    /// rehearsal and publishes the MPT rule, so it never runs in the shared test process).
+    const TOK1B_CHILD_ENV: &str = "CITRATE_TOK1B_REHEARSAL_GENESIS_CHILD";
+
+    /// N1-4 parity: the block 0 `citrate genesis hash` computes ([`block0`]) is the block 0 the
+    /// node's genesis build stores under the `tok1b` profile for the registered rehearsal, and
+    /// the rehearsal note moves the hash off the ceremony-equivalent one. Runs in a child.
+    #[test]
+    fn the_hash_command_block0_is_the_node_block0() {
+        let exe = std::env::current_exe().expect("exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "tok1b_genesis::tests::rehearsal_child_parity",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TOK1B_CHILD_ENV, "1")
+            .env(REHEARSAL_OPT_IN_ENV, "1")
+            .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn rehearsal_child_parity() {
+        if std::env::var(TOK1B_CHILD_ENV).is_err() {
+            return;
+        }
+        use citrate_execution::types::Address;
+        use citrate_execution::StateDB;
+        use citrate_storage::pruning::PruningConfig;
+        // A TOK1B-shaped configuration (test values): the emission account holds its bucket
+        // and one holder the rest, so it is the generated distribution in shape.
+        let emission = tok1b::bucket_grains(tok1b::EMISSION_BUCKET).expect("bucket");
+        let rest = citrate_economics::generated::MAX_SUPPLY_GRAINS - emission;
+        let acct = |a: [u8; 20], g: u128| citrate_economics::genesis::GenesisAccount {
+            address: Address(a),
+            balance: primitive_types::U256::from(g),
+            nonce: 0,
+            code: None,
+            storage: vec![],
+        };
+        let base = EconomicsGenesisConfig {
+            chain_id: 40204,
+            accounts: vec![
+                acct(tok1b::EMISSION_POOL_ADDRESS.0, emission),
+                acct([0x11; 20], rest),
+            ],
+            mining_pool_max: Default::default(),
+            ..EconomicsGenesisConfig::default()
+        };
+        let ts = 1_830_297_600;
+        let ceremony = block0(&base, ts).expect("ceremony-equivalent block 0");
+        let marked = with_rehearsal_note(base).expect("note");
+        let rehearsal = block0(&marked, ts).expect("rehearsal block 0");
+        assert_ne!(ceremony.header.block_hash, rehearsal.header.block_hash);
+        let hash = *rehearsal.header.block_hash.as_bytes();
+        let built = BuiltTok1bGenesis {
+            config: marked,
+            timestamp: ts,
+            genesis_hash: hash,
+            state_root: *rehearsal.state_root.as_bytes(),
+            tables: Tok1bGenesisTables {
+                chain_id: 40204,
+                genesis_hash: hash,
+                genesis_hash_recorder: [0x42; 20],
+                membership_mint: [0x45; 20],
+                factory: [0x43; 20],
+                entry_point: [0x44; 20],
+                exempt_holders: vec![tok1b::EMISSION_POOL_ADDRESS.0],
+            },
+            ceremony_equivalent_hash: *ceremony.header.block_hash.as_bytes(),
+        };
+        let opt_in = RehearsalOptIn::from_env().expect("child opt-in");
+        register_rehearsal_genesis(built.rehearsal(), &opt_in).expect("register");
+        assert!(BUILT.set(built).is_ok());
+        // The node path: the rule published for the genesis build, then the profile build.
+        crate::publish_mpt_rule_for_genesis_build(40204, Some(tok1b::PROFILE), None)
+            .expect("the TOK1B rule publishes for the registered rehearsal");
+        assert_eq!(
+            citrate_execution::mpt_state_root::mpt_state_root_height(),
+            Some(0)
+        );
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let stored = rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let st = Arc::new(
+                citrate_storage::StorageManager::new(dir.path(), PruningConfig::default())
+                    .expect("storage"),
+            );
+            let ex = Arc::new(
+                citrate_execution::executor::Executor::with_storage_and_chain_id(
+                    Arc::new(StateDB::new()),
+                    Some(st.state.clone()),
+                    40204,
+                ),
+            );
+            let cfg = crate::genesis::GenesisConfig {
+                chain_id: 40204,
+                ..Default::default()
+            };
+            crate::genesis::initialize_genesis_state_with_profile(
+                st,
+                ex,
+                &cfg,
+                Some(tok1b::PROFILE),
+            )
+            .await
+            .expect("the node builds the registered rehearsal block 0")
+        });
+        assert_eq!(*stored.as_bytes(), hash);
+        assert!(citrate_consensus::tok1b_hardening::is_tok1b_genesis(
+            40204,
+            Some(&hash)
+        ));
+        assert_eq!(
+            citrate_consensus::hardening::rules_for_genesis(40204, &hash),
+            Some(citrate_consensus::hardening::TOK1B_ACTIVATIONS)
+        );
+        println!("TOK1B rehearsal parity ok 0x{}", hex::encode(hash));
     }
 }

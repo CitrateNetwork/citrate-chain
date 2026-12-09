@@ -460,10 +460,17 @@ enum GenesisCommands {
         /// Block 0's timestamp (unix seconds), chosen by the ceremony.
         #[arg(long)]
         genesis_timestamp: u64,
-        /// `rehearsal` (allocation inputs_status = rehearsal) or `ceremony` (final).
-        #[arg(long)]
-        mode: String,
+        /// `rehearsal` (allocation inputs_status = rehearsal; block 0 carries the rehearsal
+        /// note) or `ceremony` (final).
+        #[arg(long, value_enum)]
+        mode: GenesisBuildMode,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum GenesisBuildMode {
+    Rehearsal,
+    Ceremony,
 }
 
 #[derive(Subcommand)]
@@ -661,6 +668,15 @@ async fn node_main() -> Result<()> {
                     .and_then(|st| st.blocks.get_block_by_height(0).ok().flatten())
                     .map(|h| *h.as_bytes())
             });
+            // N1-4: a TOK1B rehearsal config rebuilds and registers its block 0 here too, so
+            // the manifest reports the rules the node runs (refused exactly as the node is).
+            if let Some(c) = file_cfg.as_ref() {
+                tok1b_genesis::prepare_rehearsal(
+                    chain_id,
+                    c.chain.genesis_profile.as_deref(),
+                    c.chain.tok1b_rehearsal.as_ref(),
+                )?;
+            }
             let cmd_genesis: Option<[u8; 32]> =
                 from_data_dir.or_else(|| genesis::compiled_genesis_for_profile(profile.as_deref()));
             let g = cmd_genesis.as_ref();
@@ -768,10 +784,9 @@ async fn node_main() -> Result<()> {
                     mode,
                 },
         }) => {
-            let mode = match mode.as_str() {
-                "rehearsal" => citrate_economics::tok1b::BuildMode::Rehearsal,
-                "ceremony" => citrate_economics::tok1b::BuildMode::Ceremony,
-                other => anyhow::bail!("--mode {other:?}: expected rehearsal or ceremony"),
+            let mode = match mode {
+                GenesisBuildMode::Rehearsal => citrate_economics::tok1b::BuildMode::Rehearsal,
+                GenesisBuildMode::Ceremony => citrate_economics::tok1b::BuildMode::Ceremony,
             };
             let src = tok1b_genesis::Tok1bRehearsalConfig {
                 alloc,
@@ -1800,6 +1815,9 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
         config.chain.genesis_profile.as_deref(),
         config.chain.tok1b_rehearsal.as_ref(),
     )?;
+    // A data directory that already holds a rehearsal block 0 runs only with that rehearsal
+    // rebuilt and registered (never under other rules).
+    tok1b_genesis::check_data_dir_marker(&config.storage.data_dir, tok1b_rehearsal)?;
     // Rules compiled for THIS chain's block 0 (keyed by genesis hash, not chain id: r1005
     // and r1006 share 40204). Read before any consensus or execution component exists.
     // Block 0 is written first when the store has none (the empty database a cold
@@ -1845,6 +1863,7 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
                 hex::encode(h)
             );
         }
+        tok1b_genesis::write_data_dir_marker(&config.storage.data_dir, h)?;
     }
     Ok(PreparedChainDb {
         running_genesis,
