@@ -346,6 +346,9 @@ pub fn write_data_dir_marker(data_dir: &Path, genesis: [u8; 32]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A test sentinel, not a floor value.
+    const TEST_SENTINEL: &str = "424242";
+
     fn section() -> Tok1bRehearsalConfig {
         Tok1bRehearsalConfig {
             alloc: "alloc.json".into(),
@@ -428,14 +431,20 @@ mod tests {
             )],
             genesis_timestamp: 1,
         };
-        // Test values (not the ceremony's): the floor bounds and the owner's backstop.
-        let env = |k: &str| match k {
-            "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN" => Some("1".to_string()),
-            "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX" => Some("2".to_string()),
-            "GENESIS_MAINNET_BACKSTOP_TIMESTAMP" => {
-                Some(citrate_economics::tok1b_inputs::OWNER_MAINNET_BACKSTOP_TIMESTAMP.to_string())
+        // Test values (not the ceremony's): one sentinel for both floor bounds (no real bound
+        // is ever written in the repository; tok1b_inputs' repository tripwire) and the
+        // owner's backstop.
+        use citrate_economics::tok1b_inputs as ti;
+        let env = |k: &str| {
+            if k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MIN.env
+                || k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MAX.env
+            {
+                Some(TEST_SENTINEL.to_string())
+            } else if k == ti::GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env {
+                Some(ti::OWNER_MAINNET_BACKSTOP_TIMESTAMP.to_string())
+            } else {
+                None
             }
-            _ => None,
         };
         let inputs = CeremonyInputs::read(&env).expect("test ceremony inputs");
         // A malformed prior snapshot is refused first (it is read before the builder runs).
