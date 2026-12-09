@@ -907,6 +907,9 @@ pub struct GenesisHolder<'a> {
 /// The one genesis-holder book label allowed a single hybrid signer pair (threshold 1).
 pub const GENESIS_SINGLE_SIGNER_LABEL: &str = "role:InitialAttestor";
 
+/// The genesis-holder book labels allowed a single hybrid signer pair (threshold 1).
+pub const GENESIS_SINGLE_SIGNER_LABELS: [&str; 1] = [GENESIS_SINGLE_SIGNER_LABEL];
+
 /// [`check_genesis_holder`] for the holder committed under book label `label`: the same
 /// checks, with the config shape of [`AccountConfig::validate_genesis_holder_for`].
 pub fn check_genesis_holder_for_label(
