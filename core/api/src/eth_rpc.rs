@@ -1492,6 +1492,10 @@ pub fn register_eth_methods_with_options(
             return Err(jsonrpc_core::Error::invalid_params("Missing call object"));
         }
 
+        // RPC-AA: the third parameter (geth state overrides), applied to the
+        // simulation's isolated copy only. Parsed and bounded before any work.
+        let overrides = crate::state_override::parse_state_overrides(params.get(2))?;
+
         // finality Stage 0 state-read tag: this simulation runs against the
         // latest committed state, so refuse a `finalized`/`safe` tag when the
         // finalized height is behind the tip rather than simulate on latest
@@ -1684,7 +1688,7 @@ pub fn register_eth_methods_with_options(
         // the gas cap, so a single request cannot occupy an RPC worker forever.
         let res = match block_on(tokio::time::timeout(
             RPC_CALL_TIMEOUT,
-            exec.simulate_transaction(&blk, &tx),
+            exec.simulate_rpc_call(&blk, &tx, &overrides),
         )) {
             Ok(r) => r,
             Err(_) => {
@@ -1753,6 +1757,10 @@ pub fn register_eth_methods_with_options(
             // No call object - return default gas for simple transfer
             return Ok(Value::String("0x5208".to_string())); // 21000 gas
         }
+
+        // RPC-AA: the third parameter (geth state overrides), applied to the
+        // simulation's isolated copy only. Parsed and bounded before any work.
+        let overrides = crate::state_override::parse_state_overrides(params.get(2))?;
 
         // finality Stage 0 state-read tag: the estimate dry-runs against the
         // latest committed state, so refuse a `finalized`/`safe` tag when the
@@ -1863,8 +1871,9 @@ pub fn register_eth_methods_with_options(
         // CHAIN-B-D002: bound EVM work by rejecting an over-cap gas limit.
         enforce_rpc_gas_cap(gas_limit)?;
 
-        // Check if this is a simple transfer (no data, has to address)
-        if data.is_empty() && to_pk.is_some() {
+        // Check if this is a simple transfer (no data, has to address). With
+        // overrides the target may have been given code, so it is simulated.
+        if data.is_empty() && to_pk.is_some() && overrides.is_empty() {
             // Simple value transfer - return 21000 gas
             return Ok(Value::String("0x5208".to_string()));
         }
@@ -1933,7 +1942,7 @@ pub fn register_eth_methods_with_options(
         // the gas cap, so a single request cannot occupy an RPC worker forever.
         let res = match block_on(tokio::time::timeout(
             RPC_CALL_TIMEOUT,
-            exec.simulate_transaction(&blk, &tx),
+            exec.simulate_rpc_call(&blk, &tx, &overrides),
         )) {
             Ok(r) => r,
             Err(_) => {

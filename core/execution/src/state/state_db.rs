@@ -81,6 +81,24 @@ pub struct StateDB {
     /// Accounts re-encoded into the account MPT so far (a cost counter: a
     /// restart that reuses persisted trie nodes folds none).
     folded_accounts: Arc<AtomicU64>,
+
+    /// RPC-AA: `Some` only on a copy made by [`Self::simulation_clone`] for a
+    /// read-only simulation (RPC calls, the mempool's fee-exempt check). See
+    /// [`SimulationScope`]. `None` on every db that executes blocks.
+    simulation: Option<SimulationScope>,
+}
+
+/// RPC-AA: what marks a [`StateDB`] as a throwaway simulation copy.
+#[derive(Clone)]
+struct SimulationScope {
+    /// Code a caller's state override installs. Private to the copy, so
+    /// override bytes never reach the shared, content-addressed
+    /// `code_storage` (which outlives the simulation).
+    code: Arc<DashMap<Hash, Vec<u8>>>,
+    /// Run the EVM without the EIP-3607 sender-has-code check, as geth does
+    /// for `eth_call` / `eth_estimateGas`. Set only for RPC call simulations;
+    /// the mempool's admission simulation and block execution keep the check.
+    skip_eip3607: bool,
 }
 
 /// The sink [`StateDB::persist_trie_nodes`] hands a state's new trie nodes to,
@@ -151,6 +169,7 @@ impl StateDB {
             account_mpt: Arc::new(parking_lot::Mutex::new(Mpt::new())),
             unpersisted: Arc::new(parking_lot::Mutex::new((Default::default(), true))),
             folded_accounts: Arc::new(AtomicU64::new(0)),
+            simulation: None,
         }
     }
 
@@ -176,9 +195,71 @@ impl StateDB {
             account_mpt: Arc::new(parking_lot::Mutex::new(Mpt::new())),
             unpersisted: Arc::new(parking_lot::Mutex::new((Default::default(), true))),
             folded_accounts: Arc::new(AtomicU64::new(0)),
+            simulation: None,
         };
         iso.restore(self.snapshot());
         iso
+    }
+
+    /// RPC-AA: an [`Self::isolated_clone`] marked as a read-only simulation,
+    /// with its own private code map for override code (see
+    /// [`SimulationScope`]). Nothing written to it reaches `self`: accounts,
+    /// storage and override code are private to the copy, and the shared code
+    /// map is only read. `skip_eip3607`: run its EVM without the EIP-3607
+    /// sender check (RPC call semantics; never for admission or blocks).
+    pub fn simulation_clone(&self, skip_eip3607: bool) -> Self {
+        let mut iso = self.isolated_clone();
+        iso.simulation = Some(SimulationScope {
+            code: Arc::new(DashMap::new()),
+            skip_eip3607,
+        });
+        iso
+    }
+
+    /// RPC-AA: whether this db is a read-only simulation copy
+    /// ([`Self::simulation_clone`]).
+    pub fn is_simulation(&self) -> bool {
+        self.simulation.is_some()
+    }
+
+    /// RPC-AA: whether the EVM runs without the EIP-3607 sender-has-code
+    /// check on this db. Only an RPC call simulation copy does; every db that
+    /// executes blocks or admits transactions does not.
+    pub fn skips_eip3607(&self) -> bool {
+        self.simulation.as_ref().is_some_and(|s| s.skip_eip3607)
+    }
+
+    /// RPC-AA: install `code` as `address`'s code on a simulation copy only
+    /// (a state override). The bytes go to the copy's private code map, never
+    /// to the shared one, and nothing is marked dirty. Empty code makes the
+    /// account codeless. Refused (`false`, no change) on a db that is not a
+    /// simulation copy.
+    pub fn set_simulation_code(&self, address: Address, code: Vec<u8>) -> bool {
+        let Some(scope) = &self.simulation else {
+            return false;
+        };
+        if code.is_empty() {
+            self.accounts.set_code_hash(address, Hash::default());
+            return true;
+        }
+        let code_hash = Self::hash_code(&code);
+        scope.code.insert(code_hash, code);
+        self.accounts.set_code_hash(address, code_hash);
+        true
+    }
+
+    /// RPC-AA: drop every resident storage slot of `address` on a simulation
+    /// copy (the `state` override replaces an account's whole storage; the
+    /// caller also hides the store's slots, see
+    /// `crate::sim_override::SimulationStore`). Refused (`false`) on a db that
+    /// is not a simulation copy.
+    pub fn clear_simulation_storage(&self, address: &Address) -> bool {
+        if self.simulation.is_none() {
+            return false;
+        }
+        self.storage_tries.remove(address);
+        self.accounts.mark_root_touched(*address);
+        true
     }
 
     /// Drain the set of code hashes deployed since the last commit (for the
@@ -310,6 +391,11 @@ impl StateDB {
 
     /// Get contract code
     pub fn get_code(&self, code_hash: &Hash) -> Option<Vec<u8>> {
+        if let Some(scope) = &self.simulation {
+            if let Some(c) = scope.code.get(code_hash) {
+                return Some(c.clone());
+            }
+        }
         self.code_storage.get(code_hash).map(|c| c.clone())
     }
 

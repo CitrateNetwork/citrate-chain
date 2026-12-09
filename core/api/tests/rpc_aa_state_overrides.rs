@@ -170,8 +170,7 @@ async fn eth_call_applies_a_nonce_override() {
     // PUSH1 0 PUSH1 0 PUSH1 0 CREATE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN:
     // returns the address CREATE derives from this contract's nonce.
     let code = vec![
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
-        0xf3,
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
     ];
     let n = node(code);
     let call = json!({"from": EOA_HEX, "to": CONTRACT_HEX, "data": "0x01"});
@@ -233,7 +232,11 @@ async fn state_replaces_the_whole_storage() {
     let call = json!({"from": EOA_HEX, "to": CONTRACT_HEX, "data": "0x01"});
     let over = json!({ CONTRACT_HEX: { "state": { "0x01": "0x01" } } });
     let v = rpc(&n, "eth_call", json!([call, "latest", over])).await;
-    assert_eq!(result_word(&v), U256::zero(), "store slot must be hidden: {v}");
+    assert_eq!(
+        result_word(&v),
+        U256::zero(),
+        "store slot must be hidden: {v}"
+    );
 
     let warm_hex = "0x7777777777777777777777777777777777777777";
     let call_w = json!({"from": EOA_HEX, "to": warm_hex, "data": "0x01"});
@@ -241,7 +244,11 @@ async fn state_replaces_the_whole_storage() {
     assert_eq!(result_word(&base), U256::from(8u64), "{base}");
     let over_w = json!({ warm_hex: { "state": {} } });
     let v = rpc(&n, "eth_call", json!([call_w, "latest", over_w])).await;
-    assert_eq!(result_word(&v), U256::zero(), "resident slot must be hidden: {v}");
+    assert_eq!(
+        result_word(&v),
+        U256::zero(),
+        "resident slot must be hidden: {v}"
+    );
 
     // Nothing changed on the node.
     let after = rpc(&n, "eth_call", json!([call, "latest"])).await;
@@ -297,14 +304,26 @@ async fn overrides_are_bounded_and_strict() {
     for (name, over) in [
         ("too many accounts", Value::Object(many)),
         ("code too large", json!({ EMPTY_HEX: { "code": big_code } })),
-        ("too many slots", json!({ EMPTY_HEX: { "stateDiff": Value::Object(slots) } })),
-        ("state and stateDiff", json!({ EMPTY_HEX: { "state": {}, "stateDiff": {} } })),
-        ("unknown field", json!({ EMPTY_HEX: { "movePrecompileToAddress": EOA_HEX } })),
+        (
+            "too many slots",
+            json!({ EMPTY_HEX: { "stateDiff": Value::Object(slots) } }),
+        ),
+        (
+            "state and stateDiff",
+            json!({ EMPTY_HEX: { "state": {}, "stateDiff": {} } }),
+        ),
+        (
+            "unknown field",
+            json!({ EMPTY_HEX: { "movePrecompileToAddress": EOA_HEX } }),
+        ),
         ("bad address", json!({ "0x1234": { "balance": "0x1" } })),
     ] {
         let v = rpc(&n, "eth_call", json!([call, "latest", over.clone()])).await;
         assert!(v["error"].is_object(), "eth_call accepted {name}: {v}");
         let v = rpc(&n, "eth_estimateGas", json!([call, "latest", over])).await;
-        assert!(v["error"].is_object(), "eth_estimateGas accepted {name}: {v}");
+        assert!(
+            v["error"].is_object(),
+            "eth_estimateGas accepted {name}: {v}"
+        );
     }
 }
