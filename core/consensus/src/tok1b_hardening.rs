@@ -46,6 +46,15 @@ pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     on
 }
 
+/// Test hook (feature `test-hooks`, never in a node build): publish the flag
+/// directly so integration tests can run the TOK1B-only rules (for example the
+/// 0x0123 ML-DSA-65 precompile) before the TOK1B genesis entry exists. A node
+/// binary cannot call it: the feature is only enabled as a dev-dependency.
+#[cfg(feature = "test-hooks")]
+pub fn publish_for_tests(on: bool) {
+    ACTIVE.store(on, Ordering::SeqCst);
+}
+
 /// The process-wide value: `true` only on a TOK1B genesis. Default `false`.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)

@@ -9,6 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# fuzz_mldsa65_verify: builds its valid seed input (same pin as citrate-execution).
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 citrate-api = { path = "../core/api" }
 citrate-consensus = { path = "../core/consensus" }
 citrate-execution = { path = "../core/execution" }
@@ -145,4 +147,10 @@ doc = false
 [[bin]]
 name = "fuzz_fragment_reassembly"
 path = "fuzz_targets/fuzz_fragment_reassembly.rs"
+doc = false
+
+# ADR_PQ_ACCOUNTS_2026-12-07: 0x0123 ML-DSA-65 verify precompile.
+[[bin]]
+name = "fuzz_mldsa65_verify"
+path = "fuzz_targets/fuzz_mldsa65_verify.rs"
 doc = false

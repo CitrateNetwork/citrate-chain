@@ -30,3 +30,45 @@ description = "Public Ethereum trie test vector (ethereum/tests TrieTests/triete
 # a key-like name is still reported, in every file.
 regexTarget = "secret"
 regexes = ['''^0123456789012345678901234567890123456789Very_Long$''']
+
+[[allowlists]]
+description = "Crate name libcrux-sha3 in Cargo.lock dependency lists"
+# Cargo.lock lists "libcrux-secrets" (a key-like name) right above "libcrux-sha3" in
+# libcrux-ml-dsa's dependency array (0x0123 ML-DSA-65 precompile), and the generic-api-key
+# rule reads the crate name as the secret. Only this exact crate name is allowed; any other
+# value next to a key-like name is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^libcrux-sha3$''']
+
+[[allowlists]]
+description = "Public Wycheproof ML-DSA-65 test keys (mldsa_65_sign_seed_test.json privateKeyPkcs8)"
+# core/consensus/tests/fixtures/mldsa65/mldsa_65_sign_seed_test.json is the byte-identical
+# C2SP/wycheproof vector file (commit c0cfeee0, SOURCES.md). Its "privateKeyPkcs8" fields are
+# published test keys, and the generic-api-key rule reads them as credentials. Only these
+# 14 exact values are allowed; any other value is still reported, in every file.
+regexTarget = "secret"
+regexes = [
+    '''^3034020100300b0609608648016503040312042280201e832a9a8c49a62794692772b760f29ac214ead38d11128e33b5ca62a775df99$''',
+    '''^3034020100300b060960864801650304031204228020230e1916b4f5705225dcfbce6d90cd1dc370b893c25c97bb0f18c30a0fef0b76$''',
+    '''^3034020100300b06096086480165030403120422802031cf3cb35d5237e805c8a1722f221cf138ddc0d3734ef3771be811f065e3e86a$''',
+    '''^3034020100300b0609608648016503040312042280204d1c52f4eb4ea52a46997145cc65ec493f2b698d2cc127e3f3ab423e823caf4d$''',
+    '''^3034020100300b0609608648016503040312042280209488a1a4f206a015aebaa2f122a81f51f74869d9088af66a9179e24f480651df$''',
+    '''^3034020100300b060960864801650304031204228020960536337fe23c543699deb473cc0cc710f32aa102f245eb88c24cc8de244a02$''',
+    '''^3034020100300b0609608648016503040312042280209d881c3a88a1edf505eccd12c92f8d0be6fc3aa2d6e095e7873b45802955c4bb$''',
+    '''^3034020100300b060960864801650304031204228020a2b4eeb389b24345fbe597d89d4abc191d1e69a94515c13782b2082e2f4c4db8$''',
+    '''^3034020100300b060960864801650304031204228020af36abbf404eba3fd6b1f7b419ac3b574d794ba6ec4991189777227216ac0c7d$''',
+    '''^3034020100300b060960864801650304031204228020b5952a6bc7422c883955247fd852b08f49a6315b1eeb7ca9d610959b3f6b353c$''',
+    '''^3034020100300b060960864801650304031204228020ba129fba657782adaf97b29997f9864cee942bb09cd6593a3e0c995b518bbdbc$''',
+    '''^3034020100300b060960864801650304031204228020c69dcd219419bbc85c3aec243ec7464bc4b845bca1111f473f4ed50db4f4769f$''',
+    '''^3034020100300b060960864801650304031204228020c8edbfbccbfb851516b5a20432eb19512dc6e9d56ce62b395e504c51c24b4cbd$''',
+    '''^3034020100300b060960864801650304031204228020ddb638be21b2ee326becde542f1094ee2bae71016d214c51a8a96c7a3baa2792$''',
+]
+
+[[allowlists]]
+description = "Public golden vrfKeyHash in the ValidatorRegistryV2 bind-digest fixture"
+# core/consensus/tests/fixtures/vr2_bind_digest_vectors.json pins keccak256(abi.encode(x, y))
+# of the test VRF point (0x44..44, 0x55..55), computed with foundry cast; the field name
+# "expected_vrf_key_hash" makes generic-api-key read the public hash as a credential. Only
+# this exact value is allowed; any other value is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^0x60c25b70d66af589f985b3cf4732585b8f7ecea5df88cb12368650edfe7e6f50$''']
