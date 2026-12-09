@@ -10,13 +10,29 @@
 //!   `EntryPoint`, at their 20-byte EVM addresses, and is not a native AI operation (the
 //!   executor dispatches those on the calldata prefix whatever the target, and an inference
 //!   request pays its fee from the sender); and
-//! * **E-3** it carries no value (`value == 0`): an EOA never sends SALT.
+//! * **E-3** it carries no value (`value == 0`): an EOA never sends SALT;
+//! * **E-4** it pays no fee (`gas_price == 0`, and `max_fee_per_gas` and
+//!   `max_priority_fee_per_gas` are zero or absent): an EOA holds no SALT to pay with. The
+//!   class is fee-exempt: class A ([`crate::acceptance::class_a_violation`]), the executor's
+//!   class-B precheck and the priority pool waive the base fee, and the mempool waives
+//!   `min_gas_price`. The gas still counts against the block's gas limits; a bundler is paid
+//!   back through the EntryPoint to its beneficiary, which must hold code; and
+//! * **E-5** a direct call to the factory is the sender's first transaction (`nonce == 0`; an
+//!   EOA bootstraps one account directly, later accounts go through EntryPoint `initCode`),
+//!   and the direct factory calls of one block declare at most [`BOOTSTRAP_GAS_BUDGET`] gas
+//!   ([`bootstrap_budget`], checked with class A and honoured by the producer's packing). The
+//!   budget covers direct factory calls only: every EntryPoint call (each bundler `handleOps`)
+//!   is also from an EOA, so a budget over all EOA gas would cap every block.
 //!
 //! The same predicate runs at mempool admission, in the node's block-body admission (a block
 //! carrying a refused transaction is invalid, whatever the PBA activation) and in
-//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses. The fee rule (E-4, gas through the
-//! paymaster), the per-block budget (E-5) and the execution rule that no SALT ends at a codeless
-//! address (E-6) follow in later changes (design note ADR_CONSENSUS_PQ section 5).
+//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses.
+//!
+//! **E-6** is an execution rule: a transaction that leaves a higher SALT balance at an address
+//! without code (after the transaction), other than an [`exempt_holder`], reverts; and a reward
+//! to a coinbase without code is not credited (it burns), so the coinbase must hold code
+//! (a PQ account) to earn. The executor applies it ([`holder_rule_active`]); design note
+//! ADR_CONSENSUS_PQ section 5.
 //!
 //! The factory and EntryPoint addresses come from [`TOK1B_SYSTEM_TABLES`], keyed by
 //! (chain id, block-0 hash) like `tok1b_hardening::TOK1B_HARDENED_GENESES`; the genesis builder
@@ -40,6 +56,10 @@ pub struct SystemTable {
 /// adds the TOK1B genesis (owner merge), in the same change as its `TOK1B_HARDENED_GENESES` row.
 pub const TOK1B_SYSTEM_TABLES: &[(u64, [u8; 32], SystemTable)] = &[];
 
+/// E-5: the most gas the direct EOA->factory calls of one block may declare, a quarter of the
+/// block's own list budget (`INCLUDE_GAS_LIMIT`; lead decision O-E1/O-E3, 2026-12-08).
+pub const BOOTSTRAP_GAS_BUDGET: u64 = crate::acceptance::INCLUDE_GAS_LIMIT / 4;
+
 /// Why a transaction breaks the bootstrap-only EOA rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EoaRuleError {
@@ -53,6 +73,14 @@ pub enum EoaRuleError {
     ValueTransfer,
     #[error("an EOA may not run a native AI operation on this network (use a PQ account)")]
     NativeAiOp,
+    #[error("an EOA pays no fee on this network: gas price, max fee and priority fee must be 0")]
+    FeeNotZero,
+    #[error(
+        "a direct call to the PQ account factory must be the sender's first transaction (nonce 0)"
+    )]
+    FactoryCallNotFirst,
+    #[error("the block's direct PQ account factory calls exceed the bootstrap gas budget")]
+    BootstrapBudgetExceeded,
 }
 
 /// What the rule needs to know about the running genesis.
@@ -143,6 +171,71 @@ pub fn check(tx: &Transaction, policy: EoaPolicy) -> Result<(), EoaRuleError> {
     }
     if crate::types::AiOpKind::of(tx).is_some() {
         return Err(EoaRuleError::NativeAiOp);
+    }
+    if !pays_no_fee(tx) {
+        return Err(EoaRuleError::FeeNotZero);
+    }
+    if target == table.pq_account_factory && tx.nonce != 0 {
+        return Err(EoaRuleError::FactoryCallNotFirst);
+    }
+    Ok(())
+}
+
+/// E-4: every fee field is zero (an absent EIP-1559 field counts as zero).
+fn pays_no_fee(tx: &Transaction) -> bool {
+    tx.gas_price == 0
+        && tx.max_fee_per_gas.unwrap_or(0) == 0
+        && tx.max_priority_fee_per_gas.unwrap_or(0) == 0
+}
+
+/// E-6: whether the no-SALT-at-codeless-addresses rule applies. True exactly on a TOK1B
+/// genesis.
+pub fn holder_rule_active(policy: EoaPolicy) -> bool {
+    matches!(policy, EoaPolicy::Tok1b(_))
+}
+
+/// E-6: the closed list of codeless addresses that may gain SALT: the zero address (burn) and
+/// the precompile range 0x01..=0x01FF (a value transfer to a precompile is a burn, as on
+/// Ethereum). Nothing else; the reward minter is a system caller, never a holder.
+pub fn exempt_holder(addr: &[u8; 20]) -> bool {
+    let (high, low) = addr.split_last_chunk::<2>().unwrap_or((&[], &[0xff, 0xff]));
+    high.iter().all(|&b| b == 0) && u16::from_be_bytes(*low) <= 0x01FF
+}
+
+/// E-4: whether the base-fee rules (class A, the class-B precheck, the priority pool,
+/// `min_gas_price`) are waived. True exactly on a TOK1B genesis, where [`check`] admits only
+/// zero-fee transactions.
+pub fn fee_exempt(policy: EoaPolicy) -> bool {
+    matches!(policy, EoaPolicy::Tok1b(_))
+}
+
+/// E-5: the gas `tx` counts against [`BOOTSTRAP_GAS_BUDGET`]: its declared `gas_limit` when it
+/// directly calls the factory on a TOK1B genesis, else 0.
+pub fn bootstrap_gas(tx: &Transaction, policy: EoaPolicy) -> u64 {
+    let EoaPolicy::Tok1b(Some(table)) = policy else {
+        return 0;
+    };
+    let direct = tx
+        .to
+        .as_ref()
+        .and_then(|to| evm_address(to.as_bytes()))
+        .is_some_and(|a| a == table.pq_account_factory);
+    if direct {
+        tx.gas_limit
+    } else {
+        0
+    }
+}
+
+/// E-5: the block rule over a transaction list: the direct factory calls declare at most
+/// [`BOOTSTRAP_GAS_BUDGET`] gas in total (an overflowing sum is refused).
+pub fn bootstrap_budget(txs: &[Transaction], policy: EoaPolicy) -> Result<(), EoaRuleError> {
+    let mut used: u64 = 0;
+    for tx in txs {
+        used = used
+            .checked_add(bootstrap_gas(tx, policy))
+            .filter(|u| *u <= BOOTSTRAP_GAS_BUDGET)
+            .ok_or(EoaRuleError::BootstrapBudgetExceeded)?;
     }
     Ok(())
 }
@@ -333,5 +426,191 @@ mod tests {
             ),
             Some(compiled)
         );
+    }
+
+    // ── E-4 (no fee from the EOA) and E-5 (factory call first, block budget) ──
+
+    #[test]
+    fn e4_any_non_zero_fee_field_is_refused() {
+        for target in [FACTORY, ENTRY] {
+            let mut t = tx(Some(key_of(target)), 0);
+            t.gas_price = 1;
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            let mut t = tx(Some(key_of(target)), 0);
+            t.max_fee_per_gas = Some(1);
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            let mut t = tx(Some(key_of(target)), 0);
+            t.max_priority_fee_per_gas = Some(1);
+            assert_eq!(check(&t, ON), Err(EoaRuleError::FeeNotZero));
+            // A legacy transaction has no EIP-1559 fields: zero price is enough.
+            let mut t = tx(Some(key_of(target)), 0);
+            t.eth_tx_type = 0;
+            t.max_fee_per_gas = None;
+            t.max_priority_fee_per_gas = None;
+            assert_eq!(check(&t, ON), Ok(()));
+        }
+        // Every other genesis: fees are not this rule's business.
+        let mut t = tx(Some(key_of([0x22; 20])), 0);
+        t.gas_price = 7;
+        assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+    }
+
+    #[test]
+    fn e5_a_direct_factory_call_must_be_the_senders_first_transaction() {
+        let mut t = tx(Some(key_of(FACTORY)), 0);
+        t.nonce = 1;
+        assert_eq!(check(&t, ON), Err(EoaRuleError::FactoryCallNotFirst));
+        t.nonce = u64::MAX;
+        assert_eq!(check(&t, ON), Err(EoaRuleError::FactoryCallNotFirst));
+        // EntryPoint calls (bundlers) are not limited to the first nonce.
+        let mut e = tx(Some(key_of(ENTRY)), 0);
+        e.nonce = 41;
+        assert_eq!(check(&e, ON), Ok(()));
+        assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+    }
+
+    #[test]
+    fn fee_exemption_is_exactly_the_tok1b_policy() {
+        assert!(fee_exempt(ON));
+        assert!(fee_exempt(EoaPolicy::Tok1b(None)));
+        assert!(!fee_exempt(EoaPolicy::Off));
+    }
+
+    #[test]
+    fn e5_budget_counts_direct_factory_calls_only() {
+        assert_eq!(
+            BOOTSTRAP_GAS_BUDGET,
+            crate::acceptance::INCLUDE_GAS_LIMIT / 4
+        );
+        let mut f = tx(Some(key_of(FACTORY)), 0);
+        f.gas_limit = BOOTSTRAP_GAS_BUDGET;
+        let mut e = tx(Some(key_of(ENTRY)), 0);
+        e.gas_limit = crate::acceptance::INCLUDE_GAS_LIMIT - BOOTSTRAP_GAS_BUDGET;
+        assert_eq!(bootstrap_gas(&f, ON), BOOTSTRAP_GAS_BUDGET);
+        assert_eq!(bootstrap_gas(&e, ON), 0);
+        assert_eq!(bootstrap_gas(&f, EoaPolicy::Off), 0);
+        // Exactly the budget passes, however much EntryPoint gas rides along.
+        assert_eq!(bootstrap_budget(&[f.clone(), e.clone()], ON), Ok(()));
+        // One more gas of factory calls is refused.
+        let mut f2 = tx(Some(key_of(FACTORY)), 0);
+        f2.from = key_of([0x12; 20]);
+        f2.gas_limit = 1;
+        assert_eq!(
+            bootstrap_budget(&[f.clone(), e, f2.clone()], ON),
+            Err(EoaRuleError::BootstrapBudgetExceeded)
+        );
+        assert_eq!(bootstrap_budget(&[f, f2], EoaPolicy::Off), Ok(()));
+        // Overflowing sums are refused, never wrapped.
+        let mut huge = tx(Some(key_of(FACTORY)), 0);
+        huge.gas_limit = u64::MAX;
+        assert_eq!(
+            bootstrap_budget(&[huge.clone(), huge], ON),
+            Err(EoaRuleError::BootstrapBudgetExceeded)
+        );
+    }
+
+    // ── E-6 (no SALT at codeless addresses) ──
+
+    #[test]
+    fn e6_exempt_holders_are_exactly_the_burn_address_and_the_precompile_range() {
+        let at = |hi: u8, lo: u8| {
+            let mut a = [0u8; 20];
+            a[18] = hi;
+            a[19] = lo;
+            a
+        };
+        assert!(exempt_holder(&[0u8; 20]), "zero address (burn)");
+        assert!(exempt_holder(&at(0, 0x01)), "ecrecover");
+        assert!(exempt_holder(&at(0x01, 0x23)), "0x0123 ML-DSA-65");
+        assert!(
+            exempt_holder(&at(0x01, 0xff)),
+            "top of the precompile range"
+        );
+        assert!(!exempt_holder(&at(0x02, 0x00)), "just above the range");
+        let mut high = at(0, 0x01);
+        high[0] = 1;
+        assert!(
+            !exempt_holder(&high),
+            "a non-zero high byte is an ordinary address"
+        );
+        assert!(!exempt_holder(&[0x11; 20]));
+        assert!(!exempt_holder(&FACTORY));
+        // The reward minter is a system caller, never a holder.
+        let mut minter = [0u8; 20];
+        minter[16..].copy_from_slice(b"PRIP");
+        assert!(!exempt_holder(&minter));
+    }
+
+    #[test]
+    fn e6_the_holder_rule_is_exactly_the_tok1b_policy() {
+        assert!(holder_rule_active(ON));
+        assert!(holder_rule_active(EoaPolicy::Tok1b(None)));
+        assert!(!holder_rule_active(EoaPolicy::Off));
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn any_tx() -> impl Strategy<Value = Transaction> {
+            (
+                prop_oneof![
+                    Just(Some(FACTORY)),
+                    Just(Some(ENTRY)),
+                    Just(Some([0x22u8; 20])),
+                    Just(None)
+                ],
+                prop_oneof![Just(0u128), 1u128..=u128::MAX],
+                prop_oneof![Just(0u64), any::<u64>()],
+                prop_oneof![Just(0u64), any::<u64>()],
+                prop_oneof![Just(None), Just(Some(0u64)), any::<u64>().prop_map(Some)],
+                prop_oneof![Just(None), Just(Some(0u64)), any::<u64>().prop_map(Some)],
+                0u64..=crate::acceptance::INCLUDE_GAS_LIMIT,
+            )
+                .prop_map(|(to, value, nonce, price, max_fee, tip, gas)| {
+                    let mut t = tx(to.map(key_of), value);
+                    t.nonce = nonce;
+                    t.gas_price = price;
+                    t.max_fee_per_gas = max_fee;
+                    t.max_priority_fee_per_gas = tip;
+                    t.gas_limit = gas;
+                    t
+                })
+        }
+
+        proptest! {
+            /// Whatever passes the rule on TOK1B pays nothing, sends nothing,
+            /// calls only the two system contracts, and calls the factory only
+            /// at nonce 0.
+            #[test]
+            fn accepted_transactions_satisfy_every_rule(t in any_tx()) {
+                if check(&t, ON).is_ok() {
+                    prop_assert_eq!(t.gas_price, 0);
+                    prop_assert_eq!(t.max_fee_per_gas.unwrap_or(0), 0);
+                    prop_assert_eq!(t.max_priority_fee_per_gas.unwrap_or(0), 0);
+                    prop_assert_eq!(t.value, 0);
+                    let to = t.to.map(|k| evm_address(k.as_bytes()));
+                    prop_assert!(to == Some(Some(FACTORY)) || to == Some(Some(ENTRY)));
+                    if to == Some(Some(FACTORY)) {
+                        prop_assert_eq!(t.nonce, 0);
+                    }
+                }
+                prop_assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+            }
+
+            /// The budget verdict is exactly "sum of direct factory gas within
+            /// BOOTSTRAP_GAS_BUDGET" (u128 arithmetic as the oracle).
+            #[test]
+            fn budget_matches_the_u128_oracle(txs in proptest::collection::vec(any_tx(), 0..12)) {
+                let sum: u128 = txs
+                    .iter()
+                    .filter(|t| t.to.map(|k| evm_address(k.as_bytes())) == Some(Some(FACTORY)))
+                    .map(|t| u128::from(t.gas_limit))
+                    .sum();
+                let ok = sum <= u128::from(BOOTSTRAP_GAS_BUDGET);
+                prop_assert_eq!(bootstrap_budget(&txs, ON).is_ok(), ok);
+                prop_assert_eq!(bootstrap_budget(&txs, EoaPolicy::Off), Ok(()));
+            }
+        }
     }
 }

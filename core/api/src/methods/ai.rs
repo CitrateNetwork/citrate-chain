@@ -260,7 +260,7 @@ impl AiApi {
 
         // Submit to mempool (add_transaction is async and takes ownership)
         self.mempool
-            .add_transaction(tx, TxClass::ModelUpdate)
+            .add_transaction_from(tx, TxClass::ModelUpdate, crate::rpc_client::source())
             .await
             .map_err(|e| ApiError::InternalError(e.to_string()))?;
 
@@ -313,7 +313,7 @@ impl AiApi {
         let tx_hash = tx.hash;
 
         self.mempool
-            .add_transaction(tx, TxClass::ModelUpdate)
+            .add_transaction_from(tx, TxClass::ModelUpdate, crate::rpc_client::source())
             .await
             .map_err(|e| ApiError::InternalError(e.to_string()))?;
 
@@ -434,7 +434,7 @@ impl AiApi {
         let tx_hash = tx.hash;
 
         self.mempool
-            .add_transaction(tx, TxClass::Inference)
+            .add_transaction_from(tx, TxClass::Inference, crate::rpc_client::source())
             .await
             .map_err(|e| ApiError::InternalError(e.to_string()))?;
 

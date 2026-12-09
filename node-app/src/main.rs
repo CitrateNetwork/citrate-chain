@@ -24,6 +24,7 @@ use citrate_execution::executor::DEFAULT_CHAIN_ID;
 use citrate_execution::precompiles::inference::InferenceMode;
 use citrate_execution::{Executor, StateDB};
 use citrate_network::peer::{PeerManager, PeerManagerConfig};
+use citrate_sequencer::fee_exempt_guard;
 use citrate_sequencer::mempool::{Mempool, MempoolConfig};
 use citrate_storage::pruning::PruningConfig;
 use citrate_storage::StorageManager;
@@ -187,10 +188,7 @@ async fn main() -> Result<()> {
     // published from the same genesis table as the node so eth_call and gas
     // estimation see the same precompile set as block execution.
     let tok1b = citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref());
-    info!(
-        "TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}",
-        tok1b
-    );
+    info!("TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}", tok1b);
     // Supply hardening fork height, same resolver as the node, so eth_call
     // applies the same fee accounting as block execution.
     let (supply_height, supply_source) =
@@ -213,8 +211,34 @@ async fn main() -> Result<()> {
         inference_mode,
     ));
 
-    // Mempool (default config)
-    let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+    // TOK1B bootstrap-only EOA rule: the genesis system table (PQ account
+    // factory, EntryPoint), published like the node does, before the mempool
+    // captures the policy. Without it this binary's pool would admit what every
+    // importer refuses and refuse the fee-exempt class (min_gas_price).
+    match citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, genesis.as_ref()) {
+        Some(_) => info!("TOK1B bootstrap-only EOA rule: system table published"),
+        None if citrate_consensus::tok1b_hardening::active() => {
+            warn!("TOK1B genesis has no system table: the bootstrap-only EOA rule admits no transaction")
+        }
+        None => {}
+    }
+
+    // Mempool (default config).
+    // TOK1B zero-fee class (ADR 5.3): the same outer-call simulator as the node, so this
+    // pool drops a call that reverts against the latest state instead of refusing the whole
+    // class (the guard fails closed without one). Never called off TOK1B.
+    let mempool = Arc::new(
+        Mempool::new(MempoolConfig::default()).with_fee_exempt_simulator(
+            fee_exempt_guard::executor_simulator(
+                executor.clone(),
+                {
+                    let storage = storage.clone();
+                    Arc::new(move || storage.blocks.get_latest_height().unwrap_or(0))
+                },
+                std::time::Duration::from_secs(2),
+            ),
+        ),
+    );
 
     // Network (placeholder manager)
     let peer_manager = Arc::new(PeerManager::new(PeerManagerConfig::default()));
@@ -310,6 +334,54 @@ mod tests {
             "supply hardening height published before the executor"
         );
         assert!(!body.contains("set_supply_hardening_height("));
+    }
+
+    /// TOK1B zero-fee class: the RPC binary's mempool runs the same outer-call simulator as
+    /// the node (else, once the TOK1B flag is published, it refuses every zero-fee
+    /// transaction: the guard fails closed without a simulator).
+    #[test]
+    fn tok1b_mempool_wires_the_fee_exempt_simulator() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let exec = body
+            .find("Executor::with_chain_id_and_inference_mode(")
+            .expect("node-app builds an executor");
+        let pool = body
+            .find("Mempool::new(")
+            .expect("node-app builds a mempool");
+        let set = body
+            .find(".with_fee_exempt_simulator(")
+            .expect("node-app sets a simulator on its pool");
+        let shared = body
+            .find("fee_exempt_guard::executor_simulator(")
+            .expect("node-app wires the shared simulator");
+        assert!(exec < pool, "the executor exists when the pool is built");
+        assert!(
+            pool < set && set < shared,
+            "the shared simulator is set on that pool"
+        );
+    }
+
+    /// TOK1B: the RPC binary's mempool applies the same bootstrap-only EOA
+    /// rule as the node, so the TOK1B flag and the genesis system table are
+    /// published before the mempool is built (it captures the policy then).
+    #[test]
+    fn tok1b_eoa_table_is_published_before_the_mempool() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let flag = body
+            .find(
+                "citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref())",
+            )
+            .expect("node-app publishes the TOK1B flag");
+        let table = body
+            .find("citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, genesis.as_ref())")
+            .expect("node-app publishes the EOA system table");
+        let pool = body
+            .find("Mempool::new(")
+            .expect("node-app builds a mempool");
+        assert!(flag < table, "the flag gates the table's policy");
+        assert!(table < pool, "published before the mempool captures it");
     }
 
     #[test]

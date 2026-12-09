@@ -1444,7 +1444,11 @@ pub fn register_eth_methods_with_options(
         tracing::info!("Transaction hash: 0x{}", hex::encode(tx_hash.as_bytes()));
 
         // Submit to mempool using block_on to execute async function
-        match block_on(mempool.add_transaction(tx, TxClass::Standard)) {
+        match block_on(mempool.add_transaction_from(
+            tx,
+            TxClass::Standard,
+            crate::rpc_client::source(),
+        )) {
             Ok(_) => {
                 tracing::info!(
                     "✓ Transaction {} successfully added to mempool",

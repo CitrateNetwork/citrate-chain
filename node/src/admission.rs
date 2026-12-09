@@ -1022,6 +1022,40 @@ mod tests {
         assert_eq!(eoa_rule_body(&genesis, on), Ok(()));
     }
 
+    /// TOK1B E-4/E-5 at block-body admission: a block carrying a paying EOA
+    /// transaction, or a direct factory call above nonce 0, is invalid.
+    #[test]
+    fn tok1b_eoa_fee_and_first_factory_call_refuse_the_block_body() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use citrate_consensus::types::{PublicKey, Transaction};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let tx_to = |addr: [u8; 20], nonce: u64, price: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Transaction {
+                to: Some(PublicKey::new(k)),
+                nonce,
+                gas_price: price,
+                ..Default::default()
+            }
+        };
+        let mut block = mk(5, Hash::default(), 5, [5; 32]);
+        block.transactions = vec![tx_to(factory, 0, 0), tx_to(entry, 9, 0)];
+        assert_eq!(eoa_rule_body(&block, on), Ok(()));
+        block.transactions = vec![tx_to(entry, 9, 1)];
+        let err = eoa_rule_body(&block, on).expect_err("a paying EOA tx refuses the block");
+        assert!(err.contains("fee"), "{err}");
+        block.transactions = vec![tx_to(factory, 1, 0)];
+        let err = eoa_rule_body(&block, on).expect_err("a late factory call refuses the block");
+        assert!(err.contains("first transaction"), "{err}");
+        assert_eq!(eoa_rule_body(&block, EoaPolicy::Off), Ok(()));
+    }
+
     fn mk(height: u64, parent: Hash, blue_score: u64, vrf: [u8; 32]) -> Block {
         let mut b = BlockBuilder::new()
             .version(2)

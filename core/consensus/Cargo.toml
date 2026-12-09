@@ -37,6 +37,16 @@ rlp = "0.5"
 secp256k1 = { version = "0.27", features = ["recovery"] }
 # Audit M-05: zeroize secret material in consensus crypto paths.
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
+# PR-S1 (ADR_CONSENSUS_PQ 4.1): the consensus ML-DSA-65 signer (block seal, vote,
+# registry bind PoP). Same exact pin and feature set as the 0x0123 precompile and
+# citrate-pqc (portable only; every libcrux-ml-dsa RustSec advisory is fixed at or below
+# 0.0.12); one verifier for precompile and consensus.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+
+[features]
+# Test-only hooks (`tok1b_hardening::publish_for_tests`). Enabled only through
+# dev-dependencies of crates that test TOK1B-genesis rules; never in a node build.
+test-hooks = []
 
 [features]
 # Test-only hooks (`tok1b_hardening::publish_for_tests`). Enabled only through

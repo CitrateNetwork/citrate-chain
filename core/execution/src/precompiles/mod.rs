@@ -13,6 +13,7 @@ pub mod lora;
 pub mod memory_anchor;
 pub mod mldsa65;
 pub mod q16;
+pub mod stark_verify;
 pub mod tensor_format;
 pub mod verify;
 pub mod x402;
@@ -194,8 +195,9 @@ pub const AGENT_FORK_PRECOMPILE_ADDRESSES: [[u8; 20]; 4] = [
 /// before (an empty account, or a reserved always-failing address once
 /// `pba_hardening_height` is active). Every address here MUST route in
 /// [`execute_pq`] and lie inside the reserved ranges (`pq_table_routes`).
-pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 1] = [
-    mldsa65::MLDSA65_VERIFY, // 0x0123
+pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+    mldsa65::MLDSA65_VERIFY,    // 0x0123
+    stark_verify::STARK_VERIFY, // 0x0131 (B21: hash-based STARK verify, same gate)
 ];
 
 /// Whether the post-quantum precompiles are live on this node: exactly the
@@ -236,6 +238,8 @@ fn retired_error(address: &[u8; 20]) -> anyhow::Error {
 pub fn execute_pq(address: &Address, input: &[u8], gas_limit: u64) -> Result<PrecompileResult> {
     if *address.as_bytes() == mldsa65::MLDSA65_VERIFY {
         mldsa65::execute(input, gas_limit)
+    } else if *address.as_bytes() == stark_verify::STARK_VERIFY {
+        stark_verify::execute(input, gas_limit)
     } else {
         Err(anyhow::anyhow!("Not a post-quantum precompile address"))
     }
@@ -385,6 +389,13 @@ impl PrecompileExecutor {
                 "Unknown crypto precompile selector 0x{:02x}",
                 selector
             ));
+        }
+
+        // B21: 0x0131 STARK verify, live only on a TOK1B genesis (same gate as the
+        // REVM bridge, `PQ_PRECOMPILE_ADDRESSES`). Other 0x013x selectors are not
+        // routed by this executor.
+        if *address.as_bytes() == stark_verify::STARK_VERIFY && pq_precompiles_active() {
+            return stark_verify::execute(input, gas_limit);
         }
 
         // Learning precompiles (0x0110–0x011F; canonical byte 18 = 1,
@@ -2060,6 +2071,25 @@ mod tests {
         assert!(e
             .to_string()
             .contains("Unknown crypto precompile selector 0x23"));
+    }
+
+    /// B21: off a TOK1B genesis the Rust-side executor does not route 0x0131 and the
+    /// pure bridge does not carry it; the predicate itself is total.
+    #[test]
+    fn executor_refuses_stark_verify_off_tok1b() {
+        let mut executor = PrecompileExecutor::new();
+        let a = Address(stark_verify::STARK_VERIFY);
+        assert!(executor.execute(&a, &[0u8; 8], 10_000_000).is_err());
+        assert!(execute_pure(&a, &[0u8; 8], 10_000_000).is_err());
+        assert!(!PURE_PRECOMPILE_ADDRESSES.contains(&stark_verify::STARK_VERIFY));
+        assert!(!stark_verify::verify(&[]));
+        assert!(!stark_verify::verify(&[0u8; 4096]));
+        assert_eq!(
+            stark_verify::gas_for_len(0),
+            stark_verify::STARK_VERIFY_BASE_GAS
+        );
+        assert_eq!(stark_verify::gas_for_len(1000), 351_000);
+        assert_eq!(stark_verify::gas_for_len(usize::MAX), u64::MAX);
     }
 
     /// The inference family needs the hosted runtime and must NOT be
