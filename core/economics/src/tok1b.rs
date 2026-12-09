@@ -120,6 +120,14 @@ struct AllocFile {
     /// holds no key set at block 0).
     #[serde(default)]
     validators: Vec<crate::tok1b_validators::BookValidator>,
+    /// Grains of TREASURY deposited in the EntryPoint for the booked Paymaster (owner round 7
+    /// item 8b; a ceremony input, decimal). Required exactly when a Paymaster is booked.
+    #[serde(default)]
+    paymaster_deposit: Option<String>,
+    /// Block 0's timestamp (unix seconds): the node stamps block 0 with it (GENESIS-NODE T-1).
+    genesis_timestamp: u64,
+    /// The planned go time (unix seconds): block 0 is never later, or producers would wait.
+    go_time: u64,
     accounts: Vec<AllocAccount>,
 }
 
@@ -134,7 +142,7 @@ struct AllocFile {
 /// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
 /// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
 /// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
-pub const KEEP_LIST: [&str; 30] = [
+pub const KEEP_LIST: [&str; 31] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -153,6 +161,7 @@ pub const KEEP_LIST: [&str; 30] = [
     "PQAccountFactory",
     "EntryPoint",
     "SenderCreator",
+    "Paymaster",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -342,19 +351,65 @@ fn config_from_alloc_pinned(
 
     // Committed PQAccounts that hold no SALT: a protocol contract's beneficiary (code accounts
     // allowed in block 0, checked by PQ-HOLDERS).
-    let beneficiary_labels = [
-        crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL,
-        crate::tok1b_block0::ROLE_LABELS[0],
-        crate::tok1b_block0::ROLE_LABELS[1],
-        crate::tok1b_block0::ROLE_LABELS[2],
-        crate::tok1b_block0::ROLE_LABELS[3],
-    ];
+    let beneficiary_labels: Vec<&str> =
+        std::iter::once(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL)
+            .chain(crate::tok1b_block0::ROLE_LABELS.iter().copied())
+            .chain(crate::tok1b_block0::PRODUCER_LABELS.iter().copied())
+            .collect();
     let mut holder_set: HashSet<Address> = holders.keys().copied().collect();
     for (a, e) in &f.pq_accounts {
         if beneficiary_labels.contains(&e.label.as_str()) {
             holder_set.insert(address(a)?);
         }
     }
+
+    // Owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY into the
+    // EntryPoint, bound three ways: the book's D == the EntryPoint's balance == its recorded
+    // deposits[paymaster].deposit, and Treasury holds TREASURY - D.
+    let pm_entry = match (
+        f.contracts.get(crate::tok1b_block0::BOOK_PAYMASTER),
+        f.paymaster_deposit.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(pm), Some(d)) => {
+            let pm = address(pm)?;
+            let ep = f
+                .contracts
+                .get(crate::tok1b_pq::BOOK_ENTRY_POINT)
+                .map(|a| address(a))
+                .transpose()?
+                .ok_or_else(|| invalid("a Paymaster is booked without an EntryPoint"))?;
+            let d = U256::from_dec_str(d).map_err(|_| invalid("paymaster deposit: not decimal"))?;
+            if d.is_zero() {
+                return Err(invalid(
+                    "paymaster deposit: zero (the block-0 paymaster is funded)",
+                ));
+            }
+            let ep_acct = accounts
+                .iter()
+                .find(|a| a.address == ep)
+                .ok_or_else(|| invalid("the EntryPoint is not in the alloc"))?;
+            let slot = crate::tok1b_block0::entry_point_deposit_slot(&pm.0);
+            let recorded = ep_acct
+                .storage
+                .iter()
+                .find(|(k, _)| *k == slot)
+                .map(|(_, v)| U256::from_big_endian(v))
+                .unwrap_or_default();
+            if ep_acct.balance != d || recorded != d {
+                return Err(invalid(
+                    "paymaster deposit: the book, the EntryPoint balance and deposits[paymaster] \
+                     must all equal D",
+                ));
+            }
+            Some((ep, d))
+        }
+        _ => {
+            return Err(invalid(
+                "paymaster deposit: given exactly when a Paymaster is booked",
+            ))
+        }
+    };
 
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
@@ -381,8 +436,16 @@ fn config_from_alloc_pinned(
         }
         match holders.remove(&acct.address) {
             Some(id) => {
-                let want = bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?;
-                if acct.balance != U256::from(want) {
+                let mut want =
+                    U256::from(bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?);
+                if id == "TREASURY" {
+                    if let Some((_, d)) = pm_entry {
+                        want = want.checked_sub(d).ok_or_else(|| {
+                            invalid("paymaster deposit: larger than the TREASURY bucket")
+                        })?;
+                    }
+                }
+                if acct.balance != want {
                     return Err(invalid(format!(
                         "bucket {id}: holder balance {} is not {want} grains",
                         acct.balance
@@ -396,6 +459,11 @@ fn config_from_alloc_pinned(
                 if !protocol_held.contains(&acct.address.0) {
                     held_by.insert(acct.address.0, (*id).to_string());
                 }
+                held = held
+                    .checked_add(acct.balance)
+                    .ok_or(GenesisError::ExceedsSupply)?;
+            }
+            None if pm_entry.is_some_and(|(ep, d)| ep == acct.address && acct.balance == d) => {
                 held = held
                     .checked_add(acct.balance)
                     .ok_or(GenesisError::ExceedsSupply)?;
@@ -446,6 +514,29 @@ fn config_from_alloc_pinned(
         &accounts,
         chain_id,
     )?;
+    // GENESIS-NODE T-1: block 0's time is the book's, at or before go time, and never before a
+    // block-0 contract's own ceremony deploy time (a `deployedAt` immutable).
+    if f.genesis_timestamp == 0 {
+        return Err(invalid("genesis_timestamp is zero"));
+    }
+    if f.genesis_timestamp > f.go_time {
+        return Err(invalid(format!(
+            "genesis_timestamp {} is after go time {} (producers would wait for block 0's time)",
+            f.genesis_timestamp, f.go_time
+        )));
+    }
+    for (c, vals) in &immutables {
+        if let Some(w) = vals.get("deployedAt") {
+            let t = U256::from_big_endian(w);
+            if t > U256::from(f.genesis_timestamp) {
+                return Err(invalid(format!(
+                    "{c}: deployedAt {t} is after genesis_timestamp {} (block 0 cannot predate \
+                     its own ceremony)",
+                    f.genesis_timestamp
+                )));
+            }
+        }
+    }
     let label_of = |a: &[u8; 20]| {
         f.pq_accounts
             .get(&format!("0x{}", hex::encode(a)))
@@ -460,6 +551,10 @@ fn config_from_alloc_pinned(
     )?;
     let mut exempt = protocol_held;
     exempt.push(EMISSION_POOL_ADDRESS.0);
+    if let Some((ep, _)) = pm_entry {
+        // Funded only with the verified paymaster deposit (checked above).
+        exempt.push(ep.0);
+    }
     crate::tok1b_pq::check_pq_holders(
         &f.contracts,
         &f.pq_accounts,
@@ -809,6 +904,22 @@ pub fn build_genesis_from_env(
     )
 }
 
+/// Block 0's timestamp from the allocation's book (`genesis_timestamp`), for the node path
+/// (GENESIS-NODE T-1). The allocation is checked in full first.
+pub fn genesis_timestamp(alloc_json: &str) -> Result<u64, GenesisError> {
+    genesis_timestamp_pinned(alloc_json, &crate::tok1b_block0::BLOCK0_PINS)
+}
+
+fn genesis_timestamp_pinned(
+    alloc_json: &str,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
+) -> Result<u64, GenesisError> {
+    config_from_alloc_pinned(alloc_json, pins)?;
+    let f: AllocFile =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    Ok(f.genesis_timestamp)
+}
+
 /// The per-genesis tables (B21/B22 genesis cut, lead decision 2026-12-08T14:12:13Z) for the
 /// block 0 that `alloc_json` describes, whose block-0 hash is `genesis_hash` (the N1-4 hash
 /// command's output). The allocation is checked in full first (PQ-HOLDERS included).
@@ -827,12 +938,25 @@ fn genesis_tables_pinned(
     let cfg = config_from_alloc_pinned(alloc_json, pins)?;
     let f: AllocFile =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
-    crate::tok1b_pq::genesis_tables(
+    let mut coinbases = Vec::with_capacity(crate::tok1b_block0::PRODUCER_LABELS.len());
+    for label in crate::tok1b_block0::PRODUCER_LABELS {
+        let at = f
+            .pq_accounts
+            .iter()
+            .find(|(_, e)| e.label == label)
+            .map(|(a, _)| address(a))
+            .transpose()?
+            .ok_or_else(|| invalid(format!("no {label} coinbase PQAccount")))?;
+        coinbases.push(at.0);
+    }
+    let mut t = crate::tok1b_pq::genesis_tables(
         cfg.chain_id,
         genesis_hash,
         &f.contracts,
         EMISSION_POOL_ADDRESS.0,
-    )
+    )?;
+    t.producer_coinbases = coinbases;
+    Ok(t)
 }
 
 /// keccak256 of the vendored SemaphoreVerifier's runtime code, compiled with the deploy
@@ -1109,6 +1233,9 @@ mod tests {
     ];
     const TEAM_VESTING_AT: &str = "0x00000000000000000000000000000000000000e3";
     const VEST_START: u64 = 1_800_000_000;
+    /// The block-0 timestamp of the fixtures (before the vesting start, which stays inside
+    /// Tok1bTeamVesting): GENESIS-NODE T-1.
+    const GENESIS_TS: u64 = 1_797_000_000;
 
     fn team_vesting_runtime_template() -> Vec<u8> {
         hex::decode(TEAM_VESTING_RUNTIME_HEX.trim()).expect("fixture hex")
@@ -1298,6 +1425,11 @@ mod tests {
             v["accounts"].as_array_mut().expect("accounts").push(acct);
         }
         sort_accounts(&mut v);
+        let pm = v["contracts"]["Paymaster"]
+            .as_str()
+            .expect("pm")
+            .to_string();
+        fund_paymaster(&mut v, &pm, 10u128.pow(24));
         v
     }
 
@@ -1387,7 +1519,12 @@ mod tests {
         accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
             "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
         // Lead decision D6: every privileged role is a committed, unfunded hybrid PQAccount.
-        for (k, label) in (20u8..).zip(crate::tok1b_block0::ROLE_LABELS) {
+        for (k, label) in (20u8..).zip(
+            crate::tok1b_block0::ROLE_LABELS
+                .iter()
+                .chain(crate::tok1b_block0::PRODUCER_LABELS.iter())
+                .copied(),
+        ) {
             let rcfg = holder_config(label, k);
             let (at, entry) = holder(label, &rcfg);
             pq.insert(h(&at), entry);
@@ -1460,6 +1597,7 @@ mod tests {
                 "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT,
                 "TeamVesting": TEAM_VESTING_AT},
             "team_vesting": {"beneficiary": h(&ben), "start": VEST_START},
+            "genesis_timestamp": GENESIS_TS, "go_time": GENESIS_TS + 3600,
             "immutables": {"Treasury": governance_binding(0xe1),
                 "NodeGrantPool": governance_binding(0xe2)},
             "pq_accounts": pq, "accounts": accounts});
@@ -3936,7 +4074,8 @@ mod tests {
                 "role:Guardian",
                 "role:Emergency",
                 "role:Orchestrator",
-                "role:InitialAttestor"
+                "role:InitialAttestor",
+                "role:PaymasterOwner"
             ]
         );
         build(&fixture()).expect("four role PQAccounts, unfunded, validated");
@@ -4040,11 +4179,170 @@ mod tests {
         .expect("rehearsal subset");
     }
 
+    // ── owner round 7 item 8a: one factory PQAccount coinbase per producer ──
+
+    #[test]
+    fn every_producer_has_a_committed_unfunded_coinbase_pq_account() {
+        let labels = crate::tok1b_block0::PRODUCER_LABELS;
+        assert_eq!(labels.len(), 7);
+        for (i, l) in labels.iter().enumerate() {
+            assert_eq!(
+                *l,
+                format!("producer:{i}"),
+                "the label carries the producer index"
+            );
+        }
+        let v = with_registry_and_sbt();
+        build(&v).expect("seven producer coinbases");
+        // The tables name them by producer index, for the node's coinbase config.
+        let t = genesis_tables_pinned(&v.to_string(), [7u8; 32], &pins()).expect("tables");
+        assert_eq!(t.producer_coinbases.len(), 7);
+        for (i, a) in t.producer_coinbases.iter().enumerate() {
+            assert_eq!(h(a), role_at(&v, &format!("producer:{i}")), "producer {i}");
+        }
+        assert_eq!(t.to_json()["PRODUCER_COINBASES"][3][0], 3);
+        // Missing one, funding one: refused like every role.
+        let mut v = fixture();
+        let at = role_at(&v, "producer:6");
+        v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+        assert!(build(&v).is_err(), "a missing producer coinbase is refused");
+        let mut v = fixture();
+        let at = role_at(&v, "producer:0");
+        acct_mut(&mut v, &at)["balance"] = json!("0x1");
+        let t = holder_of(&v, "TREASURY");
+        let tb = U256::from_str_radix(
+            acct_mut(&mut v, &t)["balance"]
+                .as_str()
+                .expect("b")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("u");
+        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
+        assert!(build(&v).is_err(), "a funded producer coinbase is refused");
+    }
+
+    // ── owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY ──
+
+    const PAYMASTER_AT: &str = "0x00000000000000000000000000000000000000d7";
+
+    /// The fixture with the paymaster booked and `d` grains of TREASURY deposited for it in the
+    /// EntryPoint (EntryPoint balance d, deposits[paymaster].deposit = d, Treasury = bucket - d).
+    fn with_paymaster(d: u128) -> Value {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": PAYMASTER_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"]["Paymaster"] = json!(PAYMASTER_AT);
+        fund_paymaster(&mut v, PAYMASTER_AT, d);
+        v
+    }
+
+    /// Deposit `d` grains of TREASURY for the paymaster at `pm` in the fixture's EntryPoint.
+    fn fund_paymaster(v: &mut Value, pm: &str, d: u128) {
+        v["paymaster_deposit"] = json!(d.to_string());
+        let mut key = [0u8; 64];
+        key[12..32].copy_from_slice(&addr20(pm));
+        let slot = kk(&key); // StakeManager.deposits (slot 0)[paymaster].deposit
+        let mut w = [0u8; 32];
+        w[16..].copy_from_slice(&d.to_be_bytes());
+        acct_mut(v, ENTRY_POINT_AT)["balance"] = json!(format!("0x{d:x}"));
+        acct_mut(v, ENTRY_POINT_AT)["storage"] = if d == 0 {
+            json!({})
+        } else {
+            json!({h(&slot): h(&w)})
+        };
+        let t = holder_of(v, "TREASURY");
+        let tb = bucket_grains("TREASURY").expect("bucket");
+        acct_mut(v, &t)["balance"] = json!(format!("0x{:x}", tb - d));
+    }
+
+    #[test]
+    fn the_paymaster_deposit_is_carved_from_treasury_and_bound_three_ways() {
+        let d = 1_000_000u128 * 10u128.pow(18);
+        build(&with_paymaster(d))
+            .expect("Treasury - D, EntryPoint D, deposits[paymaster] = D, book D");
+        // The book's D differs.
+        let mut v = with_paymaster(d);
+        v["paymaster_deposit"] = json!((d + 1).to_string());
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // The EntryPoint's recorded deposit differs from its balance.
+        let mut v = with_paymaster(d);
+        acct_mut(&mut v, ENTRY_POINT_AT)["storage"] = json!({});
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // Treasury not reduced: the supply is over the cap.
+        let mut v = with_paymaster(d);
+        let t = holder_of(&v, "TREASURY");
+        acct_mut(&mut v, &t)["balance"] =
+            json!(format!("0x{:x}", bucket_grains("TREASURY").expect("b")));
+        assert!(build(&v).is_err(), "the deposit comes out of TREASURY");
+        // A funded EntryPoint without a booked paymaster is SALT outside the buckets.
+        let mut v = with_paymaster(d);
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("Paymaster");
+        v.as_object_mut().expect("o").remove("paymaster_deposit");
+        assert!(build(&v).is_err());
+        // Zero deposit: refused (a paymaster in block 0 is funded).
+        assert!(err(&with_paymaster(0)).contains("paymaster deposit"));
+    }
+
+    // ── GENESIS-NODE T-1 (lead 2026-12-09): block 0's timestamp comes from the book ──
+
+    #[test]
+    fn the_genesis_timestamp_is_the_books_and_not_after_go_time() {
+        let v = fixture();
+        build(&v).expect("genesis_timestamp <= go_time");
+        assert_eq!(
+            genesis_timestamp_pinned(&v.to_string(), &pins()).expect("ts"),
+            GENESIS_TS
+        );
+        // Later than go time: producers would wait for it.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(GENESIS_TS + 3601);
+        assert!(err(&w).contains("go time"), "{}", err(&w));
+        // Zero or missing: refused.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(0);
+        assert!(err(&w).contains("genesis_timestamp"), "{}", err(&w));
+        let mut w = fixture();
+        w.as_object_mut().expect("o").remove("genesis_timestamp");
+        assert!(build(&w).is_err());
+        // Never before a contract's ceremony deploy time (a deployedAt immutable).
+        let mut w = fixture();
+        let mut imm = [0u8; 20];
+        imm[12..].copy_from_slice(&(GENESIS_TS + 1).to_be_bytes());
+        acct_mut(&mut w, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, imm)));
+        w["immutables"]["Treasury"] = json!({"governance": {"uint": (GENESIS_TS + 1).to_string()}});
+        // The stand-in names its immutable `governance`; rename the pin's name to deployedAt.
+        let mut cp = contract_pins();
+        for pin in cp.iter_mut().filter(|x| x.name == "Treasury") {
+            pin.immutables = &[ImmutableRef {
+                name: "deployedAt",
+                offset: 3,
+            }];
+        }
+        w["immutables"]["Treasury"] = json!({"deployedAt": {"uint": (GENESIS_TS + 1).to_string()}});
+        let e = config_from_alloc_pinned(
+            &w.to_string(),
+            &Block0Pins {
+                pq: pq_pins(),
+                contracts: &cp,
+            },
+        )
+        .expect_err("deployed after genesis")
+        .to_string();
+        assert!(e.contains("deployedAt"), "{e}");
+    }
+
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 30);
+        assert_eq!(KEEP_LIST.len(), 31);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 30, "no name twice");
+        assert_eq!(unique.len(), 31, "no name twice");
+        // Owner round 7 item 8b: the verifying paymaster is a block-0 contract.
+        assert!(KEEP_LIST.contains(&"Paymaster"));
         // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
         assert!(KEEP_LIST.contains(&"SenderCreator"));
         // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.

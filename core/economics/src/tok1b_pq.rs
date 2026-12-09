@@ -530,6 +530,8 @@ pub struct Tok1bGenesisTables {
     pub entry_point: [u8; 20],
     /// Codeless addresses allowed to hold SALT: the keyless emission account only.
     pub exempt_holders: Vec<[u8; 20]>,
+    /// The producer coinbase PQAccounts by producer index (owner round 7 item 8a).
+    pub producer_coinbases: Vec<[u8; 20]>,
 }
 
 /// The tables for the block 0 described by `book` (the checked allocation's `contracts` map),
@@ -555,6 +557,7 @@ pub fn genesis_tables(
         factory: named(BOOK_FACTORY)?,
         entry_point: named(BOOK_ENTRY_POINT)?,
         exempt_holders: vec![emission_account],
+        producer_coinbases: Vec::new(),
     })
 }
 
@@ -570,6 +573,12 @@ impl Tok1bGenesisTables {
             "TOK1B_HARDENED_GENESES": [[self.chain_id, h(&self.genesis_hash)]],
             "TOK1B_GENESIS_HASH_RECORDERS": [[self.chain_id, h(&self.genesis_hash), h(&self.genesis_hash_recorder)]],
             "TOK1B_MEMBERSHIP_MINT": h(&self.membership_mint),
+            "PRODUCER_COINBASES": self
+                .producer_coinbases
+                .iter()
+                .enumerate()
+                .map(|(i, a)| serde_json::json!([i, h(a)]))
+                .collect::<Vec<_>>(),
             "TOK1B_SYSTEM_TABLES": [{
                 "chain_id": self.chain_id,
                 "genesis_hash": h(&self.genesis_hash),
