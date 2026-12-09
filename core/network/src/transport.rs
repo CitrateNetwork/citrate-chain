@@ -869,6 +869,7 @@ async fn handle_inbound(
 
 /// Inbound pre-registration stage: Noise (if enabled), whitelist, Hello read
 /// and checks, HelloAck write. Always run under `PRE_REGISTRATION_TIMEOUT`.
+#[allow(clippy::too_many_arguments)]
 async fn inbound_pre_registration(
     mut stream: TcpStream,
     addr: SocketAddr,
@@ -1026,6 +1027,7 @@ struct OutboundStaged {
 /// Outbound pre-registration stage: Noise (if enabled), whitelist and trust
 /// root checks, Hello write, reply read. Always run under
 /// `PRE_REGISTRATION_TIMEOUT`.
+#[allow(clippy::too_many_arguments)]
 async fn outbound_pre_registration(
     mut stream: TcpStream,
     addr: SocketAddr,
