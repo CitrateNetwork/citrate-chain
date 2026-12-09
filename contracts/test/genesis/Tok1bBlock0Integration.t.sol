@@ -175,6 +175,8 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.floorMin = FLOOR_SENTINEL;
         p.membershipMode = 1;
         p.floorMax = FLOOR_SENTINEL * 2;
+        (p.workMarketDefaultCoordinatorBond, p.workMarketMinCoordinatorBond, p.workMarketMinJoinBond) =
+            (1_000 ether, 100 ether, 10 ether);
         for (uint256 i; i < 18; ++i) {
             p.holders[i] = Tok1bCeremony.Holder(labels[i], keccak256(bytes(labels[i])), _holderConfig(labels[i]));
         }
@@ -1747,7 +1749,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         for (uint256 i; i < n2.length; ++i) {
             (n2[i], a2[i]) = (n[i], a[i]);
         }
-        assertEq(Tok1bBlock0Book.checkCodeSet(n2, a2, Tok1bBlock0Book.PROFILE_FINAL), "missing from block 0: InferenceRouter");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n2, a2, Tok1bBlock0Book.PROFILE_FINAL), "missing from block 0: AgentSBT"); // the last keep-list name (round 8)
         // one extra
         string[] memory n3 = new string[](n.length + 1);
         address[] memory a3 = new address[](n.length + 1);

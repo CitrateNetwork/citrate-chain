@@ -28,6 +28,15 @@ import {ProviderRegistry} from "../../src/amc/ProviderRegistry.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {InferenceRouter} from "../../src/InferenceRouter.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {GuardianCancellerV2} from "../../src/genesis/GuardianCancellerV2.sol";
+import {WorkMarket} from "../../src/work/WorkMarket.sol";
+import {FLRoundVerifier} from "../../src/work/FLRoundVerifier.sol";
+import {GuardianRecoveryModuleV2} from "../../src/aa/recovery/GuardianRecoveryModuleV2.sol";
+import {OrganizationSBT} from "../../src/cit_agent/OrganizationSBT.sol";
+import {AgentSBT} from "../../src/cit_agent/AgentSBT.sol";
+import {OrgBudgets} from "../../src/amc/OrgBudgets.sol";
+import {WorkAttestations} from "../../src/amc/WorkAttestations.sol";
 
 /// @title Tok1bGenesisCheck: the ceremony book's GenesisCheck over a block-0 state (GEN-S1 N1-3)
 /// @notice Read-only. Runs every block-0 assertion the ceremony book makes against the state it
@@ -244,6 +253,7 @@ contract Tok1bGenesisCheck {
         _keep(r, i);
         _floor(r, i);
         _v060(r, i);
+        _round8(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
         _c(r, i.ceremonyDeployer.balance == 0, "deployer.balance==0");
     }
@@ -302,12 +312,84 @@ contract Tok1bGenesisCheck {
         );
     }
 
+    /// Owner round 8 + lead decisions 2026-12-09 (option b): the GovernanceTimelock (proposer =
+    /// executor = SbtGovernor, canceller = GuardianCancellerV2 alone, no admin but itself, delay =
+    /// the governance timelock), the canceller's bindings, FederatedRoundLedger/FLRoundVerifier,
+    /// WorkMarket (governance = the timelock, guardian = role:Guardian, slashSink = Treasury,
+    /// verifiers [FLRoundVerifier, TaskVerifier], bonds), GuardianRecoveryModule v1/v2, and the
+    /// OrganizationSBT/AgentSBT/OrgBudgets/WorkAttestations owners and links. Role membership is
+    /// counted over every known actor (as `_exclusive`), so no other holder is missed among them.
+    function _round8(Result memory r, Input memory i) private view {
+        Tok1bCeremony.Run memory b = i.run;
+        TimelockController tl = TimelockController(payable(b.governanceTimelock));
+        address guard = _roleAt(i, Tok1bCeremony.ROLE_GUARDIAN);
+        _c(r, address(tl).code.length != 0 && tl.getMinDelay() == E.GOVERNANCE_TIMELOCK_SECONDS, "round8.timelock.delay");
+        address[] memory actors = _actors(i);
+        uint256[4] memory n;
+        for (uint256 k; k < actors.length; ++k) {
+            address x = actors[k];
+            if (tl.hasRole(tl.PROPOSER_ROLE(), x)) ++n[0];
+            if (tl.hasRole(tl.EXECUTOR_ROLE(), x)) ++n[1];
+            if (tl.hasRole(tl.CANCELLER_ROLE(), x)) ++n[2];
+            if (tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), x)) ++n[3];
+        }
+        _c(r, n[0] == 1 && tl.hasRole(tl.PROPOSER_ROLE(), b.governor), "round8.timelock.proposer==governor");
+        _c(r, n[1] == 1 && tl.hasRole(tl.EXECUTOR_ROLE(), b.governor), "round8.timelock.executor==governor");
+        _c(r, n[2] == 1 && tl.hasRole(tl.CANCELLER_ROLE(), b.guardianCancellerV2), "round8.timelock.canceller==GuardianCancellerV2");
+        _c(
+            r,
+            n[3] == 1 && tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), address(tl)) && !tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), i.ceremonyDeployer),
+            "round8.timelock.noAdmin"
+        );
+        GuardianCancellerV2 gc = GuardianCancellerV2(b.guardianCancellerV2);
+        _c(
+            r,
+            gc.governanceTimelock() == address(tl) && guard != address(0) && gc.guardian() == guard
+                && gc.providerRegistry() == b.providerRegistry,
+            "round8.canceller.bindings"
+        );
+        _c(r, address(FLRoundVerifier(b.flRoundVerifier).frl()) == b.federatedRoundLedger
+            && b.federatedRoundLedger.code.length != 0, "round8.flRoundVerifier.frl");
+        WorkMarket wm = WorkMarket(payable(b.workMarket));
+        _c(r, wm.governance() == address(tl) && wm.guardian() == guard && wm.slashSink() == b.treasury, "round8.workMarket.roles");
+        _c(r, wm.verifierAllowed(b.flRoundVerifier) && wm.verifierAllowed(b.taskVerifier), "round8.workMarket.verifiers");
+        _c(r, wm.minCoordinatorBond() != 0 && wm.minJoinBond() != 0 && wm.defaultCoordinatorBond() >= wm.minCoordinatorBond(), "round8.workMarket.bonds");
+        _c(r, b.guardianRecoveryV1.code.length != 0
+            && address(GuardianRecoveryModuleV2(b.guardianRecoveryV2).v1()) == b.guardianRecoveryV1, "round8.guardianRecoveryV2.v1");
+        AgentSBT ag = AgentSBT(b.agentSbt);
+        _c(r, OrganizationSBT(b.organizationSbt).owner() == address(tl), "round8.organizationSbt.owner==timelock");
+        _c(r, ag.owner() == address(tl) && address(ag.orgContract()) == b.organizationSbt
+            && address(ag.memberSbt()) == b.memberSbt, "round8.agentSbt.bindings");
+        OrgBudgets ob = OrgBudgets(b.orgBudgets);
+        _c(r, ob.governance() == address(tl) && address(ob.orgs()) == b.organizationSbt, "round8.orgBudgets.bindings");
+        _c(r, address(WorkAttestations(b.workAttestations).agents()) == b.agentSbt, "round8.workAttestations.agents");
+    }
+
+    /// Every known block-0 actor: each committed holder, each book contract, the ceremony
+    /// deployer, the Arachnid factory and the PQAccountFactory.
+    function _actors(Input memory i) private pure returns (address[] memory actors) {
+        Tok1bCeremony.Run memory b = i.run;
+        address[19] memory a = Tok1bCeremony.addresses(b);
+        address[] memory va = Tok1bCeremony.v060Addresses(b);
+        actors = new address[](b.holders.length + 19 + va.length + 3);
+        uint256 k;
+        for (uint256 j; j < b.holders.length; ++j) actors[k++] = b.holders[j];
+        for (uint256 j; j < 19; ++j) actors[k++] = a[j];
+        for (uint256 j; j < va.length; ++j) actors[k++] = va[j];
+        actors[k++] = i.ceremonyDeployer;
+        actors[k++] = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+        actors[k++] = b.pqFactory;
+    }
+
     /// The genesis-holder shape (owner round 3 + D1): HYBRID, a hybrid pair per signer, 3 hybrid
     /// guardians with threshold >= 2, a 14-day recovery delay, and 3-of-5 signers, except the
     /// one label `role:InitialAttestor`, which is exactly 1 signer, threshold 1 (lead decision
     /// 2026-12-09, soak; citrate-pqc#30; = wallet-core validate_genesis_holder_for).
     function _genesisShape(string memory label, PQAccount.Config memory c) private pure returns (bool) {
-        bool one = keccak256(bytes(label)) == keccak256(bytes(Tok1bCeremony.ROLE_INITIAL_ATTESTOR));
+        bytes32 h = keccak256(bytes(label));
+        // role:InitialAttestor and the FL roles (CUTOVER G-16, citrate-pqc#31) are 1-of-1.
+        bool one = h == keccak256(bytes(Tok1bCeremony.ROLE_INITIAL_ATTESTOR))
+            || h == keccak256(bytes(Tok1bCeremony.ROLE_FL_COORDINATOR)) || h == keccak256(bytes(Tok1bCeremony.ROLE_FL_COMMITTER));
         (uint256 n, uint8 t) = one ? (uint256(1), uint8(1)) : (uint256(5), uint8(3));
         return c.mode == PQAccount.Mode.HYBRID && c.signers.length == n && c.signerCosigners.length == n
             && c.threshold == t && c.guardians.length == 3 && c.guardianCosigners.length == 3 && c.guardianThreshold >= 2
@@ -415,7 +497,7 @@ contract Tok1bGenesisCheck {
             known && bytes(Tok1bBlock0Book.checkCodeSet(i.bookNames, i.bookAddrs, p)).length == 0,
             "keep.book==profile list"
         );
-        string[6] memory six = Tok1bBlock0Book.soakExcluded();
+        string[] memory six = Tok1bBlock0Book.soakExcluded();
         for (uint256 k; k < six.length; ++k) {
             bool booked;
             for (uint256 j; j < i.bookNames.length && !booked; ++j) {

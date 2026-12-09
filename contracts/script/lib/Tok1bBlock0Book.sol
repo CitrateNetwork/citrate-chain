@@ -26,17 +26,24 @@ library Tok1bBlock0Book {
     address internal constant ARACHNID = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
     uint256 internal constant TOK1B_COUNT = 19;
     uint256 internal constant V060_COUNT = 10;
-    uint256 internal constant COUNT = TOK1B_COUNT + V060_COUNT + 2;
-    uint256 internal constant SOAK_EXCLUDED_COUNT = 6;
-    uint256 internal constant SOAK_COUNT = COUNT - SOAK_EXCLUDED_COUNT;
+    uint256 internal constant ROUND8_COUNT = 5;
+    uint256 internal constant COUNT = TOK1B_COUNT + V060_COUNT + 2 + ROUND8_COUNT;
     uint8 internal constant PROFILE_SOAK = 1;
     uint8 internal constant PROFILE_FINAL = 2;
     string internal constant PROFILE_REQUIRED = "keep profile: \"soak\" or \"final\" (never inferred)";
 
-    /// The six V060 contracts with no ceremony phase yet: not in the SOAK block 0 (lead decision
-    /// 2026-12-09T09:18Z item 1; = core tok1b::SOAK_EXCLUDED).
-    function soakExcluded() internal pure returns (string[SOAK_EXCLUDED_COUNT] memory n) {
-        n = ["WorkMarket", "FLRoundVerifier", "GuardianCancellerV2", "GuardianRecoveryModuleV2", "OrgBudgets", "WorkAttestations"];
+    /// Keep-list contracts left out of the SOAK block 0 (= core tok1b::SOAK_EXCLUDED). Empty since
+    /// owner round 8 (2026-12-09T16:55:19Z: the soak is the full system), which superseded the
+    /// 09:18Z exclusion of six V060 contracts; the switch stays explicit, soak == final.
+    function soakExcluded() internal pure returns (string[] memory n) {
+        n = new string[](0);
+    }
+
+    /// The block-0 dependencies of the six V060 contracts (owner round 8 item 2/4; lead decisions
+    /// 2026-12-09): the GovernanceTimelock (OZ TimelockController), FederatedRoundLedger (CUTOVER
+    /// G-7), GuardianRecoveryModule v1, OrganizationSBT and AgentSBT.
+    function round8() internal pure returns (string[ROUND8_COUNT] memory n) {
+        n = ["GovernanceTimelock", "FederatedRoundLedger", "GuardianRecoveryModule", "OrganizationSBT", "AgentSBT"];
     }
 
     /// The book's `genesis.keepProfile` string -> PROFILE_SOAK / PROFILE_FINAL; anything else reverts.
@@ -53,7 +60,7 @@ library Tok1bBlock0Book {
     }
 
     function isSoakExcluded(string memory name) internal pure returns (bool) {
-        string[SOAK_EXCLUDED_COUNT] memory x = soakExcluded();
+        string[] memory x = soakExcluded();
         for (uint256 i; i < x.length; ++i) {
             if (_eq(x[i], name)) return true;
         }
@@ -113,7 +120,11 @@ library Tok1bBlock0Book {
         string[] memory full = _fullList();
         if (profile == PROFILE_FINAL) return full;
         if (profile != PROFILE_SOAK) revert(PROFILE_REQUIRED);
-        n = new string[](SOAK_COUNT);
+        uint256 kept;
+        for (uint256 i; i < full.length; ++i) {
+            if (!isSoakExcluded(full[i])) ++kept;
+        }
+        n = new string[](kept);
         uint256 k;
         for (uint256 i; i < full.length; ++i) {
             if (!isSoakExcluded(full[i])) n[k++] = full[i];
@@ -133,6 +144,10 @@ library Tok1bBlock0Book {
         }
         n[k++] = "ModelRegistry";
         n[k++] = "InferenceRouter";
+        string[ROUND8_COUNT] memory c = round8();
+        for (uint256 i; i < c.length; ++i) {
+            n[k++] = c[i];
+        }
     }
 
     function _eq(string memory x, string memory y) private pure returns (bool) {

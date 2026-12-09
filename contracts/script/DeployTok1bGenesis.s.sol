@@ -27,7 +27,8 @@ import {PQAccount} from "../src/aa/pq/PQAccount.sol";
 ///         (0 PQ_ONLY, 1 HYBRID),"guardians","guardianCosigners","guardianThreshold",
 ///         "recoveryDelay"}]}; it must commit role:Guardian, role:Emergency, role:Orchestrator,
 ///         role:InitialAttestor and beneficiary:TeamVesting, D6), TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN
-///         and _MAX (D7), TOK1B_KEEP_PROFILE ("soak" or "final", recorded in the book as
+///         and _MAX (D7), WORKMARKET_DEFAULT_COORDINATOR_BOND / _MIN_COORDINATOR_BOND / _MIN_JOIN_BOND
+///         (owner round 8), TOK1B_KEEP_PROFILE ("soak" or "final", recorded in the book as
 ///         genesis.keepProfile; lead decision 2026-12-09T09:18Z item 1). Writes
 ///         TOK1B_HOLDERS_OUT: label -> holder address.
 contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
@@ -63,6 +64,10 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         p.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         p.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         require(p.floorMin != 0 && p.floorMin <= p.floorMax, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN/MAX: 0 < min <= max");
+        // Owner round 8: WorkMarket's genesis bonds (rehearsal values 1,000 / 100 / 10 SALT).
+        p.workMarketDefaultCoordinatorBond = uint128(vm.envUint("WORKMARKET_DEFAULT_COORDINATOR_BOND"));
+        p.workMarketMinCoordinatorBond = uint128(vm.envUint("WORKMARKET_MIN_COORDINATOR_BOND"));
+        p.workMarketMinJoinBond = uint128(vm.envUint("WORKMARKET_MIN_JOIN_BOND"));
         p.holders = holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
     }
 

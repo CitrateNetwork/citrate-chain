@@ -24,6 +24,15 @@ import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 import {Burner} from "../../src/lib/Burner.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
+import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {FederatedRoundLedger} from "../../src/FederatedRoundLedger.sol";
+import {WorkMarket} from "../../src/work/WorkMarket.sol";
+import {GuardianRecoveryModule} from "../../src/aa/recovery/GuardianRecoveryModule.sol";
+import {OrganizationSBT} from "../../src/cit_agent/OrganizationSBT.sol";
+import {AgentSBT} from "../../src/cit_agent/AgentSBT.sol";
+import {OrgBudgets, IOrganizationSBT} from "../../src/amc/OrgBudgets.sol";
+import {WorkAttestations, IAgentSBT} from "../../src/amc/WorkAttestations.sol";
+import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 
 /// @title Tok1bCeremony: the TOK1B block-0 deployment, the ONE reference path (GEN-S1 N1-3)
 /// @notice Lead decision BLOCK-0 DEPLOY METHOD (2026-11-30): every block-0 contract deploys by
@@ -91,6 +100,11 @@ library Tok1bCeremony {
         bytes32 paymasterSponsorPkHash;
         uint256 paymasterMaxCostPerOp;
         uint256 paymasterDeposit;
+        /// WorkMarket's genesis bonds (owner rehearsal values 1,000 / 100 / 10 SALT; ceremony
+        /// inputs WORKMARKET_DEFAULT_COORDINATOR_BOND / _MIN_COORDINATOR_BOND / _MIN_JOIN_BOND).
+        uint128 workMarketDefaultCoordinatorBond;
+        uint128 workMarketMinCoordinatorBond;
+        uint128 workMarketMinJoinBond;
     }
 
     /// One factory-created holder: its neutral label (a bucket id, or
@@ -111,6 +125,10 @@ library Tok1bCeremony {
     string internal constant ROLE_ORCHESTRATOR = "role:Orchestrator";
     string internal constant ROLE_INITIAL_ATTESTOR = "role:InitialAttestor";
     string internal constant ROLE_PAYMASTER_OWNER = "role:PaymasterOwner";
+    /// CUTOVER G-16 (citrate-pqc#31): the FL coordinator service's hot keys, 1-of-1 hybrid
+    /// PQAccounts, unfunded, no admin role anywhere (they commit rounds and post payouts).
+    string internal constant ROLE_FL_COORDINATOR = "role:FLCoordinator";
+    string internal constant ROLE_FL_COMMITTER = "role:FLCommitter";
     /// The seven producer coinbases (owner round 7 item 8a): "producer:0" .. "producer:6".
     uint256 internal constant PRODUCERS = 7;
     /// The most TREASURY may put in the paymaster's genesis deposit (REVIEWER-GEN: a fixed cap,
@@ -145,6 +163,19 @@ library Tok1bCeremony {
         address providerRegistry;
         address modelRegistry;
         address inferenceRouter;
+        // Owner round 8 (the soak is the full system) + lead decisions 2026-12-09: the six V060
+        // contracts and their block-0 dependencies.
+        address governanceTimelock;
+        address guardianCancellerV2;
+        address federatedRoundLedger;
+        address flRoundVerifier;
+        address workMarket;
+        address guardianRecoveryV1;
+        address guardianRecoveryV2;
+        address organizationSbt;
+        address agentSbt;
+        address orgBudgets;
+        address workAttestations;
         address paymaster;
         string failure; // empty when every step succeeded
     }
@@ -505,12 +536,10 @@ library Tok1bCeremony {
         _deployPaymaster(p, r);
     }
 
-    /// The V060 keep-list contracts in the TOK1B book (lead decision D5, soak): governance is the
-    /// SbtGovernor (members' governor with its own timelock), the guardian seat is the
-    /// role:Guardian PQAccount, and no plain address owns anything. Not here (each needs a contract
-    /// off the keep list or an OZ TimelockController; codex LOG 2026-12-09 GENESIS-BUILDER D5):
-    /// FLRoundVerifier, WorkMarket, GuardianRecoveryModuleV2, OrgBudgets, WorkAttestations,
-    /// GuardianCancellerV2.
+    /// The V060 keep-list contracts in the TOK1B book (lead decision D5, owner round 8): governance
+    /// is the SbtGovernor (members' governor with its own timelock) or, for the round-8 contracts,
+    /// the GovernanceTimelock it proposes to; the guardian seat is the role:Guardian PQAccount; no
+    /// plain address owns anything.
     function _deployV060(Params memory p, Run memory r) private {
         r.taskVerifier = _deploy(r, V060GenesisSpec.TASK_VERIFIER, V060GenesisSpec.taskVerifierInit(), "TaskVerifier(72 h)");
         r.usageReceipts =
@@ -539,20 +568,132 @@ library Tok1bCeremony {
             abi.encodePacked(type(InferenceRouter).creationCode, abi.encode(r.modelRegistry, r.governor)),
             "InferenceRouter(ModelRegistry, admin = SbtGovernor)"
         );
+        _deployRound8(p, r);
     }
 
-    uint256 internal constant V060_PHASE_COUNT = 6;
+    /// Owner round 8 item 2 + lead decisions 2026-12-09 (option b): an OZ TimelockController
+    /// (proposer = executor = SbtGovernor, canceller = GuardianCancellerV2 only, no admin once the
+    /// deployer renounces, delay = the governance timelock); WorkMarket, OrgBudgets and the
+    /// OrganizationSBT/AgentSBT owners route through it; FederatedRoundLedger (CUTOVER G-7, no
+    /// owner) and FLRoundVerifier; GuardianRecoveryModule v1 for V2. The double delay (SbtGovernor
+    /// then the TimelockController) is accepted for the soak and open for the final.
+    function _deployRound8(Params memory p, Run memory r) private {
+        if (bytes(r.failure).length != 0) return;
+        address[] memory gov = new address[](1);
+        gov[0] = r.governor;
+        r.governanceTimelock = _deploy(
+            r,
+            "Genesis.GovernanceTimelock",
+            abi.encodePacked(
+                type(TimelockController).creationCode,
+                abi.encode(E.GOVERNANCE_TIMELOCK_SECONDS, gov, gov, p.ceremonyDeployer)
+            ),
+            "TimelockController(governance delay, proposer = executor = SbtGovernor)"
+        );
+        r.guardianCancellerV2 = _deploy(
+            r,
+            V060GovernanceSpec.GUARDIAN_CANCELLER_V2,
+            V060GovernanceSpec.guardianCancellerV2Init(r.governanceTimelock, p.guardian, r.providerRegistry),
+            "GuardianCancellerV2(GovernanceTimelock, role:Guardian, ProviderRegistry)"
+        );
+        if (bytes(r.failure).length != 0) return;
+        TimelockController tl = TimelockController(payable(r.governanceTimelock));
+        _bind(r, r.governanceTimelock, abi.encodeCall(tl.grantRole, (tl.CANCELLER_ROLE(), r.guardianCancellerV2)), "GovernanceTimelock.grantRole(CANCELLER, GuardianCancellerV2)");
+        _bind(r, r.governanceTimelock, abi.encodeCall(tl.revokeRole, (tl.CANCELLER_ROLE(), r.governor)), "GovernanceTimelock.revokeRole(CANCELLER, SbtGovernor)");
+        _bind(r, r.governanceTimelock, abi.encodeCall(tl.renounceRole, (tl.DEFAULT_ADMIN_ROLE(), p.ceremonyDeployer)), "GovernanceTimelock.renounceRole(DEFAULT_ADMIN, deployer)");
+        r.federatedRoundLedger = _deploy(
+            r, "Genesis.FederatedRoundLedger", type(FederatedRoundLedger).creationCode, "FederatedRoundLedger (CUTOVER G-7)"
+        );
+        r.flRoundVerifier = _deploy(
+            r,
+            V060GenesisSpec.FL_ROUND_VERIFIER,
+            V060GenesisSpec.flRoundVerifierInit(r.federatedRoundLedger),
+            "FLRoundVerifier(FederatedRoundLedger)"
+        );
+        r.workMarket = _deploy(
+            r,
+            V060GenesisSpec.WORK_MARKET,
+            abi.encodePacked(
+                type(WorkMarket).creationCode,
+                abi.encode(
+                    r.governanceTimelock,
+                    p.guardian,
+                    r.treasury, // slashSink = the Treasury
+                    p.workMarketDefaultCoordinatorBond,
+                    p.workMarketMinCoordinatorBond,
+                    p.workMarketMinJoinBond,
+                    V060GenesisSpec.initialVerifiers(r.flRoundVerifier, r.taskVerifier)
+                )
+            ),
+            "WorkMarket(GovernanceTimelock, role:Guardian, Treasury, bonds, [FLRoundVerifier, TaskVerifier])"
+        );
+        r.guardianRecoveryV1 = _deploy(
+            r, "Genesis.GuardianRecoveryModule", type(GuardianRecoveryModule).creationCode, "GuardianRecoveryModule (v1)"
+        );
+        r.guardianRecoveryV2 = _deploy(
+            r,
+            V060GenesisSpec.GUARDIAN_RECOVERY_V2,
+            V060GenesisSpec.guardianRecoveryV2Init(r.guardianRecoveryV1),
+            "GuardianRecoveryModuleV2(v1)"
+        );
+        r.organizationSbt = _deploy(
+            r,
+            "Genesis.OrganizationSBT",
+            abi.encodePacked(type(OrganizationSBT).creationCode, abi.encode(r.governanceTimelock)),
+            "OrganizationSBT(owner = GovernanceTimelock)"
+        );
+        r.agentSbt = _deploy(
+            r,
+            "Genesis.AgentSBT",
+            abi.encodePacked(
+                type(AgentSBT).creationCode,
+                abi.encode(r.governanceTimelock, OrganizationSBT(r.organizationSbt), IERC721(r.memberSbt))
+            ),
+            "AgentSBT(owner = GovernanceTimelock, OrganizationSBT, MemberSBTv2)"
+        );
+        r.orgBudgets = _deploy(
+            r,
+            V060GenesisSpec.ORG_BUDGETS,
+            V060GenesisSpec.orgBudgetsInit(r.governanceTimelock, r.organizationSbt),
+            "OrgBudgets(GovernanceTimelock, OrganizationSBT)"
+        );
+        r.workAttestations = _deploy(
+            r, V060GenesisSpec.WORK_ATTESTATIONS, V060GenesisSpec.workAttestationsInit(r.agentSbt), "WorkAttestations(AgentSBT)"
+        );
+    }
+
+    uint256 internal constant V060_PHASE_COUNT = 17;
 
     function v060Names() internal pure returns (string[] memory n) {
         n = new string[](V060_PHASE_COUNT);
         (n[0], n[1], n[2], n[3], n[4], n[5]) =
             ("TaskVerifier", "UsageReceipts", "DatasetRegistry", "ProviderRegistry", "ModelRegistry", "InferenceRouter");
+        (n[6], n[7], n[8], n[9], n[10], n[11]) = (
+            "GovernanceTimelock",
+            "GuardianCancellerV2",
+            "FederatedRoundLedger",
+            "FLRoundVerifier",
+            "WorkMarket",
+            "GuardianRecoveryModule"
+        );
+        (n[12], n[13], n[14], n[15], n[16]) =
+            ("GuardianRecoveryModuleV2", "OrganizationSBT", "AgentSBT", "OrgBudgets", "WorkAttestations");
     }
 
     function v060Addresses(Run memory r) internal pure returns (address[] memory a) {
         a = new address[](V060_PHASE_COUNT);
         (a[0], a[1], a[2], a[3], a[4], a[5]) =
             (r.taskVerifier, r.usageReceipts, r.datasetRegistry, r.providerRegistry, r.modelRegistry, r.inferenceRouter);
+        (a[6], a[7], a[8], a[9], a[10], a[11]) = (
+            r.governanceTimelock,
+            r.guardianCancellerV2,
+            r.federatedRoundLedger,
+            r.flRoundVerifier,
+            r.workMarket,
+            r.guardianRecoveryV1
+        );
+        (a[12], a[13], a[14], a[15], a[16]) =
+            (r.guardianRecoveryV2, r.organizationSbt, r.agentSbt, r.orgBudgets, r.workAttestations);
     }
 
     /// The verifying paymaster owned by role:PaymasterOwner, with D of the deployer's ceremony
@@ -600,6 +741,13 @@ library Tok1bCeremony {
         if (p.initialAttestors.length == 0) {
             r.failure = "initial attestors: none";
             return;
+        }
+        string[2] memory fl = [ROLE_FL_COORDINATOR, ROLE_FL_COMMITTER];
+        for (uint256 k; k < 2; ++k) {
+            if (labelIndex(p.holders, fl[k]) >= p.holders.length) {
+                r.failure = string.concat("holders: exactly one ", fl[k], " PQAccount (CUTOVER G-16)");
+                return;
+            }
         }
         (p.guardian, p.emergency, p.orchestrator) = (at[0], at[1], at[2]);
         p.initialAttestors[0].attestor = at[3];
