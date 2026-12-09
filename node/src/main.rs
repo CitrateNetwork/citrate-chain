@@ -95,6 +95,7 @@ mod model_verifier;
 mod network_inference;
 mod panic_hook;
 mod persistent_dag;
+mod pq_keygen;
 mod producer;
 mod registration_proof;
 mod registry_sync;
@@ -333,6 +334,12 @@ enum Commands {
         staker: Option<String>,
     },
 
+    /// Validator key operations (TOK1B post-quantum consensus).
+    Validator {
+        #[command(subcommand)]
+        command: ValidatorCommands,
+    },
+
     /// Delete every disqualified-from-chain root mark (spec 06 §3.10) from
     /// this node's DAG store. Run it with the node stopped. Safe: a block that
     /// is still bad is disqualified again when the applied chain reaches it and
@@ -428,6 +435,38 @@ enum Commands {
     /// Interactive wizards for setup and deployment
     #[command(subcommand)]
     Wizard(citrate_cli::commands::wizard::WizardCommands),
+}
+
+#[derive(Subcommand)]
+enum ValidatorCommands {
+    /// K2 (TOK1B): create once, or load, this validator's ML-DSA-65 consensus key at
+    /// <data_dir>/proposer.mldsa.key (0600) and print its public key and its proof of
+    /// possession over the ValidatorRegistryV2 bind digest of this host's keys. Public
+    /// values only; the key is never printed.
+    PqKeygen {
+        /// The ValidatorRegistryV2 address.
+        #[arg(long)]
+        registry: String,
+        /// The membership token id the key set binds to (decimal or 0x-hex; bindKeys).
+        #[arg(
+            long,
+            conflicts_with = "owner_group",
+            required_unless_present = "owner_group"
+        )]
+        token_id: Option<String>,
+        /// The institution owner group (0x 32 bytes; bindInstitutionKeys).
+        #[arg(long)]
+        owner_group: Option<String>,
+        /// The registered node id (0x 32 bytes).
+        #[arg(long)]
+        node_id: String,
+        /// The registry's bind nonce for this holder (0 for the first bind).
+        #[arg(long, default_value_t = 0)]
+        nonce: u64,
+        /// Create the key when it does not exist. Without it, a missing key is an error.
+        #[arg(long)]
+        mint: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -601,6 +640,40 @@ async fn node_main() -> Result<()> {
         }
         Some(Commands::Keygen { ed25519 }) => {
             generate_keypair(ed25519);
+            return Ok(());
+        }
+        Some(Commands::Validator {
+            command:
+                ValidatorCommands::PqKeygen {
+                    registry,
+                    token_id,
+                    owner_group,
+                    node_id,
+                    nonce,
+                    mint,
+                },
+        }) => {
+            let cfg_path = resolve_config_path(cli.config.clone()).ok_or_else(|| {
+                anyhow::anyhow!("validator pq-keygen needs the node config (--config)")
+            })?;
+            let cfg = NodeConfig::from_file(&cfg_path)?;
+            let holder = match (token_id, owner_group) {
+                (Some(id), None) => pq_keygen::Holder::Token(pq_keygen::parse_token_id(&id)?),
+                (None, Some(g)) => {
+                    pq_keygen::Holder::Institution(pq_keygen::parse_word(&g, "owner group")?)
+                }
+                _ => anyhow::bail!("pass exactly one of --token-id and --owner-group"),
+            };
+            let target = pq_keygen::BindTarget {
+                chain_id: cli.chain_id.unwrap_or(cfg.chain.chain_id),
+                registry: pq_keygen::parse_address(&registry, "registry")?,
+                holder,
+                node_id: pq_keygen::parse_word(&node_id, "node id")?,
+                nonce,
+            };
+            let data_dir = cli.data_dir.clone().unwrap_or(cfg.storage.data_dir.clone());
+            let out = pq_keygen::run(&data_dir, &target, mint)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
         Some(Commands::Consensus { json }) => {
