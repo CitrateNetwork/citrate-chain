@@ -41,6 +41,13 @@ argon2 = "0.5"
 k256 = { version = "0.13", features = ["ecdsa"] }
 sha3 = "0.10"
 
+# ADR_PQ_ACCOUNTS_2026-12-07 (W2): ML-DSA-65 keygen/sign/verify exported to WASM
+# for post-quantum smart accounts. Same exact pin and features as
+# citrate-wallet-core and the chain's 0x0123 verifier (portable, pure Rust).
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+# Hedged ML-DSA signing randomness (the `js` backend is the wasm32 target dep below).
+getrandom = "0.2"
+
 # WP-A2.3 (audit finding WAL-04): expose Zeroizing<String> for the async
 # create_account / recover surfaces.
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
@@ -72,5 +79,8 @@ argon2-wasm = ["wasm"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+# W2 parity test: compare the WASM ML-DSA exports with wallet-core (lean build).
+citrate-wallet-core = { path = "../wallet-core", default-features = false, features = ["crypto"] }
+hex = "0.4"
 tokio-test = "0.4"
 uuid = { version = "1", features = ["v4"] }
