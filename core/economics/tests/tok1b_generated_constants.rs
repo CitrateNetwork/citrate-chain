@@ -60,6 +60,13 @@ fn emission_schedule_halves_to_the_floor_and_fits_the_pool() {
 }
 
 #[test]
+fn total_supply_is_the_tok1b_canon() {
+    // TOK1B E0-5 (red first): the node's supply cap must be the generated 1B SALT canon,
+    // not the 1T SALT of the r1007 testnet. Flips green in the owner-merged genesis PR.
+    assert_eq!(citrate_economics::TOTAL_SUPPLY, g::SUPPLY_MAX_SUPPLY_SALT);
+}
+
+#[test]
 fn open_constants_fail_closed() {
     // salt-economics.toml [open.key.*]: no value until the owner sets one, and require()
     // refuses every one of them (consumers E1-1, E1-3, E2-1, E2-4, C2-4).
