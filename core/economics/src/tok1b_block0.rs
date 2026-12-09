@@ -148,14 +148,29 @@ fn push32_immediates(code: &[u8]) -> BTreeMap<usize, Option<u8>> {
     out
 }
 
-/// The address a CREATE from `deployer` at account nonce `nonce` (0..=0x7f) yields:
-/// `keccak256(rlp([deployer, nonce]))[12..]`.
-pub fn create_address(deployer: &[u8; 20], nonce: u8) -> [u8; 20] {
-    let mut rlp = Vec::with_capacity(23);
-    rlp.push(0xd6); // list of 22 bytes: 0x94 + 20 address bytes + 1 nonce byte
+/// The address a CREATE from `deployer` at account nonce `nonce` yields:
+/// `keccak256(rlp([deployer, nonce]))[12..]`, with the nonce as an RLP integer (0 is the empty
+/// string, 1..=0x7f a single byte, larger values a length-prefixed big-endian string).
+pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
+    let be = nonce.to_be_bytes();
+    let trimmed: Vec<u8> = be.iter().copied().skip_while(|b| *b == 0).collect();
+    let mut nonce_rlp = Vec::with_capacity(9);
+    match trimmed.as_slice() {
+        [] => nonce_rlp.push(0x80),
+        [b] if *b < 0x80 => nonce_rlp.push(*b),
+        t => {
+            // At most 8 bytes, so 0x80 + len never overflows a byte.
+            nonce_rlp.push(0x80u8.saturating_add(u8::try_from(t.len()).unwrap_or(8)));
+            nonce_rlp.extend_from_slice(t);
+        }
+    }
+    // payload = 0x94 ++ 20 address bytes ++ nonce: at most 30 bytes, a short list.
+    let payload_len = 21usize.saturating_add(nonce_rlp.len());
+    let mut rlp = Vec::with_capacity(payload_len.saturating_add(1));
+    rlp.push(0xc0u8.saturating_add(u8::try_from(payload_len).unwrap_or(0)));
     rlp.push(0x94);
     rlp.extend_from_slice(deployer);
-    rlp.push(if nonce == 0 { 0x80 } else { nonce & 0x7f });
+    rlp.extend_from_slice(&nonce_rlp);
     let h: [u8; 32] = Keccak256::digest(&rlp).into();
     let mut out = [0u8; 20];
     for (d, s) in out.iter_mut().zip(h.iter().skip(12)) {
@@ -314,6 +329,19 @@ pub struct BookTeamVesting {
 
 /// The `pq_accounts` label of the TEAM_VESTING wallet's beneficiary (committed, holds no SALT).
 pub const TEAM_VESTING_BENEFICIARY_LABEL: &str = "beneficiary:TeamVesting";
+
+/// The `pq_accounts` labels of the privileged roles (lead decision D6, 2026-12-09: every
+/// protocol and company control account is a hybrid PQAccount live in block 0). Each is
+/// committed exactly once, holds no SALT, and passes every PQ-HOLDERS rule (factory CREATE2
+/// address, pinned clone, stored config == committed config, distinct co-signers). The book's
+/// `immutables` bind the role words to them by label (`pq_account`), and GenesisCheck asserts
+/// each role binding in the contracts' state.
+pub const ROLE_LABELS: [&str; 4] = [
+    "role:Guardian",
+    "role:Emergency",
+    "role:Orchestrator",
+    "role:InitialAttestor",
+];
 
 /// Immutable names of `Tok1bTeamVesting` (OZ `VestingWallet._start`, `._duration`,
 /// `VestingWalletCliff._cliff`; the dry run names the references from the compile).
