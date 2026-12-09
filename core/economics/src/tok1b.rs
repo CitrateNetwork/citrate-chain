@@ -146,7 +146,7 @@ struct AllocFile {
 /// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
 /// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
 /// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
-pub const KEEP_LIST: [&str; 31] = [
+pub const KEEP_LIST: [&str; 36] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -178,27 +178,31 @@ pub const KEEP_LIST: [&str; 31] = [
     "WorkAttestations",
     "ModelRegistry",
     "InferenceRouter",
+    // Owner round 8 (2026-12-09T16:55:19Z): the soak is the full system. The six V060
+    // contracts' block-0 dependencies (lead decisions 2026-12-09): the OZ TimelockController
+    // their governance routes through (proposer/executor = SbtGovernor, canceller =
+    // GuardianCancellerV2, no admin), the FederatedRoundLedger (CUTOVER G-7; FLRoundVerifier),
+    // GuardianRecoveryModule v1 (GuardianRecoveryModuleV2), OrganizationSBT (OrgBudgets) and
+    // AgentSBT (WorkAttestations).
+    "GovernanceTimelock",
+    "FederatedRoundLedger",
+    "GuardianRecoveryModule",
+    "OrganizationSBT",
+    "AgentSBT",
 ];
 
-/// The six V060 contracts that have no ceremony phase yet and are NOT in the SOAK block 0
-/// (lead decision 2026-12-09T09:18Z item 1). They stay on [`KEEP_LIST`], which is the FINAL
-/// profile; the soak profile is [`KEEP_LIST`] without them.
-pub const SOAK_EXCLUDED: [&str; 6] = [
-    "WorkMarket",
-    "FLRoundVerifier",
-    "GuardianCancellerV2",
-    "GuardianRecoveryModuleV2",
-    "OrgBudgets",
-    "WorkAttestations",
-];
+/// Contracts on [`KEEP_LIST`] left out of the SOAK block 0. Empty since owner round 8
+/// (2026-12-09T16:55:19Z: the soak is the full system), which superseded the 09:18Z exclusion
+/// of six V060 contracts. The profile switch stays explicit; today soak == final.
+pub const SOAK_EXCLUDED: [&str; 0] = [];
 
 /// Which block-0 contract set the ceremony book commits to: its `keep_profile`, `soak` or
 /// `final`, written explicitly by the ceremony and never inferred from what is booked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepProfile {
-    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (25 names).
+    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (all 36 since owner round 8).
     Soak,
-    /// The final genesis: the whole [`KEEP_LIST`] (31 names).
+    /// The final genesis: the whole [`KEEP_LIST`] (36 names).
     Final,
 }
 
@@ -732,7 +736,7 @@ fn check_code_accounts(
 }
 
 /// A ceremony genesis carries the whole block-0 set of its profile: its book (`contracts`)
-/// names exactly [`KeepProfile::keep_list`] (31 for `final`, 25 for `soak`), no more and no
+/// names exactly [`KeepProfile::keep_list`] (36 for both since owner round 8), no more and no
 /// fewer (REVIEWER-H 84ead25b; lead 2026-12-09T09:18Z; a rehearsal may book a subset).
 fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
     let v: serde_json::Value =
