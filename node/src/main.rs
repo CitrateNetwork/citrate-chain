@@ -95,6 +95,7 @@ mod model_verifier;
 mod network_inference;
 mod panic_hook;
 mod persistent_dag;
+mod pq_keygen;
 mod producer;
 mod registration_proof;
 mod registry_sync;
@@ -333,6 +334,12 @@ enum Commands {
         staker: Option<String>,
     },
 
+    /// Validator key operations (TOK1B post-quantum consensus).
+    Validator {
+        #[command(subcommand)]
+        command: ValidatorCommands,
+    },
+
     /// Delete every disqualified-from-chain root mark (spec 06 §3.10) from
     /// this node's DAG store. Run it with the node stopped. Safe: a block that
     /// is still bad is disqualified again when the applied chain reaches it and
@@ -431,6 +438,38 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum ValidatorCommands {
+    /// K2 (TOK1B): create once, or load, this validator's ML-DSA-65 consensus key at
+    /// <data_dir>/proposer.mldsa.key (0600) and print its public key and its proof of
+    /// possession over the ValidatorRegistryV2 bind digest of this host's keys. Public
+    /// values only; the key is never printed.
+    PqKeygen {
+        /// The ValidatorRegistryV2 address.
+        #[arg(long)]
+        registry: String,
+        /// The membership token id the key set binds to (decimal or 0x-hex; bindKeys).
+        #[arg(
+            long,
+            conflicts_with = "owner_group",
+            required_unless_present = "owner_group"
+        )]
+        token_id: Option<String>,
+        /// The institution owner group (0x 32 bytes; bindInstitutionKeys).
+        #[arg(long)]
+        owner_group: Option<String>,
+        /// The registered node id (0x 32 bytes).
+        #[arg(long)]
+        node_id: String,
+        /// The registry's bind nonce for this holder (0 for the first bind).
+        #[arg(long, default_value_t = 0)]
+        nonce: u64,
+        /// Create the key when it does not exist. Without it, a missing key is an error.
+        #[arg(long)]
+        mint: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModelCommands {
     /// List all pinned models
     List,
@@ -514,6 +553,23 @@ fn main() -> Result<()> {
         .block_on(node_main())
 }
 
+/// TOK1B zero-fee class: the ingress source of a transaction from peer `pid`, with its
+/// connection address (for the per-peer and per-/24|/48 limits); `ip: None` (refused for the
+/// zero-fee class) when the peer is no longer connected.
+async fn peer_source(
+    pm: &citrate_network::PeerManager,
+    pid: &citrate_network::PeerId,
+) -> citrate_sequencer::fee_exempt_guard::TxSource {
+    let ip = match pm.get_peer(pid) {
+        Some(peer) => Some(peer.info.read().await.addr.ip()),
+        None => None,
+    };
+    citrate_sequencer::fee_exempt_guard::TxSource::Peer {
+        id: pid.to_string(),
+        ip,
+    }
+}
+
 async fn node_main() -> Result<()> {
     // Initialize structured logging
     // Uses LOG_FORMAT env var (json, pretty, compact) and RUST_LOG for levels
@@ -584,6 +640,40 @@ async fn node_main() -> Result<()> {
         }
         Some(Commands::Keygen { ed25519 }) => {
             generate_keypair(ed25519);
+            return Ok(());
+        }
+        Some(Commands::Validator {
+            command:
+                ValidatorCommands::PqKeygen {
+                    registry,
+                    token_id,
+                    owner_group,
+                    node_id,
+                    nonce,
+                    mint,
+                },
+        }) => {
+            let cfg_path = resolve_config_path(cli.config.clone()).ok_or_else(|| {
+                anyhow::anyhow!("validator pq-keygen needs the node config (--config)")
+            })?;
+            let cfg = NodeConfig::from_file(&cfg_path)?;
+            let holder = match (token_id, owner_group) {
+                (Some(id), None) => pq_keygen::Holder::Token(pq_keygen::parse_token_id(&id)?),
+                (None, Some(g)) => {
+                    pq_keygen::Holder::Institution(pq_keygen::parse_word(&g, "owner group")?)
+                }
+                _ => anyhow::bail!("pass exactly one of --token-id and --owner-group"),
+            };
+            let target = pq_keygen::BindTarget {
+                chain_id: cli.chain_id.unwrap_or(cfg.chain.chain_id),
+                registry: pq_keygen::parse_address(&registry, "registry")?,
+                holder,
+                node_id: pq_keygen::parse_word(&node_id, "node id")?,
+                nonce,
+            };
+            let data_dir = cli.data_dir.clone().unwrap_or(cfg.storage.data_dir.clone());
+            let out = pq_keygen::run(&data_dir, &target, mint)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
         Some(Commands::Consensus { json }) => {
@@ -1949,7 +2039,9 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         config.chain.chain_id,
         running_genesis.as_ref(),
     ) {
-        info!("TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path");
+        info!(
+            "TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path"
+        );
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until
@@ -2348,6 +2440,17 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                 (if bal > cap { cap } else { bal }).low_u128()
             })
         })
+        // TOK1B zero-fee class (owner R6.8, ADR 5.3): drop a call that reverts
+        // against the latest state, on the executor's isolated simulation (no
+        // shared state touched), bounded in time. Never called off TOK1B.
+        .with_fee_exempt_simulator(citrate_sequencer::fee_exempt_guard::executor_simulator(
+            executor.clone(),
+            {
+                let storage = storage.clone();
+                Arc::new(move || storage.blocks.get_latest_height().unwrap_or(0))
+            },
+            std::time::Duration::from_secs(2),
+        ))
         // Native signatures: from tip H - 1 the pool admits only the chain-bound
         // (v2) digest and evicts legacy ones (`citrate_consensus::native_sig`).
         .with_native_sig_policy(
@@ -4239,8 +4342,13 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         {
                             Ok(()) => {
                                 if !mempool_for_handler.contains(&hash).await {
+                                    // TOK1B zero-fee class: rate-limited per peer.
                                     let _ = mempool_for_handler
-                                        .add_transaction(transaction, TxClass::Standard)
+                                        .add_transaction_from(
+                                            transaction,
+                                            TxClass::Standard,
+                                            peer_source(&pm_for_rx, &pid).await,
+                                        )
                                         .await;
                                 }
                             }
@@ -4926,7 +5034,11 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         for tx in transactions.into_iter().take(MAX_UNSOLICITED_TXS_PER_BATCH) {
                             if let Ok(tx) = gossip_for_rx.prevalidate_transaction(tx, &pid).await {
                                 let _ = mempool_for_handler
-                                    .add_transaction(tx, TxClass::Standard)
+                                    .add_transaction_from(
+                                        tx,
+                                        TxClass::Standard,
+                                        peer_source(&pm_for_rx, &pid).await,
+                                    )
                                     .await;
                             }
                         }
