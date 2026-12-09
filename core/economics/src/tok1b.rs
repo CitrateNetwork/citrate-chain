@@ -2274,7 +2274,7 @@ mod tests {
         );
         refused(&v, "1 hybrid signer");
         // Any other label at 1-of-1 is refused.
-        for (i, label) in (50u8..).zip([
+        for (i, label) in (1u8..).zip([
             "role:Guardian",
             "role:Emergency",
             "role:Orchestrator",
@@ -2287,7 +2287,7 @@ mod tests {
             refused(&v, "3-of-5");
         }
         let mut v = fixture();
-        rehome(&mut v, "RESERVE_A", &one_signer_config("RESERVE_A", 60));
+        rehome(&mut v, "RESERVE_A", &one_signer_config("RESERVE_A", 9));
         refused(&v, "3-of-5");
     }
 
@@ -4404,11 +4404,18 @@ mod tests {
                 build(&v).is_err(),
                 "{label}: a role whose stored config differs is refused"
             );
-            // Two co-signers the same (rules 16/17: distinct co-signers).
+            // Two co-signers the same (rules 15/17: distinct co-signers; the one-signer attestor
+            // reuses a guardian's).
             let mut v = fixture();
             let at = role_at(&v, label);
             let cs = v["pq_accounts"][&at]["config"]["signer_cosigners"].clone();
-            v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
+            let gs = v["pq_accounts"][&at]["config"]["guardian_cosigners"].clone();
+            let dup = if cs.as_array().map_or(0, Vec::len) > 1 {
+                (1, cs[0].clone())
+            } else {
+                (0, gs[0].clone())
+            };
+            v["pq_accounts"][&at]["config"]["signer_cosigners"][dup.0] = dup.1;
             assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
         }
     }
