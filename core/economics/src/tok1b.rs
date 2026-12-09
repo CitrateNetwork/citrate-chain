@@ -124,6 +124,10 @@ struct AllocFile {
     /// item 8b; a ceremony input, decimal). Required exactly when a Paymaster is booked.
     #[serde(default)]
     paymaster_deposit: Option<String>,
+    /// Block 0's timestamp (unix seconds): the node stamps block 0 with it (GENESIS-NODE T-1).
+    genesis_timestamp: u64,
+    /// The planned go time (unix seconds): block 0 is never later, or producers would wait.
+    go_time: u64,
     accounts: Vec<AllocAccount>,
 }
 
@@ -510,6 +514,29 @@ fn config_from_alloc_pinned(
         &accounts,
         chain_id,
     )?;
+    // GENESIS-NODE T-1: block 0's time is the book's, at or before go time, and never before a
+    // block-0 contract's own ceremony deploy time (a `deployedAt` immutable).
+    if f.genesis_timestamp == 0 {
+        return Err(invalid("genesis_timestamp is zero"));
+    }
+    if f.genesis_timestamp > f.go_time {
+        return Err(invalid(format!(
+            "genesis_timestamp {} is after go time {} (producers would wait for block 0's time)",
+            f.genesis_timestamp, f.go_time
+        )));
+    }
+    for (c, vals) in &immutables {
+        if let Some(w) = vals.get("deployedAt") {
+            let t = U256::from_big_endian(w);
+            if t > U256::from(f.genesis_timestamp) {
+                return Err(invalid(format!(
+                    "{c}: deployedAt {t} is after genesis_timestamp {} (block 0 cannot predate \
+                     its own ceremony)",
+                    f.genesis_timestamp
+                )));
+            }
+        }
+    }
     let label_of = |a: &[u8; 20]| {
         f.pq_accounts
             .get(&format!("0x{}", hex::encode(a)))
@@ -875,6 +902,22 @@ pub fn build_genesis_from_env(
         transfers_result,
         genesis_check_result,
     )
+}
+
+/// Block 0's timestamp from the allocation's book (`genesis_timestamp`), for the node path
+/// (GENESIS-NODE T-1). The allocation is checked in full first.
+pub fn genesis_timestamp(alloc_json: &str) -> Result<u64, GenesisError> {
+    genesis_timestamp_pinned(alloc_json, &crate::tok1b_block0::BLOCK0_PINS)
+}
+
+fn genesis_timestamp_pinned(
+    alloc_json: &str,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
+) -> Result<u64, GenesisError> {
+    config_from_alloc_pinned(alloc_json, pins)?;
+    let f: AllocFile =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    Ok(f.genesis_timestamp)
 }
 
 /// The per-genesis tables (B21/B22 genesis cut, lead decision 2026-12-08T14:12:13Z) for the
@@ -4251,7 +4294,10 @@ mod tests {
     fn the_genesis_timestamp_is_the_books_and_not_after_go_time() {
         let v = fixture();
         build(&v).expect("genesis_timestamp <= go_time");
-        assert_eq!(genesis_timestamp(&v.to_string()).expect("ts"), GENESIS_TS);
+        assert_eq!(
+            genesis_timestamp_pinned(&v.to_string(), &pins()).expect("ts"),
+            GENESIS_TS
+        );
         // Later than go time: producers would wait for it.
         let mut w = fixture();
         w["genesis_timestamp"] = json!(GENESIS_TS + 3601);
@@ -4272,12 +4318,21 @@ mod tests {
         // The stand-in names its immutable `governance`; rename the pin's name to deployedAt.
         let mut cp = contract_pins();
         for pin in cp.iter_mut().filter(|x| x.name == "Treasury") {
-            pin.immutables = &[ImmutableRef { name: "deployedAt", offset: 3 }];
+            pin.immutables = &[ImmutableRef {
+                name: "deployedAt",
+                offset: 3,
+            }];
         }
         w["immutables"]["Treasury"] = json!({"deployedAt": {"uint": (GENESIS_TS + 1).to_string()}});
-        let e = config_from_alloc_pinned(&w.to_string(), &Block0Pins { pq: pq_pins(), contracts: &cp })
-            .expect_err("deployed after genesis")
-            .to_string();
+        let e = config_from_alloc_pinned(
+            &w.to_string(),
+            &Block0Pins {
+                pq: pq_pins(),
+                contracts: &cp,
+            },
+        )
+        .expect_err("deployed after genesis")
+        .to_string();
         assert!(e.contains("deployedAt"), "{e}");
     }
 
