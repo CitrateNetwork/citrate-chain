@@ -645,30 +645,21 @@ impl Executor {
             let share = to_u128(r.emission, "share")?;
             if share > 0 {
                 let to = Address(r.coinbase);
-                // The pool holder named as a coinbase: paying it would only move the share
-                // inside the pool, so the share is retained (forfeited) instead.
-                let route = if ts::is_reserved_address(&to) || to == pool {
+                // Paid only to an account with code, through its code (the payout rule).
+                // Retained (forfeited, never debited): a reserved address; the pool holder
+                // itself (paying it would only move the share inside the pool); and an
+                // account WITHOUT code, which may not hold SALT on the TOK1B genesis (owner
+                // R6.9: its reward is never minted and the pool keeps it).
+                let route = if ts::is_reserved_address(&to)
+                    || to == pool
+                    || !account_has_code(&self.resident_account(&to).code_hash)
+                {
                     PayoutRoute::Retain
-                } else if account_has_code(&self.resident_account(&to).code_hash) {
-                    PayoutRoute::EvmCall
                 } else {
-                    PayoutRoute::Balance
+                    PayoutRoute::EvmCall
                 };
                 match route {
                     PayoutRoute::Retain => {}
-                    PayoutRoute::Balance => {
-                        let pb = to_u128(self.resident_account(&pool).balance, "pool")?;
-                        let pb = pb
-                            .checked_sub(share)
-                            .ok_or_else(|| fail("pool below a share".into()))?;
-                        self.set_balance(&pool, U256::from(pb));
-                        let rb = self.resident_account(&to).balance;
-                        let rb = rb
-                            .checked_add(U256::from(share))
-                            .ok_or_else(|| fail("share overflows the recipient".into()))?;
-                        self.set_balance(&to, rb);
-                        paid = paid.saturating_add(share);
-                    }
                     PayoutRoute::EvmCall => {
                         if let Some(received) =
                             self.tok1b_pay_code_account(&pool, &to, share, header, value_semantics)?

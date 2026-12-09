@@ -8,7 +8,8 @@
 //   * only the consensus share leaves the pool; the participation share stays in it
 //     (owner 2026-11-30 05:20Z, Q16);
 //   * payout rule: a reward to an account with code runs its code (the contract records
-//     it) or, if the contract refuses, stays in the pool; it is never stranded;
+//     it) or, if the contract refuses, stays in the pool; it is never stranded; an account
+//     without code is never paid (owner R6.9) and its share stays in the pool;
 //   * E1-2: a block that would raise the tracked supply above the cap, or push pool outflow
 //     above the EMISSION_POOL allocation, is rejected;
 //   * the rule refuses a profile whose window is not the generated one or whose T0 is
@@ -111,7 +112,7 @@ fn legacy_emission(
 }
 
 fn pool_executor() -> Executor {
-    let e = Executor::new(Arc::new(StateDB::new()));
+    let e = payee_executor();
     e.set_balance(&Address(POOL), U256::from(allocation()));
     e
 }
@@ -170,7 +171,41 @@ fn balance(e: &Executor, a: [u8; 20]) -> u128 {
     e.get_balance(&Address(a)).as_u128()
 }
 
+/// An account without code: credited by the legacy settlement only. On the TOK1B path it may
+/// not hold SALT (owner R6.9) and is never paid.
 const EOA: [u8; 20] = [0xAB; 20];
+/// The coinbase the TOK1B tests pay: an account with code whose `receive()` accepts and
+/// records the value (slot0 += msg.value), as a producer PQAccount does.
+const PAYEE: [u8; 20] = [0xAC; 20];
+
+/// A fresh executor with the payee's code deployed.
+fn payee_executor() -> Executor {
+    let e = Executor::new(Arc::new(StateDB::new()));
+    e.set_code(
+        &Address(PAYEE),
+        vec![0x34, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00],
+    );
+    e
+}
+
+/// Owner R6.9 (lead decision 2026-12-09): with the rule installed, a coinbase without code is
+/// never paid and the pool is never debited for it; its share is forfeited.
+#[test]
+fn a_codeless_coinbase_is_never_paid_and_the_pool_keeps_the_share() {
+    let _l = lock();
+    let _u = Uninstall;
+    let _rule = install();
+    let e = pool_executor();
+    for i in 1..=6u64 {
+        settle(&e, i, BETA_START + 2 * month(), EOA).expect("TOK1B settlement");
+    }
+    assert_eq!(balance(&e, EOA), 0);
+    assert_eq!(balance(&e, POOL), allocation());
+    assert_eq!(slot_value(&e, slot::PAID_OUT), Some(0));
+    let forfeited = slot_value(&e, slot::FORFEITED).expect("forfeited written");
+    let reserve = slot_value(&e, slot::PARTICIPATION_RESERVED).expect("reserve written");
+    assert!(forfeited > 0 && reserve > 0);
+}
 
 #[test]
 fn no_rule_on_r1005_r1007_and_the_legacy_settlement_is_unchanged() {
@@ -199,9 +234,9 @@ fn emission_is_debited_from_the_pool_and_never_minted() {
     // Eleven blocks one month apart: the median clock moves, the pool pays.
     let mut total_out: u128 = 0;
     for i in 1..=11u64 {
-        settle(&e, i, BETA_START + i * month(), EOA).expect("TOK1B settlement");
+        settle(&e, i, BETA_START + i * month(), PAYEE).expect("TOK1B settlement");
         let pool = balance(&e, POOL);
-        let got = balance(&e, EOA);
+        let got = balance(&e, PAYEE);
         // Conservation: every grain the recipient holds left the pool.
         assert_eq!(pool + got, allocation(), "block {i}: nothing minted");
         total_out = got;
@@ -224,11 +259,11 @@ fn the_participation_share_stays_in_the_pool() {
     let e = pool_executor();
     // Window 11 starts full of beta-start stamps: six blocks move the median.
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), EOA).expect("TOK1B settlement");
+        settle(&e, i, BETA_START + 2 * month(), PAYEE).expect("TOK1B settlement");
     }
-    let paid = balance(&e, EOA);
+    let paid = balance(&e, PAYEE);
     let reserve = slot_value(&e, slot::PARTICIPATION_RESERVED).expect("reserve written");
-    // An eligible account without code is paid in full: nothing is forfeited.
+    // An eligible account with accepting code is paid in full: nothing is forfeited.
     assert_eq!(slot_value(&e, slot::FORFEITED), Some(0));
     let retained = reserve;
     let released = paid + retained;
@@ -248,13 +283,13 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
     let _l = lock();
     let _u = Uninstall;
     let _rule = install();
-    let e = Executor::new(Arc::new(StateDB::new()));
+    let e = payee_executor();
     let small: u128 = 1_000_000_000_000_000_000_000; // far below one month of beta release
     e.set_balance(&Address(POOL), U256::from(small));
     for i in 1..=24u64 {
-        settle(&e, i, BETA_START + i * month(), EOA).expect("TOK1B settlement");
+        settle(&e, i, BETA_START + i * month(), PAYEE).expect("TOK1B settlement");
     }
-    let paid = balance(&e, EOA);
+    let paid = balance(&e, PAYEE);
     let retained = retained(&e);
     assert_eq!(
         paid + retained,
@@ -268,8 +303,8 @@ fn at_exhaustion_the_retained_share_is_never_released_again() {
         "the retained share is still in the pool"
     );
     // Further blocks release nothing more: the available balance is pool - retained = 0.
-    settle(&e, 25, BETA_START + 30 * month(), EOA).expect("TOK1B settlement");
-    assert_eq!(balance(&e, EOA), paid);
+    settle(&e, 25, BETA_START + 30 * month(), PAYEE).expect("TOK1B settlement");
+    assert_eq!(balance(&e, PAYEE), paid);
 }
 
 /// A value sent into the pool never raises the release past the EMISSION_POOL allocation:
@@ -283,15 +318,15 @@ fn a_deposit_into_the_pool_never_raises_the_release_past_the_allocation() {
     let mut p = profile();
     p.mainnet_t0_secs = Some(BETA_START + min * month());
     let _rule = install_with(p);
-    let e = Executor::new(Arc::new(StateDB::new()));
+    let e = payee_executor();
     let deposit: u128 = 7_000_000_000_000_000_000_000_000;
     e.set_balance(&Address(POOL), U256::from(allocation() + deposit));
     // Ten thousand years on: the schedule owes more than the whole allocation.
     let far = BETA_START + 120_000 * month();
     for i in 1..=8u64 {
-        settle(&e, i, far, EOA).expect("settles at exhaustion");
+        settle(&e, i, far, PAYEE).expect("settles at exhaustion");
     }
-    let paid = balance(&e, EOA);
+    let paid = balance(&e, PAYEE);
     assert_eq!(slot_value(&e, slot::PAID_OUT), Some(paid));
     assert_eq!(
         paid + retained(&e),
@@ -300,8 +335,8 @@ fn a_deposit_into_the_pool_never_raises_the_release_past_the_allocation() {
     );
     assert!(paid * 10_000 <= allocation() * g::EMISSION_CONSENSUS_SHARE_BPS);
     assert_eq!(balance(&e, POOL), allocation() + deposit - paid);
-    settle(&e, 9, far + month(), EOA).expect("no block is rejected after exhaustion");
-    assert_eq!(balance(&e, EOA), paid);
+    settle(&e, 9, far + month(), PAYEE).expect("no block is rejected after exhaustion");
+    assert_eq!(balance(&e, PAYEE), paid);
 }
 
 #[test]
@@ -378,7 +413,7 @@ fn a_block_over_the_supply_cap_is_rejected_and_outflow_stops_at_the_allocation()
     let mut k = [0u8; 32];
     k[24..].copy_from_slice(&slot::TRACKED_SUPPLY.to_be_bytes());
     e.set_genesis_storage(&Address(POOL), k, w);
-    let err = settle(&e, 1, BETA_START + month(), EOA).expect_err("supply above the cap");
+    let err = settle(&e, 1, BETA_START + month(), PAYEE).expect_err("supply above the cap");
     assert!(format!("{err:?}").contains("cap"), "{err:?}");
 
     // Cumulative outflow at the allocation: blocks still settle (a value sent into the pool
@@ -390,15 +425,15 @@ fn a_block_over_the_supply_cap_is_rejected_and_outflow_stops_at_the_allocation()
     k[24..].copy_from_slice(&slot::PAID_OUT.to_be_bytes());
     e.set_genesis_storage(&Address(POOL), k, w);
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), EOA).expect("settles, pays nothing");
+        settle(&e, i, BETA_START + 2 * month(), PAYEE).expect("settles, pays nothing");
     }
-    assert_eq!(balance(&e, EOA), 0);
+    assert_eq!(balance(&e, PAYEE), 0);
     assert_eq!(slot_value(&e, slot::PAID_OUT), Some(allocation()));
 
     // A pool holder with code is refused.
     let e = pool_executor();
     e.set_code(&Address(POOL), vec![0x00]);
-    settle(&e, 1, BETA_START + month(), EOA).expect_err("pool holder with code");
+    settle(&e, 1, BETA_START + month(), PAYEE).expect_err("pool holder with code");
 }
 
 #[test]
@@ -408,17 +443,17 @@ fn the_clock_never_goes_back() {
     let _rule = install();
     let e = pool_executor();
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 3 * month(), EOA).expect("settle");
+        settle(&e, i, BETA_START + 3 * month(), PAYEE).expect("settle");
     }
     let c1 = slot_value(&e, slot::CLOCK).expect("clock");
     assert!(c1 > u128::from(BETA_START));
-    let paid = balance(&e, EOA);
+    let paid = balance(&e, PAYEE);
     // Producers stamp earlier times: the median may fall, the clock does not, nothing pays.
     for i in 7..=12u64 {
-        settle(&e, i, BETA_START + month(), EOA).expect("settle");
+        settle(&e, i, BETA_START + month(), PAYEE).expect("settle");
     }
     assert_eq!(slot_value(&e, slot::CLOCK), Some(c1));
-    assert_eq!(balance(&e, EOA), paid);
+    assert_eq!(balance(&e, PAYEE), paid);
 }
 
 #[test]
