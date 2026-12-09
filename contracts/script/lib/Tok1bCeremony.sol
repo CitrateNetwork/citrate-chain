@@ -543,12 +543,16 @@ library Tok1bCeremony {
 
     uint256 internal constant V060_PHASE_COUNT = 6;
 
-    function v060Names() internal pure returns (string[V060_PHASE_COUNT] memory n) {
-        n = ["TaskVerifier", "UsageReceipts", "DatasetRegistry", "ProviderRegistry", "ModelRegistry", "InferenceRouter"];
+    function v060Names() internal pure returns (string[] memory n) {
+        n = new string[](V060_PHASE_COUNT);
+        (n[0], n[1], n[2], n[3], n[4], n[5]) =
+            ("TaskVerifier", "UsageReceipts", "DatasetRegistry", "ProviderRegistry", "ModelRegistry", "InferenceRouter");
     }
 
-    function v060Addresses(Run memory r) internal pure returns (address[V060_PHASE_COUNT] memory a) {
-        a = [r.taskVerifier, r.usageReceipts, r.datasetRegistry, r.providerRegistry, r.modelRegistry, r.inferenceRouter];
+    function v060Addresses(Run memory r) internal pure returns (address[] memory a) {
+        a = new address[](V060_PHASE_COUNT);
+        (a[0], a[1], a[2], a[3], a[4], a[5]) =
+            (r.taskVerifier, r.usageReceipts, r.datasetRegistry, r.providerRegistry, r.modelRegistry, r.inferenceRouter);
     }
 
     /// The verifying paymaster owned by role:PaymasterOwner, with D of the deployer's ceremony

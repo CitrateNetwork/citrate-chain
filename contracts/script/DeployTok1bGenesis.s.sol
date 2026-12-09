@@ -73,7 +73,7 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         profile = Tok1bBlock0Book.profileOf(vm.envString("TOK1B_KEEP_PROFILE"));
         string[] memory want = Tok1bBlock0Book.keepList(profile);
         string[19] memory n = Tok1bCeremony.names();
-        string[6] memory vn = Tok1bCeremony.v060Names();
+        string[] memory vn = Tok1bCeremony.v060Names();
         for (uint256 i; i < want.length; ++i) {
             bool has;
             bytes32 h = keccak256(bytes(want[i]));
@@ -144,8 +144,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         uint256 v = Tok1bCeremony.V060_PHASE_COUNT;
         string[19] memory n = Tok1bCeremony.names();
         address[19] memory a = Tok1bCeremony.addresses(r);
-        string[6] memory vn = Tok1bCeremony.v060Names();
-        address[6] memory va = Tok1bCeremony.v060Addresses(r);
+        string[] memory vn = Tok1bCeremony.v060Names();
+        address[] memory va = Tok1bCeremony.v060Addresses(r);
         string[] memory names = new string[](k + v);
         address[] memory addrs = new address[](k + v);
         for (uint256 i; i < k + v; ++i) {

@@ -34,6 +34,15 @@ import {V060GenesisSpec} from "../../script/lib/V060GenesisSpec.sol";
 import {V060GovernanceSpec} from "../../script/lib/V060GovernanceSpec.sol";
 import {DeployTok1bGenesis} from "../../script/DeployTok1bGenesis.s.sol";
 import {Tok1bGenesisCheckScript} from "../../script/Tok1bGenesisCheck.s.sol";
+import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {WorkMarket} from "../../src/work/WorkMarket.sol";
+import {FLRoundVerifier} from "../../src/work/FLRoundVerifier.sol";
+import {GuardianRecoveryModuleV2} from "../../src/aa/recovery/GuardianRecoveryModuleV2.sol";
+import {OrgBudgets} from "../../src/amc/OrgBudgets.sol";
+import {WorkAttestations} from "../../src/amc/WorkAttestations.sol";
+import {OrganizationSBT} from "../../src/cit_agent/OrganizationSBT.sol";
+import {AgentSBT} from "../../src/cit_agent/AgentSBT.sol";
+import {GuardianCancellerV2} from "../../src/genesis/GuardianCancellerV2.sol";
 
 /// @title TOK1B block-0 INTEGRATION test (GEN-S1 N1-3 part 2; internal audit A2C-03, P1)
 /// @notice The block-0 contracts were each tested against stand-ins of the others. This test
@@ -139,7 +148,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.rootGrace = GRACE;
         p.stakingRewardPeriodSeconds = REWARD_PERIOD;
         p.teamVestingStart = VEST_START;
-        string[16] memory labels = [
+        string[18] memory labels = [
             "RESERVE_A",
             "RESERVE_B",
             "RESERVE_C",
@@ -149,6 +158,8 @@ contract Tok1bBlock0IntegrationTest is Test {
             "role:Orchestrator",
             "role:InitialAttestor",
             "role:PaymasterOwner",
+            "role:FLCoordinator",
+            "role:FLCommitter",
             "producer:0",
             "producer:1",
             "producer:2",
@@ -157,14 +168,14 @@ contract Tok1bBlock0IntegrationTest is Test {
             "producer:5",
             "producer:6"
         ];
-        p.holders = new Tok1bCeremony.Holder[](16);
+        p.holders = new Tok1bCeremony.Holder[](18);
         p.paymasterSponsorPkHash = keccak256("test sponsor key");
         p.paymasterMaxCostPerOp = 1 ether;
         p.paymasterDeposit = PM_DEPOSIT;
         p.floorMin = FLOOR_SENTINEL;
         p.membershipMode = 1;
         p.floorMax = FLOOR_SENTINEL * 2;
-        for (uint256 i; i < 16; ++i) {
+        for (uint256 i; i < 18; ++i) {
             p.holders[i] = Tok1bCeremony.Holder(labels[i], keccak256(bytes(labels[i])), _holderConfig(labels[i]));
         }
     }
@@ -175,7 +186,11 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// hashes only.
     function _holderConfig(string memory label) internal pure returns (PQAccount.Config memory c) {
         c = _fiveConfig(label);
-        if (keccak256(bytes(label)) == keccak256("role:InitialAttestor")) c = _oneSigner(c);
+        bytes32 h = keccak256(bytes(label));
+        // role:InitialAttestor and the FL roles (CUTOVER G-16, citrate-pqc#31) are 1-of-1.
+        if (h == keccak256("role:InitialAttestor") || h == keccak256("role:FLCoordinator") || h == keccak256("role:FLCommitter")) {
+            c = _oneSigner(c);
+        }
     }
 
     /// `c` cut to its first hybrid signer pair, threshold 1 (guardians unchanged).
@@ -996,8 +1011,8 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// block 0, governed by the SbtGovernor, the guardian seat is role:Guardian.
     function test_09j_theV060PhaseHasNoClassicalOwner() public {
         if (!_ready()) return;
-        address[6] memory va = Tok1bCeremony.v060Addresses(run);
-        for (uint256 i; i < 6; ++i) {
+        address[] memory va = Tok1bCeremony.v060Addresses(run);
+        for (uint256 i; i < va.length; ++i) {
             assertGt(va[i].code.length, 0, Tok1bCeremony.v060Names()[i]);
             assertTrue(Tok1bBlock0Book.isKept(Tok1bCeremony.v060Names()[i], Tok1bBlock0Book.PROFILE_FINAL));
         }
@@ -1017,8 +1032,8 @@ contract Tok1bBlock0IntegrationTest is Test {
         if (!_ready()) return;
         Tok1bCeremony.Params memory p = _params();
         PQAccountFactory f = PQAccountFactory(run.pqFactory);
-        for (uint256 k = 9; k < 16; ++k) {
-            assertEq(p.holders[k].label, string.concat("producer:", vm.toString(k - 9)));
+        for (uint256 k = 11; k < 18; ++k) {
+            assertEq(p.holders[k].label, string.concat("producer:", vm.toString(k - 11)));
             assertEq(run.holders[k], f.getAddress(p.holders[k].config, p.holders[k].userSalt));
             assertGt(run.holders[k].code.length, 0, "a coinbase with code (E-6: rewards are credited)");
             assertEq(run.holders[k].balance, 0, "unfunded at genesis");
@@ -1179,7 +1194,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         Tok1bCeremony.Params memory p = _params();
         Tok1bGenesisCheck.Result memory res = _checkCut(p);
         assertEq(res.failed, "", "the soak cut: attestor 1-of-1, every other holder 3-of-5");
-        assertGe(res.checks, 153 + 16 + 3, "a shape check per holder (16) + the attestor checks (3)");
+        assertGe(res.checks, 153 + 18 + 3, "a shape check per holder (18) + the attestor checks (3)");
         // The attestor at 3-of-5: refused (its shape is exact).
         p = _params();
         p.holders[7].config = _fiveConfig("role:InitialAttestor");
@@ -1187,7 +1202,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(vm.contains(res.failed, "holder.role:InitialAttestor.shape"), res.failed);
         assertTrue(vm.contains(res.failed, "attestor.config"), res.failed);
         // Any other holder below 3-of-5: refused by name.
-        uint256[4] memory others = [uint256(0), 4, 8, 15]; // RESERVE_A, role:Guardian, role:PaymasterOwner, producer:6
+        uint256[4] memory others = [uint256(0), 4, 8, 17]; // RESERVE_A, role:Guardian, role:PaymasterOwner, producer:6
         for (uint256 k; k < others.length; ++k) {
             p = _params();
             p.holders[others[k]].config = _oneSigner(p.holders[others[k]].config);
@@ -1236,23 +1251,88 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(vm.contains(c.run(i).failed, "attestor.registered"), "an inactive attestor is refused");
     }
 
+    /// Owner round 8 (2026-12-09T16:55:19Z) + lead decisions: every V060 contract is in the soak
+    /// block 0. The six that were excluded get ceremony phases; their governance routes through an
+    /// OZ TimelockController (proposer = executor = SbtGovernor, canceller = GuardianCancellerV2
+    /// only, no admin, delay = the governance timelock); FederatedRoundLedger (CUTOVER G-7),
+    /// GuardianRecoveryModule v1, OrganizationSBT and AgentSBT are their block-0 dependencies.
+    function test_09o_theRound8PhaseIsWiredWithoutAPlainOwner() public {
+        if (!_ready()) return;
+        TimelockController tl = TimelockController(payable(_bookAt(run, "GovernanceTimelock")));
+        address canceller = _bookAt(run, "GuardianCancellerV2");
+        assertGt(address(tl).code.length, 0, "GovernanceTimelock in block 0");
+        assertEq(tl.getMinDelay(), E.GOVERNANCE_TIMELOCK_SECONDS, "minDelay = the governance timelock");
+        assertTrue(tl.hasRole(tl.PROPOSER_ROLE(), address(gov)), "proposer = SbtGovernor");
+        assertTrue(tl.hasRole(tl.EXECUTOR_ROLE(), address(gov)), "executor = SbtGovernor");
+        assertTrue(tl.hasRole(tl.CANCELLER_ROLE(), canceller), "canceller = GuardianCancellerV2");
+        assertFalse(tl.hasRole(tl.CANCELLER_ROLE(), address(gov)), "the governor is not a canceller");
+        assertFalse(tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), deployer), "no admin: the deployer renounced");
+        assertFalse(tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), address(gov)), "no admin: not the governor");
+        assertTrue(tl.hasRole(tl.DEFAULT_ADMIN_ROLE(), address(tl)), "self-administered only");
+        GuardianCancellerV2 gc = GuardianCancellerV2(canceller);
+        assertEq(gc.governanceTimelock(), address(tl));
+        assertEq(gc.guardian(), guardian, "guardian = role:Guardian");
+        assertEq(gc.providerRegistry(), run.providerRegistry);
+        address frl = _bookAt(run, "FederatedRoundLedger");
+        assertGt(frl.code.length, 0, "FederatedRoundLedger in block 0 (CUTOVER G-7)");
+        FLRoundVerifier flv = FLRoundVerifier(_bookAt(run, "FLRoundVerifier"));
+        assertEq(address(flv.frl()), frl);
+        WorkMarket wm = WorkMarket(payable(_bookAt(run, "WorkMarket")));
+        assertEq(wm.governance(), address(tl), "WorkMarket governance = the TimelockController");
+        assertEq(wm.guardian(), guardian);
+        assertEq(wm.slashSink(), address(treasury), "slashSink = Treasury");
+        assertTrue(wm.verifierAllowed(address(flv)) && wm.verifierAllowed(run.taskVerifier));
+        assertEq(uint256(wm.defaultCoordinatorBond()), 1_000 ether);
+        assertEq(uint256(wm.minCoordinatorBond()), 100 ether);
+        assertEq(uint256(wm.minJoinBond()), 10 ether);
+        address v1 = _bookAt(run, "GuardianRecoveryModule");
+        assertGt(v1.code.length, 0);
+        assertEq(address(GuardianRecoveryModuleV2(_bookAt(run, "GuardianRecoveryModuleV2")).v1()), v1);
+        OrganizationSBT orgs = OrganizationSBT(_bookAt(run, "OrganizationSBT"));
+        AgentSBT agents = AgentSBT(_bookAt(run, "AgentSBT"));
+        assertEq(orgs.owner(), address(tl), "OrganizationSBT owner = the TimelockController");
+        assertEq(agents.owner(), address(tl), "AgentSBT owner = the TimelockController");
+        assertEq(address(agents.orgContract()), address(orgs));
+        assertEq(address(agents.memberSbt()), run.memberSbt);
+        OrgBudgets ob = OrgBudgets(_bookAt(run, "OrgBudgets"));
+        assertEq(ob.governance(), address(tl));
+        assertEq(address(ob.orgs()), address(orgs));
+        assertEq(address(WorkAttestations(_bookAt(run, "WorkAttestations")).agents()), address(agents));
+        // The FL roles (CUTOVER G-16): committed 1-of-1 PQAccounts, unfunded, no admin anywhere.
+        for (uint256 k = 9; k < 11; ++k) {
+            assertGt(run.holders[k].code.length, 0, "FL role PQAccount");
+            assertEq(run.holders[k].balance, 0);
+            assertFalse(tl.hasRole(tl.PROPOSER_ROLE(), run.holders[k]));
+        }
+    }
+
     /// The ceremony book's names and addresses (the TOK1B phase + the deployable V060 phase).
     function _bookNames(Tok1bCeremony.Run memory) internal pure returns (string[] memory n) {
         string[19] memory a = Tok1bCeremony.names();
-        string[6] memory v = Tok1bCeremony.v060Names();
-        n = new string[](25);
-        for (uint256 i; i < 25; ++i) {
+        string[] memory v = Tok1bCeremony.v060Names();
+        n = new string[](19 + v.length);
+        for (uint256 i; i < n.length; ++i) {
             n[i] = i < 19 ? a[i] : v[i - 19];
         }
     }
 
     function _bookAddrs(Tok1bCeremony.Run memory r) internal pure returns (address[] memory x) {
         address[19] memory a = Tok1bCeremony.addresses(r);
-        address[6] memory v = Tok1bCeremony.v060Addresses(r);
-        x = new address[](25);
-        for (uint256 i; i < 25; ++i) {
+        address[] memory v = Tok1bCeremony.v060Addresses(r);
+        x = new address[](19 + v.length);
+        for (uint256 i; i < x.length; ++i) {
             x[i] = i < 19 ? a[i] : v[i - 19];
         }
+    }
+
+    /// The book address of `name` in this ceremony (address(0) when it is not booked).
+    function _bookAt(Tok1bCeremony.Run memory r, string memory name) internal pure returns (address) {
+        string[] memory n = _bookNames(r);
+        address[] memory a = _bookAddrs(r);
+        for (uint256 i; i < n.length; ++i) {
+            if (keccak256(bytes(n[i])) == keccak256(bytes(name))) return a[i];
+        }
+        return address(0);
     }
 
     /// The code accounts an allocation of this ceremony carries: the book, every committed
@@ -1266,38 +1346,27 @@ contract Tok1bBlock0IntegrationTest is Test {
         c[k] = Tok1bBlock0Book.ARACHNID;
     }
 
-    /// Lead decision 2026-12-09T09:18Z item 1: the SOAK keep list is the FINAL list without the
-    /// six V060 contracts that have no ceremony phase; the profile is explicit, never inferred.
+    /// Owner round 8 (2026-12-09T16:55:19Z; supersedes the 09:18Z exclusion): the soak block 0
+    /// is the full system, soak == final (36 names); the profile stays explicit, never inferred.
     function test_10i_theSoakAndFinalKeepLists() public {
         string[] memory fin = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_FINAL);
         string[] memory soak = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_SOAK);
-        assertEq(fin.length, 31);
-        assertEq(soak.length, 25);
-        string[6] memory six =
-            ["FLRoundVerifier", "WorkMarket", "WorkAttestations", "GuardianRecoveryModuleV2", "OrgBudgets", "GuardianCancellerV2"];
-        for (uint256 i; i < 6; ++i) {
-            assertTrue(Tok1bBlock0Book.isSoakExcluded(six[i]), six[i]);
-            assertTrue(Tok1bBlock0Book.isKept(six[i], Tok1bBlock0Book.PROFILE_FINAL), six[i]);
-            assertFalse(Tok1bBlock0Book.isKept(six[i], Tok1bBlock0Book.PROFILE_SOAK), six[i]);
+        assertEq(fin.length, 36);
+        assertEq(soak.length, 36);
+        for (uint256 i; i < fin.length; ++i) {
+            assertEq(soak[i], fin[i]);
+            assertFalse(Tok1bBlock0Book.isSoakExcluded(fin[i]), fin[i]);
         }
         assertEq(Tok1bBlock0Book.profileOf("soak"), Tok1bBlock0Book.PROFILE_SOAK);
         assertEq(Tok1bBlock0Book.profileOf("final"), Tok1bBlock0Book.PROFILE_FINAL);
-        // The ceremony's 25-name book is exactly the soak list, and short under final.
+        // The ceremony's book is the whole list under either profile.
         string[] memory n = _bookNames(run);
         address[] memory a = new address[](n.length);
         for (uint256 i; i < n.length; ++i) {
             a[i] = _stand(300 + i);
         }
         assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_SOAK), "", "the soak book");
-        assertEq(
-            Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "missing from block 0: WorkMarket"
-        );
-        // The full list under soak: the first excluded name is refused.
-        (string[] memory fn, address[] memory fa) = _fullSet();
-        assertEq(
-            Tok1bBlock0Book.checkCodeSet(fn, fa, Tok1bBlock0Book.PROFILE_SOAK),
-            "excluded from the soak block 0: WorkMarket"
-        );
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "", "the final book");
     }
 
     function profileOfExt(string memory name) external pure returns (uint8) {
@@ -1320,13 +1389,10 @@ contract Tok1bBlock0IntegrationTest is Test {
         string memory book = script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_SOAK);
         assertEq(vm.parseJsonString(book, ".genesis.keepProfile"), "soak");
         _assertCoreShape(book);
-        vm.expectRevert(bytes("book: missing from block 0: WorkMarket"));
-        script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_FINAL);
-        string[] memory n = new string[](1);
-        address[] memory a = new address[](1);
-        (n[0], a[0]) = ("OrgBudgets", _stand(7));
-        vm.expectRevert(bytes("book: excluded from the soak block 0: OrgBudgets"));
-        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_SOAK);
+        // Owner round 8: the same 36-name book under final (soak == final).
+        string memory fin = script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_FINAL);
+        assertEq(vm.parseJsonString(fin, ".genesis.keepProfile"), "final");
+        assertEq(vm.parseJsonKeys(fin, ".contracts").length, 36);
     }
 
     /// The deploy script reads TOK1B_KEEP_PROFILE (no default) and refuses a profile this
@@ -1336,8 +1402,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.setEnv("TOK1B_KEEP_PROFILE", "soak");
         assertEq(script.keepProfile(), Tok1bBlock0Book.PROFILE_SOAK);
         vm.setEnv("TOK1B_KEEP_PROFILE", "final");
-        vm.expectRevert(bytes("TOK1B_KEEP_PROFILE=final: no ceremony phase for WorkMarket (lead 2026-12-09T09:18Z)"));
-        script.keepProfile();
+        assertEq(script.keepProfile(), Tok1bBlock0Book.PROFILE_FINAL, "every name has a ceremony phase (round 8)");
         vm.setEnv("TOK1B_KEEP_PROFILE", "auto");
         vm.expectRevert(bytes(Tok1bBlock0Book.PROFILE_REQUIRED));
         script.keepProfile();
@@ -1368,10 +1433,10 @@ contract Tok1bBlock0IntegrationTest is Test {
         }
     }
 
-    /// GenesisCheck asserts the six ABSENT from a soak block 0 (not booked, and no code account
-    /// outside the book, the committed PQAccounts and the Arachnid factory), the book equal to
-    /// the profile's list, and the profile itself.
-    function test_09l_genesisCheckAssertsTheSixAbsentFromTheSoak() public {
+    /// GenesisCheck asserts the book equals the profile's list (owner round 8: the full list in the
+    /// soak too), that no code account lies outside the book, the committed PQAccounts and the
+    /// Arachnid factory, and the profile itself.
+    function test_09l_genesisCheckAssertsTheKeepProfile() public {
         if (!_ready()) return;
         _clearPrecompileMocks();
         Tok1bCeremony.Params memory p = _params();
@@ -1398,16 +1463,18 @@ contract Tok1bBlock0IntegrationTest is Test {
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "the soak block 0");
         uint256 base = r.checks;
-        // Booking one of the six: refused by name and by the set check.
-        string[] memory n = new string[](26);
-        address[] memory a = new address[](26);
-        for (uint256 k; k < 25; ++k) {
-            (n[k], a[k]) = (i.bookNames[k], i.bookAddrs[k]);
+        // A soak book short of one round-8 contract: refused by the set check.
+        uint256 m = i.bookNames.length - 1;
+        string[] memory n = new string[](m);
+        address[] memory a = new address[](m);
+        uint256 w;
+        for (uint256 k; k < i.bookNames.length; ++k) {
+            if (keccak256(bytes(i.bookNames[k])) == keccak256("WorkAttestations")) continue;
+            (n[w], a[w]) = (i.bookNames[k], i.bookAddrs[k]);
+            ++w;
         }
-        (n[25], a[25]) = ("WorkAttestations", _stand(41));
         (i.bookNames, i.bookAddrs) = (n, a);
         r = c.run(i);
-        assertTrue(vm.contains(r.failed, "keep.soak.absent WorkAttestations"), r.failed);
         assertTrue(vm.contains(r.failed, "keep.book"), r.failed);
         assertEq(r.checks, base, "the same checks run");
         // Code outside the book (an unbooked contract at any address): refused.
@@ -1419,11 +1486,11 @@ contract Tok1bBlock0IntegrationTest is Test {
         i.codeAccounts = more;
         r = c.run(i);
         assertTrue(vm.contains(r.failed, "keep.codeAccounts"), r.failed);
-        // The final profile on this book, and a profile that is neither.
+        // The final profile on this book passes too (soak == final), a profile that is neither not.
         i.codeAccounts = code;
         i.keepProfile = Tok1bBlock0Book.PROFILE_FINAL;
         r = c.run(i);
-        assertTrue(vm.contains(r.failed, "keep.book"), r.failed);
+        assertEq(r.failed, "", "soak == final");
         i.keepProfile = 0;
         r = c.run(i);
         assertTrue(vm.contains(r.failed, "keep.profile"), r.failed);
@@ -1506,9 +1573,9 @@ contract Tok1bBlock0IntegrationTest is Test {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
         }
         assertFalse(vm.keyExistsJson(book, ".contracts.SemaphoreVerifier"), "no Semaphore verifier (ADR G1)");
-        assertEq(vm.parseJsonKeys(book, ".contracts").length, 25, "the TOK1B set (19) + the deployable V060 phase (6)");
-        string[6] memory vn = Tok1bCeremony.v060Names();
-        address[6] memory va = Tok1bCeremony.v060Addresses(run);
+        assertEq(vm.parseJsonKeys(book, ".contracts").length, 36, "the TOK1B set (19) + the V060 phase (17, owner round 8)");
+        string[] memory vn = Tok1bCeremony.v060Names();
+        address[] memory va = Tok1bCeremony.v060Addresses(run);
         for (uint256 i; i < vn.length; ++i) {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", vn[i])), va[i], vn[i]);
         }
@@ -1609,7 +1676,11 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// ModelRegistry + InferenceRouter (lead decision 08:04Z), read from the specs themselves.
     function test_11a_theKeepListIsTheLeadDecision() public pure {
         string[] memory k = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_FINAL);
-        assertEq(k.length, 31, "19 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
+        assertEq(k.length, 36, "19 TOK1B + 10 V060 + ModelRegistry + InferenceRouter + 5 round-8 dependencies (= core tok1b::KEEP_LIST)");
+        string[5] memory r8 = ["GovernanceTimelock", "FederatedRoundLedger", "GuardianRecoveryModule", "OrganizationSBT", "AgentSBT"];
+        for (uint256 i; i < r8.length; ++i) {
+            assertTrue(Tok1bBlock0Book.isKept(r8[i], Tok1bBlock0Book.PROFILE_FINAL), r8[i]);
+        }
         string[19] memory phase = Tok1bCeremony.names();
         for (uint256 i; i < phase.length; ++i) {
             assertTrue(Tok1bBlock0Book.isKept(phase[i], Tok1bBlock0Book.PROFILE_FINAL), phase[i]);

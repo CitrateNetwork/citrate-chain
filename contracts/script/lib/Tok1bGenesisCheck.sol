@@ -120,8 +120,8 @@ contract Tok1bGenesisCheck {
         for (uint256 k; k < n.length; ++k) {
             _c(r, _has(a[k]), string.concat("book.", n[k]));
         }
-        string[6] memory vn = Tok1bCeremony.v060Names();
-        address[6] memory va = Tok1bCeremony.v060Addresses(b);
+        string[] memory vn = Tok1bCeremony.v060Names();
+        address[] memory va = Tok1bCeremony.v060Addresses(b);
         for (uint256 k; k < vn.length; ++k) {
             _c(r, _has(va[k]), string.concat("book.", vn[k]));
         }
@@ -371,12 +371,12 @@ contract Tok1bGenesisCheck {
     function _exclusive(Result memory r, Input memory i) private view {
         Tok1bCeremony.Run memory b = i.run;
         address[19] memory a = Tok1bCeremony.addresses(b);
-        address[6] memory va = Tok1bCeremony.v060Addresses(b);
-        address[] memory actors = new address[](b.holders.length + 19 + 6 + 3);
+        address[] memory va = Tok1bCeremony.v060Addresses(b);
+        address[] memory actors = new address[](b.holders.length + 19 + va.length + 3);
         uint256 k;
         for (uint256 j; j < b.holders.length; ++j) actors[k++] = b.holders[j];
         for (uint256 j; j < 19; ++j) actors[k++] = a[j];
-        for (uint256 j; j < 6; ++j) actors[k++] = va[j];
+        for (uint256 j; j < va.length; ++j) actors[k++] = va[j];
         actors[k++] = i.ceremonyDeployer;
         actors[k++] = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
         actors[k++] = b.pqFactory;
