@@ -14,6 +14,7 @@
 //     released at most its allocation;
 //   * a devnet-shaped run of 2,000 blocks two seconds apart (the soak block time);
 //   * the pool holder named as a coinbase neither mints nor halts the chain;
+//   * a coinbase without code keeps its share in the pool (owner R6.9): no debit, no payout;
 //   * a TOK1B genesis with no emission rule installed never falls back to the legacy minting
 //     settlement, and a node refuses to start on a TOK1B genesis without an emission profile.
 //
@@ -281,6 +282,11 @@ fn check_supply(e: &Executor, at: &str) {
         cap() - allocation(),
         "{at}: settlement touched another bucket"
     );
+    // Owner R6.9 (lead decision 2026-12-09): an address that may not hold SALT (no code, not
+    // an exempt address) is never paid; its share stays in the pool.
+    for a in EOAS {
+        assert_eq!(balance(e, a), 0, "{at}: a codeless coinbase was paid");
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -515,4 +521,29 @@ fn a_tok1b_genesis_never_credits_a_legacy_basic_reward() {
         &[(Address(EOAS[0]), U256::zero())],
     ))
     .expect("a zero credit mints nothing");
+}
+
+/// Owner R6.9 (lead decision 2026-12-09): a coinbase that may not hold SALT (no code, not an
+/// exempt address) is never paid. Its consensus share is never debited from the pool: the
+/// pool balance, the paid-out total and the tracked supply all keep their no-payout values,
+/// and the share is recorded as forfeited.
+#[test]
+fn a_codeless_coinbase_keeps_its_share_in_the_pool() {
+    let _l = lock();
+    let _r = Reset;
+    install(None);
+    let e = genesis_executor();
+    for height in 1..=12u64 {
+        settle_mergeset(&e, height, BETA_START + height * month(), &[EOAS[0]], &[])
+            .expect("a codeless coinbase does not reject the accepting block");
+        check_supply(&e, &format!("height {height}"));
+    }
+    assert_eq!(balance(&e, EOAS[0]), 0, "never paid");
+    assert_eq!(balance(&e, POOL), allocation(), "never debited");
+    assert_eq!(slot_value(&e, slot::PAID_OUT), Some(0), "nothing paid out");
+    assert_eq!(slot_value(&e, slot::TRACKED_SUPPLY), Some(cap()));
+    assert!(
+        slot_value(&e, slot::FORFEITED).unwrap_or(0) > 0,
+        "the share was released and kept as forfeited"
+    );
 }
