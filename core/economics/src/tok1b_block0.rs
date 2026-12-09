@@ -336,6 +336,19 @@ pub const TEAM_VESTING_BENEFICIARY_LABEL: &str = "beneficiary:TeamVesting";
 /// address, pinned clone, stored config == committed config, distinct co-signers). The book's
 /// `immutables` bind the role words to them by label (`pq_account`), and GenesisCheck asserts
 /// each role binding in the contracts' state.
+/// The `pq_accounts` labels of the seven producer coinbases (owner round 7 item 8a): one factory
+/// hybrid PQAccount per producer, the label carrying the producer index. Unfunded and validated
+/// like the roles; the tables name them by index for the node's coinbase configuration.
+pub const PRODUCER_LABELS: [&str; 7] = [
+    "producer:0",
+    "producer:1",
+    "producer:2",
+    "producer:3",
+    "producer:4",
+    "producer:5",
+    "producer:6",
+];
+
 pub const ROLE_LABELS: [&str; 4] = [
     "role:Guardian",
     "role:Emergency",

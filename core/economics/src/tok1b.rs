@@ -342,13 +342,11 @@ fn config_from_alloc_pinned(
 
     // Committed PQAccounts that hold no SALT: a protocol contract's beneficiary (code accounts
     // allowed in block 0, checked by PQ-HOLDERS).
-    let beneficiary_labels = [
-        crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL,
-        crate::tok1b_block0::ROLE_LABELS[0],
-        crate::tok1b_block0::ROLE_LABELS[1],
-        crate::tok1b_block0::ROLE_LABELS[2],
-        crate::tok1b_block0::ROLE_LABELS[3],
-    ];
+    let beneficiary_labels: Vec<&str> =
+        std::iter::once(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL)
+            .chain(crate::tok1b_block0::ROLE_LABELS.iter().copied())
+            .chain(crate::tok1b_block0::PRODUCER_LABELS.iter().copied())
+            .collect();
     let mut holder_set: HashSet<Address> = holders.keys().copied().collect();
     for (a, e) in &f.pq_accounts {
         if beneficiary_labels.contains(&e.label.as_str()) {
@@ -827,12 +825,25 @@ fn genesis_tables_pinned(
     let cfg = config_from_alloc_pinned(alloc_json, pins)?;
     let f: AllocFile =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
-    crate::tok1b_pq::genesis_tables(
+    let mut coinbases = Vec::with_capacity(crate::tok1b_block0::PRODUCER_LABELS.len());
+    for label in crate::tok1b_block0::PRODUCER_LABELS {
+        let at = f
+            .pq_accounts
+            .iter()
+            .find(|(_, e)| e.label == label)
+            .map(|(a, _)| address(a))
+            .transpose()?
+            .ok_or_else(|| invalid(format!("no {label} coinbase PQAccount")))?;
+        coinbases.push(at.0);
+    }
+    let mut t = crate::tok1b_pq::genesis_tables(
         cfg.chain_id,
         genesis_hash,
         &f.contracts,
         EMISSION_POOL_ADDRESS.0,
-    )
+    )?;
+    t.producer_coinbases = coinbases;
+    Ok(t)
 }
 
 /// keccak256 of the vendored SemaphoreVerifier's runtime code, compiled with the deploy
@@ -4052,9 +4063,13 @@ mod tests {
         let labels = crate::tok1b_block0::PRODUCER_LABELS;
         assert_eq!(labels.len(), 7);
         for (i, l) in labels.iter().enumerate() {
-            assert_eq!(*l, format!("producer:{i}"), "the label carries the producer index");
+            assert_eq!(
+                *l,
+                format!("producer:{i}"),
+                "the label carries the producer index"
+            );
         }
-        let v = fixture();
+        let v = with_registry_and_sbt();
         build(&v).expect("seven producer coinbases");
         // The tables name them by producer index, for the node's coinbase config.
         let t = genesis_tables_pinned(&v.to_string(), [7u8; 32], &pins()).expect("tables");
@@ -4072,7 +4087,14 @@ mod tests {
         let at = role_at(&v, "producer:0");
         acct_mut(&mut v, &at)["balance"] = json!("0x1");
         let t = holder_of(&v, "TREASURY");
-        let tb = U256::from_str_radix(acct_mut(&mut v, &t)["balance"].as_str().expect("b").trim_start_matches("0x"), 16).expect("u");
+        let tb = U256::from_str_radix(
+            acct_mut(&mut v, &t)["balance"]
+                .as_str()
+                .expect("b")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("u");
         acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
         assert!(build(&v).is_err(), "a funded producer coinbase is refused");
     }
