@@ -64,6 +64,11 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         p.holders = holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
     }
 
+    /// TOK1B_KEEP_PROFILE: "soak" or "final", no default (lead decision 2026-12-09T09:18Z item 1).
+    function keepProfile() public view returns (uint8) {
+        return Tok1bBlock0Book.profileOf(vm.envString("TOK1B_KEEP_PROFILE"));
+    }
+
     /// The committed holder configs from the K3 roster file (public halves only).
     function holdersFrom(string memory json) public view returns (Tok1bCeremony.Holder[] memory h) {
         // Foundry JSONPath has neither `.length` nor multi-value wildcards: probe the indices.
@@ -100,13 +105,13 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         vm.stopBroadcast();
         require(bytes(r.failure).length == 0, string.concat("TOK1B ceremony stopped: ", r.failure));
         require(p.ceremonyDeployer.balance == 0, "the ceremony deployer still holds SALT (run the devnet at gas price 0)");
-        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r));
+        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r, Tok1bBlock0Book.PROFILE_SOAK));
         _writeBook("TOK1B_HOLDERS_OUT", holdersJson(p, r));
     }
 
     /// The TOK1B phase book: every phase contract present (a missing one is refused: the
     /// ceremony did not complete).
-    function bookJson(address deployer, Tok1bCeremony.Run memory r) public view returns (string memory) {
+    function bookJson(address deployer, Tok1bCeremony.Run memory r, uint8 profile) public view returns (string memory) {
         uint256 k = Tok1bCeremony.PHASE_COUNT;
         uint256 v = Tok1bCeremony.V060_PHASE_COUNT;
         string[19] memory n = Tok1bCeremony.names();
@@ -120,7 +125,7 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
             require(ad != address(0) && ad.code.length != 0, string.concat("book: ", nm, " is absent"));
             (names[i], addrs[i]) = (nm, ad);
         }
-        return canonicalBookJson(deployer, names, addrs);
+        return canonicalBookJson(deployer, names, addrs, profile);
     }
 
     /// label -> factory-created holder address (the alloc step's pq_accounts and buckets).
@@ -142,7 +147,7 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     /// contracts passed are written: an absent contract is ABSENT, never a zero address. Every
     /// entry must be on the block-0 keep list, non-zero and have code. genesisHash is absent
     /// until N1-4 computes it.
-    function canonicalBookJson(address deployer, string[] memory names, address[] memory addrs)
+    function canonicalBookJson(address deployer, string[] memory names, address[] memory addrs, uint8 profile)
         public
         view
         returns (string memory json)
@@ -151,7 +156,7 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         require(deployer != address(0), "book: zero deployer");
         string memory body = "";
         for (uint256 i; i < names.length; ++i) {
-            string memory e = Tok1bBlock0Book.checkEntry(names[i], addrs[i]);
+            string memory e = Tok1bBlock0Book.checkEntry(names[i], addrs[i], profile);
             require(bytes(e).length == 0, string.concat("book: ", e));
             for (uint256 j; j < i; ++j) {
                 require(keccak256(bytes(names[i])) != keccak256(bytes(names[j])), string.concat("book: listed twice: ", names[i]));

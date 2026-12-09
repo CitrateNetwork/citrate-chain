@@ -69,6 +69,13 @@ contract Tok1bGenesisCheck {
         /// The book's block-0 timestamp and the planned go time (GENESIS-NODE T-1).
         uint64 genesisTimestamp;
         uint64 goTime;
+        /// The book's keep profile (Tok1bBlock0Book.PROFILE_SOAK / PROFILE_FINAL; lead decision
+        /// 2026-12-09T09:18Z item 1), its names and addresses (every `contracts` entry).
+        uint8 keepProfile;
+        string[] bookNames;
+        address[] bookAddrs;
+        /// Every account with code in the allocation (read with checkBalances).
+        address[] codeAccounts;
     }
 
     struct Result {

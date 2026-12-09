@@ -859,7 +859,11 @@ contract Tok1bBlock0IntegrationTest is Test {
             membershipMode: 1,
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
-            goTime: uint64(block.timestamp) + 1 hours
+            goTime: uint64(block.timestamp) + 1 hours,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "the policy holds");
@@ -955,7 +959,11 @@ contract Tok1bBlock0IntegrationTest is Test {
             membershipMode: 2,
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
-            goTime: uint64(block.timestamp) + 1 hours
+            goTime: uint64(block.timestamp) + 1 hours,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(r2),
+            bookAddrs: _bookAddrs(r2),
+            codeAccounts: _codeAccounts(r2)
         });
         Tok1bGenesisCheck.Result memory res = c.run(i);
         assertEq(res.failed, "", "GenesisCheck passes on the fallback cut");
@@ -974,7 +982,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         address[6] memory va = Tok1bCeremony.v060Addresses(run);
         for (uint256 i; i < 6; ++i) {
             assertGt(va[i].code.length, 0, Tok1bCeremony.v060Names()[i]);
-            assertTrue(Tok1bBlock0Book.isKept(Tok1bCeremony.v060Names()[i]));
+            assertTrue(Tok1bBlock0Book.isKept(Tok1bCeremony.v060Names()[i], Tok1bBlock0Book.PROFILE_FINAL));
         }
         ProviderRegistry pr = ProviderRegistry(run.providerRegistry);
         assertEq(pr.governance(), address(gov));
@@ -1006,7 +1014,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(run.entryPoint.balance, PM_DEPOSIT, "the EntryPoint holds exactly D");
         assertEq(pm.sponsorPkHash(), keccak256("test sponsor key"));
         assertEq(Tok1bCeremony.addresses(run)[15], run.paymaster, "booked as Paymaster");
-        assertTrue(Tok1bBlock0Book.isKept("Paymaster"));
+        assertTrue(Tok1bBlock0Book.isKept("Paymaster", Tok1bBlock0Book.PROFILE_FINAL));
     }
 
     /// Lead decision D7: the owner's floor bounds are GovernedParameters' emission.topup_trigger_floor,
@@ -1056,7 +1064,11 @@ contract Tok1bBlock0IntegrationTest is Test {
             membershipMode: 1,
             paymasterDeposit: PM_DEPOSIT,
             genesisTimestamp: uint64(block.timestamp),
-            goTime: uint64(block.timestamp) + 1 hours
+            goTime: uint64(block.timestamp) + 1 hours,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         emit log_named_uint("genesischeck.checks", r.checks); // the step 22b minimum tracks this
@@ -1103,12 +1115,205 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.etch(a, hex"00");
     }
 
+    /// The ceremony book's names and addresses (the TOK1B phase + the deployable V060 phase).
+    function _bookNames(Tok1bCeremony.Run memory) internal pure returns (string[] memory n) {
+        string[19] memory a = Tok1bCeremony.names();
+        string[6] memory v = Tok1bCeremony.v060Names();
+        n = new string[](25);
+        for (uint256 i; i < 25; ++i) {
+            n[i] = i < 19 ? a[i] : v[i - 19];
+        }
+    }
+
+    function _bookAddrs(Tok1bCeremony.Run memory r) internal pure returns (address[] memory x) {
+        address[19] memory a = Tok1bCeremony.addresses(r);
+        address[6] memory v = Tok1bCeremony.v060Addresses(r);
+        x = new address[](25);
+        for (uint256 i; i < 25; ++i) {
+            x[i] = i < 19 ? a[i] : v[i - 19];
+        }
+    }
+
+    /// The code accounts an allocation of this ceremony carries: the book, every committed
+    /// PQAccount, the Arachnid factory.
+    function _codeAccounts(Tok1bCeremony.Run memory r) internal pure returns (address[] memory c) {
+        address[] memory b = _bookAddrs(r);
+        c = new address[](b.length + r.holders.length + 1);
+        uint256 k;
+        for (uint256 i; i < b.length; ++i) c[k++] = b[i];
+        for (uint256 i; i < r.holders.length; ++i) c[k++] = r.holders[i];
+        c[k] = Tok1bBlock0Book.ARACHNID;
+    }
+
+    /// Lead decision 2026-12-09T09:18Z item 1: the SOAK keep list is the FINAL list without the
+    /// six V060 contracts that have no ceremony phase; the profile is explicit, never inferred.
+    function test_10i_theSoakAndFinalKeepLists() public {
+        string[] memory fin = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_FINAL);
+        string[] memory soak = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_SOAK);
+        assertEq(fin.length, 31);
+        assertEq(soak.length, 25);
+        string[6] memory six =
+            ["FLRoundVerifier", "WorkMarket", "WorkAttestations", "GuardianRecoveryModuleV2", "OrgBudgets", "GuardianCancellerV2"];
+        for (uint256 i; i < 6; ++i) {
+            assertTrue(Tok1bBlock0Book.isSoakExcluded(six[i]), six[i]);
+            assertTrue(Tok1bBlock0Book.isKept(six[i], Tok1bBlock0Book.PROFILE_FINAL), six[i]);
+            assertFalse(Tok1bBlock0Book.isKept(six[i], Tok1bBlock0Book.PROFILE_SOAK), six[i]);
+        }
+        assertEq(Tok1bBlock0Book.profileOf("soak"), Tok1bBlock0Book.PROFILE_SOAK);
+        assertEq(Tok1bBlock0Book.profileOf("final"), Tok1bBlock0Book.PROFILE_FINAL);
+        // The ceremony's 25-name book is exactly the soak list, and short under final.
+        string[] memory n = _bookNames(run);
+        address[] memory a = new address[](n.length);
+        for (uint256 i; i < n.length; ++i) {
+            a[i] = _stand(300 + i);
+        }
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_SOAK), "", "the soak book");
+        assertEq(
+            Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "missing from block 0: WorkMarket"
+        );
+        // The full list under soak: the first excluded name is refused.
+        (string[] memory fn, address[] memory fa) = _fullSet();
+        assertEq(
+            Tok1bBlock0Book.checkCodeSet(fn, fa, Tok1bBlock0Book.PROFILE_SOAK),
+            "excluded from the soak block 0: WorkMarket"
+        );
+    }
+
+    function profileOfExt(string memory name) external pure returns (uint8) {
+        return Tok1bBlock0Book.profileOf(name);
+    }
+
+    function test_10i2_anyOtherProfileIsRefused() public {
+        string[4] memory bad = ["", "both", "SOAK", "rehearsal"];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.expectRevert(bytes(Tok1bBlock0Book.PROFILE_REQUIRED));
+            this.profileOfExt(bad[i]);
+        }
+    }
+
+    /// The ceremony book records its profile (genesis.keepProfile, core's book shape) and a
+    /// soak book never carries one of the six; a FINAL book cannot be cut from this ceremony.
+    function test_10j_theBookRecordsItsKeepProfile() public {
+        if (!_ready()) return;
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        string memory book = script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_SOAK);
+        assertEq(vm.parseJsonString(book, ".genesis.keepProfile"), "soak");
+        _assertCoreShape(book);
+        vm.expectRevert(bytes("book: missing from block 0: WorkMarket"));
+        script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_FINAL);
+        string[] memory n = new string[](1);
+        address[] memory a = new address[](1);
+        (n[0], a[0]) = ("OrgBudgets", _stand(7));
+        vm.expectRevert(bytes("book: excluded from the soak block 0: OrgBudgets"));
+        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_SOAK);
+    }
+
+    /// The deploy script reads TOK1B_KEEP_PROFILE (no default) and refuses a profile this
+    /// ceremony cannot cut before anything is deployed.
+    function test_10k_theScriptReadsTheKeepProfile() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        vm.setEnv("TOK1B_KEEP_PROFILE", "soak");
+        assertEq(script.keepProfile(), Tok1bBlock0Book.PROFILE_SOAK);
+        vm.setEnv("TOK1B_KEEP_PROFILE", "final");
+        vm.expectRevert(bytes("TOK1B_KEEP_PROFILE=final: no ceremony phase for WorkMarket (lead 2026-12-09T09:18Z)"));
+        script.keepProfile();
+        vm.setEnv("TOK1B_KEEP_PROFILE", "auto");
+        vm.expectRevert(bytes(Tok1bBlock0Book.PROFILE_REQUIRED));
+        script.keepProfile();
+    }
+
+    /// The GenesisCheck script reads the book's profile, names and addresses, and the code
+    /// accounts of the allocation.
+    function test_10l_theCheckScriptReadsTheBookAndTheCodeAccounts() public {
+        Tok1bGenesisCheckScript s = new Tok1bGenesisCheckScript();
+        string memory alloc = string.concat(
+            '{"accounts":[{"address":"0x00000000000000000000000000000000000000a1","balance":"0x0","nonce":1,"code":"0x6080"},',
+            '{"address":"0x00000000000000000000000000000000000000a2","balance":"0x2a","nonce":1},',
+            '{"address":"0x00000000000000000000000000000000000000a3","balance":"0x0","nonce":1,"code":"0x"},',
+            '{"address":"0x00000000000000000000000000000000000000a4","balance":"0x0","nonce":1,"code":"0x00"}]}'
+        );
+        address[] memory c = s.codeAccountsFrom(alloc);
+        assertEq(c.length, 2, "only accounts with code");
+        assertEq(c[0], address(0xa1));
+        assertEq(c[1], address(0xa4));
+        string memory book =
+            '{"contracts":{"Treasury":"0x00000000000000000000000000000000000000b1","Burner":"0x00000000000000000000000000000000000000b2"},"genesis":{"keepProfile":"soak"}}';
+        (uint8 profile, string[] memory n, address[] memory a) = s.keepFrom(book);
+        assertEq(profile, Tok1bBlock0Book.PROFILE_SOAK);
+        assertEq(n.length, 2);
+        assertEq(a.length, 2);
+        for (uint256 i; i < 2; ++i) {
+            assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
+        }
+    }
+
+    /// GenesisCheck asserts the six ABSENT from a soak block 0 (not booked, and no code account
+    /// outside the book, the committed PQAccounts and the Arachnid factory), the book equal to
+    /// the profile's list, and the profile itself.
+    function test_09l_genesisCheckAssertsTheSixAbsentFromTheSoak() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: false,
+            funded: new address[](0),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
+        });
+        Tok1bGenesisCheck.Result memory r = c.run(i);
+        assertEq(r.failed, "", "the soak block 0");
+        uint256 base = r.checks;
+        // Booking one of the six: refused by name and by the set check.
+        string[] memory n = new string[](26);
+        address[] memory a = new address[](26);
+        for (uint256 k; k < 25; ++k) {
+            (n[k], a[k]) = (i.bookNames[k], i.bookAddrs[k]);
+        }
+        (n[25], a[25]) = ("WorkAttestations", _stand(41));
+        (i.bookNames, i.bookAddrs) = (n, a);
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "keep.soak.absent WorkAttestations"), r.failed);
+        assertTrue(vm.contains(r.failed, "keep.book"), r.failed);
+        assertEq(r.checks, base, "the same checks run");
+        // Code outside the book (an unbooked contract at any address): refused.
+        (i.bookNames, i.bookAddrs) = (_bookNames(run), _bookAddrs(run));
+        address[] memory code = _codeAccounts(run);
+        address[] memory more = new address[](code.length + 1);
+        for (uint256 k; k < code.length; ++k) more[k] = code[k];
+        more[code.length] = _stand(42);
+        i.codeAccounts = more;
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "keep.codeAccounts"), r.failed);
+        // The final profile on this book, and a profile that is neither.
+        i.codeAccounts = code;
+        i.keepProfile = Tok1bBlock0Book.PROFILE_FINAL;
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "keep.book"), r.failed);
+        i.keepProfile = 0;
+        r = c.run(i);
+        assertTrue(vm.contains(r.failed, "keep.profile"), r.failed);
+    }
+
     /// The phase book refuses a ceremony that did not complete (an absent phase contract).
     function test_10a_thePhaseBookRefusesAnAbsentContract() public {
         DeployTok1bGenesis script = new DeployTok1bGenesis();
         Tok1bCeremony.Run memory empty;
         vm.expectRevert(bytes("book: AttestorRegistry is absent"));
-        script.bookJson(deployer, empty);
+        script.bookJson(deployer, empty, Tok1bBlock0Book.PROFILE_SOAK);
     }
 
     /// X22: never a zero address, never a contract off the keep list, never an address without code.
@@ -1118,17 +1323,17 @@ contract Tok1bBlock0IntegrationTest is Test {
         address[] memory a = new address[](1);
         n[0] = "Treasury";
         vm.expectRevert(bytes("book: zero address: Treasury"));
-        script.canonicalBookJson(deployer, n, a);
+        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_FINAL);
         a[0] = address(0xC0DE1E55);
         vm.expectRevert(bytes("book: no code: Treasury"));
-        script.canonicalBookJson(deployer, n, a);
+        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_FINAL);
         n[0] = "TreasuryGovernor";
         a[0] = _stand(1);
         vm.expectRevert(bytes("book: not on the block-0 keep list: TreasuryGovernor"));
-        script.canonicalBookJson(deployer, n, a);
+        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_FINAL);
         n[0] = "MembershipStakeVault";
         vm.expectRevert(bytes("book: not on the block-0 keep list: MembershipStakeVault"));
-        script.canonicalBookJson(deployer, n, a);
+        script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_FINAL);
     }
 
     /// An absent contract is absent: a partial book carries exactly what it was given, in
@@ -1139,7 +1344,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         address[] memory a = new address[](2);
         (n[0], a[0]) = ("ModelRegistry", _stand(2));
         (n[1], a[1]) = ("WorkMarket", _stand(3));
-        string memory book = script.canonicalBookJson(deployer, n, a);
+        string memory book = script.canonicalBookJson(deployer, n, a, Tok1bBlock0Book.PROFILE_FINAL);
         assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
         string[] memory keys = vm.parseJsonKeys(book, ".contracts");
         assertEq(keys.length, 2, "only the contracts present");
@@ -1172,7 +1377,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_10d_theCeremonyBookHasEveryPhaseContract() public {
         if (!_ready()) return;
         DeployTok1bGenesis script = new DeployTok1bGenesis();
-        string memory book = script.bookJson(deployer, run);
+        string memory book = script.bookJson(deployer, run, Tok1bBlock0Book.PROFILE_SOAK);
         assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
         string[19] memory n = Tok1bCeremony.names();
         address[19] memory a = Tok1bCeremony.addresses(run);
@@ -1282,14 +1487,14 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// Keep list = TOK1B (the ceremony phase, 19) + the V060GenesisSpec set +
     /// ModelRegistry + InferenceRouter (lead decision 08:04Z), read from the specs themselves.
     function test_11a_theKeepListIsTheLeadDecision() public pure {
-        string[] memory k = Tok1bBlock0Book.keepList();
+        string[] memory k = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_FINAL);
         assertEq(k.length, 31, "19 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
         string[19] memory phase = Tok1bCeremony.names();
         for (uint256 i; i < phase.length; ++i) {
-            assertTrue(Tok1bBlock0Book.isKept(phase[i]), phase[i]);
+            assertTrue(Tok1bBlock0Book.isKept(phase[i], Tok1bBlock0Book.PROFILE_FINAL), phase[i]);
         }
-        assertFalse(Tok1bBlock0Book.isKept("SemaphoreVerifier"), "ADR G1: no BN254 verifier in block 0");
-        assertFalse(Tok1bBlock0Book.isKept("CitrateMembershipVerifier"), "ADR G1: the V1 (Semaphore) verifier is out");
+        assertFalse(Tok1bBlock0Book.isKept("SemaphoreVerifier", Tok1bBlock0Book.PROFILE_FINAL), "ADR G1: no BN254 verifier in block 0");
+        assertFalse(Tok1bBlock0Book.isKept("CitrateMembershipVerifier", Tok1bBlock0Book.PROFILE_FINAL), "ADR G1: the V1 (Semaphore) verifier is out");
         string[10] memory v = [
             _strip(V060GenesisSpec.WORK_MARKET),
             _strip(V060GenesisSpec.FL_ROUND_VERIFIER),
@@ -1303,9 +1508,9 @@ contract Tok1bBlock0IntegrationTest is Test {
             _strip(V060GenesisSpec.WORK_ATTESTATIONS)
         ];
         for (uint256 i; i < v.length; ++i) {
-            assertTrue(Tok1bBlock0Book.isKept(v[i]), v[i]);
+            assertTrue(Tok1bBlock0Book.isKept(v[i], Tok1bBlock0Book.PROFILE_FINAL), v[i]);
         }
-        assertTrue(Tok1bBlock0Book.isKept("ModelRegistry") && Tok1bBlock0Book.isKept("InferenceRouter"));
+        assertTrue(Tok1bBlock0Book.isKept("ModelRegistry", Tok1bBlock0Book.PROFILE_FINAL) && Tok1bBlock0Book.isKept("InferenceRouter", Tok1bBlock0Book.PROFILE_FINAL));
     }
 
     /// Post-genesis contracts and the legacy membership stake contracts are never in block 0.
@@ -1328,12 +1533,12 @@ contract Tok1bBlock0IntegrationTest is Test {
             "ValidatorRegistry"
         ];
         for (uint256 i; i < out.length; ++i) {
-            assertFalse(Tok1bBlock0Book.isKept(out[i]), out[i]);
+            assertFalse(Tok1bBlock0Book.isKept(out[i], Tok1bBlock0Book.PROFILE_FINAL), out[i]);
         }
     }
 
     function _fullSet() internal returns (string[] memory n, address[] memory a) {
-        n = Tok1bBlock0Book.keepList();
+        n = Tok1bBlock0Book.keepList(Tok1bBlock0Book.PROFILE_FINAL);
         a = new address[](n.length);
         for (uint256 i; i < n.length; ++i) {
             a[i] = _stand(100 + i);
@@ -1343,14 +1548,14 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// GenesisCheck equality: the block-0 code set == the keep list, exactly.
     function test_11c_theCodeSetMustEqualTheKeepList() public {
         (string[] memory n, address[] memory a) = _fullSet();
-        assertEq(Tok1bBlock0Book.checkCodeSet(n, a), "", "the full keep list passes");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "", "the full keep list passes");
         // one missing
         string[] memory n2 = new string[](n.length - 1);
         address[] memory a2 = new address[](n.length - 1);
         for (uint256 i; i < n2.length; ++i) {
             (n2[i], a2[i]) = (n[i], a[i]);
         }
-        assertEq(Tok1bBlock0Book.checkCodeSet(n2, a2), "missing from block 0: InferenceRouter");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n2, a2, Tok1bBlock0Book.PROFILE_FINAL), "missing from block 0: InferenceRouter");
         // one extra
         string[] memory n3 = new string[](n.length + 1);
         address[] memory a3 = new address[](n.length + 1);
@@ -1358,16 +1563,16 @@ contract Tok1bBlock0IntegrationTest is Test {
             (n3[i], a3[i]) = (n[i], a[i]);
         }
         (n3[n.length], a3[n.length]) = ("TreasuryGovernor", _stand(999));
-        assertEq(Tok1bBlock0Book.checkCodeSet(n3, a3), "not on the block-0 keep list: TreasuryGovernor");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n3, a3, Tok1bBlock0Book.PROFILE_FINAL), "not on the block-0 keep list: TreasuryGovernor");
         // a zero address
         address keep = a[5];
         a[5] = address(0);
-        assertEq(Tok1bBlock0Book.checkCodeSet(n, a), string.concat("zero address: ", n[5]));
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), string.concat("zero address: ", n[5]));
         // one address for two names
         a[5] = a[4];
-        assertEq(Tok1bBlock0Book.checkCodeSet(n, a), string.concat("one address for two names: ", n[5]));
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), string.concat("one address for two names: ", n[5]));
         a[5] = keep;
-        assertEq(Tok1bBlock0Book.checkCodeSet(n, a), "", "restored");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "", "restored");
     }
 
     /// GenesisCheck: no code account outside the book except the Arachnid factory (an anvil
@@ -1397,6 +1602,6 @@ contract Tok1bBlock0IntegrationTest is Test {
             assertEq(n[i], phase[i], "the keep list starts with the ceremony phase, in order");
             a[i] = pa[i];
         }
-        assertEq(Tok1bBlock0Book.checkCodeSet(n, a), "");
+        assertEq(Tok1bBlock0Book.checkCodeSet(n, a, Tok1bBlock0Book.PROFILE_FINAL), "");
     }
 }

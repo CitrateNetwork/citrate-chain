@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 import {Tok1bCeremony} from "./lib/Tok1bCeremony.sol";
 import {Tok1bGenesisCheck} from "./lib/Tok1bGenesisCheck.sol";
 import {DeployTok1bGenesis} from "./DeployTok1bGenesis.s.sol";
+import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 
 /// @title Tok1bGenesisCheckScript: GenesisCheck over a node started FROM the allocation
 /// @notice Read-only (never broadcast): `forge script script/Tok1bGenesisCheck.s.sol
@@ -76,6 +77,41 @@ contract Tok1bGenesisCheckScript is Script {
     }
 
     /// Every account of the allocation file with a non-zero balance.
+    /// Every allocation account with non-empty code.
+    function codeAccountsFrom(string memory alloc) public view returns (address[] memory out) {
+        uint256 n;
+        while (vm.keyExistsJson(alloc, string.concat(".accounts[", vm.toString(n), "]"))) ++n;
+        address[] memory tmp = new address[](n);
+        uint256 m;
+        for (uint256 k; k < n; ++k) {
+            string memory key = string.concat(".accounts[", vm.toString(k), "]");
+            if (
+                vm.keyExistsJson(alloc, string.concat(key, ".code"))
+                    && vm.parseJsonBytes(alloc, string.concat(key, ".code")).length != 0
+            ) {
+                tmp[m++] = vm.parseJsonAddress(alloc, string.concat(key, ".address"));
+            }
+        }
+        out = new address[](m);
+        for (uint256 k; k < m; ++k) {
+            out[k] = tmp[k];
+        }
+    }
+
+    /// The book's keep profile (genesis.keepProfile, required) and every `contracts` entry.
+    function keepFrom(string memory book)
+        public
+        pure
+        returns (uint8 profile, string[] memory names, address[] memory addrs)
+    {
+        profile = Tok1bBlock0Book.profileOf(vm.parseJsonString(book, ".genesis.keepProfile"));
+        names = vm.parseJsonKeys(book, ".contracts");
+        addrs = new address[](names.length);
+        for (uint256 k; k < names.length; ++k) {
+            addrs[k] = _book(book, names[k]);
+        }
+    }
+
     function fundedFrom(string memory alloc) public view returns (address[] memory out) {
         uint256 n;
         while (vm.keyExistsJson(alloc, string.concat(".accounts[", vm.toString(n), "]"))) ++n;

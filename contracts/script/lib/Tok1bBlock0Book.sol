@@ -14,6 +14,12 @@ pragma solidity ^0.8.26;
 ///         neither a book entry nor the Arachnid factory (TOK-CEREMONY F1: an anvil dump carries
 ///         the EIP-2935/4788/7002/7251 system predeploys).
 ///
+///         Two profiles, written explicitly in the ceremony book (`genesis.keepProfile`) and never
+///         inferred from what is booked (lead decision 2026-12-09T09:18Z item 1): FINAL is the whole
+///         keep list (31); SOAK is the keep list without the six V060 contracts that have no
+///         ceremony phase yet (`soakExcluded`, 25), and GenesisCheck asserts them ABSENT from a
+///         soak block 0. Equals core/economics tok1b::KeepProfile.
+///
 ///         Book names are the X22 names (core src-tauri/addresses/40204.canonical.json
 ///         `contracts` keys); an absent contract is absent from the book, never a zero address.
 library Tok1bBlock0Book {
@@ -21,6 +27,38 @@ library Tok1bBlock0Book {
     uint256 internal constant TOK1B_COUNT = 19;
     uint256 internal constant V060_COUNT = 10;
     uint256 internal constant COUNT = TOK1B_COUNT + V060_COUNT + 2;
+    uint256 internal constant SOAK_EXCLUDED_COUNT = 6;
+    uint256 internal constant SOAK_COUNT = COUNT - SOAK_EXCLUDED_COUNT;
+    uint8 internal constant PROFILE_SOAK = 1;
+    uint8 internal constant PROFILE_FINAL = 2;
+    string internal constant PROFILE_REQUIRED = "keep profile: \"soak\" or \"final\" (never inferred)";
+
+    /// The six V060 contracts with no ceremony phase yet: not in the SOAK block 0 (lead decision
+    /// 2026-12-09T09:18Z item 1; = core tok1b::SOAK_EXCLUDED).
+    function soakExcluded() internal pure returns (string[SOAK_EXCLUDED_COUNT] memory n) {
+        n = ["WorkMarket", "FLRoundVerifier", "GuardianCancellerV2", "GuardianRecoveryModuleV2", "OrgBudgets", "WorkAttestations"];
+    }
+
+    /// The book's `genesis.keepProfile` string -> PROFILE_SOAK / PROFILE_FINAL; anything else reverts.
+    function profileOf(string memory name) internal pure returns (uint8) {
+        if (_eq(name, "soak")) return PROFILE_SOAK;
+        if (_eq(name, "final")) return PROFILE_FINAL;
+        revert(PROFILE_REQUIRED);
+    }
+
+    function profileName(uint8 profile) internal pure returns (string memory) {
+        if (profile == PROFILE_SOAK) return "soak";
+        if (profile == PROFILE_FINAL) return "final";
+        revert(PROFILE_REQUIRED);
+    }
+
+    function isSoakExcluded(string memory name) internal pure returns (bool) {
+        string[SOAK_EXCLUDED_COUNT] memory x = soakExcluded();
+        for (uint256 i; i < x.length; ++i) {
+            if (_eq(x[i], name)) return true;
+        }
+        return false;
+    }
 
     /// The TOK1B set = the Tok1bCeremony phase (B21/B22, 2026-12-08): no Semaphore verifier (ADR
     /// G1); CitrateMembershipVerifierV2 (0x0131 STARK, G2); the ERC-4337 v0.7 EntryPoint and the
@@ -69,8 +107,20 @@ library Tok1bBlock0Book {
         ];
     }
 
-    /// The whole keep list: TOK1B + V060GenesisSpec + ModelRegistry + InferenceRouter.
-    function keepList() internal pure returns (string[] memory n) {
+    /// The keep list of `profile`: FINAL = TOK1B + V060GenesisSpec + ModelRegistry +
+    /// InferenceRouter (31); SOAK = that without `soakExcluded` (25), in the same order.
+    function keepList(uint8 profile) internal pure returns (string[] memory n) {
+        string[] memory full = _fullList();
+        if (profile == PROFILE_FINAL) return full;
+        if (profile != PROFILE_SOAK) revert(PROFILE_REQUIRED);
+        n = new string[](SOAK_COUNT);
+        uint256 k;
+        for (uint256 i; i < full.length; ++i) {
+            if (!isSoakExcluded(full[i])) n[k++] = full[i];
+        }
+    }
+
+    function _fullList() private pure returns (string[] memory n) {
         n = new string[](COUNT);
         string[TOK1B_COUNT] memory a = tok1b();
         string[V060_COUNT] memory b = v060();
@@ -89,34 +139,42 @@ library Tok1bBlock0Book {
         return keccak256(bytes(x)) == keccak256(bytes(y));
     }
 
-    function isKept(string memory name) internal pure returns (bool) {
-        string[] memory k = keepList();
+    function isKept(string memory name, uint8 profile) internal pure returns (bool) {
+        string[] memory k = keepList(profile);
         for (uint256 i; i < k.length; ++i) {
             if (_eq(k[i], name)) return true;
         }
         return false;
     }
 
-    /// One entry of a book: a keep-list name, a non-zero address with code. "" when it holds.
-    function checkEntry(string memory name, address a) internal view returns (string memory) {
-        if (!isKept(name)) return string.concat("not on the block-0 keep list: ", name);
+    /// One entry of a book: a name on the profile's keep list, a non-zero address with code.
+    /// "" when it holds.
+    function checkEntry(string memory name, address a, uint8 profile) internal view returns (string memory) {
+        if (profile == PROFILE_SOAK && isSoakExcluded(name)) {
+            return string.concat("excluded from the soak block 0: ", name);
+        }
+        if (!isKept(name, profile)) return string.concat("not on the block-0 keep list: ", name);
         if (a == address(0)) return string.concat("zero address: ", name);
         if (a.code.length == 0) return string.concat("no code: ", name);
         return "";
     }
 
-    /// GenesisCheck: the block-0 book equals the keep list exactly. "" when it holds.
-    function checkCodeSet(string[] memory names, address[] memory addrs) internal view returns (string memory) {
+    /// GenesisCheck: the block-0 book equals the profile's keep list exactly. "" when it holds.
+    function checkCodeSet(string[] memory names, address[] memory addrs, uint8 profile)
+        internal
+        view
+        returns (string memory)
+    {
         if (names.length != addrs.length) return "names/addresses length mismatch";
         for (uint256 i; i < names.length; ++i) {
-            string memory e = checkEntry(names[i], addrs[i]);
+            string memory e = checkEntry(names[i], addrs[i], profile);
             if (bytes(e).length != 0) return e;
             for (uint256 j; j < i; ++j) {
                 if (_eq(names[i], names[j])) return string.concat("listed twice: ", names[i]);
                 if (addrs[i] == addrs[j]) return string.concat("one address for two names: ", names[i]);
             }
         }
-        string[] memory k = keepList();
+        string[] memory k = keepList(profile);
         for (uint256 i; i < k.length; ++i) {
             bool found;
             for (uint256 j; j < names.length && !found; ++j) {
