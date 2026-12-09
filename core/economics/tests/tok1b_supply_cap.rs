@@ -26,7 +26,9 @@ use citrate_consensus::acceptance::{InclusionColor, ACCEPT_GAS_LIMIT};
 use citrate_consensus::tok1b_profile::Tok1bEmissionProfile;
 use citrate_consensus::types::{Block, BlockBuilder, Hash, PublicKey, Transaction};
 use citrate_economics::generated as g;
-use citrate_economics::tok1b_emission::{resolve_rule, RuleError, Tok1bRule};
+use citrate_economics::tok1b_emission::{
+    check_mainnet_t0_against_clock, resolve_rule, RuleError, Tok1bRule,
+};
 use citrate_execution::acceptance::AcceptedBlock;
 use citrate_execution::executor::Emission;
 use citrate_execution::tok1b_settlement::{
@@ -659,4 +661,31 @@ fn the_priority_fee_vest_with_a_reward_policy_never_lifts_supply_past_the_cap() 
         real <= tracked,
         "the tracked bound is an upper bound of the real total"
     );
+}
+
+/// Spec review D4 (lead decision 2026-12-09: a node start-up refusal, no consensus state): a
+/// compiled mainnet T0 earlier than the emission clock the chain has already reached would
+/// skip the base schedule between T0 and that clock. The node reads the clock from the pool
+/// holder's state at start-up and refuses to start; before any TOK1B settlement (no clock),
+/// with no T0, or with T0 at or after the clock, it starts.
+#[test]
+fn a_compiled_mainnet_t0_before_the_chain_clock_refuses_start_up() {
+    let word = |v: u64| ts::word(u128::from(v));
+    let t0 = earliest_t0();
+    assert!(matches!(
+        check_mainnet_t0_against_clock(Some(t0), Some(&word(t0 + 1)[..])),
+        Err(RuleError::T0BeforeChainClock { .. })
+    ));
+    assert!(check_mainnet_t0_against_clock(Some(t0), Some(&word(t0)[..])).is_ok());
+    assert!(check_mainnet_t0_against_clock(Some(t0), Some(&word(t0 - 1)[..])).is_ok());
+    assert!(check_mainnet_t0_against_clock(Some(t0), None).is_ok());
+    assert!(check_mainnet_t0_against_clock(None, Some(&word(u64::MAX)[..])).is_ok());
+    assert!(matches!(
+        check_mainnet_t0_against_clock(Some(t0), Some(&[0u8; 3])),
+        Err(RuleError::ClockSlotMalformed)
+    ));
+    let err = check_mainnet_t0_against_clock(Some(t0), Some(&word(t0 + 7)[..]))
+        .expect_err("refused")
+        .to_string();
+    assert!(err.contains("D4") && err.contains(&t0.to_string()), "{err}");
 }
