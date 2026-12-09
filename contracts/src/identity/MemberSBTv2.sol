@@ -243,15 +243,20 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     ///         the person behind `personTag`. Authorisation is msg.sender (a PQAccount attestor);
     ///         the attestation is dated now.
     /// @dev    `personTag` is PUBLIC calldata, so it MUST be a keyed PRF output, never a plain hash
-    ///         of identity data (a dictionary over names and dates of birth would invert a hash):
-    ///         the identity service's TOPRF dedup tag (ADR_BN254 section 5.4; citrate-identity
-    ///         test/spike/toprf-dedup-tag), personTag = TOPRF_k(normalized identity attributes).
-    ///         KEY CUSTODY: k exists only as threshold shares on the identity service's TOPRF
-    ///         nodes (no single node, no attestor and no Citrate operator holds k); the attestor
-    ///         obtains the tag through the OPRF protocol without learning k. Rotating k re-tags
-    ///         every person, so a rotation is a governed migration, never silent. This contract
-    ///         cannot check PRF-ness; the attestor's onboarding (and GenesisCheck for the initial
-    ///         attestor) rely on that service.
+    ///         of identity data (a dictionary over names and dates of birth would invert a hash).
+    ///         This contract cannot check that; it relies on the attestor's onboarding.
+    ///         SOAK (today): the keyed PRF is HMAC-SHA256 under the identity service's single
+    ///         dedup key, the one citrate-identity src/kyc-dedup.ts already uses for its dedup
+    ///         index (domain "citrate-identity/dedup/v1"). The key is held by the identity
+    ///         service and resolved only by reference (KYC_DEDUP_KEY_REF, an op:// or kms://
+    ///         reference; a raw key is refused). Whoever runs that service can compute any
+    ///         person's tag. The SBT tag must take its own domain string under that key; that
+    ///         tag, and any identity-side caller of this function, do not exist yet.
+    ///         FOLLOW-UP (not built): threshold custody, where personTag = TOPRF_k(normalized
+    ///         attributes) and k exists only as shares on several TOPRF nodes. It is a TEST-ONLY
+    ///         spike (citrate-identity test/spike/toprf-dedup-tag.test.ts) and its ADR
+    ///         (ADR-2026-11-30-tok1b-cross-attestor-dedup-tag) is still proposed. Rotating the
+    ///         key re-tags every person, so a rotation is a governed migration, never silent.
     function mintByAttestor(address to, bytes32 personTag) external returns (uint256 tokenId) {
         if (membershipMode != MODE_ATTESTOR) revert WrongMode(membershipMode);
         if (!isSealed) revert NotSealed();
