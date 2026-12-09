@@ -672,6 +672,10 @@ pub enum ExecutionError {
     #[error("Execution panicked (isolated as revert): {0}")]
     ExecutionPanicked(String),
 
+    /// TOK1B E-6: the transaction would leave SALT at an address without code.
+    #[error("TOK1B E-6: the transaction leaves SALT at address 0x{0}, which holds no code")]
+    Tok1bCodelessHolder(String),
+
     /// PBA-R2: an imported block's body fails the hardened validity rules
     /// (content-bound tx_root, PBA-L1b-002; tx signature / canonical id /
     /// chain id, PBA-L1b-001). Deterministic: the block is invalid on every

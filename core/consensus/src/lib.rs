@@ -29,6 +29,7 @@ pub mod ghostdag;
 pub mod hardening;
 pub mod native_sig;
 pub mod ordering;
+pub mod pq_consensus;
 pub mod slots;
 pub mod tip_selection;
 pub mod tok1b_eoa;

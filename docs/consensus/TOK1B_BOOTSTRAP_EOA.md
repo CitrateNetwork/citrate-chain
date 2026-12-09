@@ -1,6 +1,6 @@
 ---
 created: 2026-12-08
-branch: feat/tok1b-eoa-fee-budget
+branch: feat/tok1b-no-salt-at-codeless
 author: Larry Klosowski
 status: draft
 ---
@@ -28,7 +28,7 @@ transaction types 0, 1 and 2 and native Ed25519 transactions; none of them can g
 | E-3 | `value == 0`. | mempool admission + block admission + block import | #632 |
 | E-4 | No fee is paid from the EOA: `gas_price == 0` and `max_fee_per_gas`, `max_priority_fee_per_gas` zero or absent. The class is fee-exempt: the base-fee rule (class A, the class-B precheck, the producer's sub-base-fee filter) and the mempool's `min_gas_price` are waived, and a zero-fee transaction counts zero in the priority pool. Gas still counts against the block gas limits. A bundler is repaid through the EntryPoint to its beneficiary (which must hold code, E-6). | `check` (all three places) + `acceptance::pays_base_fee` | this change |
 | E-5 | A direct call to the factory only as the sender's first transaction (`nonce == 0`), and the direct factory calls of one block declare at most `BOOTSTRAP_GAS_BUDGET` = `INCLUDE_GAS_LIMIT / 4` gas. The budget covers direct factory calls ONLY: every EntryPoint call (each bundler `handleOps`) is also from an EOA, so a budget over all EOA gas would cap every block (lead correction 2026-12-08). | nonce: `check`; budget: class A (`bootstrap_budget`) + producer packing (`pack_own`) | this change |
-| E-6 | No transaction leaves a positive SALT balance at an address without code, outside a closed system list (burn address, precompiles, the reward minter). | executor | follows |
+| E-6 | No transaction leaves a higher SALT balance at an address without code (after the transaction), outside the closed list `tok1b_eoa::exempt_holder` (the zero address and the precompile range 0x01..=0x01FF). Such a transaction reverts like any failure (writes discarded, nonce advances, no fee). The coinbase must hold code to earn: a reward (basic credit or mergeset emission share) to a coinbase without code is not credited and burns. | executor (`execute_transaction`, settlement) | this change |
 | E-7 | No genesis allocation to an address without code. | genesis check | genesis builder |
 
 System calls the executor makes itself (reward vesting, snapshot reads) are not transactions
@@ -86,6 +86,24 @@ Residual (recorded for the lead): free outer gas means an EOA can submit EntryPo
 revert at no cost to itself. Bounds today: one fee-free transaction per (sender, nonce), the
 per-sender and pool caps, and `INCLUDE_GAS_LIMIT`. The ADR's admission-time simulation and
 per-peer rate limit for the fee-exempt class (ADR section 5.3) are not in this change.
+
+## No SALT at codeless addresses (E-6)
+
+The executor checks every successful transaction before its writes are kept: for each account
+whose pending balance is above its resident (pre-transaction) balance, the account must hold
+code after the transaction (the code the transaction wrote, else the resident code) or be an
+exempt holder. Otherwise the transaction reverts with `Tok1bCodelessHolder`. This covers
+CALL with value, SELFDESTRUCT beneficiaries, EntryPoint `beneficiary` payouts and
+withdrawals, and a contract creation whose init code returns empty code. System credits are
+not transactions: the basic block reward and the mergeset emission share to a coinbase without
+code are not credited (they burn), so a validator's coinbase must be a PQ account to earn.
+
+Why a burn and not an invalid block: a block's coinbase is judged against the state its
+accepting block executes on, and a member of another producer's mergeset would otherwise make
+that producer's block invalid. Burning keeps validity local to the block's own proposer.
+
+Model: `specs/tla/tok1b/NoSaltAtCodeless.tla` (invariant `NoSaltAtCodelessNonExempt`; the
+negative config removes the executor check).
 
 ## Model
 
