@@ -106,6 +106,35 @@ fn parse_optional_cid(data: &[u8], offset: &mut usize) -> Result<Option<String>,
 }
 
 /// Gas fee in wei. INVARIANT: u64 × u64 < 2^128, so this never saturates in U256.
+/// The TOK1B EOA policy the executor applies (E-6): the process-wide policy; in unit tests a
+/// thread-local override set by [`with_eoa_policy`].
+fn eoa_policy() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+    #[cfg(test)]
+    if let Some(p) = EOA_POLICY_OVERRIDE.with(|c| c.get()) {
+        return p;
+    }
+    citrate_consensus::tok1b_eoa::process_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EOA_POLICY_OVERRIDE: std::cell::Cell<Option<citrate_consensus::tok1b_eoa::EoaPolicy>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: run `fut` with the executor's EOA policy set to `policy` on this thread (the
+/// `#[tokio::test]` runtime is single-threaded, so the whole future sees it).
+#[cfg(test)]
+pub(crate) async fn with_eoa_policy<F: std::future::Future>(
+    policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    fut: F,
+) -> F::Output {
+    EOA_POLICY_OVERRIDE.with(|c| c.set(Some(policy)));
+    let out = fut.await;
+    EOA_POLICY_OVERRIDE.with(|c| c.set(None));
+    out
+}
+
 fn gas_fee(gas: u64, gas_price: u64) -> U256 {
     U256::from(gas).saturating_mul(U256::from(gas_price))
 }
@@ -1474,6 +1503,40 @@ impl Executor {
     /// miss so a following write updates the committed account rather than an
     /// empty one. Only the apply, produce and settle paths call it, which own
     /// the working set while they run.
+    /// TOK1B E-6: whether `addr` may hold SALT after the current step. Always on other
+    /// geneses; on TOK1B only an exempt holder or an account with code (the pending code
+    /// `pending_code` when the step wrote one, else the resident code).
+    pub(crate) fn tok1b_may_hold(&self, addr: &Address, pending_code: Option<&[u8]>) -> bool {
+        use citrate_consensus::tok1b_eoa::{exempt_holder, holder_rule_active};
+        if !holder_rule_active(eoa_policy()) || exempt_holder(&addr.0) {
+            return true;
+        }
+        match pending_code {
+            Some(code) => !code.is_empty(),
+            None => {
+                let h = self.resident_account(addr).code_hash;
+                h != Hash::default() && h != mergeset::empty_code_hash()
+            }
+        }
+    }
+
+    /// TOK1B E-6: the lowest address whose balance this transaction raised (pending write
+    /// above the resident pre-transaction balance) that may not hold SALT, if any. `None`
+    /// on every other genesis.
+    fn tok1b_codeless_gain(&self, journal: &crate::mvcc::ScratchJournal) -> Option<Address> {
+        if !citrate_consensus::tok1b_eoa::holder_rule_active(eoa_policy()) {
+            return None;
+        }
+        journal
+            .iter_writes()
+            .filter_map(|(addr, w)| w.new_balance.map(|b| (addr, b, w.new_code.as_deref())))
+            .filter(|(addr, b, code)| {
+                *b > self.resident_account(addr).balance && !self.tok1b_may_hold(addr, *code)
+            })
+            .map(|(addr, _, _)| *addr)
+            .min_by_key(|a| a.0)
+    }
+
     pub(crate) fn resident_account(&self, address: &Address) -> crate::types::AccountState {
         if !self.state_db.accounts.exists(address) {
             if let Some(account) = self.get_account_from_store(address) {
@@ -2271,9 +2334,16 @@ impl Executor {
         // previous height with it.
         self.state_db.set_root_height(height);
 
-        // (1) basic block reward — identical to the pre-§R' credit loop.
+        // (1) basic block reward — identical to the pre-§R' credit loop, except
+        // that on TOK1B a recipient without code earns nothing (E-6: it burns).
         for (addr, amount) in basic_credits {
-            if *amount > U256::zero() {
+            if *amount > U256::zero() && !self.tok1b_may_hold(addr, None) {
+                warn!(
+                    "block {height}: reward recipient 0x{} holds no code on TOK1B; \
+                     the reward burns (E-6)",
+                    hex::encode(addr.0)
+                );
+            } else if *amount > U256::zero() {
                 // SRP-S4 WP-1.2 diagnostic (env-gated): log what the reward RMW reads
                 // and whether the account was RESIDENT or a store read-through, so the
                 // producer's and a cold-sync's logs can be diffed at the wedge height.
@@ -2731,6 +2801,16 @@ impl Executor {
                 );
                 Err(ExecutionError::ExecutionPanicked(msg))
             }
+        };
+
+        // TOK1B E-6: a transaction that leaves SALT at a codeless, non-exempt
+        // address reverts (its writes are discarded below like any failure).
+        let result = match result {
+            Ok(()) => match self.tok1b_codeless_gain(&context.journal.lock()) {
+                Some(addr) => Err(ExecutionError::Tok1bCodelessHolder(hex::encode(addr.0))),
+                None => Ok(()),
+            },
+            failed => failed,
         };
 
         // DPF-VM-1 WP-8 — capture the human-readable failure reason
@@ -5109,6 +5189,132 @@ mod tests {
 
         assert!(receipt.status);
         assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::from(1000));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // TOK1B E-6: no transaction leaves SALT at a codeless, non-exempt address.
+    // ─────────────────────────────────────────────────────────────────────
+
+    fn tok1b_on() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+        citrate_consensus::tok1b_eoa::EoaPolicy::Tok1b(None)
+    }
+
+    /// A value transfer to a codeless address reverts on TOK1B: the recipient
+    /// gets nothing, the sender keeps its value, the nonce advances. Every
+    /// other genesis is unchanged.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_a_codeless_address_reverts() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let bob = PublicKey::new([2; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        let bob_addr = Address::from_public_key(&bob);
+        let funds = U256::from(1_000_000_000_000_000u128);
+        state_db.accounts.set_balance(alice_addr, funds);
+        // The sender's state nonce, read at run time (no fixed nonce value).
+        let mut tx = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx.gas_price = 0;
+
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("a revert is a receipt");
+        assert!(!receipt.status, "E-6 reverts the transfer");
+        assert!(
+            receipt
+                .revert_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("E-6")),
+            "{:?}",
+            receipt.revert_reason
+        );
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&alice_addr), funds);
+        assert_eq!(state_db.accounts.get_nonce(&alice_addr), 1);
+
+        // Every other genesis: the same transfer lands.
+        let mut tx2 = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx2.gas_price = 0;
+        let receipt = executor
+            .execute_transaction(&create_test_block(), &tx2)
+            .await
+            .expect("receipt");
+        assert!(receipt.status);
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::from(1000));
+    }
+
+    /// A value transfer to an address that holds code is not affected.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_an_account_with_code_lands() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        state_db
+            .accounts
+            .set_balance(alice_addr, U256::from(1_000_000_000_000_000u128));
+        // A contract that accepts value: STOP.
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&[0xc0; 20]);
+        let account = PublicKey::new(k);
+        let account_addr = Address::from_public_key(&account);
+        executor.set_code(&account_addr, vec![0x00]);
+        let mut tx = create_test_tx(
+            alice,
+            Some(account),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx.gas_price = 0;
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("receipt");
+        assert!(receipt.status, "{:?}", receipt.revert_reason);
+        assert_eq!(
+            state_db.accounts.get_balance(&account_addr),
+            U256::from(1000)
+        );
+    }
+
+    /// The coinbase must hold code on TOK1B: a basic reward to a codeless
+    /// coinbase is not credited (it burns); elsewhere it is credited.
+    #[tokio::test]
+    async fn tok1b_e6_reward_to_a_codeless_coinbase_burns() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let codeless = Address([0x44; 20]);
+        let with_code = Address([0x45; 20]);
+        executor.set_code(&with_code, vec![0x00]);
+        let credits = [(codeless, U256::from(7u64)), (with_code, U256::from(9u64))];
+        with_eoa_policy(
+            tok1b_on(),
+            executor.settle_block_rewards(1, codeless.0, [0; 32], 0, &[], &[], &credits),
+        )
+        .await
+        .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&with_code), U256::from(9u64));
+        executor
+            .settle_block_rewards(2, codeless.0, [0; 32], 0, &[], &[], &credits)
+            .await
+            .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::from(7u64));
     }
 
     // ─────────────────────────────────────────────────────────────────────

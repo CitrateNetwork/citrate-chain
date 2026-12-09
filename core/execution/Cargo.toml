@@ -21,6 +21,8 @@ anyhow = { workspace = true }
 # Additional
 futures = "0.3"
 citrate-consensus = { path = "../consensus" }
+# B21: hash-based STARK verifier for precompile 0x0131 (vendored Plonky3; no curves).
+citrate-stark = { path = "../../crates/citrate-stark" }
 
 # Execution specific
 primitive-types = { version = "0.12", features = ["serde"] }
