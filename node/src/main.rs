@@ -553,6 +553,23 @@ fn main() -> Result<()> {
         .block_on(node_main())
 }
 
+/// TOK1B zero-fee class: the ingress source of a transaction from peer `pid`, with its
+/// connection address (for the per-peer and per-/24|/48 limits); `ip: None` (refused for the
+/// zero-fee class) when the peer is no longer connected.
+async fn peer_source(
+    pm: &citrate_network::PeerManager,
+    pid: &citrate_network::PeerId,
+) -> citrate_sequencer::fee_exempt_guard::TxSource {
+    let ip = match pm.get_peer(pid) {
+        Some(peer) => Some(peer.info.read().await.addr.ip()),
+        None => None,
+    };
+    citrate_sequencer::fee_exempt_guard::TxSource::Peer {
+        id: pid.to_string(),
+        ip,
+    }
+}
+
 async fn node_main() -> Result<()> {
     // Initialize structured logging
     // Uses LOG_FORMAT env var (json, pretty, compact) and RUST_LOG for levels
@@ -2022,7 +2039,9 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         config.chain.chain_id,
         running_genesis.as_ref(),
     ) {
-        info!("TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path");
+        info!(
+            "TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path"
+        );
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until
@@ -2421,6 +2440,17 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                 (if bal > cap { cap } else { bal }).low_u128()
             })
         })
+        // TOK1B zero-fee class (owner R6.8, ADR 5.3): drop a call that reverts
+        // against the latest state, on the executor's isolated simulation (no
+        // shared state touched), bounded in time. Never called off TOK1B.
+        .with_fee_exempt_simulator(citrate_sequencer::fee_exempt_guard::executor_simulator(
+            executor.clone(),
+            {
+                let storage = storage.clone();
+                Arc::new(move || storage.blocks.get_latest_height().unwrap_or(0))
+            },
+            std::time::Duration::from_secs(2),
+        ))
         // Native signatures: from tip H - 1 the pool admits only the chain-bound
         // (v2) digest and evicts legacy ones (`citrate_consensus::native_sig`).
         .with_native_sig_policy(
@@ -4312,8 +4342,13 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         {
                             Ok(()) => {
                                 if !mempool_for_handler.contains(&hash).await {
+                                    // TOK1B zero-fee class: rate-limited per peer.
                                     let _ = mempool_for_handler
-                                        .add_transaction(transaction, TxClass::Standard)
+                                        .add_transaction_from(
+                                            transaction,
+                                            TxClass::Standard,
+                                            peer_source(&pm_for_rx, &pid).await,
+                                        )
                                         .await;
                                 }
                             }
@@ -4999,7 +5034,11 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                         for tx in transactions.into_iter().take(MAX_UNSOLICITED_TXS_PER_BATCH) {
                             if let Ok(tx) = gossip_for_rx.prevalidate_transaction(tx, &pid).await {
                                 let _ = mempool_for_handler
-                                    .add_transaction(tx, TxClass::Standard)
+                                    .add_transaction_from(
+                                        tx,
+                                        TxClass::Standard,
+                                        peer_source(&pm_for_rx, &pid).await,
+                                    )
                                     .await;
                             }
                         }
