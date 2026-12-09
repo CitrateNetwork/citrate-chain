@@ -1841,6 +1841,13 @@ mod tests {
         // E-4: every TOK1B transaction carries a zero fee (the fixture's
         // price is cleared so each refusal below is for its own reason).
         let nonce = || u64::from(rand::random::<u16>());
+        // E-5: a direct factory call must be the sender's first transaction, so its nonce is
+        // a fresh account's state nonce, read at run time (no fixed value).
+        let first_nonce = || {
+            citrate_execution::StateDB::new().accounts.get_nonce(
+                &citrate_execution::address_utils::normalize_address(&PublicKey::new([0x5e; 32])),
+            )
+        };
         let pba_native_tx = |seed: u8, nonce: u64, len: usize| {
             let mut t = pba_native_tx(seed, nonce, len);
             t.gas_price = 0;
@@ -1848,7 +1855,7 @@ mod tests {
         };
 
         // E-5: a direct factory call is the sender's first transaction.
-        let mut ok = pba_native_tx(0x41, 0, 0);
+        let mut ok = pba_native_tx(0x41, first_nonce(), 0);
         ok.to = to(factory);
         pool.add_transaction(ok, TxClass::Standard)
             .await
@@ -1865,7 +1872,11 @@ mod tests {
             (0x45, to(factory), 1),
             (0x46, to(entry), 10),
         ] {
-            let n = if target == to(factory) { 0 } else { nonce() };
+            let n = if target == to(factory) {
+                first_nonce()
+            } else {
+                nonce()
+            };
             let mut bad = pba_native_tx(seed, n, 0);
             bad.to = target;
             bad.value = value;
@@ -1881,7 +1892,7 @@ mod tests {
 
         // A TOK1B genesis without a system table admits nothing.
         let closed = pba_pool().with_eoa_policy(EoaPolicy::Tok1b(None));
-        let mut t = pba_native_tx(0x47, 0, 0);
+        let mut t = pba_native_tx(0x47, first_nonce(), 0);
         t.to = to(factory);
         assert!(closed.add_transaction(t, TxClass::Standard).await.is_err());
 
@@ -1916,9 +1927,17 @@ mod tests {
             t.to = to(target);
             t
         };
+        // E-5: a direct factory call is the sender's first transaction: a fresh account's
+        // state nonce, read at run time. Other calls take any nonce, drawn at run time.
+        let first_nonce = || {
+            citrate_execution::StateDB::new().accounts.get_nonce(
+                &citrate_execution::address_utils::normalize_address(&PublicKey::new([0x5e; 32])),
+            )
+        };
+        let any = || u64::from(rand::random::<u16>());
         let pool = pba_pool().with_eoa_policy(policy);
         assert!(pool.config.min_gas_price > 0);
-        pool.add_transaction(free(0x51, 0, factory), TxClass::Standard)
+        pool.add_transaction(free(0x51, first_nonce(), factory), TxClass::Standard)
             .await
             .expect("zero-fee factory call at nonce 0 is admitted under min_gas_price");
         let bundler_nonce = 1 + u64::from(rand::random::<u16>());
@@ -1926,12 +1945,12 @@ mod tests {
             .await
             .expect("zero-fee EntryPoint call at any nonce is admitted");
 
-        let mut priced = free(0x53, 0, entry);
+        let mut priced = free(0x53, any(), entry);
         priced.gas_price = 1;
-        let mut capped = free(0x54, 0, entry);
+        let mut capped = free(0x54, any(), entry);
         capped.eth_tx_type = 2;
         capped.max_fee_per_gas = Some(1);
-        let mut tipped = free(0x55, 0, entry);
+        let mut tipped = free(0x55, any(), entry);
         tipped.eth_tx_type = 2;
         tipped.max_priority_fee_per_gas = Some(1);
         let late_factory = free(0x56, 1 + u64::from(rand::random::<u16>()), factory);
@@ -1953,7 +1972,7 @@ mod tests {
 
         // Every other genesis: a zero price is below min_gas_price.
         let err = pba_pool()
-            .add_transaction(free(0x57, 0, entry), TxClass::Standard)
+            .add_transaction(free(0x57, any(), entry), TxClass::Standard)
             .await
             .expect_err("min_gas_price still applies off TOK1B");
         assert!(
