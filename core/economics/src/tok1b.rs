@@ -3952,7 +3952,8 @@ mod tests {
                 "role:Guardian",
                 "role:Emergency",
                 "role:Orchestrator",
-                "role:InitialAttestor"
+                "role:InitialAttestor",
+                "role:PaymasterOwner"
             ]
         );
         build(&fixture()).expect("four role PQAccounts, unfunded, validated");
@@ -4099,11 +4100,65 @@ mod tests {
         assert!(build(&v).is_err(), "a funded producer coinbase is refused");
     }
 
+    // ── owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY ──
+
+    const PAYMASTER_AT: &str = "0x00000000000000000000000000000000000000d7";
+
+    /// The fixture with the paymaster booked and `d` grains of TREASURY deposited for it in the
+    /// EntryPoint (EntryPoint balance d, deposits[paymaster].deposit = d, Treasury = bucket - d).
+    fn with_paymaster(d: u128) -> Value {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": PAYMASTER_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"]["Paymaster"] = json!(PAYMASTER_AT);
+        v["paymaster_deposit"] = json!(d.to_string());
+        let mut key = [0u8; 64];
+        key[12..32].copy_from_slice(&addr20(PAYMASTER_AT));
+        let slot = kk(&key); // StakeManager.deposits (slot 0)[paymaster].deposit
+        let mut w = [0u8; 32];
+        w[16..].copy_from_slice(&d.to_be_bytes());
+        acct_mut(&mut v, ENTRY_POINT_AT)["balance"] = json!(format!("0x{d:x}"));
+        acct_mut(&mut v, ENTRY_POINT_AT)["storage"] = json!({h(&slot): h(&w)});
+        let t = holder_of(&v, "TREASURY");
+        let tb = bucket_grains("TREASURY").expect("bucket");
+        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - d));
+        v
+    }
+
+    #[test]
+    fn the_paymaster_deposit_is_carved_from_treasury_and_bound_three_ways() {
+        let d = 1_000_000u128 * 10u128.pow(18);
+        build(&with_paymaster(d)).expect("Treasury - D, EntryPoint D, deposits[paymaster] = D, book D");
+        // The book's D differs.
+        let mut v = with_paymaster(d);
+        v["paymaster_deposit"] = json!((d + 1).to_string());
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // The EntryPoint's recorded deposit differs from its balance.
+        let mut v = with_paymaster(d);
+        acct_mut(&mut v, ENTRY_POINT_AT)["storage"] = json!({});
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // Treasury not reduced: the supply is over the cap.
+        let mut v = with_paymaster(d);
+        let t = holder_of(&v, "TREASURY");
+        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", bucket_grains("TREASURY").expect("b")));
+        assert!(build(&v).is_err(), "the deposit comes out of TREASURY");
+        // A funded EntryPoint without a booked paymaster is SALT outside the buckets.
+        let mut v = with_paymaster(d);
+        v["contracts"].as_object_mut().expect("c").remove("Paymaster");
+        v.as_object_mut().expect("o").remove("paymaster_deposit");
+        assert!(build(&v).is_err());
+        // Zero deposit: refused (a paymaster in block 0 is funded).
+        assert!(err(&with_paymaster(0)).contains("paymaster deposit"));
+    }
+
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 30);
+        assert_eq!(KEEP_LIST.len(), 31);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 30, "no name twice");
+        assert_eq!(unique.len(), 31, "no name twice");
+        // Owner round 7 item 8b: the verifying paymaster is a block-0 contract.
+        assert!(KEEP_LIST.contains(&"Paymaster"));
         // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
         assert!(KEEP_LIST.contains(&"SenderCreator"));
         // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.
