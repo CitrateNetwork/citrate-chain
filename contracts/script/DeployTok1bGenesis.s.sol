@@ -19,15 +19,15 @@ import {PQAccount} from "../src/aa/pq/PQAccount.sol";
 ///         stops the script before anything is deployed. Never run on a release chain; the owner
 ///         runs it in the ceremony (fed#754 step 18).
 ///
-///         Inputs (env): DEPLOYER_ADDRESS, TOK1B_GUARDIAN, TOK1B_EMERGENCY, TOK1B_ORCHESTRATOR,
-///         TOK1B_GAS_FUNDER, GENESIS_MAINNET_BACKSTOP_TIMESTAMP (must be 1830297599, lead
-///         decision 2026-11-30: 2027-12-31T23:59:59Z), TOK1B_INITIAL_ATTESTOR,
-///         TOK1B_INITIAL_ATTESTOR_CAP, TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS,
+///         Inputs (env): DEPLOYER_ADDRESS, TOK1B_GAS_FUNDER, GENESIS_MAINNET_BACKSTOP_TIMESTAMP (must be 1830297599, lead
+///         decision 2026-11-30: 2027-12-31T23:59:59Z), TOK1B_INITIAL_ATTESTOR_CAP, TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS,
 ///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_STAKING_REWARD_PERIOD_SECONDS, TOK1B_BOOK_OUT,
 ///         TOK1B_TEAM_VESTING_START, TOK1B_HOLDERS_JSON (the K3 holder configs, public keys
 ///         only: {"holders":[{"label","userSalt","signers","signerCosigners","threshold","mode"
 ///         (0 PQ_ONLY, 1 HYBRID),"guardians","guardianCosigners","guardianThreshold",
-///         "recoveryDelay"}]}). Writes TOK1B_HOLDERS_OUT: label -> holder address.
+///         "recoveryDelay"}]}; it must commit role:Guardian, role:Emergency, role:Orchestrator,
+///         role:InitialAttestor and beneficiary:TeamVesting, D6), TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN
+///         and _MAX (D7). Writes TOK1B_HOLDERS_OUT: label -> holder address.
 contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
 
@@ -36,9 +36,6 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
 
     function params() public view returns (Tok1bCeremony.Params memory p) {
         p.ceremonyDeployer = deployerAddress(); // ScriptEnv: CEREMONY_DEPLOYER_ADDRESS / DEPLOYER_ADDRESS
-        p.guardian = vm.envAddress("TOK1B_GUARDIAN");
-        p.emergency = vm.envAddress("TOK1B_EMERGENCY");
-        p.orchestrator = vm.envAddress("TOK1B_ORCHESTRATOR");
         p.gasFunder = vm.envAddress("TOK1B_GAS_FUNDER");
         require(p.gasFunder != address(0) && p.gasFunder != p.ceremonyDeployer, "TOK1B_GAS_FUNDER: a separate account");
         p.latestGm = uint64(vm.envUint("GENESIS_MAINNET_BACKSTOP_TIMESTAMP"));
@@ -48,11 +45,18 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         require(cap <= Tok1bCeremony.maxMintCap(), "TOK1B_INITIAL_ATTESTOR_CAP above attestor_mint_cap_per_epoch");
         require(govCap <= Tok1bCeremony.maxGovCapBps(), "TOK1B_INITIAL_ATTESTOR_GOV_CAP_BPS above attestor_governance_share_cap_bps");
         p.initialAttestors = new AttestorRegistry.InitialAttestor[](1);
-        p.initialAttestors[0] =
-            AttestorRegistry.InitialAttestor(vm.envAddress("TOK1B_INITIAL_ATTESTOR"), 1, uint32(cap), uint16(govCap));
+        // The attestor itself is the role:InitialAttestor PQAccount, set by the ceremony (D6).
+        p.initialAttestors[0] = AttestorRegistry.InitialAttestor(address(0), 1, uint32(cap), uint16(govCap));
         p.rootGrace = uint64(vm.envUint("TOK1B_ROOT_GRACE_SECONDS"));
         p.stakingRewardPeriodSeconds = vm.envUint("TOK1B_STAKING_REWARD_PERIOD_SECONDS");
         p.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
+        // D7: the owner's floor bounds (never in a repo file; the builder reads the same env).
+        // Owner round 7 item 5: STARK (1) or ATTESTOR (2, the fallback), decided at the freeze.
+        p.membershipMode = uint8(vm.envUint("TOK1B_MEMBERSHIP_MODE"));
+        require(p.membershipMode == 1 || p.membershipMode == 2, "TOK1B_MEMBERSHIP_MODE: 1 (STARK) or 2 (ATTESTOR fallback)");
+        p.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
+        p.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
+        require(p.floorMin != 0 && p.floorMin <= p.floorMax, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN/MAX: 0 < min <= max");
         p.holders = holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
     }
 
@@ -100,13 +104,17 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     /// ceremony did not complete).
     function bookJson(address deployer, Tok1bCeremony.Run memory r) public view returns (string memory) {
         uint256 k = Tok1bCeremony.PHASE_COUNT;
+        uint256 v = Tok1bCeremony.V060_PHASE_COUNT;
         string[18] memory n = Tok1bCeremony.names();
         address[18] memory a = Tok1bCeremony.addresses(r);
-        string[] memory names = new string[](k);
-        address[] memory addrs = new address[](k);
-        for (uint256 i; i < k; ++i) {
-            require(a[i] != address(0) && a[i].code.length != 0, string.concat("book: ", n[i], " is absent"));
-            (names[i], addrs[i]) = (n[i], a[i]);
+        string[6] memory vn = Tok1bCeremony.v060Names();
+        address[6] memory va = Tok1bCeremony.v060Addresses(r);
+        string[] memory names = new string[](k + v);
+        address[] memory addrs = new address[](k + v);
+        for (uint256 i; i < k + v; ++i) {
+            (string memory nm, address ad) = i < k ? (n[i], a[i]) : (vn[i - k], va[i - k]);
+            require(ad != address(0) && ad.code.length != 0, string.concat("book: ", nm, " is absent"));
+            (names[i], addrs[i]) = (nm, ad);
         }
         return canonicalBookJson(deployer, names, addrs);
     }

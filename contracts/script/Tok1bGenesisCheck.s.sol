@@ -46,6 +46,12 @@ contract Tok1bGenesisCheckScript is Script {
         r.pqImplementation = _book(book, "PQAccount");
         r.pqFactory = _book(book, "PQAccountFactory");
         r.teamVesting = _book(book, "TeamVesting");
+        r.taskVerifier = _book(book, "TaskVerifier");
+        r.usageReceipts = _book(book, "UsageReceipts");
+        r.datasetRegistry = _book(book, "DatasetRegistry");
+        r.providerRegistry = _book(book, "ProviderRegistry");
+        r.modelRegistry = _book(book, "ModelRegistry");
+        r.inferenceRouter = _book(book, "InferenceRouter");
         require(
             _book(book, "SenderCreator") == Tok1bCeremony.senderCreatorOf(r.entryPoint),
             "book: SenderCreator is not CREATE(EntryPoint, 1)"
@@ -59,6 +65,9 @@ contract Tok1bGenesisCheckScript is Script {
         i.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
         i.latestGm = uint64(vm.envUint("GENESIS_MAINNET_BACKSTOP_TIMESTAMP"));
         i.checkBalances = true;
+        i.membershipMode = uint8(vm.envUint("TOK1B_MEMBERSHIP_MODE"));
+        i.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
+        i.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         i.funded = fundedFrom(vm.readFile(vm.envString("TOK1B_ALLOC")));
     }
 

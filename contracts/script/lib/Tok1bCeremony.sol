@@ -8,6 +8,10 @@ import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
 import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
+import {V060GenesisSpec} from "./V060GenesisSpec.sol";
+import {V060GovernanceSpec} from "./V060GovernanceSpec.sol";
+import {ModelRegistry} from "../../src/ModelRegistry.sol";
+import {InferenceRouter} from "../../src/InferenceRouter.sol";
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
 import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
@@ -74,6 +78,13 @@ library Tok1bCeremony {
         Holder[] holders;
         /// Vesting start of the TEAM_VESTING wallet (unix seconds; ceremony input).
         uint64 teamVestingStart;
+        /// The owner's top-up trigger floor bounds (ceremony inputs, never in a repo file): written
+        /// into GovernedParameters as `emission.topup_trigger_floor` (lead decision D7).
+        uint256 floorMin;
+        uint256 floorMax;
+        /// MemberSBTv2.MODE_STARK (1) or MODE_ATTESTOR (2, the AttestorRegistry fallback; owner
+        /// round 7 item 5): which membership path this genesis is cut with.
+        uint8 membershipMode;
     }
 
     /// One factory-created holder: its neutral label (a bucket id, or
@@ -86,6 +97,15 @@ library Tok1bCeremony {
 
     /// The pq_accounts label of the TeamVesting beneficiary (core tok1b_block0).
     string internal constant TEAM_VESTING_BENEFICIARY_LABEL = "beneficiary:TeamVesting";
+    /// The privileged roles, each a committed hybrid PQAccount created by the factory in this
+    /// ceremony (lead decision D6; core tok1b_block0::ROLE_LABELS). `guardian`, `emergency`,
+    /// `orchestrator` and the first initial attestor are set from them, never from a plain address.
+    string internal constant ROLE_GUARDIAN = "role:Guardian";
+    string internal constant ROLE_EMERGENCY = "role:Emergency";
+    string internal constant ROLE_ORCHESTRATOR = "role:Orchestrator";
+    string internal constant ROLE_INITIAL_ATTESTOR = "role:InitialAttestor";
+    /// keccak256("emission.topup_trigger_floor"): the GovernedParameters id of the E4 floor.
+    bytes32 internal constant TOPUP_TRIGGER_FLOOR = keccak256("emission.topup_trigger_floor");
 
     struct Run {
         address sunset;
@@ -106,6 +126,13 @@ library Tok1bCeremony {
         address pqFactory;
         address teamVesting;
         address[] holders; // same order as Params.holders
+        // The V060 phase (lead decision D5): the keep-list contracts that take no classical owner.
+        address taskVerifier;
+        address usageReceipts;
+        address datasetRegistry;
+        address providerRegistry;
+        address modelRegistry;
+        address inferenceRouter;
         string failure; // empty when every step succeeded
     }
 
@@ -207,9 +234,14 @@ library Tok1bCeremony {
 
     /// Index of the TeamVesting beneficiary in `holders` (exactly one), else >= holders.length.
     function beneficiaryIndex(Holder[] memory holders) internal pure returns (uint256 at) {
+        return labelIndex(holders, TEAM_VESTING_BENEFICIARY_LABEL);
+    }
+
+    /// Index of the one holder labelled `label`, else >= holders.length (absent or listed twice).
+    function labelIndex(Holder[] memory holders, string memory label) internal pure returns (uint256 at) {
         at = type(uint256).max;
         for (uint256 i; i < holders.length; ++i) {
-            if (keccak256(bytes(holders[i].label)) == keccak256(bytes(TEAM_VESTING_BENEFICIARY_LABEL))) {
+            if (keccak256(bytes(holders[i].label)) == keccak256(bytes(label))) {
                 if (at != type(uint256).max) return type(uint256).max - 1; // listed twice
                 at = i;
             }
@@ -227,7 +259,7 @@ library Tok1bCeremony {
     {
         return abi.encodePacked(
             type(MemberSBTv2).creationCode,
-            abi.encode(attestors_, verifier_, p.ceremonyDeployer, revocationLimit(), registryV2_)
+            abi.encode(attestors_, verifier_, p.ceremonyDeployer, revocationLimit(), registryV2_, p.membershipMode)
         );
     }
 
@@ -293,7 +325,15 @@ library Tok1bCeremony {
     /// GovernedParameters(governor, [marketplace fee], emergency): the fee bounds are the
     /// generated constants (owner 06:45Z: start 1,000, range [0, 1,500], step 100).
     function parametersInit(Params memory p, address governor_) internal pure returns (bytes memory) {
-        GovernedParameters.Init[] memory init = new GovernedParameters.Init[](1);
+        GovernedParameters.Init[] memory init = new GovernedParameters.Init[](2);
+        // D7: the owner's floor bounds; value starts at the minimum, one step may span the range.
+        init[1] = GovernedParameters.Init({
+            id: TOPUP_TRIGGER_FLOOR,
+            value: p.floorMin,
+            min: p.floorMin,
+            max: p.floorMax,
+            maxStep: p.floorMax > p.floorMin ? p.floorMax - p.floorMin : 1
+        });
         init[0] = GovernedParameters.Init({
             id: keccak256("fees.marketplace_fee_bps"),
             value: E.FEES_MARKETPLACE_FEE_BPS,
@@ -356,6 +396,10 @@ library Tok1bCeremony {
     /// Deploy, bind, seal (canonical TOK1B BIND/SEAL INTERFACE + amendment 1, codex LOG). Stops
     /// at the first failing step and names it in `failure`.
     function run(Params memory p) internal returns (Run memory r) {
+        // The PQ account layer first: every role is a factory PQAccount before any contract that
+        // names it is built (D6).
+        _deployAccounts(p, r);
+        _assignRoles(p, r);
         r.attestors = _deploy(
             r,
             "Genesis.AttestorRegistry",
@@ -443,7 +487,75 @@ library Tok1bCeremony {
         _bindPauseAndSeal(r, r.treasury, "Treasury (TOK-ECON2 #543)");
         _bindPauseAndSeal(r, r.grantPool, "NodeGrantPool (TOK-ECON2 #528)");
         _bindPauseAndSeal(r, r.feeRouter, "FeeRouter (TOK-ECON2 #542)");
-        _deployAccounts(p, r);
+        _deployTeamVesting(p, r);
+        _deployV060(p, r);
+    }
+
+    /// The V060 keep-list contracts in the TOK1B book (lead decision D5, soak): governance is the
+    /// SbtGovernor (members' governor with its own timelock), the guardian seat is the
+    /// role:Guardian PQAccount, and no plain address owns anything. Not here (each needs a contract
+    /// off the keep list or an OZ TimelockController; codex LOG 2026-12-09 GENESIS-BUILDER D5):
+    /// FLRoundVerifier, WorkMarket, GuardianRecoveryModuleV2, OrgBudgets, WorkAttestations,
+    /// GuardianCancellerV2.
+    function _deployV060(Params memory p, Run memory r) private {
+        r.taskVerifier = _deploy(r, V060GenesisSpec.TASK_VERIFIER, V060GenesisSpec.taskVerifierInit(), "TaskVerifier(72 h)");
+        r.usageReceipts =
+            _deploy(r, V060GenesisSpec.USAGE_RECEIPTS, V060GenesisSpec.usageReceiptsInit(), "UsageReceipts(90 d)");
+        r.datasetRegistry = _deploy(
+            r,
+            V060GenesisSpec.DATASET_REGISTRY,
+            V060GenesisSpec.datasetRegistryInit(r.governor),
+            "DatasetRegistry(governance = SbtGovernor)"
+        );
+        r.providerRegistry = _deploy(
+            r,
+            V060GovernanceSpec.PROVIDER_REGISTRY,
+            V060GovernanceSpec.providerRegistryInit(r.governor, p.guardian),
+            "ProviderRegistry(SbtGovernor, role:Guardian, veto window)"
+        );
+        r.modelRegistry = _deploy(
+            r,
+            "Genesis.ModelRegistry",
+            abi.encodePacked(type(ModelRegistry).creationCode, abi.encode(r.governor)),
+            "ModelRegistry(admin = SbtGovernor)"
+        );
+        r.inferenceRouter = _deploy(
+            r,
+            "Genesis.InferenceRouter",
+            abi.encodePacked(type(InferenceRouter).creationCode, abi.encode(r.modelRegistry, r.governor)),
+            "InferenceRouter(ModelRegistry, admin = SbtGovernor)"
+        );
+    }
+
+    uint256 internal constant V060_PHASE_COUNT = 6;
+
+    function v060Names() internal pure returns (string[V060_PHASE_COUNT] memory n) {
+        n = ["TaskVerifier", "UsageReceipts", "DatasetRegistry", "ProviderRegistry", "ModelRegistry", "InferenceRouter"];
+    }
+
+    function v060Addresses(Run memory r) internal pure returns (address[V060_PHASE_COUNT] memory a) {
+        a = [r.taskVerifier, r.usageReceipts, r.datasetRegistry, r.providerRegistry, r.modelRegistry, r.inferenceRouter];
+    }
+
+    /// guardian, emergency, orchestrator and the first initial attestor = the role PQAccounts.
+    function _assignRoles(Params memory p, Run memory r) private pure {
+        if (bytes(r.failure).length != 0) return;
+        string[4] memory roles = [ROLE_GUARDIAN, ROLE_EMERGENCY, ROLE_ORCHESTRATOR, ROLE_INITIAL_ATTESTOR];
+        address[4] memory at;
+        for (uint256 k; k < 4; ++k) {
+            uint256 i = labelIndex(p.holders, roles[k]);
+            if (i >= p.holders.length) {
+                r.failure = string.concat("holders: exactly one ", roles[k], " PQAccount (lead decision D6)");
+                return;
+            }
+            at[k] = r.holders[i];
+        }
+        if (p.initialAttestors.length == 0) {
+            r.failure = "initial attestors: none";
+            return;
+        }
+        (p.guardian, p.emergency, p.orchestrator) = (at[0], at[1], at[2]);
+        p.initialAttestors[0].attestor = at[3];
     }
 
     /// The PQ account layer (B22): the EntryPoint, the locked PQAccount implementation, the
@@ -470,6 +582,11 @@ library Tok1bCeremony {
             }
             r.holders[i] = want;
         }
+    }
+
+    /// The TEAM_VESTING wallet naming the committed beneficiary PQAccount.
+    function _deployTeamVesting(Params memory p, Run memory r) private {
+        if (bytes(r.failure).length != 0) return;
         uint256 b = beneficiaryIndex(p.holders);
         if (b >= p.holders.length) {
             if (bytes(r.failure).length == 0) {

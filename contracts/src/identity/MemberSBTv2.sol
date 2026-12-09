@@ -78,6 +78,16 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     ///         lapsed token does not vote until it re-proves). Set and cleared by syncAttestation.
     uint8 public constant STATUS_LAPSED = 3;
 
+    /// @notice Membership paths (owner round 7 item 5; ADR_BN254 section 5.4). One is fixed per
+    ///         genesis: STARK (anonymous proofs through 0x0131) or ATTESTOR, the fallback where a
+    ///         KYC attestor mints and re-attests directly (unlinkability is lost: the attestor-to-
+    ///         address link is public; one person one token, revocation and INV-I8 are kept).
+    uint8 public constant MODE_STARK = 1;
+    uint8 public constant MODE_ATTESTOR = 2;
+    /// @notice Domain tag of the attestor-path nullifier derived from the person tag.
+    bytes32 public constant ATTESTOR_NULLIFIER_TAG = keccak256("citrate-sbt/v1/attestor-nullifier");
+    uint32 internal constant KOALABEAR_P = 0x7f000001;
+
     // ── storage (INV-I1: no identity data) ─────────────────────────────
 
     struct Token {
@@ -95,6 +105,8 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     address public governance;
     /// @notice True once governance is bound; nothing can be bound after.
     bool public isSealed;
+    /// @notice MODE_STARK or MODE_ATTESTOR, fixed at construction (a ceremony input).
+    uint8 public immutable membershipMode;
 
     mapping(uint256 => Token) private _tokens;
     /// Status kept apart from the time fields (Slither incorrect-equality on a mixed struct).
@@ -125,6 +137,11 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
     error BindMissing();
     error Sealed();
     error NotSealed();
+    error WrongMode(uint8 mode);
+    error BadMode(uint8 mode);
+    error NotAttestor(address caller);
+    error ZeroPersonTag();
+    error IdentityExists(bytes32 identity);
 
     /// @notice ERC-5192: the token is locked (soulbound) from mint.
     event Locked(uint256 tokenId);
@@ -151,7 +168,8 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         CitrateMembershipVerifierV2 verifier_,
         address ceremonyDeployer_,
         uint64 revocationLimit_,
-        address slasher_
+        address slasher_,
+        uint8 membershipMode_
     )
         ERC721("Citrate Member", "CIT-MEMBER")
         NonRevocationReproof(verifier_, SCOPE, revocationLimit_)
@@ -159,6 +177,8 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         if (address(registry_) == address(0) || address(verifier_) == address(0) || slasher_ == address(0)) {
             revert ZeroAddress();
         }
+        if (membershipMode_ != MODE_STARK && membershipMode_ != MODE_ATTESTOR) revert BadMode(membershipMode_);
+        membershipMode = membershipMode_;
         registry = registry_;
         slasher = slasher_;
         if (ceremonyDeployer_ == address(0)) revert ZeroAddress();
@@ -175,6 +195,7 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         external
         returns (uint256 tokenId)
     {
+        if (membershipMode != MODE_STARK) revert WrongMode(membershipMode);
         if (!isSealed) revert NotSealed();
         if (to == address(0)) revert ZeroAddress();
         if (_tokenOfWallet[to] != 0) revert WalletHasToken(to);
@@ -200,6 +221,62 @@ contract MemberSBTv2 is ERC721, ISbtElectorate, NonRevocationReproof {
         // Interaction last (checks-effects-interactions): attestor active and scoped, nullifier
         // fresh (then burned), under the cap. A revert here undoes the whole mint.
         registry.consumeMint(SCOPE, attestor, p.nullifier);
+    }
+
+    // ── attestor-path membership (MODE_ATTESTOR, the fallback) ──────────
+
+    /// @notice The canonical 48-byte nullifier of an attestor-path person tag: 12 KoalaBear limbs
+    ///         keccak256(tag, personTag, i) mod p. One person tag gives one nullifier, so the
+    ///         registry's nullifier set blocks a second token for the same person across attestors.
+    function attestorNullifier(bytes32 personTag) public pure returns (bytes memory n) {
+        n = new bytes(48);
+        for (uint256 i; i < 12; ++i) {
+            uint32 limb = uint32(uint256(keccak256(abi.encode(ATTESTOR_NULLIFIER_TAG, personTag, i))) % KOALABEAR_P);
+            n[4 * i] = bytes1(uint8(limb >> 24));
+            n[4 * i + 1] = bytes1(uint8(limb >> 16));
+            n[4 * i + 2] = bytes1(uint8(limb >> 8));
+            n[4 * i + 3] = bytes1(uint8(limb));
+        }
+    }
+
+    /// @notice MODE_ATTESTOR: an active KYC-individual attestor mints the next token to `to` for
+    ///         the person behind `personTag` (the identity service's dedup tag). Authorisation is
+    ///         msg.sender (a PQAccount attestor); the attestation is dated now.
+    function mintByAttestor(address to, bytes32 personTag) external returns (uint256 tokenId) {
+        if (membershipMode != MODE_ATTESTOR) revert WrongMode(membershipMode);
+        if (!isSealed) revert NotSealed();
+        if (to == address(0)) revert ZeroAddress();
+        if (personTag == bytes32(0)) revert ZeroPersonTag();
+        if (_tokenOfWallet[to] != 0) revert WalletHasToken(to);
+        address attestor = msg.sender;
+        if (!registry.hasScope(attestor, SCOPE)) revert NotAttestor(attestor);
+        bytes memory n = attestorNullifier(personTag);
+        bytes32 identity = identityKey(n);
+        if (_tokenOfIdentity[identity] != 0) revert IdentityExists(identity);
+
+        tokenId = ++_minted;
+        _tokens[tokenId] = Token({mintedAt: uint64(block.timestamp), mintAttestor: attestor, identity: identity});
+        _status[tokenId] = STATUS_ACTIVE;
+        _tokenOfIdentity[identity] = tokenId;
+        _tokenOfWallet[to] = tokenId;
+        _enterLive(tokenId, attestor);
+        _bindAttestation(tokenId, identity, attestor, uint64(block.timestamp));
+        _mint(to, tokenId);
+        emit Locked(tokenId);
+        emit Minted(tokenId, to, attestor, n);
+        registry.consumeMint(SCOPE, attestor, n);
+    }
+
+    /// @notice MODE_ATTESTOR: the token's bound attestor re-attests it now (the fallback's
+    ///         non-revocation refresh). Only that attestor, only while it holds the scope.
+    function reattest(uint256 tokenId) external {
+        if (membershipMode != MODE_ATTESTOR) revert WrongMode(membershipMode);
+        if (!registry.hasScope(msg.sender, SCOPE)) revert NotAttestor(msg.sender);
+        _reattest(tokenId, msg.sender);
+    }
+
+    function _proofPathAllowed() internal view override returns (bool) {
+        return membershipMode == MODE_STARK;
     }
 
     /// @dev NonRevocationReproof hook: a re-proof is accepted for an Active or a Lapsed token

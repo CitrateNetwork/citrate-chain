@@ -76,6 +76,7 @@ abstract contract NonRevocationReproof {
     error SameAttestor(uint256 tokenId);
     error RevokedSinceAttestation(uint256 tokenId, address attestor);
     error BadNullifierLength(uint256 length);
+    error ProofPathOff();
 
     constructor(CitrateMembershipVerifierV2 verifier_, uint8 credScope_, uint64 revocationLimit_) {
         if (revocationLimit_ < MIN_REVOCATION_LIMIT || revocationLimit_ > MAX_REVOCATION_LIMIT) {
@@ -89,7 +90,7 @@ abstract contract NonRevocationReproof {
 
     /// @notice The identity key of a 48-byte nullifier: keccak256(IDENTITY_TAG || nullifier48).
     ///         Injective on 48-byte inputs up to keccak256 collisions (fixed-length preimage).
-    function identityKey(bytes calldata nullifier) public pure returns (bytes32) {
+    function identityKey(bytes memory nullifier) public pure returns (bytes32) {
         if (nullifier.length != NULLIFIER_BYTES) revert BadNullifierLength(nullifier.length);
         return keccak256(abi.encodePacked(IDENTITY_TAG, nullifier));
     }
@@ -115,11 +116,33 @@ abstract contract NonRevocationReproof {
     ///      records its attestation history here and rejoins a lapsed token (A2C-15). Default: none.
     function _onAttested(uint256 tokenId, uint64 asOf) internal virtual {}
 
+    /// @dev Whether the STARK proof paths (reprove, migrateAttestor) are on. MemberSBT v2 turns
+    ///      them off in its AttestorRegistry fallback mode (owner round 7 item 5). Default on.
+    function _proofPathAllowed() internal view virtual returns (bool) {
+        return true;
+    }
+
+    /// @dev The attestor-path refresh (fallback mode): the token's BOUND attestor re-attests it
+    ///      now. Same pinning as a re-proof (never another attestor, never backwards); a revoked
+    ///      member is simply never re-attested and lapses after d (INV-I7).
+    function _reattest(uint256 tokenId, address attestor) internal {
+        Attestation storage a = _attestations[tokenId];
+        if (a.identity == bytes32(0) || !_isTokenLive(tokenId)) revert NotLive(tokenId);
+        if (a.attestor != attestor) revert SameAttestor(tokenId);
+        uint64 asOf = uint64(block.timestamp);
+        uint64 nonce = a.nonce;
+        a.asOf = asOf;
+        a.nonce = nonce + 1;
+        emit Attested(tokenId, attestor, asOf, asOf + revocationLimit, nonce + 1);
+        _onAttested(tokenId, asOf);
+    }
+
     // ── re-proof ───────────────────────────────────────────────────────
 
     /// @notice Refreshes `tokenId`'s attestation with a membership proof against its BOUND
     ///         attestor's tree. Permissionless: the proof's message binds the token and its nonce.
     function reprove(uint256 tokenId, CitrateMembershipVerifierV2.MembershipProofV2 calldata p) external {
+        if (!_proofPathAllowed()) revert ProofPathOff();
         Attestation storage a = _requireLive(tokenId, p);
         _refresh(tokenId, a, a.attestor, p);
     }
@@ -133,6 +156,7 @@ abstract contract NonRevocationReproof {
         address newAttestor,
         CitrateMembershipVerifierV2.MembershipProofV2 calldata p
     ) external {
+        if (!_proofPathAllowed()) revert ProofPathOff();
         Attestation storage a = _requireLive(tokenId, p);
         address old = a.attestor;
         if (newAttestor == old) revert SameAttestor(tokenId);

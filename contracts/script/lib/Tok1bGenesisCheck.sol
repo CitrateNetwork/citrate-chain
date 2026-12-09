@@ -17,6 +17,13 @@ import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
+import {GovernedParameters} from "../../src/governance/GovernedParameters.sol";
+import {TaskVerifier} from "../../src/work/TaskVerifier.sol";
+import {UsageReceipts} from "../../src/amc/UsageReceipts.sol";
+import {DatasetRegistry} from "../../src/data/DatasetRegistry.sol";
+import {ProviderRegistry} from "../../src/amc/ProviderRegistry.sol";
+import {ModelRegistry} from "../../src/ModelRegistry.sol";
+import {InferenceRouter} from "../../src/InferenceRouter.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 /// @title Tok1bGenesisCheck: the ceremony book's GenesisCheck over a block-0 state (GEN-S1 N1-3)
@@ -50,6 +57,11 @@ contract Tok1bGenesisCheck {
         /// each must be a book PQAccount holder, an allow-listed protocol contract or the
         /// emission account, and together they must hold the whole supply (none left out).
         address[] funded;
+        /// The owner's top-up trigger floor bounds (D7; ceremony inputs).
+        uint256 floorMin;
+        uint256 floorMax;
+        /// The membership path this genesis was cut with (1 STARK, 2 ATTESTOR fallback).
+        uint8 membershipMode;
     }
 
     struct Result {
@@ -90,6 +102,11 @@ contract Tok1bGenesisCheck {
         address[18] memory a = Tok1bCeremony.addresses(b);
         for (uint256 k; k < n.length; ++k) {
             _c(r, _has(a[k]), string.concat("book.", n[k]));
+        }
+        string[6] memory vn = Tok1bCeremony.v060Names();
+        address[6] memory va = Tok1bCeremony.v060Addresses(b);
+        for (uint256 k; k < vn.length; ++k) {
+            _c(r, _has(va[k]), string.concat("book.", vn[k]));
         }
         if (r.failures != 0) return r; // nothing below can be read without the book
 
@@ -149,6 +166,7 @@ contract Tok1bGenesisCheck {
         // Membership: the STARK verifier (0x0131), no BN254.
         CitrateMembershipVerifierV2 ver = CitrateMembershipVerifierV2(b.membershipVerifier);
         _c(r, address(sbt.membershipVerifier()) == b.membershipVerifier, "sbt.verifier==V2");
+        _c(r, i.membershipMode != 0 && sbt.membershipMode() == i.membershipMode, "sbt.membershipMode");
         _c(r, address(ver.rootSource()) == b.attestors, "V2.rootSource==attestors");
         _c(r, ver.STARK_VERIFY() == address(0x0131), "V2.0x0131");
         // The two immutables block0_immutables.json takes as observed are pinned here.
@@ -199,8 +217,83 @@ contract Tok1bGenesisCheck {
             _c(r, b.teamVesting.balance == E.ALLOCATION_TEAM_VESTING_GRAINS, "balance.TeamVesting");
             _c(r, EMISSION_POOL.balance == E.ALLOCATION_EMISSION_POOL_GRAINS, "balance.EMISSION_POOL");
         }
+        _roles(r, i);
+        _floor(r, i);
+        _v060(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
         _c(r, i.ceremonyDeployer.balance == 0, "deployer.balance==0");
+    }
+
+    /// D6: every privileged role is its committed PQAccount (the holder checks above cover its
+    /// address, code and config), bound where each contract reads it.
+    function _roles(Result memory r, Input memory i) private view {
+        Tok1bCeremony.Run memory b = i.run;
+        address[4] memory role;
+        string[4] memory labels = [
+            Tok1bCeremony.ROLE_GUARDIAN,
+            Tok1bCeremony.ROLE_EMERGENCY,
+            Tok1bCeremony.ROLE_ORCHESTRATOR,
+            Tok1bCeremony.ROLE_INITIAL_ATTESTOR
+        ];
+        for (uint256 k; k < 4; ++k) {
+            uint256 at = Tok1bCeremony.labelIndex(i.holders, labels[k]);
+            bool ok = at < i.holders.length && at < b.holders.length;
+            _c(r, ok, string.concat("role.committed ", labels[k]));
+            if (ok) role[k] = b.holders[at];
+        }
+        address g = role[0];
+        _c(r, g != address(0) && Treasury(payable(b.treasury)).guardian() == g, "role.guardian.treasury");
+        _c(r, g != address(0) && SbtGovernor(payable(b.governor)).guardian() == g, "role.guardian.governor");
+        _c(r, g != address(0) && AttestorRegistry(b.attestors).guardian() == g, "role.guardian.attestors");
+        address e = role[1];
+        _c(r, e != address(0) && EmergencyPause(b.emergencyPause).emergency() == e, "role.emergency.pause");
+        _c(r, e != address(0) && GovernedParameters(b.parameters).emergency() == e, "role.emergency.parameters");
+        _c(r, role[2] != address(0) && NodeGrantPool(payable(b.grantPool)).orchestrator() == role[2], "role.orchestrator.pool");
+        _c(r, role[3] != address(0) && AttestorRegistry(b.attestors).hasScope(role[3], 1), "role.initialAttestor.scope");
+    }
+
+    /// D5: the V060 phase is governed by the SbtGovernor, its guardian seat is role:Guardian, and
+    /// the ceremony deployer holds no role in it.
+    function _v060(Result memory r, Input memory i) private view {
+        Tok1bCeremony.Run memory b = i.run;
+        address g = b.governor;
+        address guard = i.run.holders.length > 0 ? _roleAt(i, Tok1bCeremony.ROLE_GUARDIAN) : address(0);
+        _c(r, TaskVerifier(b.taskVerifier).reviewWindow() == 72 hours, "v060.taskVerifier.window");
+        _c(r, UsageReceipts(b.usageReceipts).maxBackfillDays() == 90, "v060.usageReceipts.backfill");
+        _c(r, DatasetRegistry(b.datasetRegistry).governance() == g, "v060.datasetRegistry.governance");
+        ProviderRegistry pr = ProviderRegistry(b.providerRegistry);
+        _c(r, pr.governance() == g && guard != address(0) && pr.guardian() == guard, "v060.providerRegistry.roles");
+        _c(r, pr.vetoWindow() == 24 hours, "v060.providerRegistry.vetoWindow");
+        ModelRegistry mr = ModelRegistry(b.modelRegistry);
+        InferenceRouter ir = InferenceRouter(b.inferenceRouter);
+        bytes32 admin = 0x00;
+        _c(r, mr.hasRole(admin, g) && mr.hasRole(mr.OPERATOR_ROLE(), g), "v060.modelRegistry.admin");
+        _c(r, ir.hasRole(admin, g) && ir.hasRole(ir.OPERATOR_ROLE(), g), "v060.inferenceRouter.admin");
+        _c(r, address(ir.modelRegistry()) == b.modelRegistry, "v060.inferenceRouter.registry");
+        _c(
+            r,
+            !mr.hasRole(admin, i.ceremonyDeployer) && !ir.hasRole(admin, i.ceremonyDeployer)
+                && pr.governance() != i.ceremonyDeployer,
+            "v060.deployer.powerless"
+        );
+    }
+
+    function _roleAt(Input memory i, string memory label) private pure returns (address) {
+        uint256 at = Tok1bCeremony.labelIndex(i.holders, label);
+        return at < i.holders.length && at < i.run.holders.length ? i.run.holders[at] : address(0);
+    }
+
+    /// D7: the owner's floor bounds are the block-0 GovernedParameters entry.
+    function _floor(Result memory r, Input memory i) private view {
+        GovernedParameters gp = GovernedParameters(i.run.parameters);
+        (uint256 mn, uint256 mx, uint256 step) = gp.bounds(Tok1bCeremony.TOPUP_TRIGGER_FLOOR);
+        uint256 wantStep = i.floorMax > i.floorMin ? i.floorMax - i.floorMin : 1;
+        _c(
+            r,
+            i.floorMin != 0 && mn == i.floorMin && mx == i.floorMax && step == wantStep
+                && gp.value(Tok1bCeremony.TOPUP_TRIGGER_FLOOR) == i.floorMin,
+            "floor.bounds"
+        );
     }
 
     /// The holder-account policy (owner 2026-12-08 15:30Z + addendum item 2; REVIEWER-X on
