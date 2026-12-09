@@ -254,7 +254,8 @@ contract PaymasterHandler is Test {
     }
 }
 
-/// Invariant: nobody but the owner ever changes the paymaster's state, ownership or deposit.
+/// Invariant: a stranger (neither the owner nor governance, 0x60F) never changes the paymaster's
+/// state, ownership or deposit. The owner and governance paths are unit-tested above.
 contract Tok1bVerifyingPaymasterInvariant is StdInvariant, Test {
     Tok1bVerifyingPaymaster internal pm;
     EntryPoint internal ep;
@@ -271,7 +272,7 @@ contract Tok1bVerifyingPaymasterInvariant is StdInvariant, Test {
         targetContract(address(h));
     }
 
-    function invariant_onlyTheOwnerChangesAnything() public view {
+    function invariant_aStrangerChangesNothing() public view {
         assertEq(pm.owner(), owner);
         assertEq(pm.sponsorPkHash(), hash0);
         assertEq(pm.maxCostPerOp(), 1 ether);
