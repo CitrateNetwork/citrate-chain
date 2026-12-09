@@ -111,3 +111,16 @@ TLC 1.7.1 (tla2tools.jar sha256 d532ba31aafe17afba1130f92410d9257454ff7393d1eb2f
 | EmissionClock_halving_probe.negative.cfg | code_accepts | violated NeverPastFirstHalving | violated NeverPastFirstHalving | 1,026,974 |
 
 Negative to test: `pay_codeless` / NoCodelessPayout -> `a_codeless_coinbase_keeps_its_share_in_the_pool` (tok1b_supply_cap.rs), `a_codeless_coinbase_is_never_paid_and_the_pool_keeps_the_share` (tok1b_emission_wiring.rs), and the per-block property invariant in both `supply_stays_exactly_the_cap_*` proptests.
+
+## INV-E9 per-identity beta cap (owner round 8, spec review D1): not modelled here
+
+`settle_tok1b` now caps each payee's cumulative beta at BETA_PER_IDENTITY_CAP_BPS of the beta pool (0.5% of BetaPerMonth x BetaDurationMaxMonths). This module does not model it, for two reasons:
+- its recipients are kinds, not identities;
+- in its unit (SupplyUnitSalt = 100,000 SALT) the cap, 30,000 SALT, is 0.3 of a unit and floors to 0. EconConstants.tla exports BetaPerIdentityCapBps, but no model consumes it yet.
+
+The cap is covered by these Rust tests in `core/economics/tests/tok1b_supply_cap.rs`:
+- `no_identity_receives_more_than_its_beta_cap`;
+- `the_cap_counts_beta_only_and_base_emission_after_t0_is_still_paid`;
+- the per-block cap invariant in both property tests.
+
+None of the model's invariants change. A capped excess is forfeited exactly like a refused share, so it falls under ForfeitIsConsensusOnly and PoolConservation, which the existing configs already cover. Modelling identities would need a separate small-unit model that counts in basis points of the beta pool.
