@@ -175,6 +175,11 @@ async fn main() -> Result<()> {
         .ok()
         .flatten()
         .map(|h| *h.as_bytes());
+    // TOK1B consensus hardening (strict 0x0120, and the 0x0123 ML-DSA-65 precompile),
+    // published from the same genesis table as the node so eth_call and gas
+    // estimation see the same precompile set as block execution.
+    let tok1b = citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref());
+    info!("TOK1B hardening (strict ed25519, 0x0123 ML-DSA-65): {}", tok1b);
     // Supply hardening fork height, same resolver as the node, so eth_call
     // applies the same fee accounting as block execution.
     let (supply_height, supply_source) =
@@ -196,6 +201,18 @@ async fn main() -> Result<()> {
         chain_id,
         inference_mode,
     ));
+
+    // TOK1B bootstrap-only EOA rule: the genesis system table (PQ account
+    // factory, EntryPoint), published like the node does, before the mempool
+    // captures the policy. Without it this binary's pool would admit what every
+    // importer refuses and refuse the fee-exempt class (min_gas_price).
+    match citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, genesis.as_ref()) {
+        Some(_) => info!("TOK1B bootstrap-only EOA rule: system table published"),
+        None if citrate_consensus::tok1b_hardening::active() => {
+            warn!("TOK1B genesis has no system table: the bootstrap-only EOA rule admits no transaction")
+        }
+        None => {}
+    }
 
     // Mempool (default config)
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
@@ -294,6 +311,28 @@ mod tests {
             "supply hardening height published before the executor"
         );
         assert!(!body.contains("set_supply_hardening_height("));
+    }
+
+    /// TOK1B: the RPC binary's mempool applies the same bootstrap-only EOA
+    /// rule as the node, so the TOK1B flag and the genesis system table are
+    /// published before the mempool is built (it captures the policy then).
+    #[test]
+    fn tok1b_eoa_table_is_published_before_the_mempool() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let flag = body
+            .find(
+                "citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, genesis.as_ref())",
+            )
+            .expect("node-app publishes the TOK1B flag");
+        let table = body
+            .find("citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, genesis.as_ref())")
+            .expect("node-app publishes the EOA system table");
+        let pool = body
+            .find("Mempool::new(")
+            .expect("node-app builds a mempool");
+        assert!(flag < table, "the flag gates the table's policy");
+        assert!(table < pool, "published before the mempool captures it");
     }
 
     #[test]

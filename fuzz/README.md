@@ -15,10 +15,20 @@ Fuzz testing targets using cargo-fuzz (libfuzzer). Covers critical parsing and d
 - `fuzz_targets/fuzz_vrf_proof.rs` -- VRF proof verification
 - `fuzz_targets/fuzz_config_toml.rs` -- TOML config parsing
 - `fuzz_targets/fuzz_precompile_inputs.rs` -- Precompile input handling
+- `fuzz_targets/fuzz_mldsa65_verify.rs` -- 0x0123 ML-DSA-65 verify: no panic, exact 0/1 word and gas, determinism, and no mutation of a valid (pk, sig, ctx, msg) input is ever accepted
 - `fuzz_targets/fuzz_bridge_attestation.rs` -- Bridge attestation parsing
 - `fuzz_targets/fuzz_checkpoint_vote.rs` -- Checkpoint vote handling
+- `fuzz_targets/fuzz_checkpoint_inbound.rs` -- Stateful finality gadget inbound path: forged, replayed, mis-bound and early votes; checks rejection, single relay, quorum before finalization and certificate validity (TOK1B C2-6)
+- `fuzz_targets/fuzz_ecvrf_soundness.rs` -- ECVRF-P256 canonical round trip, completeness, uniqueness and one-bit-mutation soundness (TOK1B C2-6)
 - `fuzz_targets/fuzz_network_message.rs` -- P2P network message parsing
 - `fuzz_targets/fuzz_state_key.rs` -- State key construction
+
+## Seed corpus
+
+`corpus/<target>/` holds committed seeds (cargo-fuzz reads that directory by default). The
+`fuzz_checkpoint_inbound` seeds encode a quorum finalization, early votes replayed on proposal,
+a conflicting sibling proposal, and forged or outsider votes; regenerate them with
+`python3 fuzz/corpus/gen_seeds.py`.
 
 ## Build / Usage
 

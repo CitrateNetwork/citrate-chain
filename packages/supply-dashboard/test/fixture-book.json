@@ -1,0 +1,17 @@
+{
+  "format": "tok1b-supply-book/1",
+  "status": "fixture",
+  "note": "FIXTURE ONLY. These addresses are visibly fake (prefix f1c7) and are not genesis addresses. The ceremony book (N2-1) or the rehearsal book (N1-6), written by the genesis builder (N1-3), replaces this file; no new-genesis address is guessed here.",
+  "chainId": 40204,
+  "genesisHash": null,
+  "holders": {
+    "EMISSION_POOL": "0xf1c7000000000000000000000000000000000001",
+    "NODE_GRANT_POOL": "0xf1c7000000000000000000000000000000000002",
+    "TEAM_VESTING": "0xf1c7000000000000000000000000000000000003",
+    "TREASURY": "0xf1c7000000000000000000000000000000000004",
+    "RESERVE_A": "0xf1c7000000000000000000000000000000000005",
+    "RESERVE_B": "0xf1c7000000000000000000000000000000000006",
+    "RESERVE_C": "0xf1c7000000000000000000000000000000000007"
+  },
+  "burner": "0xf1c7000000000000000000000000000000000008"
+}
