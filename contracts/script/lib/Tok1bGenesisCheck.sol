@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {Tok1bCeremony} from "./Tok1bCeremony.sol";
+import {Tok1bBlock0Book} from "./Tok1bBlock0Book.sol";
 import {AttestorRegistry} from "../../src/identity/AttestorRegistry.sol";
 import {MemberSBTv2} from "../../src/identity/MemberSBTv2.sol";
 import {CitrateMembershipVerifierV2} from "../../src/identity/zk/CitrateMembershipVerifierV2.sol";
@@ -45,7 +46,9 @@ import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 ///         locked implementation, factory, every committed holder at its CREATE2 address with
 ///         exactly its committed config); the TEAM_VESTING wallet (committed beneficiary,
 ///         code-fixed schedule); every block-0 balance == its bucket (protocol contracts and
-///         PQAccounts); the ceremony deployer holds nothing.
+///         PQAccounts); the ceremony deployer holds nothing; the book equals its keep profile's
+///         list, and in a soak block 0 the six V060 contracts without a ceremony phase are
+///         absent (not booked, no code outside the book and the committed PQAccounts).
 contract Tok1bGenesisCheck {
     /// The ceremony book's view of one block 0.
     struct Input {
@@ -236,6 +239,7 @@ contract Tok1bGenesisCheck {
         _producersAndPaymaster(r, i);
         _genesisTime(r, i);
         _exclusive(r, i);
+        _keep(r, i);
         _floor(r, i);
         _v060(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
@@ -360,6 +364,42 @@ contract Tok1bGenesisCheck {
         _c(r, count[4] == 1 && attestor != address(0) && ar.isActive(attestor), "exclusive.attestors (only role:InitialAttestor)");
         _c(r, MemberSBTv2(b.memberSbt).totalMinted() == 0, "exclusive.sbt.noTokens");
         _c(r, ValidatorRegistryV2(b.validatorRegistry).tokenCount() == 0, "exclusive.vr2.noValidatorTokens");
+    }
+
+    /// Lead decision 2026-12-09T09:18Z item 1: the book names exactly its profile's keep list;
+    /// in a SOAK block 0 each of the six V060 contracts without a ceremony phase is ABSENT: not
+    /// booked, and (with every code account in the book, a committed PQAccount or the Arachnid
+    /// factory) it has no code anywhere in block 0.
+    function _keep(Result memory r, Input memory i) private view {
+        uint8 p = i.keepProfile;
+        bool known = p == Tok1bBlock0Book.PROFILE_SOAK || p == Tok1bBlock0Book.PROFILE_FINAL;
+        _c(r, known, "keep.profile");
+        _c(
+            r,
+            known && bytes(Tok1bBlock0Book.checkCodeSet(i.bookNames, i.bookAddrs, p)).length == 0,
+            "keep.book==profile list"
+        );
+        string[6] memory six = Tok1bBlock0Book.soakExcluded();
+        for (uint256 k; k < six.length; ++k) {
+            bool booked;
+            for (uint256 j; j < i.bookNames.length && !booked; ++j) {
+                booked = keccak256(bytes(i.bookNames[j])) == keccak256(bytes(six[k]));
+            }
+            _c(r, p != Tok1bBlock0Book.PROFILE_SOAK || !booked, string.concat("keep.soak.absent ", six[k]));
+        }
+        bool inSet = i.codeAccounts.length != 0;
+        for (uint256 k; inSet && k < i.codeAccounts.length; ++k) {
+            address a = i.codeAccounts[k];
+            bool ok = a == Tok1bBlock0Book.ARACHNID;
+            for (uint256 j; !ok && j < i.bookAddrs.length; ++j) {
+                ok = i.bookAddrs[j] == a;
+            }
+            for (uint256 j; !ok && j < i.run.holders.length; ++j) {
+                ok = i.run.holders[j] == a;
+            }
+            inSet = ok;
+        }
+        _c(r, inSet, "keep.codeAccounts (book, committed PQAccounts, Arachnid only)");
     }
 
     /// GENESIS-NODE T-1: block 0's time is at or before go time and never before a block-0

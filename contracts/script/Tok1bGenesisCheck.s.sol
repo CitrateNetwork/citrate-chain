@@ -17,7 +17,7 @@ import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 ///
 ///         Inputs (env): TOK1B_BOOK (the phase book DeployTok1bGenesis wrote), TOK1B_HOLDERS_OUT
 ///         (label -> holder address, written by the same run), TOK1B_HOLDERS_JSON (the committed
-///         K3 configs, public halves), TOK1B_ALLOC (the allocation: its funded accounts),
+///         K3 configs, public halves), TOK1B_ALLOC (the allocation: its funded and code accounts),
 ///         CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
 ///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT.
 contract Tok1bGenesisCheckScript is Script {
@@ -73,7 +73,10 @@ contract Tok1bGenesisCheckScript is Script {
         i.goTime = uint64(vm.envUint("TOK1B_GO_TIME"));
         i.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         i.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
-        i.funded = fundedFrom(vm.readFile(vm.envString("TOK1B_ALLOC")));
+        string memory alloc = vm.readFile(vm.envString("TOK1B_ALLOC"));
+        i.funded = fundedFrom(alloc);
+        i.codeAccounts = codeAccountsFrom(alloc);
+        (i.keepProfile, i.bookNames, i.bookAddrs) = keepFrom(book);
     }
 
     /// Every account of the allocation file with a non-zero balance.

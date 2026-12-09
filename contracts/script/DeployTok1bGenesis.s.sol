@@ -27,7 +27,9 @@ import {PQAccount} from "../src/aa/pq/PQAccount.sol";
 ///         (0 PQ_ONLY, 1 HYBRID),"guardians","guardianCosigners","guardianThreshold",
 ///         "recoveryDelay"}]}; it must commit role:Guardian, role:Emergency, role:Orchestrator,
 ///         role:InitialAttestor and beneficiary:TeamVesting, D6), TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN
-///         and _MAX (D7). Writes TOK1B_HOLDERS_OUT: label -> holder address.
+///         and _MAX (D7), TOK1B_KEEP_PROFILE ("soak" or "final", recorded in the book as
+///         genesis.keepProfile; lead decision 2026-12-09T09:18Z item 1). Writes
+///         TOK1B_HOLDERS_OUT: label -> holder address.
 contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
 
@@ -65,8 +67,33 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     }
 
     /// TOK1B_KEEP_PROFILE: "soak" or "final", no default (lead decision 2026-12-09T09:18Z item 1).
-    function keepProfile() public view returns (uint8) {
-        return Tok1bBlock0Book.profileOf(vm.envString("TOK1B_KEEP_PROFILE"));
+    /// Refused before anything is deployed when this ceremony has no phase for a name on the
+    /// profile's keep list (today: "final", whose six V060 contracts have no phase yet).
+    function keepProfile() public view returns (uint8 profile) {
+        profile = Tok1bBlock0Book.profileOf(vm.envString("TOK1B_KEEP_PROFILE"));
+        string[] memory want = Tok1bBlock0Book.keepList(profile);
+        string[19] memory n = Tok1bCeremony.names();
+        string[6] memory vn = Tok1bCeremony.v060Names();
+        for (uint256 i; i < want.length; ++i) {
+            bool has;
+            bytes32 h = keccak256(bytes(want[i]));
+            for (uint256 j; j < n.length && !has; ++j) {
+                has = keccak256(bytes(n[j])) == h;
+            }
+            for (uint256 j; j < vn.length && !has; ++j) {
+                has = keccak256(bytes(vn[j])) == h;
+            }
+            require(
+                has,
+                string.concat(
+                    "TOK1B_KEEP_PROFILE=",
+                    Tok1bBlock0Book.profileName(profile),
+                    ": no ceremony phase for ",
+                    want[i],
+                    " (lead 2026-12-09T09:18Z)"
+                )
+            );
+        }
     }
 
     /// The committed holder configs from the K3 roster file (public halves only).
@@ -95,6 +122,7 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
 
     function run() external {
         Tok1bCeremony.Params memory p = params();
+        uint8 profile = keepProfile();
         // The chain id the NODE reports (GenesisProfile), never forge's simulated id alone: on
         // the 40204 profile only the ceremony devnet may run this (never a release chain).
         ChainProfile memory cp = _resolveChainProfile(false);
@@ -105,12 +133,12 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         vm.stopBroadcast();
         require(bytes(r.failure).length == 0, string.concat("TOK1B ceremony stopped: ", r.failure));
         require(p.ceremonyDeployer.balance == 0, "the ceremony deployer still holds SALT (run the devnet at gas price 0)");
-        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r, Tok1bBlock0Book.PROFILE_SOAK));
+        _writeBook("TOK1B_BOOK_OUT", bookJson(p.ceremonyDeployer, r, profile));
         _writeBook("TOK1B_HOLDERS_OUT", holdersJson(p, r));
     }
 
     /// The TOK1B phase book: every phase contract present (a missing one is refused: the
-    /// ceremony did not complete).
+    /// ceremony did not complete), and the book equal to `profile`'s keep list exactly.
     function bookJson(address deployer, Tok1bCeremony.Run memory r, uint8 profile) public view returns (string memory) {
         uint256 k = Tok1bCeremony.PHASE_COUNT;
         uint256 v = Tok1bCeremony.V060_PHASE_COUNT;
@@ -125,6 +153,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
             require(ad != address(0) && ad.code.length != 0, string.concat("book: ", nm, " is absent"));
             (names[i], addrs[i]) = (nm, ad);
         }
+        string memory e = Tok1bBlock0Book.checkCodeSet(names, addrs, profile);
+        require(bytes(e).length == 0, string.concat("book: ", e));
         return canonicalBookJson(deployer, names, addrs, profile);
     }
 
@@ -145,7 +175,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     /// X22: a book in the shape of citrate-core src-tauri/addresses/40204.canonical.json
     /// (chainId, chainName, deployer, regenerator, comment, contracts, genesis). Only the
     /// contracts passed are written: an absent contract is ABSENT, never a zero address. Every
-    /// entry must be on the block-0 keep list, non-zero and have code. genesisHash is absent
+    /// entry must be on `profile`'s keep list (a soak book never names one of the six excluded
+    /// V060 contracts), non-zero and have code. `genesis.keepProfile` records the profile. genesisHash is absent
     /// until N1-4 computes it.
     function canonicalBookJson(address deployer, string[] memory names, address[] memory addrs, uint8 profile)
         public
@@ -172,6 +203,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
             body,
             '},"genesis":{"ArachnidDeterministicDeployer":"',
             vm.toString(Tok1bBlock0Book.ARACHNID),
+            '","keepProfile":"',
+            Tok1bBlock0Book.profileName(profile),
             '"}}'
         );
     }
