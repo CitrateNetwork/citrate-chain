@@ -131,10 +131,29 @@ async fn a_direct_send_to_a_1_2_peer_is_withheld_without_error() {
     assert!(drain(&mut rx).is_empty());
 }
 
+/// Protocol 1.4: only a peer that advertised FRAGMENTS is sent fragments
+/// (`Peer::speaks_fragments`, read by the transport writer).
+#[tokio::test]
+async fn only_a_1_4_peer_speaks_fragments() {
+    let pm = PeerManager::new(PeerManagerConfig::default());
+    let (old, _) = peer(&pm, 6, Some(ProtocolVersion::ANCESTOR_SYNC)).await;
+    let (none, _) = peer(&pm, 7, None).await;
+    let (new, _) = peer(&pm, 8, Some(ProtocolVersion::FRAGMENTS)).await;
+    assert!(!old.speaks_fragments().await);
+    assert!(!none.speaks_fragments().await);
+    assert!(new.speaks_fragments().await);
+}
+
 #[test]
 fn version_bump_is_backward_compatible() {
     let cur = ProtocolVersion::CURRENT;
-    assert_eq!(cur, ProtocolVersion::ANCESTOR_SYNC);
+    // 1.4 (transport fragments) is a minor bump over ancestor sync (1.3): every 1.3
+    // capability is kept, and a 1.3 peer is not sent fragments.
+    assert_eq!(cur, ProtocolVersion::FRAGMENTS);
+    assert!(cur.understands_fragments());
+    assert!(!ProtocolVersion::ANCESTOR_SYNC.understands_fragments());
+    assert!(!V1_2.understands_fragments() && !V1_0.understands_fragments());
+    assert!(ProtocolVersion::ANCESTOR_SYNC.is_compatible(&cur));
     assert!(V1_0.is_compatible(&cur) && cur.is_compatible(&V1_0));
     assert!(V1_2.is_compatible(&cur) && cur.is_compatible(&V1_2));
     assert!(cur.understands_ancestor_sync());

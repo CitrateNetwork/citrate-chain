@@ -99,11 +99,14 @@ pub const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// requester admits each block of a later message after the earlier ones
 /// (buffering any whose parents are still en route).
 ///
-/// A block that alone exceeds the cap cannot be sent at all. The reply stops
-/// before it (anything after it may depend on it) with a warning; the requester
-/// still gets what precedes it. When nothing at all can be sent, one empty
-/// batch is returned so the requester's pending request is answered rather than
-/// left to time out.
+/// A block that alone exceeds the Noise cap goes in a batch of its own: from
+/// protocol 1.4 the transport fragments it (`citrate_network::fragment`), up to the
+/// 1 MiB reassembly cap. Only a block over THAT cap cannot be sent; the reply stops
+/// before it (anything after it may depend on it) with a warning, and the requester
+/// still gets what precedes it. (A pre-1.4 peer still cannot receive a single
+/// over-cap block; its transport drops that one message.) When nothing at all can
+/// be sent, one empty batch is returned so the requester's pending request is
+/// answered rather than left to time out.
 pub fn chunk_for_noise(blocks: Vec<Block>) -> Vec<Vec<Block>> {
     let cap = citrate_network::noise::MAX_NOISE_PLAINTEXT_LEN as u64;
     // The enum tag plus the vec length prefix; each block then adds exactly its
@@ -114,12 +117,13 @@ pub fn chunk_for_noise(blocks: Vec<Block>) -> Vec<Vec<Block>> {
     let mut out: Vec<Vec<Block>> = Vec::new();
     let mut current: Vec<Block> = Vec::new();
     let mut current_bytes = overhead;
+    let single_cap = citrate_network::fragment::MAX_REASSEMBLED_BYTES as u64;
     for block in blocks {
         let size = bincode::serialized_size(&block).unwrap_or(u64::MAX);
-        if overhead.saturating_add(size) > cap {
+        if overhead.saturating_add(size) > single_cap {
             warn!(
-                "block-serve: block {} at height {} is {} bytes; no Noise message can carry it, \
-                 so the reply stops before it (needs Noise-layer fragmentation)",
+                "block-serve: block {} at height {} is {} bytes; over the reassembly cap, \
+                 so the reply stops before it",
                 hex::encode(
                     block
                         .header
@@ -136,6 +140,11 @@ pub fn chunk_for_noise(blocks: Vec<Block>) -> Vec<Vec<Block>> {
         if !current.is_empty() && current_bytes.saturating_add(size) > cap {
             out.push(std::mem::take(&mut current));
             current_bytes = overhead;
+        }
+        if overhead.saturating_add(size) > cap {
+            // Over one Noise message on its own: a batch of its own (fragmented on the wire).
+            out.push(vec![block]);
+            continue;
         }
         current_bytes = current_bytes.saturating_add(size);
         current.push(block);
@@ -1264,13 +1273,31 @@ mod tests {
         assert_eq!(batches[0].len(), reply.len());
     }
 
-    /// A single block over the cap can never be sent: the reply stops before
-    /// it and keeps what precedes it.
+    /// Protocol 1.4: a single block over one Noise message goes in a batch of its
+    /// own (the transport fragments it); order is kept around it.
+    #[test]
+    fn chunk_for_noise_sends_an_over_noise_block_alone() {
+        let g = Hash::new([1; 32]);
+        let small = dag_block(0x40, 1, g, vec![]);
+        let huge = fat_dag_block(0x41, 2, small.hash(), vec![], 70_000);
+        let after = dag_block(0x42, 3, huge.hash(), vec![]);
+        let order = vec![small.hash(), huge.hash(), after.hash()];
+        let batches = chunk_for_noise(vec![small, huge, after]);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+        let got: Vec<Hash> = batches.iter().flatten().map(|b| b.hash()).collect();
+        assert_eq!(got, order);
+    }
+
+    /// A single block over the 1 MiB reassembly cap can never be sent: the reply
+    /// stops before it and keeps what precedes it.
     #[test]
     fn chunk_for_noise_stops_before_a_block_no_message_can_carry() {
         let g = Hash::new([1; 32]);
         let small = dag_block(0x40, 1, g, vec![]);
-        let huge = fat_dag_block(0x41, 2, small.hash(), vec![], 70_000);
+        let huge = fat_dag_block(0x41, 2, small.hash(), vec![], 1_100_000);
         let after = dag_block(0x42, 3, huge.hash(), vec![]);
         let batches = chunk_for_noise(vec![small.clone(), huge, after]);
         assert_eq!(batches.len(), 1);
@@ -1285,7 +1312,7 @@ mod tests {
         let lens = |b: Vec<Vec<Block>>| b.iter().map(Vec::len).collect::<Vec<_>>();
         assert_eq!(lens(chunk_for_noise(Vec::new())), vec![0]);
         let g = Hash::new([1; 32]);
-        let huge = fat_dag_block(0x50, 1, g, vec![], 70_000);
+        let huge = fat_dag_block(0x50, 1, g, vec![], 1_100_000);
         assert_eq!(lens(chunk_for_noise(vec![huge])), vec![0]);
     }
 
