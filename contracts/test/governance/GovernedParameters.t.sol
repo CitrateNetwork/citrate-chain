@@ -4,10 +4,11 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {SbtGovernor} from "../../src/governance/SbtGovernor.sol";
 import {ISbtElectorate} from "../../src/governance/ISbtElectorate.sol";
+import {PrivilegedSunset} from "../../src/governance/PrivilegedSunset.sol";
 import {GovernedParameters, IClassGovernor} from "../../src/governance/GovernedParameters.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {InitialAdmin} from "../../src/lib/InitialAdmin.sol";
-import {FixtureElectorate} from "./SbtGovernor.t.sol";
+import {FixtureElectorate, ballotHashOf} from "./SbtGovernor.t.sol";
 
 /// @title GovernedParametersTest: TOK1B GOV-S1 G1-2, INV-P1..P4, BDD 04 F5
 contract GovernedParametersTest is Test {
@@ -44,16 +45,16 @@ contract GovernedParametersTest is Test {
     /// @dev Deploy through an external call: a constructor revert directly after
     ///      vm.expectRevert in the test frame ends the test early (only the first check ran).
     function deployParams(address g, GovernedParameters.Init[] memory a) external returns (GovernedParameters) {
-        return new GovernedParameters(g, a);
+        return new GovernedParameters(g, a, address(0));
     }
 
     function setUp() public {
         vm.warp(1_000_000);
         sbt = new FixtureElectorate();
         sbt.mint(K1, bob);
-        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1);
+        gov = new SbtGovernor(ISbtElectorate(address(sbt)), VOTING, REVEAL, TIMELOCK, WINDOW, 1, address(0), PrivilegedSunset(address(0)));
         FEE = keccak256("fees.marketplace_fee_bps");
-        params = new GovernedParameters(address(gov), _feeOnly());
+        params = new GovernedParameters(address(gov), _feeOnly(), address(0));
         _skip(30 days);
     }
 
@@ -62,7 +63,7 @@ contract GovernedParametersTest is Test {
         vm.prank(bob);
         id = gov.propose(K1, uint8(SbtGovernor.ProposalClass.Parameter), address(params), 0, data);
         bytes32 salt = keccak256("s");
-        bytes32 h = gov.ballotHash(id, K1, 1, salt);
+        bytes32 h = ballotHashOf(address(gov), id, K1, 1, salt);
         vm.prank(bob);
         gov.commitVote(id, K1, h);
         _skip(VOTING + 1);

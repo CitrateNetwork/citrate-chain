@@ -414,9 +414,24 @@ impl GenesisConfig {
     /// state, the genesis note and the OrangeSeed accounts. A ceremony account replaces a
     /// base account at the same address (the Arachnid factory, whose nonce the ceremony
     /// moved). The mining pool is what the 1T supply leaves after every pre-allocation.
+    /// Refused by a build with the TOK1B cap ([`crate::genesis::retired_profile`]); the
+    /// layout itself stays readable through [`prior_layout`].
     pub fn r1006() -> Result<Self, GenesisError> {
-        config_from_alloc(R1006_ALLOC_JSON, "r1006")
+        if let Some(why) = crate::genesis::retired_profile("r1006") {
+            return Err(GenesisError::Retired(why));
+        }
+        prior_layout()
     }
+}
+
+/// The r1006 block-0 layout as it was built for the 1T SALT cap
+/// ([`crate::genesis::R1T_SUPPLY_SALT`]): a record of a prior 40204 genesis, read by the
+/// TOK1B genesis builder for the carry-over snapshot and the nonce floor of every earlier
+/// signer (GEN-S1 N1-1, N1-7). Never a node genesis under the TOK1B cap: the node refuses
+/// the r1006 profile, and [`crate::genesis::initialize_shared_genesis_state`] refuses this
+/// layout (it exceeds the compiled cap).
+pub fn prior_layout() -> Result<GenesisConfig, GenesisError> {
+    config_from_alloc(R1006_ALLOC_JSON, "r1006")
 }
 
 /// The genesis configuration built from the ceremony allocation `alloc_json` of
@@ -515,14 +530,15 @@ pub(crate) fn config_from_alloc(
             ecosystem_fund: treasury,
             mining_pool_max: U256::zero(),
         };
-        let supply = U256::from(crate::TOTAL_SUPPLY)
+        // The 1T-era layout: the mining pool is what the 1T supply leaves.
+        let supply = U256::from(crate::genesis::R1T_SUPPLY_SALT)
             .checked_mul(crate::wei_per_salt())
             .ok_or(GenesisError::ExceedsSupply)?;
         let pre = cfg
             .total_preallocation()
             .ok_or(GenesisError::ExceedsSupply)?;
         cfg.mining_pool_max = supply.checked_sub(pre).ok_or(GenesisError::ExceedsSupply)?;
-        cfg.validate()?;
+        cfg.validate_with_cap(crate::genesis::R1T_SUPPLY_SALT)?;
         Ok(cfg)
     }
 }
@@ -552,10 +568,32 @@ pub(crate) fn genesis_block_at(
         cfg.chain_id,
     ));
     let root = crate::genesis::initialize_shared_genesis_state(&ex, cfg)?;
+    Ok(block_with_root(root, timestamp))
+}
+
+/// TEST-ONLY: block 0 of a PRIOR (1T-era) layout as the node built it before the TOK1B cap
+/// ([`crate::genesis::initialize_prior_genesis_state`]); reproduces the prior pins.
+#[cfg(test)]
+pub(crate) fn prior_genesis_block_at(
+    cfg: &GenesisConfig,
+    timestamp: u64,
+) -> Result<citrate_consensus::types::Block, GenesisError> {
+    use citrate_execution::executor::Executor;
+    use citrate_execution::state::state_db::StateDB;
+    use std::sync::Arc;
+    let ex = Arc::new(Executor::with_chain_id(
+        Arc::new(StateDB::new()),
+        cfg.chain_id,
+    ));
+    let root = crate::genesis::initialize_prior_genesis_state(&ex, cfg)?;
+    Ok(block_with_root(root, timestamp))
+}
+
+fn block_with_root(root: [u8; 32], timestamp: u64) -> citrate_consensus::types::Block {
     let mut b = crate::genesis::create_canonical_genesis_block(timestamp);
     b.state_root = citrate_consensus::types::Hash::new(root);
     b.header.block_hash = crate::genesis::calculate_canonical_block_hash(&b);
-    Ok(b)
+    b
 }
 
 #[cfg(test)]
@@ -587,10 +625,12 @@ mod tests {
 
     #[test]
     fn the_profile_builds_and_keeps_the_supply_cap() {
-        let cfg = GenesisConfig::r1006().expect("r1006 builds");
+        let cfg = prior_layout().expect("r1006 layout builds");
         assert_eq!(cfg.chain_id, 40204);
-        cfg.validate().expect("valid");
-        let supply = U256::from(crate::TOTAL_SUPPLY) * crate::wei_per_salt();
+        cfg.validate_with_cap(crate::genesis::R1T_SUPPLY_SALT)
+            .expect("valid under its 1T cap");
+        assert!(matches!(cfg.validate(), Err(GenesisError::ExceedsSupply)));
+        let supply = U256::from(crate::genesis::R1T_SUPPLY_SALT) * crate::wei_per_salt();
         assert_eq!(
             cfg.total_preallocation().expect("sum") + cfg.mining_pool_max,
             supply
@@ -601,24 +641,44 @@ mod tests {
             .any(|a| a.address == GENESIS_NOTE_ADDRESS && !a.storage.is_empty()));
     }
 
-    fn genesis_hash_of(cfg: &GenesisConfig) -> [u8; 32] {
-        genesis_block_hash(cfg).expect("genesis")
+    /// The r1006 pin is still reproduced from the layout the TOK1B builder and the N1-7
+    /// nonce floor read (chain#541 review, finding 3), twice over, through the TEST-ONLY
+    /// prior fixture (never a node path; the node path refuses it, below).
+    #[test]
+    fn r1006_genesis_hash_is_pinned_and_reproducible_from_the_prior_layout() {
+        let at = crate::genesis::CANONICAL_GENESIS_TIMESTAMP;
+        let a = prior_genesis_block_at(&prior_layout().expect("r1006 layout"), at)
+            .expect("prior fixture");
+        let b = prior_genesis_block_at(&prior_layout().expect("r1006 layout"), at)
+            .expect("prior fixture");
+        assert_eq!(
+            a.header.block_hash, b.header.block_hash,
+            "two builds differ"
+        );
+        assert_eq!(
+            *a.header.block_hash.as_bytes(),
+            citrate_consensus::hardening::R1006_GENESIS,
+            "R1006_GENESIS no longer matches its layout: the prior layout builds 0x{}",
+            hex::encode(a.header.block_hash.as_bytes())
+        );
     }
 
-    /// The compiled profile builds exactly the block 0 the release pins, twice over.
+    /// Under the TOK1B cap the r1006 block 0 cannot be built: the profile is refused and the
+    /// shared genesis function refuses its layout. Its pinned hash stays a PRIOR genesis
+    /// (GenesisCheck PriorGenesisHashes), distinct from r1005's.
     #[test]
-    fn r1006_genesis_hash_is_pinned_and_reproducible() {
-        let a = genesis_hash_of(&GenesisConfig::r1006().expect("r1006"));
-        let b = genesis_hash_of(&GenesisConfig::r1006().expect("r1006"));
-        assert_eq!(a, b, "two builds of the r1006 genesis differ");
-        assert_eq!(
-            a,
-            citrate_consensus::hardening::R1006_GENESIS,
-            "R1006_GENESIS is stale: the compiled r1006 profile builds 0x{}",
-            hex::encode(a)
-        );
+    fn r1006_genesis_is_refused_and_its_pin_stays_a_prior_genesis() {
+        assert!(matches!(
+            GenesisConfig::r1006(),
+            Err(GenesisError::Retired(_))
+        ));
+        let layout = prior_layout().expect("r1006 layout");
+        assert!(matches!(
+            genesis_block_hash(&layout),
+            Err(GenesisError::ExceedsSupply)
+        ));
         assert_ne!(
-            a,
+            citrate_consensus::hardening::R1006_GENESIS,
             citrate_consensus::hardening::RELEASE_GENESIS[0].1,
             "r1006 must not be r1005"
         );
@@ -628,7 +688,7 @@ mod tests {
     #[test]
     fn every_alloc_account_is_in_the_profile_unchanged() {
         let (f, alloc) = parse_alloc().expect("alloc");
-        let cfg = GenesisConfig::r1006().expect("r1006");
+        let cfg = prior_layout().expect("r1006");
         let vr = address(&f.validator_registry).expect("vr");
         let filled = parse_validators().expect("validators").registry.is_some();
         for a in alloc.iter().filter(|a| !(filled && a.address == vr)) {
@@ -653,7 +713,7 @@ mod tests {
     #[test]
     fn final_base_allocations_replace_the_r1005_accounts() {
         let (f, _) = parse_alloc().expect("alloc");
-        let cfg = GenesisConfig::r1006().expect("r1006");
+        let cfg = prior_layout().expect("r1006");
         let r1005: Vec<Address> = GenesisConfig::testnet_beta()
             .accounts
             .iter()

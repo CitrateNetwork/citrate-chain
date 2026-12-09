@@ -4,6 +4,7 @@
 pragma solidity ^0.8.26;
 
 import {InitialAdmin} from "./lib/InitialAdmin.sol";
+import {SaltEconomics as E} from "./lib/SaltEconomics.sol";
 
 import "./interfaces/IModelRegistry.sol";
 import "./lib/AccessControl.sol";
@@ -74,7 +75,10 @@ contract InferenceRouter is AccessControl, ReentrancyGuard {
     
     address[] public allProviders;
     uint256 public nextRequestId;
-    uint256 public minProviderStake = 100 ether; // 100 LATT
+    /// @notice Default provider stake in grains, from the generated SaltEconomics constants
+    ///         (fees.inference_provider_min_stake_grains: 0.1 SALT, the 1T-era 100 / 1,000;
+    ///         owner L5 Q2, SALT SUPPLY SCALE). The admin may change it with setMinProviderStake.
+    uint256 public minProviderStake = E.FEES_INFERENCE_PROVIDER_MIN_STAKE_GRAINS;
     uint256 public platformFee = 250; // 2.5% in basis points
     uint256 public cacheReward = 100; // 1% reward for cache hits
 
@@ -549,7 +553,7 @@ contract InferenceRouter is AccessControl, ReentrancyGuard {
     /// @dev CHAIN-B-C028 (HELD/reroll): withdraw only the platform fees
     /// actually accrued on completed inferences. Pre-fix this computed
     /// "fees" as `address(this).balance` minus provider balances, which
-    /// swept provider stakes (>=100 SALT each) and the escrow of open
+    /// swept provider stakes (>= minProviderStake each) and the escrow of open
     /// Pending/Processing requests, bricking withdrawStake / cancelRequest
     /// / withdrawEarnings. The unbounded loop over the never-pruned
     /// `allProviders` array is also removed.
