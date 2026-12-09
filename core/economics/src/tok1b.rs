@@ -131,8 +131,10 @@ struct AllocFile {
 /// v0.7 `EntryPoint` (owner policy addendum: every allocation in a hybrid PQAccount; round 3
 /// item 1: the factory and the EntryPoint are the only targets of a bootstrap EOA). The same
 /// list as contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also
-/// asserts the exact equality; this builder refuses anything outside it.
-pub const KEEP_LIST: [&str; 29] = [
+/// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
+/// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
+/// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
+pub const KEEP_LIST: [&str; 30] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -150,6 +152,7 @@ pub const KEEP_LIST: [&str; 29] = [
     "PQAccount",
     "PQAccountFactory",
     "EntryPoint",
+    "SenderCreator",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -526,6 +529,19 @@ fn check_code_accounts(
             return Err(invalid(format!("contract {name}: no code at {a}")));
         }
     }
+    if let Some(sc) = f.contracts.get(crate::tok1b_block0::BOOK_SENDER_CREATOR) {
+        let ep = f
+            .contracts
+            .get(crate::tok1b_pq::BOOK_ENTRY_POINT)
+            .map(|a| address(a))
+            .transpose()?
+            .ok_or_else(|| invalid("SenderCreator is booked without an EntryPoint"))?;
+        if address(sc)?.0 != crate::tok1b_block0::create_address(&ep.0, 1) {
+            return Err(invalid(
+                "SenderCreator: not the EntryPoint's first CREATE child (CREATE(EntryPoint, 1))",
+            ));
+        }
+    }
     for acct in accounts {
         let Some(code) = acct.code.as_ref().filter(|c| !c.is_empty()) else {
             continue;
@@ -639,7 +655,11 @@ fn build_genesis_pinned(
     if mode == BuildMode::Ceremony {
         check_book_is_keep_list(alloc_json)?;
     }
-    crate::tok1b_block0::check_genesis_check_result(alloc_json, genesis_check_result)?;
+    crate::tok1b_block0::check_genesis_check_result(
+        alloc_json,
+        genesis_check_result,
+        &crate::tok1b_block0::alloc_state_root(&cfg.accounts),
+    )?;
     check_no_bn254_verifier(&cfg)?;
     check_code_account_transfer_gate(&cfg, transfers_result)?;
     check_no_legacy_membership_stake(&cfg, prior)?;
@@ -1180,11 +1200,49 @@ mod tests {
     /// allocation; test value).
     fn genesis_check_pass(alloc_json: &str) -> String {
         format!(
-            "schema=1\nalloc_sha256={}\nbook_sha256={}\nscript_commit={}\nchecks=53\nfailures=0\nresult=PASS\n",
+            "schema=1\nalloc_sha256={}\nbook_sha256={}\nscript_commit={}\nstate_root=0x{}\nchecks=53\nfailures=0\nresult=PASS\n",
             alloc_sha256(alloc_json),
             crate::tok1b_block0::book_sha256(alloc_json).expect("book"),
-            SCRIPT_COMMIT
+            SCRIPT_COMMIT,
+            hex::encode(
+                raw_state_root(alloc_json)
+            )
         )
+    }
+
+    /// The block-0 state root of the allocation's raw `accounts` list (no validation: what a
+    /// devnet loaded from the file reports, whatever the builder later decides about it).
+    fn raw_state_root(alloc_json: &str) -> [u8; 32] {
+        let v: Value = serde_json::from_str(alloc_json).expect("json");
+        let hx = |s: &str| hex::decode(s.trim_start_matches("0x")).expect("hex");
+        let w32 = |s: &str| <[u8; 32]>::try_from(hx(s).as_slice()).expect("word");
+        let accounts: Vec<crate::genesis::GenesisAccount> = v["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .map(|a| crate::genesis::GenesisAccount {
+                address: Address(
+                    <[u8; 20]>::try_from(hx(a["address"].as_str().expect("a")).as_slice())
+                        .expect("20"),
+                ),
+                balance: U256::from_str_radix(
+                    a["balance"].as_str().expect("b").trim_start_matches("0x"),
+                    16,
+                )
+                .expect("bal"),
+                nonce: a["nonce"].as_u64().unwrap_or(0),
+                code: a["code"].as_str().map(hx),
+                storage: a["storage"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, x)| (w32(k), w32(x.as_str().expect("v"))))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        crate::tok1b_block0::alloc_state_root(&accounts)
     }
 
     /// A GenesisCheck script commit (test value).
@@ -1206,7 +1264,14 @@ mod tests {
             if v["contracts"].get(name).is_some() {
                 continue;
             }
-            let at = format!("0xf0{}{i:02x}", "00".repeat(18));
+            let at = if name == "SenderCreator" {
+                h(&crate::tok1b_block0::create_address(
+                    &addr20(ENTRY_POINT_AT),
+                    1,
+                ))
+            } else {
+                format!("0xf0{}{i:02x}", "00".repeat(18))
+            };
             v["contracts"][name] = json!(at.clone());
             v["accounts"]
                 .as_array_mut()
@@ -3375,6 +3440,112 @@ mod tests {
         }
     }
 
+    /// REVIEWER-X (#566 @4b848dd4): the PASS names the block-0 state root of the devnet it
+    /// checked, and the builder refuses unless that is the root of the allocation it builds.
+    #[test]
+    fn the_genesis_check_result_binds_the_checked_state_root() {
+        let alloc = fixture().to_string();
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |gc: &str| {
+            build_genesis_pinned(
+                &alloc,
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Rehearsal,
+                Some(TRANSFERS_PASS),
+                Some(gc),
+                &pins(),
+            )
+        };
+        let pass = genesis_check_pass(&alloc);
+        run(&pass).expect("the PASS names this allocation's root");
+        let line = pass
+            .lines()
+            .find(|l| l.starts_with("state_root="))
+            .expect("root line");
+        for (bad, want) in [
+            (
+                pass.replace(&format!("{line}\n"), ""),
+                "does not name the block-0 state root",
+            ),
+            (
+                pass.replace(line, &format!("state_root=0x{}", "ab".repeat(32))),
+                "another state",
+            ),
+            (
+                pass.replace(line, "state_root=0x1234"),
+                "does not name the block-0 state root",
+            ),
+        ] {
+            let e = run(&bad).expect_err(want).to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    /// The allocation's state root is the Ethereum/Citrate MPT account trie (mpt_state rules):
+    /// empty accounts absent, storage zero values absent, code hash KECCAK_EMPTY when codeless.
+    #[test]
+    fn the_alloc_state_root_follows_the_mpt_rules() {
+        use crate::genesis::GenesisAccount;
+        use crate::tok1b_block0::alloc_state_root;
+        use citrate_execution::state::mpt::{EMPTY_ROOT, KECCAK_EMPTY};
+        assert_eq!(alloc_state_root(&[]), EMPTY_ROOT);
+        let a =
+            |b: u8, bal: u64, nonce: u64, code: Option<Vec<u8>>, st: Vec<([u8; 32], [u8; 32])>| {
+                GenesisAccount {
+                    address: Address([b; 20]),
+                    balance: U256::from(bal),
+                    nonce,
+                    code,
+                    storage: st,
+                }
+            };
+        // An empty account never moves the root.
+        assert_eq!(alloc_state_root(&[a(1, 0, 0, None, vec![])]), EMPTY_ROOT);
+        let one = alloc_state_root(&[a(2, 5, 1, None, vec![])]);
+        assert_ne!(one, EMPTY_ROOT);
+        assert_eq!(
+            alloc_state_root(&[a(1, 0, 0, None, vec![]), a(2, 5, 1, None, vec![])]),
+            one
+        );
+        // Code with the empty keccak is the same as no code.
+        assert_eq!(alloc_state_root(&[a(2, 5, 1, Some(vec![]), vec![])]), one);
+        // Storage and code move it.
+        assert_ne!(
+            alloc_state_root(&[a(2, 5, 1, Some(vec![0x60]), vec![])]),
+            one
+        );
+        assert_ne!(
+            alloc_state_root(&[a(2, 5, 1, None, vec![([1; 32], [2; 32])])]),
+            one
+        );
+        // Cross-check against the chain's own leaf encoding (mpt_state::encode_account) and
+        // trie builder: the same root the node commits under the MPT rule.
+        use citrate_execution::state::{mpt, mpt_state};
+        let code = vec![0x60u8, 0x80];
+        let st = vec![([1u8; 32], [2u8; 32]), ([3u8; 32], [0u8; 32])];
+        let mine = alloc_state_root(&[a(7, 9, 3, Some(code.clone()), st.clone())]);
+        let storage_root = mpt::root_from_sorted(
+            st.iter()
+                .filter_map(|(k, v)| {
+                    mpt_state::encode_storage_value(v)
+                        .map(|e| (mpt_state::storage_trie_key(k).to_vec(), e))
+                })
+                .collect(),
+        );
+        let acct = citrate_execution::types::AccountState {
+            nonce: 3,
+            balance: U256::from(9u64),
+            code_hash: citrate_consensus::types::Hash::new(mpt::keccak(&code)),
+            ..Default::default()
+        };
+        let leaf = mpt_state::encode_account(&acct, &storage_root).expect("non-empty");
+        let want =
+            mpt::root_from_sorted(vec![(mpt_state::account_trie_key(&[7; 20]).to_vec(), leaf)]);
+        assert_eq!(mine, want);
+        assert_ne!(KECCAK_EMPTY, [0u8; 32]);
+    }
+
     #[test]
     fn a_ceremony_genesis_books_exactly_the_keep_list() {
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
@@ -3594,11 +3765,94 @@ mod tests {
         assert_eq!(crate::tok1b_validators::PK_LENGTH_MARKER, 2 * 1952 + 1);
     }
 
+    // ── lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator, and no other child ──
+
+    fn with_code_at(mut v: Value, at: &str) -> Value {
+        v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+        sort_accounts(&mut v);
+        v
+    }
+
+    #[test]
+    fn the_sender_creator_is_booked_at_the_entry_points_first_create_address() {
+        let ep = addr20(ENTRY_POINT_AT);
+        let sc = h(&crate::tok1b_block0::create_address(&ep, 1));
+        // keccak256(rlp([sender, nonce]))[12..]: the EVM CREATE rule (vectors below).
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        build(&v).expect("SenderCreator at CREATE(EntryPoint, 1), pinned");
+        // Booked anywhere else: refused.
+        let other = h(&crate::tok1b_block0::create_address(&ep, 2));
+        let mut v = with_code_at(fixture(), &other);
+        v["contracts"]["SenderCreator"] = json!(other);
+        refused(&v, "SenderCreator: not the EntryPoint's first CREATE child");
+        // Booked without an EntryPoint: refused.
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("EntryPoint");
+        acct_mut(&mut v, ENTRY_POINT_AT)["code"] = json!(null);
+        assert!(err(&v).contains("SenderCreator"), "{}", err(&v));
+        // Its runtime is pinned like every book contract.
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        acct_mut(&mut v, &sc)["code"] = json!("0x6081");
+        refused(&v, "SenderCreator: runtime code does not match");
+    }
+
+    #[test]
+    fn create_address_matches_known_vectors() {
+        use crate::tok1b_block0::create_address;
+        // The classic CREATE vectors (sender 0x6ac7ea33..., nonces 0 and 1) and the canonical
+        // ERC-4337 v0.7 deployment: EntryPoint 0x0000000071727De22E5E9d8BAf0edAc6f37da032
+        // created its SenderCreator at nonce 1.
+        let s = addr20("0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0");
+        assert_eq!(
+            h(&create_address(&s, 0)),
+            "0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d"
+        );
+        assert_eq!(
+            h(&create_address(&s, 1)),
+            "0x343c43a37d37dff08ae8c4a11544c718abb4fcf8"
+        );
+        let ep = addr20("0x0000000071727de22e5e9d8baf0edac6f37da032");
+        assert_eq!(
+            h(&create_address(&ep, 1)),
+            "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c"
+        );
+    }
+
+    #[test]
+    fn any_other_unbooked_child_is_still_refused() {
+        let ep = addr20(ENTRY_POINT_AT);
+        // The EntryPoint's second CREATE child, the factory's, a protocol contract's: never
+        // admitted by a generic child rule.
+        for (parent, n) in [
+            (ep, 2u8),
+            (ep, 1),
+            (FACTORY_AT, 1),
+            (addr20(TREASURY_AT), 1),
+        ] {
+            let at = h(&crate::tok1b_block0::create_address(&parent, n));
+            refused(
+                &with_code_at(fixture(), &at),
+                "code that is neither a bucket holder, a keep-list book entry nor the Arachnid factory",
+            );
+        }
+    }
+
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 29);
+        assert_eq!(KEEP_LIST.len(), 30);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 29, "no name twice");
+        assert_eq!(unique.len(), 30, "no name twice");
+        // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
+        assert!(KEEP_LIST.contains(&"SenderCreator"));
         // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.
         assert!(KEEP_LIST.contains(&"TeamVesting"));
         // B21 G1/G2 and B22: the STARK verifier and the PQ account set are in, Semaphore is out.
