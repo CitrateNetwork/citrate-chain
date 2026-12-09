@@ -148,6 +148,26 @@ fn push32_immediates(code: &[u8]) -> BTreeMap<usize, Option<u8>> {
     out
 }
 
+/// The address a CREATE from `deployer` at account nonce `nonce` (0..=0x7f) yields:
+/// `keccak256(rlp([deployer, nonce]))[12..]`.
+pub fn create_address(deployer: &[u8; 20], nonce: u8) -> [u8; 20] {
+    let mut rlp = Vec::with_capacity(23);
+    rlp.push(0xd6); // list of 22 bytes: 0x94 + 20 address bytes + 1 nonce byte
+    rlp.push(0x94);
+    rlp.extend_from_slice(deployer);
+    rlp.push(if nonce == 0 { 0x80 } else { nonce & 0x7f });
+    let h: [u8; 32] = Keccak256::digest(&rlp).into();
+    let mut out = [0u8; 20];
+    for (d, s) in out.iter_mut().zip(h.iter().skip(12)) {
+        *d = *s;
+    }
+    out
+}
+
+/// Book name of EntryPoint v0.7's `SenderCreator`, the one child contract in block 0 (lead
+/// decision D, 2026-12-08): the EntryPoint's constructor creates it at CREATE(EntryPoint, 1).
+pub const BOOK_SENDER_CREATOR: &str = "SenderCreator";
+
 /// The immutable values of a pinned contract, by name.
 pub type ImmutableValues = BTreeMap<String, [u8; 32]>;
 

@@ -131,8 +131,10 @@ struct AllocFile {
 /// v0.7 `EntryPoint` (owner policy addendum: every allocation in a hybrid PQAccount; round 3
 /// item 1: the factory and the EntryPoint are the only targets of a bootstrap EOA). The same
 /// list as contracts/script/lib/Tok1bBlock0Book.sol (chain#566), whose GenesisCheck also
-/// asserts the exact equality; this builder refuses anything outside it.
-pub const KEEP_LIST: [&str; 29] = [
+/// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
+/// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
+/// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
+pub const KEEP_LIST: [&str; 30] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -150,6 +152,7 @@ pub const KEEP_LIST: [&str; 29] = [
     "PQAccount",
     "PQAccountFactory",
     "EntryPoint",
+    "SenderCreator",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -524,6 +527,19 @@ fn check_code_accounts(
             .any(|x| x.address == at && x.code.as_ref().is_some_and(|c| !c.is_empty()));
         if !has_code {
             return Err(invalid(format!("contract {name}: no code at {a}")));
+        }
+    }
+    if let Some(sc) = f.contracts.get(crate::tok1b_block0::BOOK_SENDER_CREATOR) {
+        let ep = f
+            .contracts
+            .get(crate::tok1b_pq::BOOK_ENTRY_POINT)
+            .map(|a| address(a))
+            .transpose()?
+            .ok_or_else(|| invalid("SenderCreator is booked without an EntryPoint"))?;
+        if address(sc)?.0 != crate::tok1b_block0::create_address(&ep.0, 1) {
+            return Err(invalid(
+                "SenderCreator: not the EntryPoint's first CREATE child (CREATE(EntryPoint, 1))",
+            ));
         }
     }
     for acct in accounts {
@@ -1207,7 +1223,10 @@ mod tests {
                 continue;
             }
             let at = if name == "SenderCreator" {
-                h(&crate::tok1b_block0::create_address(&addr20(ENTRY_POINT_AT), 1))
+                h(&crate::tok1b_block0::create_address(
+                    &addr20(ENTRY_POINT_AT),
+                    1,
+                ))
             } else {
                 format!("0xf0{}{i:02x}", "00".repeat(18))
             };
@@ -3625,7 +3644,10 @@ mod tests {
         // Booked without an EntryPoint: refused.
         let mut v = with_code_at(fixture(), &sc);
         v["contracts"]["SenderCreator"] = json!(sc);
-        v["contracts"].as_object_mut().expect("c").remove("EntryPoint");
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("EntryPoint");
         acct_mut(&mut v, ENTRY_POINT_AT)["code"] = json!(null);
         assert!(err(&v).contains("SenderCreator"), "{}", err(&v));
         // Its runtime is pinned like every book contract.
@@ -3642,10 +3664,19 @@ mod tests {
         // ERC-4337 v0.7 deployment: EntryPoint 0x0000000071727De22E5E9d8BAf0edAc6f37da032
         // created its SenderCreator at nonce 1.
         let s = addr20("0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0");
-        assert_eq!(h(&create_address(&s, 0)), "0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d");
-        assert_eq!(h(&create_address(&s, 1)), "0x343c43a37d37dff08ae8c4a11544c718abb4fcf8");
+        assert_eq!(
+            h(&create_address(&s, 0)),
+            "0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d"
+        );
+        assert_eq!(
+            h(&create_address(&s, 1)),
+            "0x343c43a37d37dff08ae8c4a11544c718abb4fcf8"
+        );
         let ep = addr20("0x0000000071727de22e5e9d8baf0edac6f37da032");
-        assert_eq!(h(&create_address(&ep, 1)), "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c");
+        assert_eq!(
+            h(&create_address(&ep, 1)),
+            "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c"
+        );
     }
 
     #[test]
@@ -3653,7 +3684,12 @@ mod tests {
         let ep = addr20(ENTRY_POINT_AT);
         // The EntryPoint's second CREATE child, the factory's, a protocol contract's: never
         // admitted by a generic child rule.
-        for (parent, n) in [(ep, 2u8), (ep, 1), (FACTORY_AT, 1), (addr20(TREASURY_AT), 1)] {
+        for (parent, n) in [
+            (ep, 2u8),
+            (ep, 1),
+            (FACTORY_AT, 1),
+            (addr20(TREASURY_AT), 1),
+        ] {
             let at = h(&crate::tok1b_block0::create_address(&parent, n));
             refused(
                 &with_code_at(fixture(), &at),
