@@ -221,3 +221,56 @@ fn bind_digests_match_the_registry_encoding() {
         "the two typehashes separate token and institution binds"
     );
 }
+
+/// Whole-digest goldens: the Rust bind digests equal ValidatorRegistryV2's for fixed inputs.
+/// The inputs and expected digests are loaded from tests/fixtures/vr2_bind_digest_vectors.json
+/// (foundry `cast` over the contract's type strings), so the expected values are independent
+/// of the code under test.
+#[test]
+fn bind_digests_match_the_registry_golden_fixture() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vr2_bind_digest_vectors.json"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+    let w32 = |v: &serde_json::Value| -> [u8; 32] {
+        hex::decode(&v.as_str().expect("hex")[2..])
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    };
+    let mut seen = Vec::new();
+    for v in doc["vectors"].as_array().expect("vectors") {
+        let registry: [u8; 20] = hex::decode(&v["registry"].as_str().expect("registry")[2..])
+            .expect("hex")
+            .try_into()
+            .expect("20 bytes");
+        let chain_id = v["chain_id"].as_u64().expect("chain id");
+        let nonce = v["nonce"].as_u64().expect("nonce");
+        let vh = vrf_key_hash(&w32(&v["vrf_x"]), &w32(&v["vrf_y"]));
+        assert_eq!(vh, w32(&v["expected_vrf_key_hash"]));
+        let args = (
+            &w32(&v["holder"]),
+            &w32(&v["node_id"]),
+            &w32(&v["ed_key"]),
+            &w32(&v["mldsa_pk_hash"]),
+        );
+        let d = match v["kind"].as_str().expect("kind") {
+            "bindKeys" => bind_keys_digest(
+                chain_id, &registry, args.0, args.1, args.2, &vh, args.3, nonce,
+            ),
+            "bindInstitutionKeys" => bind_institution_keys_digest(
+                chain_id, &registry, args.0, args.1, args.2, &vh, args.3, nonce,
+            ),
+            other => panic!("unknown kind {other}"),
+        };
+        assert_eq!(d, w32(&v["expected_digest"]), "{}", v["kind"]);
+        seen.push(v["kind"].as_str().expect("kind").to_string());
+    }
+    assert_eq!(
+        seen,
+        ["bindKeys", "bindInstitutionKeys"],
+        "both digests covered"
+    );
+}
