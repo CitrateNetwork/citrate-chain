@@ -652,6 +652,8 @@ async fn node_main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             // TOK1B consensus hardening: on only for a listed TOK1B genesis.
             citrate_consensus::tok1b_hardening::init_for_genesis(chain_id, g);
+            // TOK1B bootstrap-only EOA rule: the genesis system table (factory, EntryPoint).
+            citrate_consensus::tok1b_eoa::init_for_genesis(chain_id, g);
             citrate_execution::supply_hardening::init_for_genesis(chain_id, g, supply_configured)
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             citrate_execution::tok1b_exec::init_for_genesis(chain_id, g);
@@ -1909,6 +1911,17 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         running_genesis.as_ref(),
     ) {
         info!("TOK1B consensus hardening active for this genesis");
+        // Bootstrap-only EOA rule: publish the genesis system table before the
+        // mempool and the executor are built. No table = no transaction admitted.
+        match citrate_consensus::tok1b_eoa::init_for_genesis(
+            config.chain.chain_id,
+            running_genesis.as_ref(),
+        ) {
+            Some(_) => info!("TOK1B bootstrap-only EOA rule active (system table found)"),
+            None => warn!(
+                "TOK1B genesis has no system table: the bootstrap-only EOA rule admits no transaction"
+            ),
+        }
     }
     // Supply-accounting hardening fork height, published before any execution
     // component is built. Not scheduled on 40204 until a release pins it; on a
@@ -6281,14 +6294,27 @@ mod mempool_size_tests {
 /// (main built genesis before start_node moved the database aside), bound the
 /// zero genesis in its handshake, gossip and checkpoint votes, and was refused
 /// by every peer ("network mismatch") until restarted. These run the real
-/// start-up step (`prepare_chain_database`) on a data dir. They build the
-/// r1007 genesis, which publishes process-wide rules, so each runs in a child
-/// process (as genesis.rs does).
+/// start-up step (`prepare_chain_database`) on a data dir. Each runs in a child
+/// process (as genesis.rs does), so no process-wide genesis rule leaks between them.
 #[cfg(test)]
 mod genesis_order_tests {
     use super::*;
-    use citrate_consensus::hardening::R1007_GENESIS;
     use citrate_consensus::types::Hash;
+
+    /// The network these start-up tests run: a devnet (crosswalk X19, chain#541). The TOK1B
+    /// build refuses every 1T-era 40204 profile, and the TOK1B profile itself is not
+    /// compiled before N1-3/N1-4, so the boot-order property is checked on the devnet
+    /// genesis; it does not depend on which block 0 is bound.
+    const CHAIN: u64 = crate::config::DEV_CHAIN_ID;
+
+    /// The devnet block 0 (profile `default`), computed independently of the node path by
+    /// the shared economics genesis (canonical timestamp, shared state root).
+    fn devnet_genesis() -> [u8; 32] {
+        citrate_economics::r1006::genesis_block_hash(
+            &citrate_economics::genesis::GenesisConfig::default(),
+        )
+        .expect("the devnet genesis")
+    }
 
     const CHILD_ENV: &str = "CITRATE_GENESIS_ORDER_CHILD";
 
@@ -6314,11 +6340,11 @@ mod genesis_order_tests {
         std::env::var(CHILD_ENV).is_ok()
     }
 
-    /// A member node's config: the r1007 network, this data dir.
-    fn r1007_config(data_dir: &std::path::Path) -> NodeConfig {
+    /// A member node's config: the devnet network, this data dir.
+    fn devnet_config(data_dir: &std::path::Path) -> NodeConfig {
         let mut c = NodeConfig::default();
-        c.chain.chain_id = 40204;
-        c.chain.genesis_profile = Some(genesis::R1007_PROFILE.to_string());
+        c.chain.chain_id = CHAIN;
+        c.chain.genesis_profile = Some("default".to_string());
         c.storage.data_dir = data_dir.to_path_buf();
         c
     }
@@ -6347,7 +6373,7 @@ mod genesis_order_tests {
         id: citrate_network::PeerId,
     }
 
-    /// A Noise transport bound to `genesis` on the r1007 network id, as
+    /// A Noise transport bound to `genesis` on the devnet network id, as
     /// start_node builds it (`network_id` = chain id).
     fn wire(genesis: Hash) -> Wire {
         let keypair = citrate_network::NoiseKeypair::generate().expect("noise keypair");
@@ -6356,7 +6382,7 @@ mod genesis_order_tests {
             citrate_network::PeerManagerConfig::default(),
         ));
         let params = citrate_network::transport::HandshakeParams {
-            network_id: 40204,
+            network_id: u32::try_from(CHAIN).expect("the devnet chain id fits u32"),
             genesis_hash: genesis,
             head: Arc::new(tokio::sync::RwLock::new((0, genesis))),
         };
@@ -6389,9 +6415,9 @@ mod genesis_order_tests {
     /// RED on 7fb483e2: the start after a cold resync binds the real genesis.
     /// The data dir holds a chain (built as main builds it) and a resync
     /// request; the start-up step moves it aside, and the empty database must
-    /// then hold the r1007 block 0 and the step must return it, so the
-    /// handshake, gossip, checkpoint votes and DAG store bind R1007_GENESIS,
-    /// never the zero hash. The node then handshakes with an r1007 bootnode; a
+    /// then hold the devnet block 0 and the step must return it, so the
+    /// handshake, gossip, checkpoint votes and DAG store bind the devnet genesis,
+    /// never the zero hash. The node then handshakes with a devnet bootnode; a
     /// node bound to the zero genesis (the bug) is refused.
     #[test]
     fn a_cold_resync_start_binds_the_real_genesis_and_handshakes() {
@@ -6405,7 +6431,7 @@ mod genesis_order_tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path();
-        let config = r1007_config(data);
+        let config = devnet_config(data);
         let rt = tokio::runtime::Runtime::new().expect("rt");
         rt.block_on(async {
             // The chain the node ran before: block 0 as main() builds it, and a
@@ -6414,7 +6440,7 @@ mod genesis_order_tests {
                 let s = Arc::new(open(data));
                 assert!(ensure_genesis_block(
                     s.clone(),
-                    40204,
+                    CHAIN,
                     config.chain.genesis_profile.as_deref(),
                     None
                 )
@@ -6442,21 +6468,21 @@ mod genesis_order_tests {
             );
             // The empty database holds the real block 0, and the step returns it.
             let bound = bound_genesis_hash(&storage).expect("block 0 bound after the resync");
-            assert_eq!(*bound.as_bytes(), R1007_GENESIS);
+            assert_eq!(*bound.as_bytes(), devnet_genesis());
             assert_ne!(bound, Hash::default());
-            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(prepared.running_genesis, Some(devnet_genesis()));
             drop(storage);
 
             // The handshake start_node builds from that genesis is accepted by a
-            // bootnode on R1007_GENESIS.
-            let bootnode = wire(Hash::new(R1007_GENESIS));
+            // bootnode on the devnet genesis.
+            let bootnode = wire(Hash::new(devnet_genesis()));
             let node = wire(bound);
             assert!(
                 handshakes(&bootnode, &node).await,
                 "the resynced node handshakes with the bootnode"
             );
             // The bug: a node bound to the zero genesis is refused (network mismatch).
-            let bootnode = wire(Hash::new(R1007_GENESIS));
+            let bootnode = wire(Hash::new(devnet_genesis()));
             let isolated = wire(Hash::default());
             assert!(
                 !handshakes(&bootnode, &isolated).await,
@@ -6466,7 +6492,7 @@ mod genesis_order_tests {
     }
 
     /// A fresh install (empty data dir, no resync): the start-up step builds
-    /// the r1007 block 0 and returns it; a second start reuses it.
+    /// the devnet block 0 and returns it; a second start reuses it.
     #[test]
     fn a_fresh_install_start_binds_the_real_genesis() {
         child("genesis_order_tests::fresh_install_child");
@@ -6478,21 +6504,21 @@ mod genesis_order_tests {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = r1007_config(dir.path());
+        let config = devnet_config(dir.path());
         let rt = tokio::runtime::Runtime::new().expect("rt");
         rt.block_on(async {
             let prepared = prepare_chain_database(&config)
                 .await
                 .expect("start-up step");
-            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(prepared.running_genesis, Some(devnet_genesis()));
             assert_eq!(
                 *bound_genesis_hash(&open(dir.path()))
                     .expect("block 0")
                     .as_bytes(),
-                R1007_GENESIS
+                devnet_genesis()
             );
             let again = prepare_chain_database(&config).await.expect("restart");
-            assert_eq!(again.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(again.running_genesis, Some(devnet_genesis()));
             assert!(!dir.path().join(cold_resync::ASIDE_DIR).exists());
         });
     }
@@ -6568,7 +6594,7 @@ mod genesis_order_tests {
         child("genesis_order_tests::half_moved_child");
     }
 
-    /// The chain DB of an r1007 node with a signed vote, a resync requested,
+    /// The chain DB of a devnet node with a signed vote, a resync requested,
     /// and the journal written at `Moving` (as `apply_pending` does before the
     /// first file moves). Returns the aside dir.
     async fn seed_chain_and_journal(
@@ -6579,7 +6605,7 @@ mod genesis_order_tests {
             let s = Arc::new(open(data));
             assert!(ensure_genesis_block(
                 s.clone(),
-                40204,
+                CHAIN,
                 config.chain.genesis_profile.as_deref(),
                 None
             )
@@ -6590,7 +6616,7 @@ mod genesis_order_tests {
             citrate_storage::signed_votes::import(
                 &s.db,
                 &[(
-                    citrate_consensus::checkpoint_gadget::signed_vote_key(40204, 93_050),
+                    citrate_consensus::checkpoint_gadget::signed_vote_key(CHAIN, 93_050),
                     vec![7u8; 32],
                 )],
             )
@@ -6648,7 +6674,7 @@ mod genesis_order_tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path();
-        let config = r1007_config(data);
+        let config = devnet_config(data);
         let rt = tokio::runtime::Runtime::new().expect("rt");
         rt.block_on(async {
             let aside = seed_chain_and_journal(data, &config).await;
@@ -6663,12 +6689,12 @@ mod genesis_order_tests {
             let prepared = boot_chain_database(&config, false)
                 .await
                 .expect("the next start completes the move and boots");
-            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(prepared.running_genesis, Some(devnet_genesis()));
             let fresh = open(data);
             assert_eq!(fresh.db.get_cf("metadata", b"probe").expect("read"), None);
             assert_eq!(
                 *bound_genesis_hash(&fresh).expect("block 0").as_bytes(),
-                R1007_GENESIS
+                devnet_genesis()
             );
             drop(fresh);
             assert_aside_is_the_old_chain(&aside);
@@ -6694,7 +6720,7 @@ mod genesis_order_tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path();
-        let config = r1007_config(data);
+        let config = devnet_config(data);
         let rt = tokio::runtime::Runtime::new().expect("rt");
         rt.block_on(async {
             let aside = seed_chain_and_journal(data, &config).await;
@@ -6705,7 +6731,7 @@ mod genesis_order_tests {
             let prepared = boot_chain_database(&config, false)
                 .await
                 .expect("the next start finishes the resync");
-            assert_eq!(prepared.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(prepared.running_genesis, Some(devnet_genesis()));
             assert_eq!(
                 chain_files(&aside),
                 aside_before,
@@ -6726,7 +6752,7 @@ mod genesis_order_tests {
     }
 
     /// node_main on a fresh install and on a normal (uninterrupted) cold resync:
-    /// unchanged, block 0 is the r1007 genesis and the old chain is kept aside.
+    /// unchanged, block 0 is the devnet genesis and the old chain is kept aside.
     #[test]
     fn node_main_boot_is_unchanged_for_fresh_installs_and_normal_resyncs() {
         child("genesis_order_tests::boot_unchanged_child");
@@ -6740,17 +6766,17 @@ mod genesis_order_tests {
         let rt = tokio::runtime::Runtime::new().expect("rt");
         rt.block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
-            let config = r1007_config(dir.path());
+            let config = devnet_config(dir.path());
             let p = boot_chain_database(&config, false)
                 .await
                 .expect("fresh install");
-            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(p.running_genesis, Some(devnet_genesis()));
             let p = boot_chain_database(&config, false).await.expect("restart");
-            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(p.running_genesis, Some(devnet_genesis()));
 
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path();
-            let config = r1007_config(data);
+            let config = devnet_config(data);
             boot_chain_database(&config, false)
                 .await
                 .expect("first start");
@@ -6762,7 +6788,7 @@ mod genesis_order_tests {
             let p = boot_chain_database(&config, false)
                 .await
                 .expect("resync start");
-            assert_eq!(p.running_genesis, Some(R1007_GENESIS));
+            assert_eq!(p.running_genesis, Some(devnet_genesis()));
             assert_eq!(
                 open(data).db.get_cf("metadata", b"probe").expect("read"),
                 None
