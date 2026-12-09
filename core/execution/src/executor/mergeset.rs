@@ -212,7 +212,13 @@ impl Executor {
         {
             return Some(SkipReason::Invalid);
         }
-        if tx.gas_price < base_fee {
+        // The base-fee rule; waived on a TOK1B genesis, where every
+        // transaction is fee-exempt (tok1b_eoa E-4).
+        if !citrate_consensus::acceptance::pays_base_fee(
+            tx,
+            base_fee,
+            citrate_consensus::tok1b_eoa::process_policy(),
+        ) {
             return Some(SkipReason::Invalid);
         }
         // B3: the remaining ACCEPT budget.
@@ -360,7 +366,14 @@ impl Executor {
                 );
                 continue;
             }
-            if r.emission > U256::zero() {
+            // TOK1B E-6: a coinbase without code earns nothing (the share burns).
+            if r.emission > U256::zero() && !self.tok1b_may_hold(&Address(r.coinbase), None) {
+                warn!(
+                    "mergeset settlement @ {height}: coinbase {} holds no code on TOK1B; \
+                     its emission share burns (E-6)",
+                    hex::encode(r.coinbase)
+                );
+            } else if r.emission > U256::zero() {
                 let addr = Address(r.coinbase);
                 let bal = self.resident_account(&addr).balance;
                 let credited = bal.checked_add(r.emission).ok_or_else(|| {
@@ -514,7 +527,7 @@ impl Executor {
 
 /// keccak256 of the empty byte string: the code hash some paths store for an
 /// account deployed with empty code. Such an account has no code (EIP-3607).
-fn empty_code_hash() -> Hash {
+pub(super) fn empty_code_hash() -> Hash {
     use sha3::{Digest, Keccak256};
     Hash::new(Keccak256::digest([]).into())
 }
