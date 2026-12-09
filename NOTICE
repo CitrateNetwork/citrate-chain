@@ -60,6 +60,13 @@ their own terms (typically Apache-2.0, MIT, BSD, or compatible OSI-approved lice
 Those components are not subject to the Citrate Additional Use Grant; see each
 component's accompanying license file for the governing terms.
 
+Vendored source in third_party/:
+  third_party/plonky3/  Plonky3 (https://github.com/Plonky3/Plonky3) at rev
+                        0d803737b681774186cd283b1fd2d8e493655c82, Copyright (c) 2022
+                        The Plonky3 Authors, dual-licensed MIT OR Apache-2.0
+                        (third_party/plonky3/LICENSE-MIT, LICENSE-APACHE). Unmodified;
+                        provenance in third_party/plonky3/VENDOR.toml.
+
 Contact
 =======
 
