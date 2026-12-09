@@ -5212,7 +5212,13 @@ mod tests {
         let bob_addr = Address::from_public_key(&bob);
         let funds = U256::from(1_000_000_000_000_000u128);
         state_db.accounts.set_balance(alice_addr, funds);
-        let mut tx = create_test_tx(alice, Some(bob), 1000, 0);
+        // The sender's state nonce, read at run time (no fixed nonce value).
+        let mut tx = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
         tx.gas_price = 0;
 
         let receipt = with_eoa_policy(
@@ -5235,7 +5241,12 @@ mod tests {
         assert_eq!(state_db.accounts.get_nonce(&alice_addr), 1);
 
         // Every other genesis: the same transfer lands.
-        let mut tx2 = create_test_tx(alice, Some(bob), 1000, 1);
+        let mut tx2 = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
         tx2.gas_price = 0;
         let receipt = executor
             .execute_transaction(&create_test_block(), &tx2)
@@ -5261,7 +5272,12 @@ mod tests {
         let account = PublicKey::new(k);
         let account_addr = Address::from_public_key(&account);
         executor.set_code(&account_addr, vec![0x00]);
-        let mut tx = create_test_tx(alice, Some(account), 1000, 0);
+        let mut tx = create_test_tx(
+            alice,
+            Some(account),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
         tx.gas_price = 0;
         let receipt = with_eoa_policy(
             tok1b_on(),
