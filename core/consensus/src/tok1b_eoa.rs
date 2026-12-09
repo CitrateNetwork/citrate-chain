@@ -77,12 +77,33 @@ pub fn table_in(
         .map(|(_, _, t)| *t)
 }
 
+/// The system table for `(chain_id, genesis)`: the compiled row in `tables`, else the
+/// rehearsal TOK1B genesis `rehearsal`'s factory and EntryPoint (N1-4) when it is that genesis.
+pub fn table_with(
+    tables: &[(u64, [u8; 32], SystemTable)],
+    rehearsal: Option<&crate::tok1b_hardening::RehearsalGenesis>,
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> Option<SystemTable> {
+    table_in(tables, chain_id, genesis).or_else(|| {
+        crate::tok1b_hardening::rehearsal_in(rehearsal, chain_id, genesis).map(|r| SystemTable {
+            pq_account_factory: r.pq_account_factory,
+            entry_point: r.entry_point,
+        })
+    })
+}
+
 static PROCESS_TABLE: RwLock<Option<SystemTable>> = RwLock::new(None);
 
 /// Resolve the compiled table for this genesis and publish it process-wide (start-up, next to
 /// `tok1b_hardening::init_for_genesis`). Returns the published table.
 pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Option<SystemTable> {
-    let t = table_in(TOK1B_SYSTEM_TABLES, chain_id, genesis);
+    let t = table_with(
+        TOK1B_SYSTEM_TABLES,
+        crate::tok1b_hardening::registered_rehearsal().as_ref(),
+        chain_id,
+        genesis,
+    );
     let mut slot = PROCESS_TABLE.write().unwrap_or_else(|e| e.into_inner());
     *slot = t;
     t
@@ -292,7 +313,10 @@ mod tests {
             pq_account_factory: [0x43; 20],
             entry_point: [0x44; 20],
         };
-        assert_eq!(table_with(&[], Some(&r), 40204, Some(&[0x5a; 32])), Some(want));
+        assert_eq!(
+            table_with(&[], Some(&r), 40204, Some(&[0x5a; 32])),
+            Some(want)
+        );
         assert_eq!(table_with(&[], Some(&r), 40204, Some(&[0x5b; 32])), None);
         assert_eq!(table_with(&[], Some(&r), 1337, Some(&[0x5a; 32])), None);
         assert_eq!(table_with(&[], None, 40204, Some(&[0x5a; 32])), None);
@@ -301,7 +325,12 @@ mod tests {
             entry_point: [0x02; 20],
         };
         assert_eq!(
-            table_with(&[(40204, [0x5a; 32], compiled)], Some(&r), 40204, Some(&[0x5a; 32])),
+            table_with(
+                &[(40204, [0x5a; 32], compiled)],
+                Some(&r),
+                40204,
+                Some(&[0x5a; 32])
+            ),
             Some(compiled)
         );
     }

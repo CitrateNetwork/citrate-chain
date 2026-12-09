@@ -20,9 +20,21 @@
 //!
 //! One process-wide store, published once at start-up by [`init_for_genesis`] before any
 //! component that reads it is built.
+//!
+//! REHEARSAL GENESIS (N1-4, owner round 7 soak dry run): a local rehearsal node builds its own
+//! TOK1B block 0 from a REHEARSAL ceremony allocation through the genesis builder, and only
+//! then registers that block 0 here ([`register_rehearsal_genesis`]), so the TOK1B rules and
+//! tables apply to it without a per-hash recompile. It is a two-key opt-in, never a silent
+//! override: the node needs both its `[chain.tok1b_rehearsal]` section and the exact env
+//! value [`REHEARSAL_OPT_IN_ENV`]` = 1` ([`RehearsalOptIn`]), it can register only the hash it
+//! has just built, and only once per process. A release genesis, a genesis with compiled
+//! activations and a compiled TOK1B genesis are refused ([`check_rehearsal`]), so a rehearsal
+//! never changes the rules of a block 0 this release knows; the handshake's genesis check
+//! keeps a rehearsal node off every other network. Production stays fail-closed: the
+//! network cut compiles the TOK1B rows into the tables above (owner merge).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 /// The geneses on which the TOK1B hardening applies, as (chain id, block-0 hash).
 /// Empty until GEN-S1 adds the TOK1B genesis (owner merge).
@@ -50,9 +62,142 @@ pub fn listed_in(table: &[(u64, [u8; 32])], chain_id: u64, genesis: Option<&[u8;
     genesis.is_some_and(|g| table.iter().any(|(c, h)| *c == chain_id && h == g))
 }
 
-/// Whether the TOK1B hardening governs a node on `chain_id` with block 0 `genesis`.
+/// Whether the TOK1B hardening governs a node on `chain_id` with block 0 `genesis`: a
+/// compiled TOK1B genesis, or the rehearsal this process registered.
 pub fn is_tok1b_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     listed_in(TOK1B_HARDENED_GENESES, chain_id, genesis)
+        || rehearsal_in(registered_rehearsal().as_ref(), chain_id, genesis).is_some()
+}
+
+/// The env switch a rehearsal node must set to exactly `1` (with its `[chain.tok1b_rehearsal]`
+/// section) before it may register a rehearsal TOK1B genesis.
+pub const REHEARSAL_OPT_IN_ENV: &str = "CITRATE_TOK1B_REHEARSAL";
+
+/// Proof that the operator opted in to a rehearsal TOK1B genesis: constructible only from the
+/// exact value `1` of [`REHEARSAL_OPT_IN_ENV`], so no code path registers a rehearsal without
+/// it.
+#[derive(Debug)]
+pub struct RehearsalOptIn(());
+
+impl RehearsalOptIn {
+    /// The opt-in from the process environment.
+    pub fn from_env() -> Option<Self> {
+        Self::from_value(std::env::var(REHEARSAL_OPT_IN_ENV).ok().as_deref())
+    }
+
+    /// The opt-in from a raw value: exactly `1`, nothing else.
+    pub fn from_value(v: Option<&str>) -> Option<Self> {
+        (v == Some("1")).then_some(Self(()))
+    }
+}
+
+/// A rehearsal TOK1B genesis: the block 0 a rehearsal node built from a rehearsal ceremony
+/// allocation (citrate-economics `tok1b::build_genesis`, `BuildMode::Rehearsal`), with the
+/// per-genesis rows the builder's `tok1b-genesis-tables/1` record carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RehearsalGenesis {
+    pub chain_id: u64,
+    pub genesis_hash: [u8; 32],
+    /// ValidatorRegistryV2's block-0 address (the `TOK1B_GENESIS_HASH_RECORDERS` row).
+    pub genesis_hash_recorder: [u8; 20],
+    /// The block-0 PQAccountFactory (bootstrap-EOA system table).
+    pub pq_account_factory: [u8; 20],
+    /// The block-0 ERC-4337 EntryPoint (bootstrap-EOA system table).
+    pub entry_point: [u8; 20],
+}
+
+static REHEARSAL: OnceLock<RehearsalGenesis> = OnceLock::new();
+
+/// Refuse a rehearsal that names a block 0 this release already knows (a release genesis, a
+/// genesis with compiled activations, a compiled TOK1B genesis) or carries a zero hash or a
+/// zero table address.
+pub fn check_rehearsal(r: &RehearsalGenesis) -> Result<(), String> {
+    let g = &r.genesis_hash;
+    let hex_g = hex::encode(g);
+    if *g == [0u8; 32] {
+        return Err("a rehearsal TOK1B genesis needs a non-zero block-0 hash".into());
+    }
+    if crate::hardening::RELEASE_GENESIS
+        .iter()
+        .any(|(_, h)| h == g)
+    {
+        return Err(format!(
+            "0x{hex_g} is a release genesis; it cannot be registered as a rehearsal"
+        ));
+    }
+    if crate::hardening::GENESIS_ACTIVATIONS
+        .iter()
+        .any(|(_, h, _)| h == g)
+    {
+        return Err(format!(
+            "0x{hex_g} has compiled genesis activations; it cannot be registered as a rehearsal"
+        ));
+    }
+    if TOK1B_HARDENED_GENESES.iter().any(|(_, h)| h == g) {
+        return Err(format!(
+            "0x{hex_g} is a compiled TOK1B genesis; run it as compiled, not as a rehearsal"
+        ));
+    }
+    for (what, a) in [
+        (
+            "ValidatorRegistryV2 (genesis-hash recorder)",
+            r.genesis_hash_recorder,
+        ),
+        ("PQAccountFactory", r.pq_account_factory),
+        ("EntryPoint", r.entry_point),
+    ] {
+        if a == [0u8; 20] {
+            return Err(format!(
+                "a rehearsal TOK1B genesis needs a non-zero {what} address"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Register the rehearsal TOK1B genesis for this process, before [`init_for_genesis`] and
+/// before any component that reads a TOK1B table is built. Once per process: registering the
+/// same rehearsal again is a no-op; a different one is refused.
+pub fn register_rehearsal_genesis(
+    r: RehearsalGenesis,
+    _opt_in: &RehearsalOptIn,
+) -> Result<(), String> {
+    check_rehearsal(&r)?;
+    let got = REHEARSAL.get_or_init(|| r);
+    if *got != r {
+        return Err(format!(
+            "a different rehearsal TOK1B genesis (0x{}) is already registered in this process",
+            hex::encode(got.genesis_hash)
+        ));
+    }
+    Ok(())
+}
+
+/// The rehearsal TOK1B genesis this process registered, if any.
+pub fn registered_rehearsal() -> Option<RehearsalGenesis> {
+    REHEARSAL.get().copied()
+}
+
+/// `r` if it is the rehearsal for `(chain_id, genesis)` (pure).
+pub fn rehearsal_in(
+    r: Option<&RehearsalGenesis>,
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> Option<RehearsalGenesis> {
+    let (r, g) = (r?, genesis?);
+    (r.chain_id == chain_id && r.genesis_hash == *g).then_some(*r)
+}
+
+/// The registered rehearsal for `(chain_id, genesis)`, if this process registered one for it.
+pub fn rehearsal_for(chain_id: u64, genesis: Option<&[u8; 32]>) -> Option<RehearsalGenesis> {
+    rehearsal_in(registered_rehearsal().as_ref(), chain_id, genesis)
+}
+
+/// The ValidatorRegistryV2 whose genesis hash a node on `(chain_id, genesis)` records: the
+/// compiled row, else the registered rehearsal's.
+pub fn resolve_recorder(chain_id: u64, genesis: Option<&[u8; 32]>) -> Option<[u8; 20]> {
+    recorder_in(TOK1B_GENESIS_HASH_RECORDERS, chain_id, genesis)
+        .or_else(|| rehearsal_for(chain_id, genesis).map(|r| r.genesis_hash_recorder))
 }
 
 /// The ValidatorRegistryV2 address `table` lists for `(chain_id, genesis)`, if any.
@@ -74,7 +219,7 @@ pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     let on = is_tok1b_genesis(chain_id, genesis);
     ACTIVE.store(on, Ordering::SeqCst);
     let recorder = if on {
-        recorder_in(TOK1B_GENESIS_HASH_RECORDERS, chain_id, genesis)
+        resolve_recorder(chain_id, genesis)
     } else {
         None
     };
@@ -224,7 +369,15 @@ mod tests {
     #[test]
     fn the_rehearsal_opt_in_is_exactly_one() {
         assert!(RehearsalOptIn::from_value(Some("1")).is_some());
-        for v in [None, Some(""), Some("0"), Some("true"), Some(" 1"), Some("1 "), Some("yes")] {
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some(" 1"),
+            Some("1 "),
+            Some("yes"),
+        ] {
             assert!(RehearsalOptIn::from_value(v).is_none(), "{v:?}");
         }
     }

@@ -356,6 +356,14 @@ pub struct ChainConfig {
     /// a public network.
     #[serde(default)]
     pub dev_profile: bool,
+
+    /// TOK1B N1-4 REHEARSAL (local devnets with test keys only): the ceremony outputs this
+    /// node builds its TOK1B block 0 from (`crate::tok1b_genesis`). Requires
+    /// `genesis_profile = "tok1b"` and the env opt-in `CITRATE_TOK1B_REHEARSAL=1`; absent (the
+    /// default, and every release config) the `tok1b` profile is refused until the network
+    /// cut compiles it (crosswalk X17).
+    #[serde(default)]
+    pub tok1b_rehearsal: Option<crate::tok1b_genesis::Tok1bRehearsalConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +504,7 @@ impl Default for NodeConfig {
                 storage_root_hardening_height: None,
                 mpt_state_root_height: None,
                 dev_profile: false,
+                tok1b_rehearsal: None,
             },
             network: NetworkConfig {
                 listen_addr: SocketAddr::from(([127, 0, 0, 1], 30303)),

@@ -309,6 +309,20 @@ pub const R1007_ACTIVATIONS: GenesisActivations = GenesisActivations {
     mpt_state_root: Some(0),
 };
 
+/// The TOK1B genesis's rules (N1-4): every genesis-keyed rule from 0, as r1007, so the chain
+/// runs one rule set from its first block. `mpt_state_root: Some(0)` roots block 0 itself
+/// under the MPT rule (the builder's state-root rule, chain#561). The network cut adds the
+/// TOK1B row with these activations to [`GENESIS_ACTIVATIONS`]; until then a registered
+/// rehearsal TOK1B genesis (`tok1b_hardening::register_rehearsal_genesis`) resolves to them.
+pub const TOK1B_ACTIVATIONS: GenesisActivations = GenesisActivations {
+    pba_hardening: Some(0),
+    exact_create_code: Some(0),
+    vrf_canonical_encoding: Some(0),
+    storage_root_hardening: Some(0),
+    supply_hardening: Some(0),
+    mpt_state_root: Some(0),
+};
+
 /// Per-genesis activations compiled into this release, keyed by (chain id, block-0 hash),
 /// beside [`RELEASE_GENESIS`]. The ONLY place a new rule gets a height: r1005's genesis has
 /// no entry, so every new rule stays unset there (replay-identical).
@@ -330,11 +344,31 @@ pub const GENESIS_ACTIVATIONS: &[(u64, [u8; 32], GenesisActivations)] = &[
 /// cannot pass for a release network (the handshake compares genesis hashes, and
 /// `check_genesis_chain` binds the release geneses to their chain). A node that asks
 /// for the r1006 profile but loads another genesis IS refused, by the node at start-up.
+///
+/// A rehearsal TOK1B genesis this process registered (N1-4) resolves to
+/// [`TOK1B_ACTIVATIONS`] for its own (chain id, hash) only.
 pub fn rules_for_genesis(chain_id: u64, genesis: &[u8; 32]) -> Option<GenesisActivations> {
+    rules_for_genesis_with(
+        crate::tok1b_hardening::registered_rehearsal().as_ref(),
+        chain_id,
+        genesis,
+    )
+}
+
+/// [`rules_for_genesis`] against the rehearsal `rehearsal` (pure).
+pub fn rules_for_genesis_with(
+    rehearsal: Option<&crate::tok1b_hardening::RehearsalGenesis>,
+    chain_id: u64,
+    genesis: &[u8; 32],
+) -> Option<GenesisActivations> {
     GENESIS_ACTIVATIONS
         .iter()
         .find(|(c, g, _)| *c == chain_id && g == genesis)
         .map(|(_, _, a)| *a)
+        .or_else(|| {
+            crate::tok1b_hardening::rehearsal_in(rehearsal, chain_id, Some(genesis))
+                .map(|_| TOK1B_ACTIVATIONS)
+        })
 }
 
 /// The schedule a genesis-keyed rule resolves with, as the `pin` its module's resolver
@@ -380,6 +414,11 @@ pub fn genesis_activations(genesis: &[u8; 32]) -> Option<GenesisActivations> {
         .iter()
         .find(|(_, g, _)| g == genesis)
         .map(|(_, _, a)| *a)
+        .or_else(|| {
+            crate::tok1b_hardening::registered_rehearsal()
+                .filter(|r| r.genesis_hash == *genesis)
+                .map(|_| TOK1B_ACTIVATIONS)
+        })
 }
 
 /// Canonical blocks compiled into this release, by release genesis: at each

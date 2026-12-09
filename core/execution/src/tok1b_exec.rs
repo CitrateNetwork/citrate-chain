@@ -30,12 +30,27 @@ static CODE_ACCOUNT_TRANSFERS: AtomicBool = AtomicBool::new(false);
 
 /// Whether the rule applies to a node on `chain_id` whose block 0 is `genesis` (pure).
 /// No genesis loaded, or a genesis without an entry: `false`.
+/// A rehearsal TOK1B genesis this process registered (N1-4,
+/// `citrate_consensus::tok1b_hardening::register_rehearsal_genesis`) runs the rule too.
 pub fn rule_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
+    rule_for_genesis_with(
+        citrate_consensus::tok1b_hardening::registered_rehearsal().as_ref(),
+        chain_id,
+        genesis,
+    )
+}
+
+/// [`rule_for_genesis`] against the rehearsal `rehearsal` (pure).
+pub fn rule_for_genesis_with(
+    rehearsal: Option<&citrate_consensus::tok1b_hardening::RehearsalGenesis>,
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> bool {
     genesis.is_some_and(|g| {
         TOK1B_EXEC_GENESES
             .iter()
             .any(|(c, h)| *c == chain_id && h == g)
-    })
+    }) || citrate_consensus::tok1b_hardening::rehearsal_in(rehearsal, chain_id, genesis).is_some()
 }
 
 /// Publish the rule for the genesis this node loaded, before any execution

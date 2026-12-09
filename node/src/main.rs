@@ -111,6 +111,7 @@ mod sync_peer;
 mod sync_recovery;
 mod sync_rejoin;
 mod timing;
+mod tok1b_genesis;
 #[cfg(test)]
 mod tx_inclusion_tests;
 
@@ -312,6 +313,12 @@ enum Commands {
     /// Show genesis block information
     GenesisInfo,
 
+    /// TOK1B genesis tools (N1-4).
+    Genesis {
+        #[command(subcommand)]
+        command: GenesisCommands,
+    },
+
     /// Print this binary's consensus-alignment manifest (git SHA + features +
     /// consensus constants + a stable fingerprint). Diff the fingerprint against
     /// the fleet binary before a reroll to prove app↔fleet package alignment.
@@ -428,6 +435,35 @@ enum Commands {
     /// Interactive wizards for setup and deployment
     #[command(subcommand)]
     Wizard(citrate_cli::commands::wizard::WizardCommands),
+}
+
+#[derive(Subcommand)]
+enum GenesisCommands {
+    /// Build the TOK1B block 0 from the ceremony outputs through the genesis builder (which
+    /// refuses on any check failure) and print its hash, state root and the
+    /// `tok1b-genesis-tables/1` rows for the activation tables. Offline: opens no data
+    /// directory and starts nothing. The ceremony inputs are read from the env, as the
+    /// builder reads them.
+    Hash {
+        /// The ceremony allocation (`tok1b-genesis-alloc/4`).
+        #[arg(long)]
+        alloc: PathBuf,
+        /// The GenesisCheck PASS file.
+        #[arg(long)]
+        genesis_check: PathBuf,
+        /// The code-account value-transfer suite's PASS file.
+        #[arg(long)]
+        transfers_result: PathBuf,
+        /// A prior-genesis nonce-floor snapshot (repeat for each earlier 40204 genesis).
+        #[arg(long, required = true)]
+        prior: Vec<PathBuf>,
+        /// Block 0's timestamp (unix seconds), chosen by the ceremony.
+        #[arg(long)]
+        genesis_timestamp: u64,
+        /// `rehearsal` (allocation inputs_status = rehearsal) or `ceremony` (final).
+        #[arg(long)]
+        mode: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -719,6 +755,33 @@ async fn node_main() -> Result<()> {
         }
         Some(Commands::GenesisInfo) => {
             show_genesis_info()?;
+            return Ok(());
+        }
+        Some(Commands::Genesis {
+            command:
+                GenesisCommands::Hash {
+                    alloc,
+                    genesis_check,
+                    transfers_result,
+                    prior,
+                    genesis_timestamp,
+                    mode,
+                },
+        }) => {
+            let mode = match mode.as_str() {
+                "rehearsal" => citrate_economics::tok1b::BuildMode::Rehearsal,
+                "ceremony" => citrate_economics::tok1b::BuildMode::Ceremony,
+                other => anyhow::bail!("--mode {other:?}: expected rehearsal or ceremony"),
+            };
+            let src = tok1b_genesis::Tok1bRehearsalConfig {
+                alloc,
+                genesis_check,
+                transfers_result,
+                prior,
+                genesis_timestamp,
+            };
+            let built = tok1b_genesis::build(&src, mode)?;
+            print!("{}", tok1b_genesis::hash_report(&built));
             return Ok(());
         }
         Some(Commands::ClearDisqualified) => {
@@ -1729,6 +1792,14 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
             binding: resync_binding.clone(),
         },
     )?;
+    // N1-4: a TOK1B rehearsal config rebuilds its block 0 from the ceremony outputs through
+    // the builder and registers it with the TOK1B tables BEFORE the genesis build and every
+    // rule resolution below (a production config: nothing, and `tok1b` stays refused, X17).
+    let tok1b_rehearsal = tok1b_genesis::prepare_rehearsal(
+        config.chain.chain_id,
+        config.chain.genesis_profile.as_deref(),
+        config.chain.tok1b_rehearsal.as_ref(),
+    )?;
     // Rules compiled for THIS chain's block 0 (keyed by genesis hash, not chain id: r1005
     // and r1006 share 40204). Read before any consensus or execution component exists.
     // Block 0 is written first when the store has none (the empty database a cold
@@ -1760,6 +1831,21 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
         drop(probe);
         g
     };
+    // The data directory's block 0 must be the rehearsal block 0 just rebuilt (a directory
+    // from another allocation or timestamp would run the TOK1B rules on a block 0 the builder
+    // never accepted).
+    if let Some(h) = tok1b_rehearsal {
+        if running_genesis != Some(h) {
+            anyhow::bail!(
+                "the data directory's block 0 ({}) is not the TOK1B rehearsal genesis 0x{} the \
+                 builder built from [chain.tok1b_rehearsal]; use a fresh data directory",
+                running_genesis
+                    .map(|g| format!("0x{}", hex::encode(g)))
+                    .unwrap_or_else(|| "none".into()),
+                hex::encode(h)
+            );
+        }
+    }
     Ok(PreparedChainDb {
         running_genesis,
         storage_encryption,
@@ -1796,6 +1882,12 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         &citrate_economics::r1007::readiness()
             .map_err(|e| anyhow::anyhow!("invalid r1007 genesis: {e}"))?,
         genesis::r1006_rehearsal_from_env(),
+    )?;
+    genesis::tok1b_boot_guard(
+        config.chain.chain_id,
+        config.chain.genesis_profile.as_deref(),
+        running_genesis.as_ref(),
+        citrate_consensus::tok1b_hardening::is_tok1b_genesis,
     )?;
     // r1007 (S3-6): the chain parameters compiled for this block 0; the node's
     // [checkpoint] section may only repeat them. Data source: GENESIS_CHAIN_PARAMS.
@@ -1949,7 +2041,9 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         config.chain.chain_id,
         running_genesis.as_ref(),
     ) {
-        info!("TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path");
+        info!(
+            "TOK1B execution rule ACTIVE: plain transfers to code accounts run the EVM call path"
+        );
     }
     // Storage-root hardening fork height, published before state is hydrated
     // and before any execution component is built. Not scheduled on 40204 until
