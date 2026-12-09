@@ -22,62 +22,44 @@ fn rule(activation: Option<u64>) -> MutexGuard<'static, ()> {
     g
 }
 
-/// The ceremony step (STATE_ROOT_MPT.md §1 step 3): the rule on from 0, then the shared
-/// genesis function, twice over, gives exactly the block 0 this release pins: the r1007
-/// configuration built from the fresh-keys alloc (D-K3 done 2026-11-11), at the canonical
-/// genesis timestamp. The ceremony stamps its own timestamp, which moves the hash again.
+/// TOK1B (E0-5, GEN-S1): a build with the 1B SALT cap refuses the r1007 genesis. The
+/// profile constructor, the ceremony hash step and the shared genesis function all refuse
+/// it, under any MPT rule activation, so no node of this build re-creates r1007's block 0
+/// (or r1006's). The r1007 and r1006 block-0 hashes stay pinned in consensus as PRIOR
+/// genesis hashes (GenesisCheck PriorGenesisHashes; the N1-7 nonce floor). Before this
+/// build, this file reproduced R1007_GENESIS from the profile; that reproduction now lives
+/// only at the r1007 genesis commit.
 #[test]
-fn r1007_genesis_hash_is_pinned_and_reproducible_under_the_mpt_rule() {
-    let _g = rule(Some(0));
-    let cfg = GenesisConfig::r1007().expect("r1007 builds from the fresh-keys alloc");
-    let a = r1007::genesis_block_hash(&cfg).expect("block 0");
-    let b = r1007::genesis_block_hash(&GenesisConfig::r1007().expect("r1007")).expect("block 0");
-    assert_eq!(a, b, "two builds of the r1007 genesis differ");
-    assert_eq!(
-        a,
-        citrate_consensus::hardening::R1007_GENESIS,
-        "R1007_GENESIS is stale: the r1007 profile builds 0x{}",
-        hex::encode(a)
-    );
-    assert_eq!(
-        r1007::compute_genesis_hash_for_ceremony().expect("ceremony step"),
-        a
-    );
-    assert_ne!(
-        a,
-        r1007::genesis_block_hash(
-            &r1007::candidate_layout_with_r1006_role_keys().expect("r1006-keys layout")
-        )
-        .expect("candidate"),
-        "the fresh keys move block 0"
-    );
-    assert_ne!(a, citrate_consensus::hardening::R1006_GENESIS);
-    // Block 0's root is the standard MPT root of the genesis state (the from-scratch
-    // reference), not the legacy encoding.
-    let db = Arc::new(StateDB::new());
-    let ex = Arc::new(Executor::with_chain_id(db.clone(), 40204));
-    let root = initialize_shared_genesis_state(&ex, &cfg).expect("genesis state");
-    assert_eq!(root, *db.reference_state_root().as_bytes());
-}
-
-/// A GUI or light node that forgets to publish the rule must not build a different
-/// "r1007" block 0: the shared genesis function refuses instead (fail closed).
-#[test]
-fn r1007_genesis_state_refuses_to_build_without_the_mpt_rule() {
-    for activation in [None, Some(1), Some(10)] {
+fn r1007_and_r1006_are_refused_and_their_pins_stay_prior_geneses() {
+    use citrate_economics::genesis::GenesisError;
+    for activation in [Some(0), None, Some(1)] {
         let _g = rule(activation);
-        let cfg = r1007::candidate_layout_with_r1006_role_keys().expect("r1007 layout");
-        let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), 40204));
-        let e = initialize_shared_genesis_state(&ex, &cfg)
-            .expect_err("the r1007 genesis builds only under the MPT rule from 0")
-            .to_string();
-        assert!(e.contains("MPT state root"), "{activation:?}: {e}");
+        assert!(matches!(
+            GenesisConfig::r1007(),
+            Err(GenesisError::Retired(_))
+        ));
+        assert!(matches!(
+            GenesisConfig::r1006(),
+            Err(GenesisError::Retired(_))
+        ));
+        assert!(r1007::compute_genesis_hash_for_ceremony().is_err());
+        for layout in [
+            r1007::prior_layout().expect("r1007 layout"),
+            r1007::candidate_layout_with_r1006_role_keys().expect("r1006-keys layout"),
+            r1006::prior_layout().expect("r1006 layout"),
+        ] {
+            let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), 40204));
+            assert!(
+                initialize_shared_genesis_state(&ex, &layout).is_err(),
+                "{activation:?}: a 1T-era layout must not build under the TOK1B cap"
+            );
+            assert!(r1007::genesis_block_hash(&layout).is_err());
+        }
     }
-    // Other geneses are not affected by the guard (r1006 keeps the legacy root).
-    let _g = rule(None);
-    let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), 40204));
-    initialize_shared_genesis_state(&ex, &GenesisConfig::r1006().expect("r1006"))
-        .expect("r1006 builds without the MPT rule");
+    assert_ne!(
+        citrate_consensus::hardening::R1007_GENESIS,
+        citrate_consensus::hardening::R1006_GENESIS
+    );
 }
 
 /// Same contract set and same validator set as r1006 (owner Q-3): in the r1006-keys
@@ -88,7 +70,7 @@ fn r1007_genesis_state_refuses_to_build_without_the_mpt_rule() {
 #[test]
 fn r1007_keeps_the_r1006_contract_and_validator_sets() {
     let _g = rule(None);
-    let r6 = GenesisConfig::r1006().expect("r1006");
+    let r6 = r1006::prior_layout().expect("r1006");
     let r7 = r1007::candidate_layout_with_r1006_role_keys().expect("r1007 layout");
     assert_eq!(r7.chain_id, 40204);
     for a in r6
@@ -126,7 +108,8 @@ fn r1007_keeps_the_r1006_contract_and_validator_sets() {
     assert!(r7.accounts.iter().all(|a| seen.insert(a.address.0)));
     assert_eq!(r7.treasury_address, r6.treasury_address);
     assert_eq!(r7.mining_pool_max, r6.mining_pool_max, "same supply split");
-    r7.validate().expect("valid");
+    r7.validate_with_cap(citrate_economics::genesis::R1T_SUPPLY_SALT)
+        .expect("valid under its 1T cap");
 
     // The producer set the genesis registers, and the registry binding a node enforces.
     assert_eq!(
@@ -168,7 +151,7 @@ fn the_r1007_note_is_its_own_and_names_r1007() {
 #[test]
 fn r1007_genesis_builds_from_the_fresh_keys_alloc() {
     let _g = rule(Some(0));
-    let cfg = GenesisConfig::r1007().expect("r1007 builds");
+    let cfg = r1007::prior_layout().expect("r1007 builds");
     assert!(
         r1007::rotated_key_locations(&cfg).is_empty(),
         "{:?}",
@@ -216,7 +199,7 @@ fn the_r1007_alloc_names_no_rotated_r1006_key() {
 fn every_rotated_role_has_its_r1007_key_where_r1006_had_the_old_one() {
     let _g = rule(Some(0));
     let r6 = r1007::candidate_layout_with_r1006_role_keys().expect("r1006-keys layout");
-    let r7 = GenesisConfig::r1007().expect("r1007");
+    let r7 = r1007::prior_layout().expect("r1007");
     let fresh = r1007::r1007_role_keys().expect("inputs.r1007.env");
     assert_eq!(fresh.len(), r1007::ROTATED_R1006_KEYS.len());
     let old: HashSet<[u8; 20]> = r1007::ROTATED_R1006_KEYS
@@ -385,26 +368,5 @@ fn the_r1006_layout_shows_where_r1007_must_replace_each_rotated_key() {
     assert!(
         at("RELAYER").is_empty(),
         "held under a hashed slot, if at all"
-    );
-}
-
-/// The r1007 block 0 is stamped with the r1007 genesis timestamp (set at ceremony time by
-/// scripts/genesis/r1007/stamp_genesis.py), not the shared canonical timestamp, and the
-/// hash moves with it.
-#[test]
-fn r1007_block0_is_stamped_with_the_r1007_genesis_timestamp() {
-    let _g = rule(Some(0));
-    let cfg = GenesisConfig::r1007().expect("r1007");
-    let b = r1007::genesis_block(&cfg).expect("block 0");
-    assert_eq!(b.header.timestamp, r1007::GENESIS_TIMESTAMP);
-    assert_eq!(
-        r1007::genesis_block_hash(&cfg).expect("hash"),
-        *b.header.block_hash.as_bytes()
-    );
-    let later = r1007::genesis_block_hash_at(&cfg, r1007::GENESIS_TIMESTAMP + 1).expect("hash");
-    assert_ne!(
-        later,
-        *b.header.block_hash.as_bytes(),
-        "the timestamp is in the hash"
     );
 }

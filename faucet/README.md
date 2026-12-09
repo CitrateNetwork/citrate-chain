@@ -57,6 +57,9 @@ runbook are in [`docs/ops/FAUCET_POLICY.md`](../docs/ops/FAUCET_POLICY.md). The 
 
 - `FAUCET_ADDRESS_COOLDOWN_SECS` / `FAUCET_IP_COOLDOWN_SECS`: the two windows (60 s to 30 days;
   unset keeps 24 h and 1 h). One drip per address per window is the per-address cap.
+- `FAUCET_TRUSTED_PROXIES` / `FAUCET_CLIENT_IP_HEADER`: the proxy addresses whose forwarding header
+  is trusted, and which one header that proxy sets (`x-forwarded-for`, read right to left skipping
+  trusted hops, by default; or `x-real-ip`). A malformed value stops startup.
 - `FAUCET_REQUIRE_GATES=true`: the faucet refuses to start unless `FAUCET_MAX_DRIPS_PER_HOUR`,
   `FAUCET_MEMBER_SBT` and `FAUCET_COOLDOWN_FILE` are all set, and names any that are missing.
   The cooldown file must also load cleanly and be writable at startup; a later write failure

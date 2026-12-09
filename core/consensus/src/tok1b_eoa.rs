@@ -1,0 +1,278 @@
+//! TOK1B bootstrap-only EOA rule (owner decision round 3 (1), 2026-12-08).
+//!
+//! Every transaction is signed by a key, so every transaction sender is an externally owned
+//! account: a contract never originates a transaction, and the chain accepts no EIP-7702
+//! transaction type. On a TOK1B genesis (`tok1b_hardening::active()`, from block 0, no env or
+//! config override) an EOA only bootstraps a post-quantum account, so a transaction is valid
+//! only when:
+//!
+//! * **E-1** it CALLS (never creates) the genesis `PQAccountFactory` or the ERC-4337
+//!   `EntryPoint`, at their 20-byte EVM addresses, and is not a native AI operation (the
+//!   executor dispatches those on the calldata prefix whatever the target, and an inference
+//!   request pays its fee from the sender); and
+//! * **E-3** it carries no value (`value == 0`): an EOA never sends SALT.
+//!
+//! The same predicate runs at mempool admission, in the node's block-body admission (a block
+//! carrying a refused transaction is invalid, whatever the PBA activation) and in
+//! `tx_auth::verify_for_block`, so a producer cannot include what the mempool refuses. The fee rule (E-4, gas through the
+//! paymaster), the per-block budget (E-5) and the execution rule that no SALT ends at a codeless
+//! address (E-6) follow in later changes (design note ADR_CONSENSUS_PQ section 5).
+//!
+//! The factory and EntryPoint addresses come from [`TOK1B_SYSTEM_TABLES`], keyed by
+//! (chain id, block-0 hash) like `tok1b_hardening::TOK1B_HARDENED_GENESES`; the genesis builder
+//! (GEN-S1) adds both entries together. A TOK1B genesis without a system table admits no
+//! transaction at all (fail closed). Every other genesis is unchanged.
+
+use crate::types::Transaction;
+use std::sync::RwLock;
+use thiserror::Error;
+
+/// The block-0 contracts a TOK1B EOA may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemTable {
+    /// `PQAccountFactory` (CREATE2 clone factory for post-quantum accounts).
+    pub pq_account_factory: [u8; 20],
+    /// The ERC-4337 v0.7 `EntryPoint`.
+    pub entry_point: [u8; 20],
+}
+
+/// System tables of the TOK1B geneses, as (chain id, block-0 hash, table). Empty until GEN-S1
+/// adds the TOK1B genesis (owner merge), in the same change as its `TOK1B_HARDENED_GENESES` row.
+pub const TOK1B_SYSTEM_TABLES: &[(u64, [u8; 32], SystemTable)] = &[];
+
+/// Why a transaction breaks the bootstrap-only EOA rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EoaRuleError {
+    #[error("TOK1B genesis without a system table: no transaction is admitted")]
+    NoSystemTable,
+    #[error("an EOA may not create a contract on this network")]
+    ContractCreation,
+    #[error("an EOA may only call the PQ account factory or the EntryPoint")]
+    TargetNotAllowed,
+    #[error("an EOA may not send value on this network")]
+    ValueTransfer,
+    #[error("an EOA may not run a native AI operation on this network (use a PQ account)")]
+    NativeAiOp,
+}
+
+/// What the rule needs to know about the running genesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EoaPolicy {
+    /// Not a TOK1B genesis: the rule does not apply.
+    Off,
+    /// A TOK1B genesis, with its system table if it has one.
+    Tok1b(Option<SystemTable>),
+}
+
+/// The system table for `(chain_id, genesis)` in `tables`.
+pub fn table_in(
+    tables: &[(u64, [u8; 32], SystemTable)],
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> Option<SystemTable> {
+    let g = genesis?;
+    tables
+        .iter()
+        .find(|(c, h, _)| *c == chain_id && h == g)
+        .map(|(_, _, t)| *t)
+}
+
+static PROCESS_TABLE: RwLock<Option<SystemTable>> = RwLock::new(None);
+
+/// Resolve the compiled table for this genesis and publish it process-wide (start-up, next to
+/// `tok1b_hardening::init_for_genesis`). Returns the published table.
+pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Option<SystemTable> {
+    let t = table_in(TOK1B_SYSTEM_TABLES, chain_id, genesis);
+    let mut slot = PROCESS_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    *slot = t;
+    t
+}
+
+/// The process-wide policy: [`EoaPolicy::Off`] unless the TOK1B hardening is active.
+pub fn process_policy() -> EoaPolicy {
+    if !crate::tok1b_hardening::active() {
+        return EoaPolicy::Off;
+    }
+    let t = *PROCESS_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    EoaPolicy::Tok1b(t)
+}
+
+/// The 20-byte EVM address embedded in a 32-byte key (first 20 bytes, last 12 zero), if any.
+fn evm_address(key: &[u8; 32]) -> Option<[u8; 20]> {
+    let (addr, pad) = key.split_first_chunk::<20>()?;
+    if pad.iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(*addr)
+}
+
+/// The rule for one transaction under `policy`. Pure: the same verdict at admission and import.
+pub fn check(tx: &Transaction, policy: EoaPolicy) -> Result<(), EoaRuleError> {
+    let EoaPolicy::Tok1b(table) = policy else {
+        return Ok(());
+    };
+    let table = table.ok_or(EoaRuleError::NoSystemTable)?;
+    let to = tx.to.as_ref().ok_or(EoaRuleError::ContractCreation)?;
+    let target = evm_address(to.as_bytes()).ok_or(EoaRuleError::TargetNotAllowed)?;
+    if target != table.pq_account_factory && target != table.entry_point {
+        return Err(EoaRuleError::TargetNotAllowed);
+    }
+    if tx.value != 0 {
+        return Err(EoaRuleError::ValueTransfer);
+    }
+    if crate::types::AiOpKind::of(tx).is_some() {
+        return Err(EoaRuleError::NativeAiOp);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Hash, PublicKey, Signature};
+
+    const FACTORY: [u8; 20] = [0xfa; 20];
+    const ENTRY: [u8; 20] = [0xe4; 20];
+    const TABLE: SystemTable = SystemTable {
+        pq_account_factory: FACTORY,
+        entry_point: ENTRY,
+    };
+    const ON: EoaPolicy = EoaPolicy::Tok1b(Some(TABLE));
+
+    fn key_of(addr: [u8; 20]) -> PublicKey {
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&addr);
+        PublicKey::new(k)
+    }
+
+    fn tx(to: Option<PublicKey>, value: u128) -> Transaction {
+        Transaction {
+            hash: Hash::default(),
+            nonce: 0,
+            from: key_of([0x11; 20]),
+            to,
+            value,
+            gas_limit: 300_000,
+            gas_price: 0,
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            signature: Signature::default(),
+            tx_type: None,
+            eth_tx_type: 2,
+            max_fee_per_gas: Some(0),
+            max_priority_fee_per_gas: Some(0),
+            access_list: None,
+            chain_id: Some(40204),
+            ecdsa_verified: false,
+        }
+    }
+
+    #[test]
+    fn calls_to_the_factory_or_entry_point_without_value_pass() {
+        assert_eq!(check(&tx(Some(key_of(FACTORY)), 0), ON), Ok(()));
+        assert_eq!(check(&tx(Some(key_of(ENTRY)), 0), ON), Ok(()));
+    }
+
+    #[test]
+    fn any_other_target_is_refused() {
+        assert_eq!(
+            check(&tx(Some(key_of([0x22; 20])), 0), ON),
+            Err(EoaRuleError::TargetNotAllowed)
+        );
+        // A native (non-EVM-shaped) recipient key is never the factory or the EntryPoint.
+        let mut native = [0x33u8; 32];
+        native[..20].copy_from_slice(&FACTORY);
+        assert_eq!(
+            check(&tx(Some(PublicKey::new(native)), 0), ON),
+            Err(EoaRuleError::TargetNotAllowed)
+        );
+    }
+
+    #[test]
+    fn contract_creation_is_refused() {
+        assert_eq!(check(&tx(None, 0), ON), Err(EoaRuleError::ContractCreation));
+    }
+
+    #[test]
+    fn value_is_refused_even_to_an_allowed_target() {
+        assert_eq!(
+            check(&tx(Some(key_of(FACTORY)), 1), ON),
+            Err(EoaRuleError::ValueTransfer)
+        );
+        assert_eq!(
+            check(&tx(Some(key_of(ENTRY)), u128::MAX), ON),
+            Err(EoaRuleError::ValueTransfer)
+        );
+    }
+
+    /// The executor dispatches native AI operations on the calldata prefix,
+    /// whatever the target, and an inference request pays its model fee from
+    /// the sender: refused even on an allowed target with no value.
+    #[test]
+    fn native_ai_operations_are_refused_on_an_allowed_target() {
+        for prefix in [[0x01u8, 0, 0, 0], [0x02, 0, 0, 0], [0x03, 0, 0, 0]] {
+            let mut t = tx(Some(key_of(FACTORY)), 0);
+            t.data = prefix.to_vec();
+            t.data.extend_from_slice(&[0xaa; 32]);
+            assert_eq!(check(&t, ON), Err(EoaRuleError::NativeAiOp), "{prefix:?}");
+            t.to = Some(key_of(ENTRY));
+            assert_eq!(check(&t, ON), Err(EoaRuleError::NativeAiOp), "{prefix:?}");
+            assert_eq!(check(&t, EoaPolicy::Off), Ok(()));
+        }
+    }
+
+    /// Every TOK1B genesis carries a system table, and every table names two
+    /// distinct non-zero addresses (a zero key maps to a different address in
+    /// the executor). Vacuous until GEN-S1 adds the rows; binding from then on.
+    #[test]
+    fn every_tok1b_genesis_has_a_well_formed_system_table() {
+        for (chain_id, genesis) in crate::tok1b_hardening::TOK1B_HARDENED_GENESES {
+            assert!(
+                table_in(TOK1B_SYSTEM_TABLES, *chain_id, Some(genesis)).is_some(),
+                "TOK1B genesis 0x{} has no system table",
+                hex::encode(genesis)
+            );
+        }
+        for (_, _, t) in TOK1B_SYSTEM_TABLES {
+            assert_ne!(t.pq_account_factory, [0u8; 20]);
+            assert_ne!(t.entry_point, [0u8; 20]);
+            assert_ne!(t.pq_account_factory, t.entry_point);
+        }
+    }
+
+    #[test]
+    fn a_tok1b_genesis_without_a_table_admits_nothing() {
+        let policy = EoaPolicy::Tok1b(None);
+        assert_eq!(
+            check(&tx(Some(key_of(FACTORY)), 0), policy),
+            Err(EoaRuleError::NoSystemTable)
+        );
+    }
+
+    #[test]
+    fn every_other_genesis_is_unchanged() {
+        assert_eq!(check(&tx(None, 5), EoaPolicy::Off), Ok(()));
+        assert_eq!(
+            check(&tx(Some(key_of([0x22; 20])), 7), EoaPolicy::Off),
+            Ok(())
+        );
+        // The default process (no TOK1B genesis published) has the rule off.
+        assert!(!crate::tok1b_hardening::active());
+        assert_eq!(process_policy(), EoaPolicy::Off);
+    }
+
+    #[test]
+    fn tables_match_on_chain_id_and_genesis_only() {
+        let tables = [(40204u64, [7u8; 32], TABLE)];
+        assert_eq!(table_in(&tables, 40204, Some(&[7u8; 32])), Some(TABLE));
+        assert_eq!(table_in(&tables, 40205, Some(&[7u8; 32])), None);
+        assert_eq!(table_in(&tables, 40204, Some(&[8u8; 32])), None);
+        assert_eq!(table_in(&tables, 40204, None), None);
+        // No release genesis carries a system table.
+        for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            assert_eq!(
+                table_in(TOK1B_SYSTEM_TABLES, *chain_id, Some(genesis)),
+                None
+            );
+        }
+    }
+}
