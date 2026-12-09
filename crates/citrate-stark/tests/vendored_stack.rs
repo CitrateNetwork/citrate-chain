@@ -224,20 +224,50 @@ fn pinned_parameter_set_is_the_spike_recommendation() {
 
 #[test]
 fn air_ids_and_domain_tags() {
-    assert_eq!(AirId::from_u32(1), Some(AirId::MembershipV1));
+    // Id 1 (AIR_MEMBERSHIP_V1) was retired before genesis and is never reused.
+    assert_eq!(citrate_stark::params::RETIRED_AIR_IDS, &[1]);
+    assert_eq!(AirId::from_u32(1), None);
     assert_eq!(AirId::from_u32(0), None);
-    assert_eq!(AirId::from_u32(2), None);
-    assert_eq!(AirId::MembershipV1.log_trace_height(), 9);
-    let t = AirId::MembershipV1.domain_tag(&PARAMS_B_PROVEN);
+    assert_eq!(AirId::from_u32(2), Some(AirId::MembershipV2));
+    assert_eq!(AirId::from_u32(3), None);
+    assert_eq!(AirId::MembershipV2.log_trace_height(), 9);
+    let t = AirId::MembershipV2.domain_tag(&PARAMS_B_PROVEN);
     assert_eq!(
         std::str::from_utf8(&t).unwrap(),
-        "CITRATE/0x0131/1/AIR_MEMBERSHIP_V1/KB8-K384-SHA3_384-R8-Q140-QP20-BP10-A2/H512"
+        "CITRATE/0x0131/2/AIR_MEMBERSHIP_V2/KB8-K384-SHA3_384-R8-Q140-QP20-BP10-A2-IB/H512"
     );
     let weak = citrate_stark::ParamSet {
         name: "OTHER",
         ..PARAMS_B_PROVEN
     };
-    assert_ne!(AirId::MembershipV1.domain_tag(&weak), t);
+    assert_ne!(AirId::MembershipV2.domain_tag(&weak), t);
+}
+
+/// The domain tag binds the parameter set by its name, so the name must be a function of
+/// the values: editing a value without renaming the set fails here (REVIEWER-3 #615 note 1).
+#[test]
+fn parameter_set_name_is_derived_from_its_values() {
+    let p = PARAMS_B_PROVEN;
+    assert_eq!(
+        (
+            p.commit_pow_bits,
+            p.ood_pow_bits,
+            p.log_final_poly_len,
+            p.cap_height
+        ),
+        (0, 0, 0, 0)
+    );
+    let derived = format!(
+        "KB{}-K{}-SHA3_384-R{}-Q{}-QP{}-BP{}-A{}-IB",
+        citrate_stark::params::EXT_DEGREE,
+        citrate_stark::params::DIGEST_U64 * 64,
+        1usize << p.log_blowup,
+        p.num_queries,
+        p.query_pow_bits,
+        p.batch_pow_bits,
+        1usize << p.max_log_arity,
+    );
+    assert_eq!(p.name, derived);
 }
 
 #[test]
