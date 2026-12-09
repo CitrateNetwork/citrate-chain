@@ -887,6 +887,161 @@ mod wrapped_mint_tests {
         );
     }
 
+    /// Shared vectors (citrate-bundler gate#19 loads the same file): name, calldata, verdict.
+    fn shared_vectors() -> Vec<(&'static str, Vec<u8>, bool)> {
+        let pm = [0x9A; 64];
+        let sig = [0x51; 64];
+        let small = |init: &[u8], call: Vec<u8>, pm: &[u8], sig: &[u8]| {
+            handle_ops(&[op(init, &call, pm, sig)])
+        };
+        let mut trailing = small(&[], execute(MINT, 0, &mint_data(1000)), &pm, &sig);
+        trailing.extend_from_slice(&[0u8; 64]);
+        let mut skew = small(&[], execute(MINT, 0, &mint_data(1000)), &pm, &sig);
+        skew[4 + 31] = 0x60;
+        // A 63-byte signature leaves one padding byte at the very end of the encoding.
+        let mut dirty_pad = small(&[], execute(MINT, 0, &mint_data(1000)), &pm, &[0x51; 63]);
+        let last = dirty_pad.len() - 1;
+        dirty_pad[last] = 1; // a non-zero padding byte after the signature
+        let mut inner_junk = execute(MINT, 0, &mint_data(1000));
+        inner_junk.extend_from_slice(&[0u8; 32]);
+        vec![
+            (
+                "canonical-mint",
+                small(&[], execute(MINT, 0, &mint_data(1000)), &pm, &sig),
+                true,
+            ),
+            (
+                "deploy-and-mint",
+                small(&[0xFA; 620], execute(MINT, 0, &mint_data(1000)), &pm, &sig),
+                true,
+            ),
+            (
+                "init-code-at-bound",
+                small(
+                    &[0xFA; MAX_WRAPPED_INIT_CODE_BYTES],
+                    execute(MINT, 0, &mint_data(10)),
+                    &pm,
+                    &sig,
+                ),
+                true,
+            ),
+            (
+                "init-code-over-bound",
+                small(
+                    &[0xFA; MAX_WRAPPED_INIT_CODE_BYTES + 1],
+                    execute(MINT, 0, &mint_data(10)),
+                    &pm,
+                    &sig,
+                ),
+                false,
+            ),
+            (
+                "paymaster-data-over-bound",
+                small(
+                    &[],
+                    execute(MINT, 0, &mint_data(10)),
+                    &[1; MAX_WRAPPED_PAYMASTER_DATA_BYTES + 1],
+                    &sig,
+                ),
+                false,
+            ),
+            (
+                "signature-over-bound",
+                small(
+                    &[],
+                    execute(MINT, 0, &mint_data(10)),
+                    &pm,
+                    &[2; MAX_WRAPPED_SIGNATURE_BYTES + 1],
+                ),
+                false,
+            ),
+            (
+                "other-target",
+                small(&[], execute([0x33; 20], 0, &mint_data(1000)), &pm, &sig),
+                false,
+            ),
+            (
+                "value",
+                small(&[], execute(MINT, 1, &mint_data(1000)), &pm, &sig),
+                false,
+            ),
+            (
+                "other-selector",
+                small(
+                    &[],
+                    execute(MINT, 0, &[0xcf, 0x0c, 0x16, 0xa7, 0, 0]),
+                    &pm,
+                    &sig,
+                ),
+                false,
+            ),
+            (
+                "two-ops",
+                handle_ops(&[
+                    op(&[], &execute(MINT, 0, &mint_data(10)), &pm, &sig),
+                    op(&[], &execute(MINT, 0, &mint_data(10)), &pm, &sig),
+                ]),
+                false,
+            ),
+            ("trailing-bytes", trailing, false),
+            ("skewed-offset", skew, false),
+            (
+                "canonical-short-signature",
+                small(&[], execute(MINT, 0, &mint_data(1000)), &pm, &[0x51; 63]),
+                true,
+            ),
+            ("dirty-padding", dirty_pad, false),
+            (
+                "execute-trailing-bytes",
+                small(&[], inner_junk, &pm, &sig),
+                false,
+            ),
+        ]
+    }
+
+    const VECTORS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/wrapped_mint_v1.json"
+    );
+
+    fn vectors_json() -> String {
+        let cases: Vec<serde_json::Value> = shared_vectors()
+            .into_iter()
+            .map(|(n, d, v)| serde_json::json!({"name": n, "data": format!("0x{}", hex::encode(d)), "wrapped": v}))
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "_comment": "B21 / owner round 8 item 5: EntryPoint.handleOps calldata and whether it is a PQAccount-wrapped membership mint (tx_size::is_wrapped_mint). Shared with citrate-bundler's gate.",
+            "mint": format!("0x{}", hex::encode(MINT)),
+            "maxInitCode": MAX_WRAPPED_INIT_CODE_BYTES,
+            "maxPaymasterData": MAX_WRAPPED_PAYMASTER_DATA_BYTES,
+            "maxSignature": MAX_WRAPPED_SIGNATURE_BYTES,
+            "maxTxData": MAX_TX_DATA_BYTES,
+            "maxLargeTxData": MAX_LARGE_TX_DATA_BYTES,
+            "cases": cases,
+        }))
+        .unwrap_or_default()
+            + "\n"
+    }
+
+    #[test]
+    fn shared_vectors_hold_and_match_the_committed_file() {
+        for (name, data, want) in shared_vectors() {
+            assert_eq!(is_wrapped_mint(&data, MINT), want, "{name}");
+        }
+        let committed = std::fs::read_to_string(VECTORS).expect("tests/vectors/wrapped_mint_v1.json (write it with --ignored write_wrapped_mint_vectors)");
+        assert_eq!(
+            committed,
+            vectors_json(),
+            "the committed vectors drifted from the code"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes tests/vectors/wrapped_mint_v1.json"]
+    fn write_wrapped_mint_vectors() {
+        std::fs::write(VECTORS, vectors_json()).expect("write vectors");
+    }
+
     #[test]
     fn entry_point_constant_is_unset_until_the_cut() {
         assert_eq!(TOK1B_ENTRY_POINT, None);
