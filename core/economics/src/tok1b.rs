@@ -2875,13 +2875,20 @@ mod tests {
         let e = check_contract_pin(&any_code, &vesting_pin(refs, kk(&zeroed)))
             .expect_err("every word")
             .to_string();
-        assert!(
-            e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
-            "{e}"
-        );
+        // Over the bound the count refuses it; within it (the real runtime has at most
+        // MAX_IMMUTABLE_REFS words since the bound was raised to 64), the PUSH32 rule does.
+        let want = if n > MAX_IMMUTABLE_REFS {
+            format!("more than {MAX_IMMUTABLE_REFS}")
+        } else {
+            "is not a PUSH32 immediate".to_string()
+        };
+        assert!(e.contains(&want), "{e}");
         // Within the bound, the first word is not a PUSH32 immediate.
-        let first: &'static [ImmutableRef<'static>] =
-            Box::leak(refs[..MAX_IMMUTABLE_REFS].to_vec().into_boxed_slice());
+        let first: &'static [ImmutableRef<'static>] = Box::leak(
+            refs[..n.min(MAX_IMMUTABLE_REFS)]
+                .to_vec()
+                .into_boxed_slice(),
+        );
         let e = check_contract_pin(&tv, &vesting_pin(first, kk(&tv)))
             .expect_err("every word within the bound")
             .to_string();
@@ -2916,6 +2923,38 @@ mod tests {
             e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
             "{e}"
         );
+    }
+
+    /// The 2026-12-09 soak dry run: MemberSBTv2 with the AttestorRegistry fallback compiles to
+    /// 33 immutable references (8 names), one over the old bound of 32. The bound is 64: still at
+    /// most 2 KiB of a runtime unhashed, and every reference is a verified PUSH32 immediate.
+    #[test]
+    fn the_immutable_reference_bound_fits_the_block0_set() {
+        use crate::tok1b_block0::{check_contract_pin, MAX_IMMUTABLE_REFS};
+        assert_eq!(MAX_IMMUTABLE_REFS, 64);
+        let n = 33usize;
+        let mut code = Vec::new();
+        for _ in 0..n {
+            code.push(0x7f);
+            code.extend_from_slice(&[0u8; 32]);
+            code.push(0x50);
+        }
+        let refs: &'static [ImmutableRef<'static>] = Box::leak(
+            (0..n)
+                .map(|i| ImmutableRef {
+                    name: "w",
+                    offset: 1 + i * 34,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let pin = ContractPin {
+            name: "MemberSBTv2",
+            len: code.len(),
+            masked_keccak: kk(&code),
+            immutables: refs,
+        };
+        check_contract_pin(&code, &pin).expect("33 verified references fit");
     }
 
     #[test]
