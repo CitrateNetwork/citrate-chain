@@ -25,6 +25,9 @@ fn pk(a: Address) -> PublicKey {
     PublicKey::new(b)
 }
 
+/// A transaction at `nonce`. Callers pass the sender's state nonce, read from
+/// the executor at run time (see `state_nonce`): it is an account sequence
+/// number, not a cryptographic nonce.
 fn tx_from(from: Address, to: Address, nonce: u64) -> Transaction {
     let mut tx = Transaction {
         nonce,
@@ -49,6 +52,11 @@ fn executor() -> Executor {
     ex
 }
 
+/// The sender's current account nonce in the executor's state.
+fn state_nonce(ex: &Executor, sender: &Address) -> u64 {
+    ex.get_nonce(sender)
+}
+
 fn block() -> citrate_consensus::types::Block {
     BlockBuilder::new().height(1).timestamp(1).build_unhashed()
 }
@@ -65,7 +73,7 @@ async fn rpc_call_simulation_skips_eip3607_like_geth() {
     let r = ex
         .simulate_rpc_call(
             &block(),
-            &tx_from(CONTRACT, CONTRACT, 0),
+            &tx_from(CONTRACT, CONTRACT, state_nonce(&ex, &CONTRACT)),
             &StateOverrides::default(),
         )
         .await;
@@ -82,7 +90,10 @@ async fn admission_simulation_keeps_eip3607() {
     // The mempool's fee-exempt guard judges admission with simulate_transaction.
     let ex = executor();
     let r = ex
-        .simulate_transaction(&block(), &tx_from(CONTRACT, CONTRACT, 0))
+        .simulate_transaction(
+            &block(),
+            &tx_from(CONTRACT, CONTRACT, state_nonce(&ex, &CONTRACT)),
+        )
         .await;
     assert!(
         !succeeded(&r),
@@ -93,7 +104,7 @@ async fn admission_simulation_keeps_eip3607() {
 #[tokio::test]
 async fn block_execution_keeps_eip3607_after_rpc_simulations() {
     let ex = executor();
-    let tx = tx_from(CONTRACT, CONTRACT, 0);
+    let tx = tx_from(CONTRACT, CONTRACT, state_nonce(&ex, &CONTRACT));
     let before = ex.state_db().accounts.get_account(&CONTRACT);
 
     // An RPC simulation from the contract succeeds ...
@@ -144,7 +155,7 @@ async fn overrides_never_reach_the_node_state() {
     );
     let eoa = Address([0x66; 20]);
     let r = ex
-        .simulate_rpc_call(&block(), &tx_from(eoa, target, 0), &o)
+        .simulate_rpc_call(&block(), &tx_from(eoa, target, state_nonce(&ex, &eoa)), &o)
         .await;
     assert!(succeeded(&r), "{r:?}");
     assert_eq!(r.unwrap().output[31], 42);
@@ -176,8 +187,13 @@ async fn overrides_beyond_the_bounds_are_refused() {
         a[1] = (i / 256) as u8;
         o.accounts.insert(a, AccountOverride::default());
     }
+    let sender = Address([0x66; 20]);
     let r = ex
-        .simulate_rpc_call(&block(), &tx_from(Address([0x66; 20]), CONTRACT, 0), &o)
+        .simulate_rpc_call(
+            &block(),
+            &tx_from(sender, CONTRACT, state_nonce(&ex, &sender)),
+            &o,
+        )
         .await;
     assert!(r.is_err(), "{r:?}");
 }
