@@ -67,10 +67,12 @@ pub fn parse_token_id(raw: &str) -> anyhow::Result<[u8; 32]> {
     let mut w = [0u8; 32];
     if raw.starts_with("0x") || raw.starts_with("0X") {
         let b = unhex(raw, "token id")?;
-        if b.len() > 32 {
-            anyhow::bail!("token id {raw}: more than 32 bytes");
-        }
-        w[32 - b.len()..].copy_from_slice(&b);
+        let start = 32usize
+            .checked_sub(b.len())
+            .ok_or_else(|| anyhow::anyhow!("token id {raw}: more than 32 bytes"))?;
+        w.get_mut(start..)
+            .ok_or_else(|| anyhow::anyhow!("token id {raw}: more than 32 bytes"))?
+            .copy_from_slice(&b);
     } else {
         let v: u128 = raw
             .parse()

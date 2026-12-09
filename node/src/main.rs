@@ -448,7 +448,11 @@ enum ValidatorCommands {
         #[arg(long)]
         registry: String,
         /// The membership token id the key set binds to (decimal or 0x-hex; bindKeys).
-        #[arg(long, conflicts_with = "owner_group", required_unless_present = "owner_group")]
+        #[arg(
+            long,
+            conflicts_with = "owner_group",
+            required_unless_present = "owner_group"
+        )]
         token_id: Option<String>,
         /// The institution owner group (0x 32 bytes; bindInstitutionKeys).
         #[arg(long)]
