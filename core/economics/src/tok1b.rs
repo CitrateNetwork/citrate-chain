@@ -100,6 +100,10 @@ struct AllocFile {
     profile: String,
     /// `rehearsal` (N1-6) or `final` (the ceremony genesis, N2-1).
     inputs_status: String,
+    /// The block-0 contract set the ceremony committed to: `soak` or `final` ([`KeepProfile`];
+    /// lead decision 2026-12-09T09:18Z item 1). Required and never inferred.
+    #[serde(default)]
+    keep_profile: Option<String>,
     /// Neutral bucket identifier -> the block-0 contract holding it (every bucket except
     /// the emission pool, whose holder is [`EMISSION_POOL_ADDRESS`]).
     buckets: BTreeMap<String, String>,
@@ -199,6 +203,18 @@ pub enum KeepProfile {
 }
 
 impl KeepProfile {
+    /// The book's `keep_profile`: exactly `soak` or `final`; absent or anything else refused.
+    fn from_book(v: Option<&str>) -> Result<Self, GenesisError> {
+        match v {
+            Some("soak") => Ok(KeepProfile::Soak),
+            Some("final") => Ok(KeepProfile::Final),
+            other => Err(invalid(format!(
+                "keep_profile {other:?}: the ceremony book must say \"soak\" or \"final\" \
+                 (never inferred from what is booked)"
+            ))),
+        }
+    }
+
     /// The book names this profile allows, in [`KEEP_LIST`] order.
     pub fn keep_list(self) -> Vec<&'static str> {
         KEEP_LIST
@@ -293,6 +309,7 @@ fn config_from_alloc_pinned(
             f.inputs_status
         )));
     }
+    let keep = KeepProfile::from_book(f.keep_profile.as_deref())?;
 
     let mut accounts = Vec::with_capacity(f.accounts.len());
     let mut prev: Option<[u8; 20]> = None;
@@ -523,7 +540,7 @@ fn config_from_alloc_pinned(
             "bucket {EMISSION_BUCKET}: the protocol account is not in the alloc"
         )));
     }
-    check_code_accounts(&f, &accounts, &holder_set)?;
+    check_code_accounts(&f, keep, &accounts, &holder_set)?;
     crate::tok1b_block0::check_codeless_storage(&accounts, &EMISSION_POOL_ADDRESS.0)?;
     let immutables = crate::tok1b_block0::check_book_code(
         &f.contracts,
@@ -632,11 +649,13 @@ fn config_from_alloc_pinned(
     Ok(cfg)
 }
 
-/// Every account with code is a bucket holder, a `contracts` book entry on [`KEEP_LIST`], or
-/// the Arachnid factory with its pinned runtime; every book entry is a distinct account with
-/// code in the alloc.
+/// Every account with code is a bucket holder, a `contracts` book entry on the profile's keep
+/// list ([`KeepProfile::keep_list`]), or the Arachnid factory with its pinned runtime; every
+/// book entry is a distinct account with code in the alloc. A soak book naming one of
+/// [`SOAK_EXCLUDED`] is refused, so the six have no code in a soak block 0.
 fn check_code_accounts(
     f: &AllocFile,
+    keep: KeepProfile,
     accounts: &[GenesisAccount],
     holders: &HashSet<Address>,
 ) -> Result<(), GenesisError> {
@@ -645,8 +664,15 @@ fn check_code_accounts(
         ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE as ARACHNID_CODE,
     };
     let mut book: HashMap<Address, &str> = HashMap::new();
+    let allowed = keep.keep_list();
     for (name, a) in &f.contracts {
-        if !KEEP_LIST.contains(&name.as_str()) {
+        if keep == KeepProfile::Soak && SOAK_EXCLUDED.contains(&name.as_str()) {
+            return Err(invalid(format!(
+                "contract {name} is excluded from the soak block 0 (no ceremony phase; lead \
+                 decision 2026-12-09T09:18Z)"
+            )));
+        }
+        if !allowed.contains(&name.as_str()) {
             return Err(invalid(format!(
                 "contract {name} is not on the block-0 keep list"
             )));
@@ -705,22 +731,25 @@ fn check_code_accounts(
     Ok(())
 }
 
-/// A ceremony genesis carries the whole block-0 set: its book (`contracts`) names exactly
-/// [`KEEP_LIST`], no more and no fewer (REVIEWER-H 84ead25b; a rehearsal may book a subset).
+/// A ceremony genesis carries the whole block-0 set of its profile: its book (`contracts`)
+/// names exactly [`KeepProfile::keep_list`] (31 for `final`, 25 for `soak`), no more and no
+/// fewer (REVIEWER-H 84ead25b; lead 2026-12-09T09:18Z; a rehearsal may book a subset).
 fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
     let v: serde_json::Value =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    let keep = KeepProfile::from_book(v.get("keep_profile").and_then(|p| p.as_str()))?;
+    let want = keep.keep_list();
     let booked: HashSet<&str> = v
         .get("contracts")
         .and_then(|c| c.as_object())
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    if let Some(missing) = KEEP_LIST.iter().find(|n| !booked.contains(**n)) {
+    if let Some(missing) = want.iter().find(|n| !booked.contains(**n)) {
         return Err(invalid(format!(
-            "a ceremony genesis books the whole keep list: {missing} is missing"
+            "a ceremony genesis books the whole {keep:?} keep list: {missing} is missing"
         )));
     }
-    if booked.len() != KEEP_LIST.len() {
+    if booked.len() != want.len() {
         return Err(invalid("a ceremony genesis books exactly the keep list"));
     }
     Ok(())
