@@ -496,18 +496,27 @@ fn the_labelled_holder_check_admits_the_attestor_only() {
 #[test]
 fn sealed_seed_round_trip_and_binding() {
     use citrate_wallet_core::pq_account::{open_seed, seal_seed};
+    // Passwords are drawn per run (no credential literal in the repository; CodeQL
+    // rust/hard-coded-cryptographic-value), the wrong one distinct from the right one.
+    let pw = hex::encode(rand::random::<[u8; 16]>());
+    let wrong = loop {
+        let w = hex::encode(rand::random::<[u8; 16]>());
+        if w != pw {
+            break w;
+        }
+    };
     let key = PqKey::from_seed(&[9u8; 32]);
-    let sealed = seal_seed(&key, "0xACC0000000000000000000000000000000000001", "pw").expect("seal");
+    let sealed = seal_seed(&key, "0xACC0000000000000000000000000000000000001", &pw).expect("seal");
     assert!(!sealed.ciphertext.contains(&hex::encode([9u8; 32])));
-    let back = open_seed(&sealed, "pw").expect("open");
+    let back = open_seed(&sealed, &pw).expect("open");
     assert_eq!(back.public_key_hash(), key.public_key_hash());
-    assert!(open_seed(&sealed, "wrong").is_err(), "wrong password");
+    assert!(open_seed(&sealed, &wrong).is_err(), "wrong password");
     let mut moved = sealed.clone();
     moved.account = "0xacc0000000000000000000000000000000000002".into();
-    assert!(open_seed(&moved, "pw").is_err(), "AAD binds the account");
+    assert!(open_seed(&moved, &pw).is_err(), "AAD binds the account");
     let mut swapped = sealed;
     swapped.public_key_hash = hex::encode(PqKey::from_seed(&[10u8; 32]).public_key_hash());
-    assert!(open_seed(&swapped, "pw").is_err(), "AAD binds the key hash");
+    assert!(open_seed(&swapped, &pw).is_err(), "AAD binds the key hash");
 }
 
 #[test]
