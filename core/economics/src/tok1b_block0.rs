@@ -148,14 +148,29 @@ fn push32_immediates(code: &[u8]) -> BTreeMap<usize, Option<u8>> {
     out
 }
 
-/// The address a CREATE from `deployer` at account nonce `nonce` (0..=0x7f) yields:
-/// `keccak256(rlp([deployer, nonce]))[12..]`.
-pub fn create_address(deployer: &[u8; 20], nonce: u8) -> [u8; 20] {
-    let mut rlp = Vec::with_capacity(23);
-    rlp.push(0xd6); // list of 22 bytes: 0x94 + 20 address bytes + 1 nonce byte
+/// The address a CREATE from `deployer` at account nonce `nonce` yields:
+/// `keccak256(rlp([deployer, nonce]))[12..]`, with the nonce as an RLP integer (0 is the empty
+/// string, 1..=0x7f a single byte, larger values a length-prefixed big-endian string).
+pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
+    let be = nonce.to_be_bytes();
+    let trimmed: Vec<u8> = be.iter().copied().skip_while(|b| *b == 0).collect();
+    let mut nonce_rlp = Vec::with_capacity(9);
+    match trimmed.as_slice() {
+        [] => nonce_rlp.push(0x80),
+        [b] if *b < 0x80 => nonce_rlp.push(*b),
+        t => {
+            // At most 8 bytes, so 0x80 + len never overflows a byte.
+            nonce_rlp.push(0x80u8.saturating_add(u8::try_from(t.len()).unwrap_or(8)));
+            nonce_rlp.extend_from_slice(t);
+        }
+    }
+    // payload = 0x94 ++ 20 address bytes ++ nonce: at most 30 bytes, a short list.
+    let payload_len = 21usize.saturating_add(nonce_rlp.len());
+    let mut rlp = Vec::with_capacity(payload_len.saturating_add(1));
+    rlp.push(0xc0u8.saturating_add(u8::try_from(payload_len).unwrap_or(0)));
     rlp.push(0x94);
     rlp.extend_from_slice(deployer);
-    rlp.push(if nonce == 0 { 0x80 } else { nonce & 0x7f });
+    rlp.extend_from_slice(&nonce_rlp);
     let h: [u8; 32] = Keccak256::digest(&rlp).into();
     let mut out = [0u8; 20];
     for (d, s) in out.iter_mut().zip(h.iter().skip(12)) {
@@ -314,6 +329,19 @@ pub struct BookTeamVesting {
 
 /// The `pq_accounts` label of the TEAM_VESTING wallet's beneficiary (committed, holds no SALT).
 pub const TEAM_VESTING_BENEFICIARY_LABEL: &str = "beneficiary:TeamVesting";
+
+/// The `pq_accounts` labels of the privileged roles (lead decision D6, 2026-12-09: every
+/// protocol and company control account is a hybrid PQAccount live in block 0). Each is
+/// committed exactly once, holds no SALT, and passes every PQ-HOLDERS rule (factory CREATE2
+/// address, pinned clone, stored config == committed config, distinct co-signers). The book's
+/// `immutables` bind the role words to them by label (`pq_account`), and GenesisCheck asserts
+/// each role binding in the contracts' state.
+pub const ROLE_LABELS: [&str; 4] = [
+    "role:Guardian",
+    "role:Emergency",
+    "role:Orchestrator",
+    "role:InitialAttestor",
+];
 
 /// Immutable names of `Tok1bTeamVesting` (OZ `VestingWallet._start`, `._duration`,
 /// `VestingWalletCliff._cliff`; the dry run names the references from the compile).
@@ -532,6 +560,70 @@ pub fn check_arachnid_storage(
         .any(|a| &a.address.0 == arachnid && !a.storage.is_empty())
     {
         return Err(invalid("the Arachnid factory carries storage"));
+    }
+    Ok(())
+}
+
+/// Book name of the bounded governed-parameter store.
+pub const BOOK_GOVERNED_PARAMETERS: &str = "GovernedParameters";
+
+/// `keccak256("emission.topup_trigger_floor")`: the GovernedParameters id of the E4 security
+/// floor that triggers the top-up (salt-economics.toml `[open.key.emission_topup_trigger_floor_*]`,
+/// INV-E5/E8/P1). Its bounds are the owner's ceremony inputs (lead decision D7, 2026-12-09).
+pub const GOVERNED_PARAMS_FLOOR_ID: [u8; 32] = [
+    0x95, 0xaf, 0x3b, 0x93, 0x98, 0x12, 0x0d, 0xf6, 0x72, 0x3b, 0xbd, 0xe5, 0x05, 0xd2, 0xdd, 0xa9,
+    0x8c, 0x2e, 0x30, 0x5e, 0xaf, 0x24, 0x04, 0x8a, 0x15, 0x2c, 0xf2, 0x4c, 0x87, 0xfc, 0x03, 0x54,
+];
+
+/// `GovernedParameters._params` (mapping(bytes32 => Param)) is storage slot 0: the contract's
+/// other fields are immutables (chain#566 keeps a vm.load tripwire on it). A `Param` is value
+/// +0, min +1, max +2, maxStep +3, exists +4 (bool), history +5.
+pub const GOVERNED_PARAMS_SLOT: u64 = 0;
+
+/// The storage slot of `_params[id]`'s first word.
+pub fn floor_param_base(id: &[u8; 32]) -> [u8; 32] {
+    let mut b = [0u8; 64];
+    for (d, s) in b.iter_mut().zip(id.iter()) {
+        *d = *s;
+    }
+    if let Some(last) = b.get_mut(63) {
+        *last = u8::try_from(GOVERNED_PARAMS_SLOT).unwrap_or(0);
+    }
+    Keccak256::digest(b).into()
+}
+
+/// The top-up trigger floor's bounds are in block 0 exactly as the owner entered them (lead
+/// decision D7): the booked GovernedParameters holds `_params[GOVERNED_PARAMS_FLOOR_ID]` with
+/// value = min, min, max, maxStep = max(1, max - min) and exists = true. A book without
+/// GovernedParameters (a rehearsal subset) has nothing to check; a ceremony book always has it
+/// (KEEP_LIST equality).
+pub fn check_floor_bounds(
+    book: &BTreeMap<String, String>,
+    accounts: &[GenesisAccount],
+    bounds: (u128, u128),
+) -> Result<(), GenesisError> {
+    let Some(at) = book.get(BOOK_GOVERNED_PARAMETERS).and_then(|a| addr20(a)) else {
+        return Ok(());
+    };
+    let storage: BTreeMap<[u8; 32], [u8; 32]> = accounts
+        .iter()
+        .find(|a| a.address.0 == at)
+        .map(|a| a.storage.iter().copied().collect())
+        .unwrap_or_default();
+    let (min, max) = bounds;
+    let step = std::cmp::max(1, max.saturating_sub(min));
+    let base = primitive_types::U256::from_big_endian(&floor_param_base(&GOVERNED_PARAMS_FLOOR_ID));
+    for (k, want) in [(0u64, min), (1, min), (2, max), (3, step), (4, 1)] {
+        let mut slot = [0u8; 32];
+        base.overflowing_add(primitive_types::U256::from(k))
+            .0
+            .to_big_endian(&mut slot);
+        if storage.get(&slot).copied().unwrap_or([0u8; 32]) != u64_word(want) {
+            return Err(invalid(
+                "GovernedParameters: the top-up trigger floor is not the entered ceremony bounds \
+                 (value = min, [min, max], maxStep = max(1, max - min))",
+            ));
+        }
     }
     Ok(())
 }

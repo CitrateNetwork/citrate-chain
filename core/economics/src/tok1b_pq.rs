@@ -422,9 +422,10 @@ pub fn check_pq_holders(
         check_holder(acct, entry)?;
         seen.insert(at);
     }
-    // Every other committed account is a protocol contract's beneficiary (a block-0 PQAccount
-    // that holds no SALT, e.g. the TEAM_VESTING wallet's), checked by the same holder rules; no
-    // other unfunded or stray entry.
+    // Every other committed account is a protocol contract's beneficiary or a privileged role
+    // (a block-0 PQAccount that holds no SALT: the TEAM_VESTING wallet's beneficiary, the
+    // guardian, emergency, orchestrator and initial attestor), checked by the same holder rules;
+    // no other unfunded or stray entry.
     for (a, e) in pq_accounts {
         let at = hex_fixed::<20>(a, "pq_accounts address")?;
         if seen.contains(&at) {
@@ -454,7 +455,7 @@ pub fn check_pq_holders(
         .any(|l| pq_accounts.values().filter(|e| e.label == *l).count() != 1)
     {
         return Err(invalid(
-            "every protocol beneficiary label must be committed exactly once",
+            "every protocol beneficiary and role label must be committed exactly once",
         ));
     }
     // The clone check above already fixes the code; make sure the expected clone is the one

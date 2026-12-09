@@ -342,7 +342,13 @@ fn config_from_alloc_pinned(
 
     // Committed PQAccounts that hold no SALT: a protocol contract's beneficiary (code accounts
     // allowed in block 0, checked by PQ-HOLDERS).
-    let beneficiary_labels = [crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL];
+    let beneficiary_labels = [
+        crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL,
+        crate::tok1b_block0::ROLE_LABELS[0],
+        crate::tok1b_block0::ROLE_LABELS[1],
+        crate::tok1b_block0::ROLE_LABELS[2],
+        crate::tok1b_block0::ROLE_LABELS[3],
+    ];
     let mut holder_set: HashSet<Address> = holders.keys().copied().collect();
     for (a, e) in &f.pq_accounts {
         if beneficiary_labels.contains(&e.label.as_str()) {
@@ -628,7 +634,7 @@ pub fn build_genesis(
 fn build_genesis_pinned(
     alloc_json: &str,
     prior: &[crate::nonce_floor::PriorChainSnapshot],
-    _inputs: &crate::tok1b_inputs::CeremonyInputs,
+    inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
     transfers_result: Option<&str>,
     genesis_check_result: Option<&str>,
@@ -654,6 +660,18 @@ fn build_genesis_pinned(
     let mut cfg = config_from_alloc_pinned(alloc_json, pins)?;
     if mode == BuildMode::Ceremony {
         check_book_is_keep_list(alloc_json)?;
+    }
+    {
+        let book: BTreeMap<String, String> = serde_json::from_str::<serde_json::Value>(alloc_json)
+            .ok()
+            .and_then(|v| v.get("contracts").cloned())
+            .and_then(|c| serde_json::from_value(c).ok())
+            .unwrap_or_default();
+        crate::tok1b_block0::check_floor_bounds(
+            &book,
+            &cfg.accounts,
+            inputs.topup_trigger_floor_bounds(),
+        )?;
     }
     crate::tok1b_block0::check_genesis_check_result(
         alloc_json,
@@ -1273,10 +1291,11 @@ mod tests {
                 format!("0xf0{}{i:02x}", "00".repeat(18))
             };
             v["contracts"][name] = json!(at.clone());
-            v["accounts"]
-                .as_array_mut()
-                .expect("accounts")
-                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+            let mut acct = json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"});
+            if name == "GovernedParameters" {
+                acct["storage"] = floor_storage(sentinel(), sentinel());
+            }
+            v["accounts"].as_array_mut().expect("accounts").push(acct);
         }
         sort_accounts(&mut v);
         v
@@ -1367,6 +1386,14 @@ mod tests {
         pq.insert(h(&ben), bentry);
         accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
             "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
+        // Lead decision D6: every privileged role is a committed, unfunded hybrid PQAccount.
+        for (k, label) in (20u8..).zip(crate::tok1b_block0::ROLE_LABELS) {
+            let rcfg = holder_config(label, k);
+            let (at, entry) = holder(label, &rcfg);
+            pq.insert(h(&at), entry);
+            accounts.push(json!({"address": h(&at), "balance": "0x0", "nonce": 1,
+                "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&rcfg)}));
+        }
         let tvg = bucket_grains("TEAM_VESTING").expect("bucket");
         buckets.insert("TEAM_VESTING".to_string(), json!(TEAM_VESTING_AT));
         let mut owner = [0u8; 32];
@@ -1438,6 +1465,38 @@ mod tests {
             "pq_accounts": pq, "accounts": accounts});
         sort_accounts(&mut v);
         v
+    }
+
+    /// The GovernedParameters storage the ceremony writes for the top-up trigger floor with the
+    /// test sentinel bounds (lead decision D7): value = min, bounds [min, max], maxStep =
+    /// max(1, max - min), exists.
+    fn floor_storage(min: u128, max: u128) -> Value {
+        use crate::tok1b_block0::{floor_param_base, GOVERNED_PARAMS_FLOOR_ID};
+        let base = floor_param_base(&GOVERNED_PARAMS_FLOOR_ID);
+        let word = |x: u128| {
+            let mut w = [0u8; 32];
+            w[16..].copy_from_slice(&x.to_be_bytes());
+            h(&w)
+        };
+        let slot = |k: u64| {
+            let mut s = [0u8; 32];
+            (primitive_types::U256::from_big_endian(&base) + primitive_types::U256::from(k))
+                .to_big_endian(&mut s);
+            h(&s)
+        };
+        let mut m = serde_json::Map::new();
+        m.insert(slot(0), json!(word(min)));
+        m.insert(slot(1), json!(word(min)));
+        m.insert(slot(2), json!(word(max)));
+        m.insert(slot(3), json!(word(std::cmp::max(1, max - min))));
+        m.insert(slot(4), json!(word(1)));
+        Value::Object(m)
+    }
+
+    fn sentinel() -> u128 {
+        crate::tok1b_inputs::tests::SENTINEL_FLOOR
+            .parse()
+            .expect("sentinel")
     }
 
     /// The fixture account at `address` (hex).
@@ -3824,7 +3883,18 @@ mod tests {
         assert_eq!(
             h(&create_address(&ep, 1)),
             "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c"
-        );
+        ); // Nonces at and above 0x80 are RLP strings, not single bytes (differential review: the
+           // earlier encoding aliased them). Vectors: `cast compute-address --nonce n`.
+        for (n, want) in [
+            (127u64, "0x06d9a77f5e4b311bae8d559db9cdb4df94104aa0"),
+            (128, "0x08e190dcb7b73f5fcdabb43e102215c83659a76d"),
+            (255, "0x3ef7c1a519e4b4431e317d7839340e3139b03c65"),
+            (256, "0x3837c1ae70354f670550c746580199ac6a73cb0a"),
+            (65_535, "0x65260eecff4edebabe134f76f1f39a91defde56c"),
+            (16_777_216, "0x2f7e0b32826965de88a6febf0f35f55fdc22b262"),
+        ] {
+            assert_eq!(h(&create_address(&s, n)), want, "nonce {n}");
+        }
     }
 
     #[test]
@@ -3833,7 +3903,7 @@ mod tests {
         // The EntryPoint's second CREATE child, the factory's, a protocol contract's: never
         // admitted by a generic child rule.
         for (parent, n) in [
-            (ep, 2u8),
+            (ep, 2u64),
             (ep, 1),
             (FACTORY_AT, 1),
             (addr20(TREASURY_AT), 1),
@@ -3844,6 +3914,130 @@ mod tests {
                 "code that is neither a bucket holder, a keep-list book entry nor the Arachnid factory",
             );
         }
+    }
+
+    // ── lead decision D6: every privileged role is a factory hybrid PQAccount in block 0 ──
+
+    fn role_at(v: &Value, label: &str) -> String {
+        v["pq_accounts"]
+            .as_object()
+            .expect("pq")
+            .iter()
+            .find(|(_, e)| e["label"] == label)
+            .map(|(a, _)| a.clone())
+            .expect("role committed")
+    }
+
+    #[test]
+    fn every_role_is_a_committed_unfunded_pq_account() {
+        assert_eq!(
+            crate::tok1b_block0::ROLE_LABELS,
+            [
+                "role:Guardian",
+                "role:Emergency",
+                "role:Orchestrator",
+                "role:InitialAttestor"
+            ]
+        );
+        build(&fixture()).expect("four role PQAccounts, unfunded, validated");
+        for label in crate::tok1b_block0::ROLE_LABELS {
+            // Missing.
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+            assert!(
+                err(&v).contains("committed exactly once")
+                    || err(&v).contains("neither a bucket holder"),
+                "{label}: {}",
+                err(&v)
+            );
+            // Funded (a role never holds SALT; the supply stays the cap).
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            acct_mut(&mut v, &at)["balance"] = json!("0x1");
+            let t = holder_of(&v, "TREASURY");
+            let tb = U256::from_str_radix(
+                acct_mut(&mut v, &t)["balance"]
+                    .as_str()
+                    .expect("b")
+                    .trim_start_matches("0x"),
+                16,
+            )
+            .expect("u");
+            acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
+            assert!(
+                err(&v).contains("holds SALT") || err(&v).contains("is not"),
+                "{label}: {}",
+                err(&v)
+            );
+            // Stored config off the committed one.
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            let st = acct_mut(&mut v, &at)["storage"]
+                .as_object_mut()
+                .expect("st");
+            let k = st.keys().next().expect("slot").clone();
+            st.insert(k, json!(h(&[0x77u8; 32])));
+            assert!(
+                build(&v).is_err(),
+                "{label}: a role whose stored config differs is refused"
+            );
+            // Two co-signers the same (rules 16/17: distinct co-signers).
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            let cs = v["pq_accounts"][&at]["config"]["signer_cosigners"].clone();
+            v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
+            assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
+        }
+    }
+
+    // ── lead decision D7: the top-up floor bounds are block-0 config, checked by the builder ──
+
+    #[test]
+    fn the_topup_floor_bounds_are_written_into_governed_parameters() {
+        use crate::tok1b_block0::GOVERNED_PARAMS_FLOOR_ID;
+        assert_eq!(
+            GOVERNED_PARAMS_FLOOR_ID,
+            kk(b"emission.topup_trigger_floor")
+        );
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value| {
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Ceremony,
+                Some(TRANSFERS_PASS),
+            )
+        };
+        run(&final_fixture()).expect("the entered bounds are in block 0");
+        let gp = |v: &Value| {
+            v["contracts"]["GovernedParameters"]
+                .as_str()
+                .expect("gp")
+                .to_string()
+        };
+        // Not written at all, or written with other bounds: refused (the inputs are the owner's).
+        for (st, why) in [
+            (json!({}), "absent"),
+            (floor_storage(sentinel() - 1, sentinel()), "min"),
+            (floor_storage(sentinel(), sentinel() + 1), "max"),
+        ] {
+            let mut v = final_fixture();
+            let at = gp(&v);
+            acct_mut(&mut v, &at)["storage"] = st;
+            let e = run(&v).expect_err(why).to_string();
+            assert!(e.contains("top-up trigger floor"), "{why}: {e}");
+        }
+        // A rehearsal book without GovernedParameters has nothing to check.
+        build_genesis(
+            &fixture().to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            Some(TRANSFERS_PASS),
+        )
+        .expect("rehearsal subset");
     }
 
     #[test]
