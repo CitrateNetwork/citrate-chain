@@ -18,7 +18,7 @@ pragma solidity ^0.8.26;
 ///         `contracts` keys); an absent contract is absent from the book, never a zero address.
 library Tok1bBlock0Book {
     address internal constant ARACHNID = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
-    uint256 internal constant TOK1B_COUNT = 18;
+    uint256 internal constant TOK1B_COUNT = 19;
     uint256 internal constant V060_COUNT = 10;
     uint256 internal constant COUNT = TOK1B_COUNT + V060_COUNT + 2;
 
@@ -45,6 +45,7 @@ library Tok1bBlock0Book {
             "EmergencyPause",
             "EntryPoint",
             "SenderCreator",
+            "Paymaster",
             "PQAccount",
             "PQAccountFactory",
             "TeamVesting"

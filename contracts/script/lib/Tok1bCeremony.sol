@@ -8,6 +8,7 @@ import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
 import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
+import {Tok1bVerifyingPaymaster} from "../../src/aa/pq/Tok1bVerifyingPaymaster.sol";
 import {V060GenesisSpec} from "./V060GenesisSpec.sol";
 import {V060GovernanceSpec} from "./V060GovernanceSpec.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
@@ -85,6 +86,11 @@ library Tok1bCeremony {
         /// MemberSBTv2.MODE_STARK (1) or MODE_ATTESTOR (2, the AttestorRegistry fallback; owner
         /// round 7 item 5): which membership path this genesis is cut with.
         uint8 membershipMode;
+        /// The verifying paymaster (owner round 7 item 8b): the sponsor's ML-DSA key hash, the
+        /// per-op cost cap, and D, the grains of TREASURY deposited for it in the EntryPoint.
+        bytes32 paymasterSponsorPkHash;
+        uint256 paymasterMaxCostPerOp;
+        uint256 paymasterDeposit;
     }
 
     /// One factory-created holder: its neutral label (a bucket id, or
@@ -104,6 +110,9 @@ library Tok1bCeremony {
     string internal constant ROLE_EMERGENCY = "role:Emergency";
     string internal constant ROLE_ORCHESTRATOR = "role:Orchestrator";
     string internal constant ROLE_INITIAL_ATTESTOR = "role:InitialAttestor";
+    string internal constant ROLE_PAYMASTER_OWNER = "role:PaymasterOwner";
+    /// The seven producer coinbases (owner round 7 item 8a): "producer:0" .. "producer:6".
+    uint256 internal constant PRODUCERS = 7;
     /// keccak256("emission.topup_trigger_floor"): the GovernedParameters id of the E4 floor.
     bytes32 internal constant TOPUP_TRIGGER_FLOOR = keccak256("emission.topup_trigger_floor");
 
@@ -133,6 +142,7 @@ library Tok1bCeremony {
         address providerRegistry;
         address modelRegistry;
         address inferenceRouter;
+        address paymaster;
         string failure; // empty when every step succeeded
     }
 
@@ -400,6 +410,7 @@ library Tok1bCeremony {
         // names it is built (D6).
         _deployAccounts(p, r);
         _assignRoles(p, r);
+        _deployPaymaster(p, r);
         r.attestors = _deploy(
             r,
             "Genesis.AttestorRegistry",
@@ -537,6 +548,35 @@ library Tok1bCeremony {
         a = [r.taskVerifier, r.usageReceipts, r.datasetRegistry, r.providerRegistry, r.modelRegistry, r.inferenceRouter];
     }
 
+    /// The verifying paymaster owned by role:PaymasterOwner, with D of the deployer's ceremony
+    /// funds deposited for it in the EntryPoint (the allocation books D against TREASURY).
+    function _deployPaymaster(Params memory p, Run memory r) private {
+        if (bytes(r.failure).length != 0) return;
+        uint256 o = labelIndex(p.holders, ROLE_PAYMASTER_OWNER);
+        if (o >= p.holders.length) {
+            r.failure = "holders: exactly one role:PaymasterOwner PQAccount (owner round 7 item 8b)";
+            return;
+        }
+        r.paymaster = _deploy(
+            r,
+            "Genesis.Paymaster",
+            abi.encodePacked(
+                type(Tok1bVerifyingPaymaster).creationCode,
+                abi.encode(r.entryPoint, r.holders[o], p.paymasterSponsorPkHash, p.paymasterMaxCostPerOp)
+            ),
+            "Tok1bVerifyingPaymaster(EntryPoint, role:PaymasterOwner, sponsor key, cap)"
+        );
+        if (r.paymaster == address(0)) return;
+        if (p.paymasterDeposit == 0) {
+            r.failure = "paymaster: the genesis deposit is zero";
+            return;
+        }
+        (bool ok,) = r.entryPoint.call{value: p.paymasterDeposit}(
+            abi.encodeWithSignature("depositTo(address)", r.paymaster)
+        );
+        if (!ok) r.failure = "EntryPoint.depositTo(paymaster) (the deployer holds D for it on the ceremony devnet)";
+    }
+
     /// guardian, emergency, orchestrator and the first initial attestor = the role PQAccounts.
     function _assignRoles(Params memory p, Run memory r) private pure {
         if (bytes(r.failure).length != 0) return;
@@ -614,7 +654,7 @@ library Tok1bCeremony {
         require(ok, "relinquish: the gas funder refused the return");
     }
 
-    uint256 internal constant PHASE_COUNT = 18;
+    uint256 internal constant PHASE_COUNT = 19;
 
     /// The TOK1B phase's block-0 contracts, by book name (= Tok1bBlock0Book.tok1b()).
     function names() internal pure returns (string[PHASE_COUNT] memory n) {
@@ -634,6 +674,7 @@ library Tok1bCeremony {
             "EmergencyPause",
             "EntryPoint",
             "SenderCreator",
+            "Paymaster",
             "PQAccount",
             "PQAccountFactory",
             "TeamVesting"
@@ -657,6 +698,7 @@ library Tok1bCeremony {
             r.emergencyPause,
             r.entryPoint,
             senderCreatorOf(r.entryPoint),
+            r.paymaster,
             r.pqImplementation,
             r.pqFactory,
             r.teamVesting

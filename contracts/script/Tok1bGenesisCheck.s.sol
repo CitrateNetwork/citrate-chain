@@ -46,6 +46,7 @@ contract Tok1bGenesisCheckScript is Script {
         r.pqImplementation = _book(book, "PQAccount");
         r.pqFactory = _book(book, "PQAccountFactory");
         r.teamVesting = _book(book, "TeamVesting");
+        r.paymaster = _book(book, "Paymaster");
         r.taskVerifier = _book(book, "TaskVerifier");
         r.usageReceipts = _book(book, "UsageReceipts");
         r.datasetRegistry = _book(book, "DatasetRegistry");
@@ -66,6 +67,7 @@ contract Tok1bGenesisCheckScript is Script {
         i.latestGm = uint64(vm.envUint("GENESIS_MAINNET_BACKSTOP_TIMESTAMP"));
         i.checkBalances = true;
         i.membershipMode = uint8(vm.envUint("TOK1B_MEMBERSHIP_MODE"));
+        i.paymasterDeposit = vm.envUint("TOK1B_PAYMASTER_GENESIS_DEPOSIT");
         i.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         i.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         i.funded = fundedFrom(vm.readFile(vm.envString("TOK1B_ALLOC")));

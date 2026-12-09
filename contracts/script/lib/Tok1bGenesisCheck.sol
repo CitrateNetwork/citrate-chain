@@ -16,6 +16,8 @@ import {EmergencyPause} from "../../src/governance/EmergencyPause.sol";
 import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
+import {Tok1bVerifyingPaymaster} from "../../src/aa/pq/Tok1bVerifyingPaymaster.sol";
+import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
 import {GovernedParameters} from "../../src/governance/GovernedParameters.sol";
 import {TaskVerifier} from "../../src/work/TaskVerifier.sol";
@@ -62,6 +64,8 @@ contract Tok1bGenesisCheck {
         uint256 floorMax;
         /// The membership path this genesis was cut with (1 STARK, 2 ATTESTOR fallback).
         uint8 membershipMode;
+        /// D: the paymaster's genesis deposit (grains of TREASURY in the EntryPoint).
+        uint256 paymasterDeposit;
     }
 
     struct Result {
@@ -98,8 +102,8 @@ contract Tok1bGenesisCheck {
 
     function run(Input memory i) external returns (Result memory r) {
         Tok1bCeremony.Run memory b = i.run;
-        string[18] memory n = Tok1bCeremony.names();
-        address[18] memory a = Tok1bCeremony.addresses(b);
+        string[19] memory n = Tok1bCeremony.names();
+        address[19] memory a = Tok1bCeremony.addresses(b);
         for (uint256 k; k < n.length; ++k) {
             _c(r, _has(a[k]), string.concat("book.", n[k]));
         }
@@ -212,12 +216,14 @@ contract Tok1bGenesisCheck {
         // Every block-0 balance the book commits to (owner 15:30Z: protocol contracts hold
         // their buckets directly; company buckets sit in PQAccounts, checked above).
         if (i.checkBalances) {
-            _c(r, b.treasury.balance == E.ALLOCATION_TREASURY_GRAINS, "balance.Treasury");
+            _c(r, b.treasury.balance + i.paymasterDeposit == E.ALLOCATION_TREASURY_GRAINS, "balance.Treasury");
+            _c(r, b.entryPoint.balance == i.paymasterDeposit, "balance.EntryPoint==paymasterDeposit");
             _c(r, b.grantPool.balance == E.ALLOCATION_NODE_GRANT_POOL_GRAINS, "balance.NodeGrantPool");
             _c(r, b.teamVesting.balance == E.ALLOCATION_TEAM_VESTING_GRAINS, "balance.TeamVesting");
             _c(r, EMISSION_POOL.balance == E.ALLOCATION_EMISSION_POOL_GRAINS, "balance.EMISSION_POOL");
         }
         _roles(r, i);
+        _producersAndPaymaster(r, i);
         _floor(r, i);
         _v060(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
@@ -283,6 +289,26 @@ contract Tok1bGenesisCheck {
         return at < i.holders.length && at < i.run.holders.length ? i.run.holders[at] : address(0);
     }
 
+    /// Owner round 7 item 8: the seven producer coinbases are committed PQAccounts (their holder
+    /// checks run above), and the paymaster is owned by role:PaymasterOwner, bound to the book's
+    /// EntryPoint, and holds exactly D there.
+    function _producersAndPaymaster(Result memory r, Input memory i) private view {
+        for (uint256 k; k < Tok1bCeremony.PRODUCERS; ++k) {
+            address c = _roleAt(i, string.concat("producer:", Strings.toString(k)));
+            _c(r, c != address(0) && c.code.length != 0, string.concat("producer.coinbase ", Strings.toString(k)));
+        }
+        Tok1bVerifyingPaymaster pm = Tok1bVerifyingPaymaster(i.run.paymaster);
+        address owner_ = _roleAt(i, Tok1bCeremony.ROLE_PAYMASTER_OWNER);
+        _c(r, owner_ != address(0) && pm.owner() == owner_, "paymaster.owner");
+        _c(r, address(pm.entryPoint()) == i.run.entryPoint, "paymaster.entryPoint");
+        _c(
+            r,
+            i.paymasterDeposit != 0 && EntryPoint(payable(i.run.entryPoint)).balanceOf(address(pm)) == i.paymasterDeposit,
+            "paymaster.deposit"
+        );
+        _c(r, !pm.paused() && pm.sponsorPkHash() != bytes32(0) && pm.maxCostPerOp() != 0, "paymaster.config");
+    }
+
     /// D7: the owner's floor bounds are the block-0 GovernedParameters entry.
     function _floor(Result memory r, Input memory i) private view {
         GovernedParameters gp = GovernedParameters(i.run.parameters);
@@ -312,7 +338,8 @@ contract Tok1bGenesisCheck {
             }
             sum += a.balance;
             bool ok = !dup && a.balance != 0
-                && (a == b.treasury || a == b.grantPool || a == b.teamVesting || a == EMISSION_POOL);
+                && (a == b.treasury || a == b.grantPool || a == b.teamVesting || a == EMISSION_POOL
+                    || (a == b.entryPoint && a.balance == i.paymasterDeposit));
             for (uint256 h; !ok && !dup && h < i.holders.length && h < b.holders.length; ++h) {
                 ok = a == b.holders[h] && a.balance != 0 && a.code.length != 0
                     && a == f.getAddress(i.holders[h].config, i.holders[h].userSalt);

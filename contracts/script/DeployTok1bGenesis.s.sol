@@ -54,6 +54,10 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         // Owner round 7 item 5: STARK (1) or ATTESTOR (2, the fallback), decided at the freeze.
         p.membershipMode = uint8(vm.envUint("TOK1B_MEMBERSHIP_MODE"));
         require(p.membershipMode == 1 || p.membershipMode == 2, "TOK1B_MEMBERSHIP_MODE: 1 (STARK) or 2 (ATTESTOR fallback)");
+        // Owner round 7 item 8b: the verifying paymaster (sponsor key hash, per-op cap, D).
+        p.paymasterSponsorPkHash = vm.envBytes32("TOK1B_PAYMASTER_SPONSOR_PK_HASH");
+        p.paymasterMaxCostPerOp = vm.envUint("TOK1B_PAYMASTER_MAX_COST_PER_OP");
+        p.paymasterDeposit = vm.envUint("TOK1B_PAYMASTER_GENESIS_DEPOSIT");
         p.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         p.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         require(p.floorMin != 0 && p.floorMin <= p.floorMax, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN/MAX: 0 < min <= max");
@@ -105,8 +109,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     function bookJson(address deployer, Tok1bCeremony.Run memory r) public view returns (string memory) {
         uint256 k = Tok1bCeremony.PHASE_COUNT;
         uint256 v = Tok1bCeremony.V060_PHASE_COUNT;
-        string[18] memory n = Tok1bCeremony.names();
-        address[18] memory a = Tok1bCeremony.addresses(r);
+        string[19] memory n = Tok1bCeremony.names();
+        address[19] memory a = Tok1bCeremony.addresses(r);
         string[6] memory vn = Tok1bCeremony.v060Names();
         address[6] memory va = Tok1bCeremony.v060Addresses(r);
         string[] memory names = new string[](k + v);
