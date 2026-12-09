@@ -177,6 +177,12 @@ const SECRET_SPELLINGS: [&str; 2] = [
 /// Whether `line` gives a value to a security-floor bound: any of its spellings (any case)
 /// followed on the same line by a number literal that is not part of an identifier (`u128`,
 /// `INV-P1`) or a decision reference (`D-4`). Used by the repository tripwire (owner 06:45Z).
+///
+/// The literal `0` alone is skipped (and the scan goes on): it can never be a floor value,
+/// since the minimum must be above zero and the maximum at least the minimum
+/// ([`CeremonyInputs::read`] refuses both), so a bounds check such as `0 < min <= max`
+/// reveals nothing.
+/// Any other literal, `00777` and `0x30d40` included, still trips it (REVIEWER-GEN2, #566).
 pub fn line_assigns_a_floor_value(line: &str) -> bool {
     let low = line.to_ascii_lowercase();
     let bytes = low.as_bytes();
@@ -185,17 +191,27 @@ pub fn line_assigns_a_floor_value(line: &str) -> bool {
             let rest = bytes.get(i.saturating_add(name.len())..).unwrap_or(&[]);
             let mut prev2: Option<u8> = None;
             let mut prev: Option<u8> = None;
-            for &c in rest {
+            let mut k = 0usize;
+            while let Some(&c) = rest.get(k) {
                 if c.is_ascii_digit() {
                     let in_ident = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_');
                     let decision_ref =
                         prev == Some(b'-') && prev2.is_some_and(|p| p.is_ascii_alphabetic());
                     if !in_ident && !decision_ref {
-                        return true;
+                        let len = rest
+                            .get(k..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                            .count();
+                        if rest.get(k..k.saturating_add(len)) != Some(b"0".as_slice()) {
+                            return true;
+                        }
                     }
                 }
                 prev2 = prev;
                 prev = Some(c);
+                k = k.saturating_add(1);
             }
             false
         })
