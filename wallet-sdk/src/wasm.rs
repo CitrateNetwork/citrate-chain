@@ -317,3 +317,113 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     s
 }
+
+// ---------------------------------------------------------------------------
+// ADR_PQ_ACCOUNTS_2026-12-07 (W2): ML-DSA-65 for post-quantum smart accounts.
+//
+// Same backend and pin as citrate-wallet-core::pq_account and the chain's
+// 0x0123 precompile (libcrux-ml-dsa =0.0.12, portable), so a signature made in
+// the extension is exactly what the precompile verifies. The extension keeps
+// only the 32-byte seed (sealed at rest); the expanded key lives for one call.
+// Self-contained in this file because the extension compiles it verbatim.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "wasm")]
+const MLDSA65_PK_LEN: usize = 1952;
+#[cfg(feature = "wasm")]
+const MLDSA65_SIG_LEN: usize = 3309;
+
+#[cfg(feature = "wasm")]
+fn mldsa65_seed(seed: &[u8]) -> Result<[u8; 32], JsError> {
+    <[u8; 32]>::try_from(seed)
+        .map_err(|_| JsError::new(&format!("PQ: seed must be 32 bytes (got {})", seed.len())))
+}
+
+/// ML-DSA-65 public key (1952 bytes) for a 32-byte seed (FIPS 204
+/// `ML-DSA.KeyGen_internal`). keccak256 of it is the signer hash a
+/// `PQAccount` stores.
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn mldsa65_public_key(seed: &[u8]) -> Result<Vec<u8>, JsError> {
+    let (_sk, pk) = mldsa65_expand(seed)?;
+    Ok(pk.to_vec())
+}
+
+/// Expand a seed into a zeroizing signing key and the public key, so the
+/// expanded key never stays in WASM linear memory after the call.
+#[cfg(feature = "wasm")]
+fn mldsa65_expand(
+    seed: &[u8],
+) -> Result<(zeroize::Zeroizing<[u8; 4032]>, [u8; MLDSA65_PK_LEN]), JsError> {
+    let seed = zeroize::Zeroizing::new(mldsa65_seed(seed)?);
+    let mut sk = zeroize::Zeroizing::new([0u8; 4032]);
+    let mut pk = [0u8; MLDSA65_PK_LEN];
+    libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut sk, &mut pk);
+    Ok((sk, pk))
+}
+
+/// The only FIPS 204 contexts a PQ account key signs under.
+#[cfg(feature = "wasm")]
+const MLDSA65_ACCOUNT_CONTEXTS: [&[u8]; 3] = [
+    b"citrate-pq-account/v1/userop",
+    b"citrate-pq-account/v1/1271",
+    b"citrate-pq-account/v1/recovery",
+];
+
+/// Whether `ctx` is one of the PQ account signing contexts (the only ones
+/// [`mldsa65_sign_digest`] accepts).
+#[cfg(feature = "wasm")]
+pub fn mldsa65_is_account_context(ctx: &[u8]) -> bool {
+    MLDSA65_ACCOUNT_CONTEXTS.contains(&ctx)
+}
+
+/// Sign a 32-byte digest with ML-DSA-65 under one of the PQ account's FIPS 204
+/// contexts (`citrate-pq-account/v1/{userop,1271,recovery}`; anything else is
+/// refused), hedged with 32 bytes of OS randomness. Returns the 3309-byte
+/// signature. The seed copy, the randomness and the expanded key are wiped
+/// before return; the caller should zero its own seed buffer after the call.
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn mldsa65_sign_digest(seed: &[u8], ctx: &[u8], digest: &[u8]) -> Result<Vec<u8>, JsError> {
+    if !mldsa65_is_account_context(ctx) {
+        return Err(JsError::new("PQ: not a PQ account signing context"));
+    }
+    if digest.len() != 32 {
+        return Err(JsError::new(&format!(
+            "PQ: digest must be 32 bytes (got {})",
+            digest.len()
+        )));
+    }
+    let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(rnd.as_mut())
+        .map_err(|e| JsError::new(&format!("PQ: randomness: {e}")))?;
+    let (sk, _pk) = mldsa65_expand(seed)?;
+    let mut sig = [0u8; MLDSA65_SIG_LEN];
+    libcrux_ml_dsa::ml_dsa_65::portable::sign_mut(&sk, digest, ctx, *rnd, &mut sig)
+        .map_err(|e| JsError::new(&format!("PQ: sign failed: {e:?}")))?;
+    Ok(sig.to_vec())
+}
+
+/// ML-DSA-65 verify of a 32-byte digest under `ctx`, exactly as precompile
+/// 0x0123 decides it. Wrong lengths are `false`.
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn mldsa65_verify_digest(pk: &[u8], ctx: &[u8], digest: &[u8], sig: &[u8]) -> bool {
+    use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+    let (Ok(pk), Ok(sig)) = (
+        <[u8; MLDSA65_PK_LEN]>::try_from(pk),
+        <[u8; MLDSA65_SIG_LEN]>::try_from(sig),
+    ) else {
+        return false;
+    };
+    if digest.len() != 32 {
+        return false;
+    }
+    verify(
+        &MLDSA65VerificationKey::new(pk),
+        digest,
+        ctx,
+        &MLDSA65Signature::new(sig),
+    )
+    .is_ok()
+}
