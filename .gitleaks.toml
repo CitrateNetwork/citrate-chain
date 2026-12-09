@@ -63,3 +63,12 @@ regexes = [
     '''^3034020100300b060960864801650304031204228020c8edbfbccbfb851516b5a20432eb19512dc6e9d56ce62b395e504c51c24b4cbd$''',
     '''^3034020100300b060960864801650304031204228020ddb638be21b2ee326becde542f1094ee2bae71016d214c51a8a96c7a3baa2792$''',
 ]
+
+[[allowlists]]
+description = "Public golden vrfKeyHash in the ValidatorRegistryV2 bind-digest fixture"
+# core/consensus/tests/fixtures/vr2_bind_digest_vectors.json pins keccak256(abi.encode(x, y))
+# of the test VRF point (0x44..44, 0x55..55), computed with foundry cast; the field name
+# "expected_vrf_key_hash" makes generic-api-key read the public hash as a credential. Only
+# this exact value is allowed; any other value is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^0x60c25b70d66af589f985b3cf4732585b8f7ecea5df88cb12368650edfe7e6f50$''']
