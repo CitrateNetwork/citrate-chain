@@ -16,7 +16,8 @@ import {DeployTok1bGenesis} from "./DeployTok1bGenesis.s.sol";
 ///
 ///         Inputs (env): TOK1B_BOOK (the phase book DeployTok1bGenesis wrote), TOK1B_HOLDERS_OUT
 ///         (label -> holder address, written by the same run), TOK1B_HOLDERS_JSON (the committed
-///         K3 configs, public halves), CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
+///         K3 configs, public halves), TOK1B_ALLOC (the allocation: its funded accounts),
+///         CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
 ///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT.
 contract Tok1bGenesisCheckScript is Script {
     function _book(string memory book, string memory name) internal pure returns (address) {
@@ -45,6 +46,10 @@ contract Tok1bGenesisCheckScript is Script {
         r.pqImplementation = _book(book, "PQAccount");
         r.pqFactory = _book(book, "PQAccountFactory");
         r.teamVesting = _book(book, "TeamVesting");
+        require(
+            _book(book, "SenderCreator") == Tok1bCeremony.senderCreatorOf(r.entryPoint),
+            "book: SenderCreator is not CREATE(EntryPoint, 1)"
+        );
         r.holders = new address[](i.holders.length);
         for (uint256 k; k < i.holders.length; ++k) {
             r.holders[k] = vm.parseJsonAddress(holdersOut, string.concat('.["', i.holders[k].label, '"]'));
@@ -54,6 +59,24 @@ contract Tok1bGenesisCheckScript is Script {
         i.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
         i.latestGm = uint64(vm.envUint("GENESIS_MAINNET_BACKSTOP_TIMESTAMP"));
         i.checkBalances = true;
+        i.funded = fundedFrom(vm.readFile(vm.envString("TOK1B_ALLOC")));
+    }
+
+    /// Every account of the allocation file with a non-zero balance.
+    function fundedFrom(string memory alloc) public pure returns (address[] memory out) {
+        uint256 n = abi.decode(vm.parseJson(alloc, ".accounts.length"), (uint256));
+        address[] memory tmp = new address[](n);
+        uint256 m;
+        for (uint256 k; k < n; ++k) {
+            string memory key = string.concat(".accounts[", vm.toString(k), "]");
+            if (vm.parseJsonUint(alloc, string.concat(key, ".balance")) != 0) {
+                tmp[m++] = vm.parseJsonAddress(alloc, string.concat(key, ".address"));
+            }
+        }
+        out = new address[](m);
+        for (uint256 k; k < m; ++k) {
+            out[k] = tmp[k];
+        }
     }
 
     function run() external {

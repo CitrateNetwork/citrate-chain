@@ -17,6 +17,7 @@ import {PQAccount} from "../../src/aa/pq/PQAccount.sol";
 import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
 import {SaltEconomics as E} from "../../src/lib/SaltEconomics.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 /// @title Tok1bGenesisCheck: the ceremony book's GenesisCheck over a block-0 state (GEN-S1 N1-3)
 /// @notice Read-only. Runs every block-0 assertion the ceremony book makes against the state it
@@ -45,6 +46,10 @@ contract Tok1bGenesisCheck {
         uint64 teamVestingStart;
         uint64 latestGm;
         bool checkBalances; // false only for the in-memory ceremony before the allocation step
+        /// Every funded block-0 address (the allocation's non-zero balances). With checkBalances,
+        /// each must be a book PQAccount holder, an allow-listed protocol contract or the
+        /// emission account, and together they must hold the whole supply (none left out).
+        address[] funded;
     }
 
     struct Result {
@@ -81,8 +86,8 @@ contract Tok1bGenesisCheck {
 
     function run(Input memory i) external returns (Result memory r) {
         Tok1bCeremony.Run memory b = i.run;
-        string[17] memory n = Tok1bCeremony.names();
-        address[17] memory a = Tok1bCeremony.addresses(b);
+        string[18] memory n = Tok1bCeremony.names();
+        address[18] memory a = Tok1bCeremony.addresses(b);
         for (uint256 k; k < n.length; ++k) {
             _c(r, _has(a[k]), string.concat("book.", n[k]));
         }
@@ -139,12 +144,15 @@ contract Tok1bGenesisCheck {
         _c(r, uint256(g.quorumBps()) == E.GOVERNANCE_QUORUM_BPS, "governor.quorum");
         FeeRouter fr = FeeRouter(payable(b.feeRouter));
         _c(r, address(fr.treasury()) == b.treasury && address(fr.burner()) == b.burner, "feeRouter.pairs");
+        _c(r, fr.feeParamId() == keccak256("fees.marketplace_fee_bps"), "feeRouter.feeParamId");
 
         // Membership: the STARK verifier (0x0131), no BN254.
         CitrateMembershipVerifierV2 ver = CitrateMembershipVerifierV2(b.membershipVerifier);
         _c(r, address(sbt.membershipVerifier()) == b.membershipVerifier, "sbt.verifier==V2");
         _c(r, address(ver.rootSource()) == b.attestors, "V2.rootSource==attestors");
         _c(r, ver.STARK_VERIFY() == address(0x0131), "V2.0x0131");
+        // The two immutables block0_immutables.json takes as observed are pinned here.
+        _c(r, ver.sbtScope() == uint256(keccak256(abi.encode("citrate-sbt/v1", block.chainid))), "V2.sbtScope");
 
         // The PQ account layer.
         PQAccount impl = PQAccount(payable(b.pqImplementation));
@@ -191,7 +199,34 @@ contract Tok1bGenesisCheck {
             _c(r, b.teamVesting.balance == E.ALLOCATION_TEAM_VESTING_GRAINS, "balance.TeamVesting");
             _c(r, EMISSION_POOL.balance == E.ALLOCATION_EMISSION_POOL_GRAINS, "balance.EMISSION_POOL");
         }
+        if (i.checkBalances) _holderPolicy(r, i, f);
         _c(r, i.ceremonyDeployer.balance == 0, "deployer.balance==0");
+    }
+
+    /// The holder-account policy (owner 2026-12-08 15:30Z + addendum item 2; REVIEWER-X on
+    /// #566): a funded address is exactly one of: a factory PQAccount the book commits (CREATE2
+    /// address from the block-0 factory, with code), an allow-listed protocol contract
+    /// (Treasury, NodeGrantPool, TeamVesting), or the keyless emission account. The listed
+    /// balances sum to the supply cap, so no funded address escapes the list.
+    function _holderPolicy(Result memory r, Input memory i, PQAccountFactory f) private view {
+        Tok1bCeremony.Run memory b = i.run;
+        uint256 sum;
+        for (uint256 k; k < i.funded.length; ++k) {
+            address a = i.funded[k];
+            bool dup;
+            for (uint256 j; j < k; ++j) {
+                if (i.funded[j] == a) dup = true;
+            }
+            sum += a.balance;
+            bool ok = !dup && a.balance != 0
+                && (a == b.treasury || a == b.grantPool || a == b.teamVesting || a == EMISSION_POOL);
+            for (uint256 h; !ok && !dup && h < i.holders.length && h < b.holders.length; ++h) {
+                ok = a == b.holders[h] && a.balance != 0 && a.code.length != 0
+                    && a == f.getAddress(i.holders[h].config, i.holders[h].userSalt);
+            }
+            _c(r, ok, string.concat("funded.policy ", Strings.toHexString(a)));
+        }
+        _c(r, sum == E.MAX_SUPPLY_GRAINS, "funded.sum==cap");
     }
 
     function _bucketOf(string memory label) private pure returns (bool, uint256) {
