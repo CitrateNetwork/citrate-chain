@@ -42,8 +42,10 @@ impl TransactionApi {
         let hash = tx.hash;
 
         // Add to mempool
+        // TOK1B zero-fee class: attributed to the RPC client of this request.
+        let source = crate::rpc_client::source();
         self.mempool
-            .add_transaction(tx, TxClass::Standard)
+            .add_transaction_from(tx, TxClass::Standard, source)
             .await
             .map_err(|e| ApiError::InvalidTransaction(e.to_string()))?;
 
@@ -108,8 +110,10 @@ impl TransactionApi {
         let hash = tx.hash;
 
         // Add to mempool
+        // TOK1B zero-fee class: attributed to the RPC client of this request.
+        let source = crate::rpc_client::source();
         self.mempool
-            .add_transaction(tx, TxClass::Standard)
+            .add_transaction_from(tx, TxClass::Standard, source)
             .await
             .map_err(|e| ApiError::InvalidTransaction(e.to_string()))?;
 
