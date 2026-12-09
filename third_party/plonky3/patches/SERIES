@@ -1,0 +1,4 @@
+# Reviewed patches to the vendored Plonky3, in apply order: <sha256>  <file>.
+# Rationale and review per patch: ../VENDOR.toml [patches]. Applied by scripts/ci/plonky3_vendor.py normalize.
+cea7e481d8454c03c3b32af5e6c6bd422b56c6b46f3bc0b3b7dfde5cf3d8a609  0001-fri-independent-batching-coefficients.patch
+5b749385153c7079658e1bb5d0baa339decfa5ec99909d2f2bccddc412da7c5d  0002-security-independent-batching-term.patch

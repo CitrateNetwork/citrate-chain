@@ -28,6 +28,9 @@ use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{error, info, warn};
 
+mod client_ip;
+use client_ip::{extract_client_ip, ForwardedHeader};
+
 mod cooldowns;
 use cooldowns::{CooldownPolicy, Cooldowns};
 
@@ -68,6 +71,9 @@ struct FaucetState {
     /// trust no headers, use the socket peer (mirrors the RPC layer's
     /// WP-I.1 trust-boundary rule).
     trusted_proxies: Arc<HashSet<std::net::IpAddr>>,
+    /// The ONE forwarding header the trusted proxy sets (`FAUCET_CLIENT_IP_HEADER`,
+    /// default `x-forwarded-for`, read right to left). See `client_ip`.
+    client_ip_header: ForwardedHeader,
     /// One HTTP client for every RPC call (connection reuse).
     http: reqwest::Client,
     /// HUP-S6.5: optional faucet-wide hourly drip cap (`FAUCET_MAX_DRIPS_PER_HOUR`). `None` = off.
@@ -325,14 +331,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // SECREM-01 FAUCET-2: trusted reverse proxies for forwarding headers.
-    let trusted_proxies: HashSet<std::net::IpAddr> = std::env::var("FAUCET_TRUSTED_PROXIES")
-        .ok()
-        .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
-        .unwrap_or_default();
+    // A malformed entry or header name stops the faucet instead of being dropped.
+    let trusted_proxies =
+        client_ip::parse_trusted_proxies(std::env::var("FAUCET_TRUSTED_PROXIES").ok().as_deref())?;
+    let client_ip_header =
+        ForwardedHeader::from_env(std::env::var("FAUCET_CLIENT_IP_HEADER").ok().as_deref())?;
     if trusted_proxies.is_empty() {
         info!(
             "FAUCET_TRUSTED_PROXIES unset — forwarding headers ignored; \
              per-IP cooldown keys on the TCP peer address"
+        );
+    } else {
+        info!(
+            "Trusted proxies: {}; client IP from {:?} (rightmost untrusted entry for X-Forwarded-For)",
+            trusted_proxies.len(),
+            client_ip_header
         );
     }
 
@@ -395,6 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         address_whitelist: Arc::new(address_whitelist),
         turnstile,
         trusted_proxies: Arc::new(trusted_proxies),
+        client_ip_header,
         http: reqwest::Client::new(),
         global_cap: global_cap.map(Arc::new),
         member_sbt,
@@ -812,7 +826,12 @@ async fn eligibility(
             "message": "Invalid address format",
         }));
     };
-    let client_ip = extract_client_ip(&headers, socket_addr, &state.trusted_proxies);
+    let client_ip = extract_client_ip(
+        &headers,
+        socket_addr,
+        &state.trusted_proxies,
+        state.client_ip_header,
+    );
     let now = unix_now();
     match state.cooldowns.check(&recipient_hex, &client_ip) {
         Ok(()) => Json(serde_json::json!({
@@ -918,11 +937,16 @@ async fn request_tokens(
         )));
     }
 
-    // RM-B1 / WP-E6.3 (audit FAU-03): client IP (X-Forwarded-For
-    // honored when present, otherwise the socket peer). Used by the
+    // RM-B1 / WP-E6.3 (audit FAU-03): client IP (the configured forwarding
+    // header, only from a trusted proxy, otherwise the socket peer). Used by the
     // per-IP cooldown leg AND optionally by the Turnstile verifier
     // for binding.
-    let client_ip = extract_client_ip(&headers, socket_addr, &state.trusted_proxies);
+    let client_ip = extract_client_ip(
+        &headers,
+        socket_addr,
+        &state.trusted_proxies,
+        state.client_ip_header,
+    );
 
     // RM-B1 / WP-E6.3 (audit FAU-03): Turnstile CAPTCHA verification.
     // When the verifier is configured, the request MUST carry a
@@ -1236,43 +1260,6 @@ fn sign_drip_tx(
 /// Validate a faucet request address string.
 /// Returns the normalized lowercase hex (without 0x) and the 20-byte address,
 /// or an error message string.
-#[allow(dead_code)]
-/// Extract the client IP for the per-IP cooldown leg + Turnstile remoteip.
-///
-/// SECREM-01 FAUCET-2 (was RM-B1 / WP-E6.3, audit FAU-03): forwarding
-/// headers (`X-Forwarded-For` first hop, then `X-Real-IP`) are honored
-/// ONLY when the TCP peer is a configured trusted proxy. Pre-fix the
-/// headers were trusted unconditionally, so any direct client could
-/// send a fresh spoofed XFF per request and launder the per-IP
-/// cooldown entirely. Mirrors the RPC layer's WP-I.1 trust boundary.
-fn extract_client_ip(
-    headers: &HeaderMap,
-    socket_addr: SocketAddr,
-    trusted_proxies: &HashSet<std::net::IpAddr>,
-) -> String {
-    if !trusted_proxies.contains(&socket_addr.ip()) {
-        // Direct connection (or untrusted hop): headers are
-        // attacker-controlled input — use the socket peer.
-        return socket_addr.ip().to_string();
-    }
-    // X-Forwarded-For: client, proxy1, proxy2 — take the first hop.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            let trimmed = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let trimmed = xri.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    socket_addr.ip().to_string()
-}
-
 // Used by the test suite; the production handler validates inline.
 // #[allow] for the restored clippy -D warnings gate (SECREM-01 Phase 0).
 #[allow(dead_code)]
@@ -1372,6 +1359,7 @@ mod tests {
             address_whitelist: Arc::new(HashSet::new()),
             turnstile: None,
             trusted_proxies: Arc::new(HashSet::new()),
+            client_ip_header: ForwardedHeader::XForwardedFor,
             http: reqwest::Client::new(),
             global_cap: None,
             member_sbt: None,
@@ -1563,6 +1551,8 @@ mod tests {
         }
     }
 
+    const XFF: ForwardedHeader = ForwardedHeader::XForwardedFor;
+
     /// SECREM-01 FAUCET-2 red test: pre-fix, a direct client could spoof
     /// a fresh X-Forwarded-For per request and launder the per-IP
     /// cooldown. Headers are now ignored unless the TCP peer is a
@@ -1574,7 +1564,7 @@ mod tests {
         let peer: SocketAddr = "203.0.113.9:55555".parse().expect("addr");
         let trusted = HashSet::new();
         assert_eq!(
-            extract_client_ip(&headers, peer, &trusted),
+            extract_client_ip(&headers, peer, &trusted, XFF),
             "203.0.113.9",
             "FAUCET-2 regression: spoofed XFF honored from a direct client"
         );
@@ -1593,15 +1583,115 @@ mod tests {
         let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
         let trusted: HashSet<std::net::IpAddr> =
             ["10.0.0.1".parse().expect("ip")].into_iter().collect();
-        assert_eq!(extract_client_ip(&headers, peer, &trusted), "198.51.100.7");
+        assert_eq!(
+            extract_client_ip(&headers, peer, &trusted, XFF),
+            "198.51.100.7"
+        );
 
+        // X-Real-IP is honored when the operator says the proxy sets it
+        // (FAUCET_CLIENT_IP_HEADER=x-real-ip), and never read otherwise.
         let mut xri_only = HeaderMap::new();
         xri_only.insert("x-real-ip", "198.51.100.8".parse().expect("hv"));
-        assert_eq!(extract_client_ip(&xri_only, peer, &trusted), "198.51.100.8");
+        assert_eq!(
+            extract_client_ip(&xri_only, peer, &trusted, ForwardedHeader::XRealIp),
+            "198.51.100.8"
+        );
+        assert_eq!(
+            extract_client_ip(&xri_only, peer, &trusted, XFF),
+            "10.0.0.1"
+        );
         // Trusted proxy, no headers at all → proxy's own address.
         assert_eq!(
-            extract_client_ip(&HeaderMap::new(), peer, &trusted),
+            extract_client_ip(&HeaderMap::new(), peer, &trusted, XFF),
             "10.0.0.1"
+        );
+    }
+
+    /// AUTH-HARDEN client-IP attribution: a proxy that APPENDS to X-Forwarded-For
+    /// (nginx `$proxy_add_x_forwarded_for`, most load balancers) forwards whatever the
+    /// client sent as the leading entries. Only the entries written by our own proxies
+    /// (the right-hand side) are trustworthy, so a fresh leading entry per request must
+    /// not mint a fresh per-IP cooldown bucket.
+    #[test]
+    fn test_client_ip_appending_proxy_keys_on_rightmost_untrusted_entry() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        for spoof in ["6.6.6.6", "6.6.6.7", "1.1.1.1", "not-an-ip"] {
+            let mut headers = HeaderMap::new();
+            let xff = format!("{spoof}, 203.0.113.9");
+            headers.insert("x-forwarded-for", xff.parse().expect("hv"));
+            assert_eq!(
+                extract_client_ip(&headers, peer, &trusted, XFF),
+                "203.0.113.9",
+                "client-supplied leading XFF entry {spoof} chose the cooldown key"
+            );
+        }
+    }
+
+    /// A chain of trusted proxies: skip every trusted hop from the right, then take the
+    /// first entry none of our proxies vouches for.
+    #[test]
+    fn test_client_ip_skips_trusted_hops_from_the_right() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> = ["10.0.0.1", "10.0.0.2"]
+            .into_iter()
+            .map(|s| s.parse().expect("ip"))
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "6.6.6.6, 203.0.113.9, 10.0.0.2".parse().expect("hv"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, peer, &trusted, XFF),
+            "203.0.113.9"
+        );
+    }
+
+    /// Split XFF header lines are one list in order; the last line is the proxy's.
+    #[test]
+    fn test_client_ip_multiple_xff_lines_are_one_list() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "6.6.6.6".parse().expect("hv"));
+        headers.append("x-forwarded-for", "203.0.113.9".parse().expect("hv"));
+        assert_eq!(
+            extract_client_ip(&headers, peer, &trusted, XFF),
+            "203.0.113.9"
+        );
+    }
+
+    /// A rightmost entry that is not an IP address (so not written by a proxy that
+    /// appends the peer address) fails closed onto the proxy's own bucket instead of
+    /// keying the cooldown on attacker text.
+    #[test]
+    fn test_client_ip_unparsable_entry_fails_closed_to_peer() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.9, garbage".parse().expect("hv"),
+        );
+        assert_eq!(extract_client_ip(&headers, peer, &trusted, XFF), "10.0.0.1");
+    }
+
+    /// One client, one key: an IPv4-mapped IPv6 spelling of the same address must not
+    /// open a second cooldown bucket.
+    #[test]
+    fn test_client_ip_is_canonical() {
+        let peer: SocketAddr = "10.0.0.1:443".parse().expect("addr");
+        let trusted: HashSet<std::net::IpAddr> =
+            ["10.0.0.1".parse().expect("ip")].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().expect("hv"));
+        assert_eq!(
+            extract_client_ip(&headers, peer, &trusted, XFF),
+            "203.0.113.9"
         );
     }
 
