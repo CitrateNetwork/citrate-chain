@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod member;
 pub mod membership;
 pub mod params;
 pub mod poseidon2;
