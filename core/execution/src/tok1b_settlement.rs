@@ -20,8 +20,9 @@
 //   * PAYOUT RULE: a native reward is written to a balance ONLY for an account without code.
 //     A recipient with code receives it through an EVM call from the pool holder (value,
 //     empty calldata), so the contract's own `receive()` / `fallback()` accounting runs; if
-//     that call reverts, or the recipient is a reserved precompile address, the share stays
-//     in the pool (recorded as forfeited, apart from the participation reserve). A reward is never stranded in a contract that cannot account
+//     that call reverts, or the recipient is a reserved precompile address or the pool holder
+//     itself, the share stays in the pool (recorded as forfeited, apart from the
+//     participation reserve). A reward is never stranded in a contract that cannot account
 //     for it;
 //   * E1-2 runtime supply check: the settlement keeps a tracked upper bound of total supply
 //     (it starts at the supply cap, block 0 being at the cap) and REJECTS the block if that
@@ -154,7 +155,8 @@ pub enum PayoutRoute {
     Balance,
     /// Code: an EVM call from the pool holder, so the contract accounts for the value.
     EvmCall,
-    /// A reserved precompile address (the low 2^16 range): never paid; forfeited.
+    /// A reserved precompile address (the low 2^16 range) or the pool holder itself: never
+    /// paid; forfeited.
     Retain,
 }
 

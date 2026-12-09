@@ -268,6 +268,15 @@ impl Executor {
                 .settle_tok1b(header, members, executed, receipts, rule.as_ref(), policy)
                 .await;
         }
+        // Crosswalk X17: a TOK1B genesis holds the whole cap in block 0, so the legacy
+        // settlement below (which mints) must never run on it. The node refuses to start
+        // there without an emission profile; this keeps the executor fail-closed as well.
+        if citrate_consensus::tok1b_hardening::active() {
+            return Err(ExecutionError::RewardSettlement(format!(
+                "TOK1B genesis without an emission rule at height {height}: refusing the \
+                 legacy minting settlement (X17)"
+            )));
+        }
 
         let em = emission(height, executed, receipts)?;
 
@@ -636,7 +645,9 @@ impl Executor {
             let share = to_u128(r.emission, "share")?;
             if share > 0 {
                 let to = Address(r.coinbase);
-                let route = if ts::is_reserved_address(&to) {
+                // The pool holder named as a coinbase: paying it would only move the share
+                // inside the pool, so the share is retained (forfeited) instead.
+                let route = if ts::is_reserved_address(&to) || to == pool {
                     PayoutRoute::Retain
                 } else if account_has_code(&self.resident_account(&to).code_hash) {
                     PayoutRoute::EvmCall

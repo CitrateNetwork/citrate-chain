@@ -289,6 +289,9 @@ pub enum RuleError {
     T0BeforeMinimumBeta { t0: u64, earliest: u64 },
     /// A generated constant does not fit, or the parameters cannot be built.
     Params(EmissionError),
+    /// The genesis is a TOK1B genesis (its block 0 holds the whole cap) but has no emission
+    /// profile: the legacy settlement would mint past the cap (crosswalk X17).
+    NoProfileOnTok1bGenesis,
 }
 
 impl std::fmt::Display for RuleError {
@@ -305,6 +308,11 @@ impl std::fmt::Display for RuleError {
                 "TOK1B mainnet T0 {t0} is before the minimum beta end {earliest}"
             ),
             Self::Params(e) => write!(f, "TOK1B emission parameters: {e}"),
+            Self::NoProfileOnTok1bGenesis => write!(
+                f,
+                "TOK1B genesis without a TOK1B emission profile: block 0 holds the 1B cap and \
+                 the legacy settlement mints, so the node refuses to start (X17)"
+            ),
         }
     }
 }
@@ -427,20 +435,35 @@ impl citrate_execution::tok1b_settlement::Tok1bEmissionRule for Tok1bRule {
     }
 }
 
+/// The rule for a genesis with emission profile `profile`; `tok1b_genesis` says whether the
+/// genesis is a TOK1B genesis (`citrate_consensus::tok1b_hardening::is_tok1b_genesis`). No
+/// profile: no rule (the legacy settlement), EXCEPT on a TOK1B genesis, where it is an error
+/// (X17: its block 0 holds the whole cap, so a minting settlement would exceed it).
+pub fn resolve_rule(
+    profile: Option<citrate_consensus::tok1b_profile::Tok1bEmissionProfile>,
+    tok1b_genesis: bool,
+) -> Result<Option<Tok1bRule>, RuleError> {
+    match profile {
+        Some(p) => Tok1bRule::from_profile(&p).map(Some),
+        None if tok1b_genesis => Err(RuleError::NoProfileOnTok1bGenesis),
+        None => Ok(None),
+    }
+}
+
 /// Resolve and publish the TOK1B emission rule for the genesis this node loaded, before any
 /// execution component runs. Returns whether it is on. A genesis without a profile publishes
-/// nothing (the legacy settlement); a profile the rule refuses is an error (the node must
-/// not start).
+/// nothing (the legacy settlement) unless it is a TOK1B genesis, which is an error; a profile
+/// the rule refuses is an error (the node must not start).
 pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Result<bool, RuleError> {
     let profile = genesis
         .and_then(|g| citrate_consensus::tok1b_profile::emission_profile_for_genesis(chain_id, g));
-    match profile {
-        None => {
-            citrate_execution::tok1b_settlement::set_tok1b_emission_rule(None);
-            Ok(false)
-        }
-        Some(p) => {
-            let rule = Tok1bRule::from_profile(&p)?;
+    let tok1b = citrate_consensus::tok1b_hardening::is_tok1b_genesis(chain_id, genesis);
+    let rule = resolve_rule(profile, tok1b);
+    // Nothing stays published from an earlier resolution if this one fails.
+    citrate_execution::tok1b_settlement::set_tok1b_emission_rule(None);
+    match rule? {
+        None => Ok(false),
+        Some(rule) => {
             citrate_execution::tok1b_settlement::set_tok1b_emission_rule(Some(
                 std::sync::Arc::new(rule),
             ));
