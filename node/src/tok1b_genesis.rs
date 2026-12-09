@@ -61,6 +61,11 @@ pub struct Tok1bRehearsalConfig {
     pub prior: Vec<PathBuf>,
     /// Block 0's timestamp (unix seconds), chosen by the ceremony.
     pub genesis_timestamp: u64,
+    /// The label of this producer's coinbase PQAccount in the ceremony book (`pq_accounts`,
+    /// owner round 7 item 8a). A producing rehearsal node takes its coinbase from the book,
+    /// never from `[mining] coinbase` (which may only repeat it).
+    #[serde(default)]
+    pub producer: Option<String>,
 }
 
 /// A TOK1B block 0 the builder accepted.
@@ -76,6 +81,8 @@ pub struct BuiltTok1bGenesis {
     pub state_root: [u8; 32],
     /// The per-genesis table rows (`tok1b-genesis-tables/1`) for this block 0.
     pub tables: Tok1bGenesisTables,
+    /// The ceremony book's PQAccounts (`pq_accounts`): (label, address).
+    pub book_pq_accounts: Vec<(String, [u8; 20])>,
     /// The block-0 hash the same builder output has WITHOUT the rehearsal note: what a ceremony
     /// with this allocation would build. Equal to `genesis_hash` in ceremony mode; never equal
     /// to it in rehearsal mode ([`REHEARSAL_NOTE_ADDRESS`]).
@@ -196,7 +203,97 @@ pub fn build_with_inputs(
         config,
         tables,
         ceremony_equivalent_hash,
+        book_pq_accounts: book_pq_accounts(&alloc)?,
     })
+}
+
+/// The ceremony book's PQAccounts from the allocation's `pq_accounts` map (address -> entry
+/// with a `label`), as (label, address).
+pub fn book_pq_accounts(alloc_json: &str) -> Result<Vec<(String, [u8; 20])>> {
+    let v: serde_json::Value = serde_json::from_str(alloc_json).context("allocation: not JSON")?;
+    let Some(map) = v.get("pq_accounts").and_then(|m| m.as_object()) else {
+        return Ok(Vec::new());
+    };
+    map.iter()
+        .map(|(addr, entry)| {
+            let label = entry
+                .get("label")
+                .and_then(|l| l.as_str())
+                .ok_or_else(|| anyhow!("pq_accounts {addr}: no label"))?;
+            let bytes = hex::decode(addr.trim_start_matches("0x"))
+                .with_context(|| format!("pq_accounts {addr}: not hex"))?;
+            let a: [u8; 20] = bytes
+                .try_into()
+                .map_err(|_| anyhow!("pq_accounts {addr}: not 20 bytes"))?;
+            Ok((label.to_string(), a))
+        })
+        .collect()
+}
+
+/// The coinbase of the producer labelled `label` in the ceremony book: exactly one book
+/// PQAccount carries the label (owner round 7 item 8a: every producer's coinbase is its own
+/// block-0 PQAccount).
+pub fn producer_coinbase(book: &[(String, [u8; 20])], label: &str) -> Result<[u8; 20]> {
+    let mut hits = book.iter().filter(|(l, _)| l == label);
+    match (hits.next(), hits.next()) {
+        (Some((_, a)), None) => Ok(*a),
+        (None, _) => bail!("the ceremony book has no PQAccount labelled {label:?} (producer)"),
+        _ => bail!("the ceremony book labels more than one PQAccount {label:?}"),
+    }
+}
+
+/// The node's coinbase for a TOK1B producer: the book's address for its label. A
+/// `[mining] coinbase` that names another address is refused (pure).
+pub fn coinbase_from_book(configured: &str, book_coinbase: [u8; 20]) -> Result<String> {
+    let want = hex::encode(book_coinbase);
+    let have = configured.trim_start_matches("0x").to_ascii_lowercase();
+    if !have.is_empty() && have != want {
+        bail!(
+            "[mining] coinbase 0x{have} is not this producer's coinbase PQAccount 0x{want} from \
+             the ceremony book; leave it empty or set it to the book's address"
+        );
+    }
+    Ok(want)
+}
+
+/// keccak256 of empty code (what an account without code may carry as its code hash).
+const KECCAK_EMPTY: [u8; 32] = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+];
+
+/// Whether an account with code hash `code_hash` has code (neither zero nor keccak(empty)).
+pub fn has_code(code_hash: &[u8; 32]) -> bool {
+    *code_hash != [0u8; 32] && *code_hash != KECCAK_EMPTY
+}
+
+/// Owner round 7 item 8: on a TOK1B genesis a producing node's coinbase must be a code account
+/// (its own PQAccount). A codeless coinbase would earn nothing (chain#634 burns its reward), so
+/// the node refuses to start producing with one instead of producing for nothing (pure).
+pub fn tok1b_coinbase_guard(
+    tok1b: bool,
+    mining: bool,
+    coinbase: Option<[u8; 20]>,
+    coinbase_code_hash: [u8; 32],
+) -> Result<()> {
+    if !tok1b || !mining {
+        return Ok(());
+    }
+    let Some(cb) = coinbase else {
+        bail!(
+            "TOK1B genesis: a producing node needs a coinbase PQAccount (set \
+             [chain.tok1b_rehearsal] producer to its ceremony-book label)"
+        );
+    };
+    if !has_code(&coinbase_code_hash) {
+        bail!(
+            "TOK1B genesis: coinbase 0x{} has no code. Every producer's coinbase is its own \
+             block-0 PQAccount (owner round 7 item 8); a codeless coinbase's reward burns \
+             (chain#634). Refusing to start producing.",
+            hex::encode(cb)
+        );
+    }
+    Ok(())
 }
 
 /// Block 0 for the TOK1B configuration `cfg` stamped `timestamp`, built exactly as a node
@@ -267,6 +364,23 @@ pub fn prepare_rehearsal(
     profile: Option<&str>,
     section: Option<&Tok1bRehearsalConfig>,
 ) -> Result<Option<[u8; 32]>> {
+    Ok(prepare_rehearsal_node(chain_id, profile, section)?.map(|r| r.genesis_hash))
+}
+
+/// What a rehearsal node start-up resolved: its block 0 and, for a producer, its coinbase
+/// PQAccount from the ceremony book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedRehearsal {
+    pub genesis_hash: [u8; 32],
+    pub producer_coinbase: Option<[u8; 20]>,
+}
+
+/// [`prepare_rehearsal`], also resolving `producer` (the coinbase label) from the book.
+pub fn prepare_rehearsal_node(
+    chain_id: u64,
+    profile: Option<&str>,
+    section: Option<&Tok1bRehearsalConfig>,
+) -> Result<Option<PreparedRehearsal>> {
     let Some((src, opt_in)) = rehearsal_sources(profile, section, RehearsalOptIn::from_env())?
     else {
         return Ok(None);
@@ -279,6 +393,11 @@ pub fn prepare_rehearsal(
             built.config.chain_id
         );
     }
+    let producer_coinbase = src
+        .producer
+        .as_deref()
+        .map(|label| producer_coinbase(&built.book_pq_accounts, label))
+        .transpose()?;
     register_rehearsal_genesis(built.rehearsal(), &opt_in).map_err(|e| anyhow!("{e}"))?;
     let hash = built.genesis_hash;
     let kept = BUILT.get_or_init(|| built);
@@ -291,7 +410,10 @@ pub fn prepare_rehearsal(
          this build's rule (crosswalk X17 is cleared only by the network cut).",
         hex::encode(hash)
     );
-    Ok(Some(hash))
+    Ok(Some(PreparedRehearsal {
+        genesis_hash: hash,
+        producer_coinbase,
+    }))
 }
 
 /// The `citrate genesis hash` report: the block-0 hash, its state root, the hash the same
@@ -356,6 +478,7 @@ mod tests {
             transfers_result: "transfers.result".into(),
             prior: vec!["prior.json".into()],
             genesis_timestamp: 1_830_297_600,
+            producer: None,
         }
     }
 
@@ -430,6 +553,7 @@ mod tests {
                     .as_str(),
             )],
             genesis_timestamp: 1,
+            producer: None,
         };
         // Test values (not the ceremony's): one sentinel for both floor bounds (no real bound
         // is ever written in the repository; tok1b_inputs' repository tripwire) and the
@@ -585,6 +709,7 @@ mod tests {
                 exempt_holders: vec![tok1b::EMISSION_POOL_ADDRESS.0],
             },
             ceremony_equivalent_hash: *ceremony.header.block_hash.as_bytes(),
+            book_pq_accounts: vec![],
         };
         let opt_in = RehearsalOptIn::from_env().expect("child opt-in");
         register_rehearsal_genesis(built.rehearsal(), &opt_in).expect("register");
@@ -633,5 +758,49 @@ mod tests {
             Some(citrate_consensus::hardening::TOK1B_ACTIVATIONS)
         );
         println!("TOK1B rehearsal parity ok 0x{}", hex::encode(hash));
+    }
+
+    /// Owner round 7 item 8a: the producer's coinbase is the book's PQAccount for its label,
+    /// exactly once; a configured coinbase may only repeat it.
+    #[test]
+    fn the_producer_coinbase_comes_from_the_book() {
+        let alloc = r#"{"pq_accounts":{
+            "0x1111111111111111111111111111111111111111":{"label":"producer:1"},
+            "0x2222222222222222222222222222222222222222":{"label":"producer:2"},
+            "0x3333333333333333333333333333333333333333":{"label":"dup"},
+            "0x4444444444444444444444444444444444444444":{"label":"dup"}}}"#;
+        let book = book_pq_accounts(alloc).expect("book");
+        assert_eq!(
+            producer_coinbase(&book, "producer:2").expect("one"),
+            [0x22; 20]
+        );
+        assert!(producer_coinbase(&book, "producer:9").is_err());
+        assert!(producer_coinbase(&book, "dup").is_err());
+        let cb = [0x22u8; 20];
+        assert_eq!(coinbase_from_book("", cb).expect("empty"), hex::encode(cb));
+        assert_eq!(
+            coinbase_from_book(&format!("0x{}", hex::encode(cb).to_uppercase()), cb)
+                .expect("same address"),
+            hex::encode(cb)
+        );
+        assert!(coinbase_from_book("0x1111111111111111111111111111111111111111", cb).is_err());
+    }
+
+    /// Owner round 7 item 8: a TOK1B producer refuses a codeless (or missing) coinbase; a
+    /// non-producing node and every other genesis are not this guard's concern.
+    #[test]
+    fn a_tok1b_producer_refuses_a_codeless_coinbase() {
+        let code = [0x5a; 32];
+        let cb = Some([0x22u8; 20]);
+        assert!(tok1b_coinbase_guard(true, true, cb, code).is_ok());
+        for empty in [[0u8; 32], KECCAK_EMPTY] {
+            let e = tok1b_coinbase_guard(true, true, cb, empty)
+                .expect_err("codeless coinbase")
+                .to_string();
+            assert!(e.contains("has no code"), "{e}");
+        }
+        assert!(tok1b_coinbase_guard(true, true, None, code).is_err());
+        assert!(tok1b_coinbase_guard(true, false, cb, [0u8; 32]).is_ok());
+        assert!(tok1b_coinbase_guard(false, true, cb, [0u8; 32]).is_ok());
     }
 }
