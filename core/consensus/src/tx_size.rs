@@ -67,6 +67,121 @@ pub const STARK_VERIFY: [u8; 20] = [
 /// large in the meantime). Never guessed.
 pub const TOK1B_MEMBERSHIP_MINT: Option<[u8; 20]> = None;
 
+/// The TOK1B ERC-4337 v0.7 EntryPoint (block 0). Compiled per genesis and set at the genesis
+/// cut from the final ceremony book, like [`TOK1B_MEMBERSHIP_MINT`]; `None` until then (no
+/// EntryPoint transaction may be large in the meantime). Never guessed.
+pub const TOK1B_ENTRY_POINT: Option<[u8; 20]> = None;
+
+/// Bounds on the parts of a wrapped mint other than the mint itself (owner round 8 item 5):
+/// the account-creating initCode (factory address + `createAccount` data, about 0.7 KB),
+/// the paymaster data (Tok1bVerifyingPaymaster: 5,325 bytes) and the account signature (one
+/// hybrid ML-DSA-65 + secp256k1 signer, about 5.6 KB ABI-encoded). Large bytes may only be
+/// the mint's own input.
+pub const MAX_WRAPPED_INIT_CODE_BYTES: usize = 4 * 1024;
+pub const MAX_WRAPPED_PAYMASTER_DATA_BYTES: usize = 8 * 1024;
+pub const MAX_WRAPPED_SIGNATURE_BYTES: usize = 16 * 1024;
+
+const HANDLE_OPS: [u8; 4] = [0x76, 0x5e, 0x82, 0x7f]; // handleOps(PackedUserOperation[],address)
+const EXECUTE: [u8; 4] = [0xb6, 0x1d, 0x27, 0xf6]; // PQAccount.execute(address,uint256,bytes)
+const MINT_V2: [u8; 4] = [0x0c, 0x8e, 0x0e, 0x23]; // MemberSBTv2.mint(address,(bytes,bytes,bytes),address)
+
+fn abi_word(d: &[u8], at: usize) -> Option<&[u8; 32]> {
+    d.get(at..at.checked_add(32)?)?.try_into().ok()
+}
+
+/// A canonical ABI integer that fits a usize (upper bytes zero).
+fn abi_uint(d: &[u8], at: usize) -> Option<usize> {
+    let w = abi_word(d, at)?;
+    let (hi, lo) = w.split_at(24);
+    if hi.iter().any(|b| *b != 0) {
+        return None;
+    }
+    usize::try_from(u64::from_be_bytes(lo.try_into().ok()?)).ok()
+}
+
+fn abi_addr(d: &[u8], at: usize) -> Option<[u8; 20]> {
+    let w = abi_word(d, at)?;
+    let (hi, lo) = w.split_at(12);
+    if hi.iter().any(|b| *b != 0) {
+        return None;
+    }
+    lo.try_into().ok()
+}
+
+/// A canonical ABI `bytes` tail at `at`: its data and the offset just past its zero padding.
+fn abi_bytes(d: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let len = abi_uint(d, at)?;
+    let start = at.checked_add(32)?;
+    let end = start.checked_add(len)?;
+    let padded = start.checked_add(len.div_ceil(32).checked_mul(32)?)?;
+    let pad = d.get(end..padded)?;
+    if pad.iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some((d.get(start..end)?, padded))
+}
+
+/// `PQAccount.execute(mint, 0, data)` with `data` a MemberSBTv2 V2 mint, canonically encoded.
+fn is_execute_mint(call: &[u8], mint: [u8; 20]) -> bool {
+    let inner = || -> Option<bool> {
+        if call.get(..4)? != EXECUTE {
+            return Some(false);
+        }
+        // head after the selector: dest (4), value (36), offset of data (68), data tail (100)
+        if abi_addr(call, 4)? != mint || abi_uint(call, 36)? != 0 || abi_uint(call, 68)? != 0x60 {
+            return Some(false);
+        }
+        let (data, end) = abi_bytes(call, 100)?;
+        Some(end == call.len() && data.get(..4) == Some(&MINT_V2[..]))
+    };
+    inner().unwrap_or(false)
+}
+
+/// Whether `data` is `EntryPoint.handleOps([op], beneficiary)` (v0.7, canonical ABI, nothing
+/// after it) whose ONE op calls `execute(mint, 0, mint(...))`, with initCode, paymasterAndData
+/// and signature within their bounds. Owner round 8 item 5: under the bootstrap-only EOA rule
+/// this is how a member's STARK mint reaches the chain.
+pub fn is_wrapped_mint(data: &[u8], mint: [u8; 20]) -> bool {
+    // Fixed layout up to the op tuple: selector (4), ops offset 0x40 (4), beneficiary (36),
+    // ops length 1 (68), first element offset 0x20 (100), the tuple at 132.
+    const T: usize = 132;
+    let inner = || -> Option<bool> {
+        if data.get(..4)? != HANDLE_OPS {
+            return Some(false);
+        }
+        abi_addr(data, 36)?; // beneficiary
+        if abi_uint(data, 4)? != 0x40 || abi_uint(data, 68)? != 1 || abi_uint(data, 100)? != 0x20 {
+            return Some(false);
+        }
+        abi_addr(data, T)?; // sender
+        abi_word(data, T.checked_add(32)?)?; // nonce
+                                             // initCode, callData, paymasterAndData, signature: head slots 2, 3, 7, 8, tails in order.
+        let parts: [(usize, usize); 4] = [
+            (2, MAX_WRAPPED_INIT_CODE_BYTES),
+            (3, usize::MAX),
+            (7, MAX_WRAPPED_PAYMASTER_DATA_BYTES),
+            (8, MAX_WRAPPED_SIGNATURE_BYTES),
+        ];
+        let mut cursor: usize = 9 * 32;
+        let mut call: &[u8] = &[];
+        for (slot, limit) in parts {
+            if abi_uint(data, T.checked_add(slot.checked_mul(32)?)?)? != cursor {
+                return Some(false);
+            }
+            let (bytes, end) = abi_bytes(data, T.checked_add(cursor)?)?;
+            if bytes.len() > limit {
+                return Some(false);
+            }
+            if slot == 3 {
+                call = bytes;
+            }
+            cursor = end.checked_sub(T)?;
+        }
+        Some(T.checked_add(cursor)? == data.len() && is_execute_mint(call, mint))
+    };
+    inner().unwrap_or(false)
+}
+
 /// The 20-byte EVM address a transaction calls, if `to` is an EVM-shaped address (the
 /// 32-byte `PublicKey` holds it in bytes 0..20 with bytes 20..32 zero).
 pub fn evm_to(tx: &Transaction) -> Option<[u8; 20]> {
@@ -82,15 +197,39 @@ pub fn evm_to(tx: &Transaction) -> Option<[u8; 20]> {
 
 /// Whether `tx` calls a large-input target, given the genesis' mint contract.
 pub fn is_large_target_with(tx: &Transaction, mint: Option<[u8; 20]>) -> bool {
+    is_large_target_full(tx, mint, TOK1B_ENTRY_POINT)
+}
+
+/// [`is_large_target_with`] with the EntryPoint given explicitly: 0x0131, the mint contract,
+/// or the EntryPoint carrying exactly one wrapped mint ([`is_wrapped_mint`]).
+pub fn is_large_target_full(
+    tx: &Transaction,
+    mint: Option<[u8; 20]>,
+    entry_point: Option<[u8; 20]>,
+) -> bool {
     match evm_to(tx) {
-        Some(a) => a == STARK_VERIFY || mint == Some(a),
+        Some(a) if a == STARK_VERIFY || mint == Some(a) => true,
+        Some(a) => match (entry_point, mint) {
+            (Some(ep), Some(m)) if a == ep => is_wrapped_mint(&tx.data, m),
+            _ => false,
+        },
         None => false,
     }
 }
 
 /// Data cap for `tx` given whether the TOK1B rules are active and the mint contract.
 pub fn data_cap_with(tx: &Transaction, tok1b: bool, mint: Option<[u8; 20]>) -> usize {
-    if tok1b && is_large_target_with(tx, mint) {
+    data_cap_full(tx, tok1b, mint, TOK1B_ENTRY_POINT)
+}
+
+/// [`data_cap_with`] with the EntryPoint given explicitly.
+pub fn data_cap_full(
+    tx: &Transaction,
+    tok1b: bool,
+    mint: Option<[u8; 20]>,
+    entry_point: Option<[u8; 20]>,
+) -> usize {
+    if tok1b && is_large_target_full(tx, mint, entry_point) {
         MAX_LARGE_TX_DATA_BYTES
     } else {
         MAX_TX_DATA_BYTES
@@ -179,12 +318,45 @@ pub fn check_compiled_membership_mint(
     check_membership_mint_in_genesis(TOK1B_MEMBERSHIP_MINT, code_len_at)
 }
 
+/// Genesis-cut check for [`TOK1B_ENTRY_POINT`], like [`check_membership_mint_in_genesis`].
+pub fn check_entry_point_in_genesis(
+    entry_point: Option<[u8; 20]>,
+    code_len_at: impl Fn(&[u8; 20]) -> usize,
+) -> Result<(), String> {
+    let Some(ep) = entry_point else {
+        return Err(
+            "TOK1B_ENTRY_POINT is unset; set it at the genesis cut from the final book".to_string(),
+        );
+    };
+    if code_len_at(&ep) == 0 {
+        return Err(format!(
+            "TOK1B_ENTRY_POINT 0x{} has no code in block 0",
+            hex::encode(ep)
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_entry_point_in_genesis`] for the compiled [`TOK1B_ENTRY_POINT`].
+pub fn check_compiled_entry_point(code_len_at: impl Fn(&[u8; 20]) -> usize) -> Result<(), String> {
+    check_entry_point_in_genesis(TOK1B_ENTRY_POINT, code_len_at)
+}
+
 /// The TOK1B size rules over a block's transactions: each within its data cap, all
 /// together within [`MAX_BLOCK_TX_BYTES`]. `Err` names the first violation.
 pub fn block_size_violation(txs: &[Transaction], mint: Option<[u8; 20]>) -> Result<(), String> {
+    block_size_violation_full(txs, mint, TOK1B_ENTRY_POINT)
+}
+
+/// [`block_size_violation`] with the EntryPoint given explicitly.
+pub fn block_size_violation_full(
+    txs: &[Transaction],
+    mint: Option<[u8; 20]>,
+    entry_point: Option<[u8; 20]>,
+) -> Result<(), String> {
     let mut bytes: usize = 0;
     for (i, tx) in txs.iter().enumerate() {
-        let cap = data_cap_with(tx, true, mint);
+        let cap = data_cap_full(tx, true, mint, entry_point);
         if tx.data.len() > cap {
             return Err(format!(
                 "tx #{i} ({}): data is {} bytes; its cap is {cap}",
@@ -544,7 +716,12 @@ mod wrapped_mint_tests {
     }
 
     fn mint_op(proof: usize) -> Vec<u8> {
-        op(&[], &execute(MINT, 0, &mint_data(proof)), &[0x9A; 5325], &[0x51; 5400])
+        op(
+            &[],
+            &execute(MINT, 0, &mint_data(proof)),
+            &[0x9A; 5325],
+            &[0x51; 5400],
+        )
     }
 
     fn tx_to(to: [u8; 20], data: Vec<u8>) -> Transaction {
@@ -562,10 +739,18 @@ mod wrapped_mint_tests {
         let t = tx_to(EP, handle_ops(&[mint_op(622_038)]));
         assert!(t.data.len() > MAX_TX_DATA_BYTES && t.data.len() < MAX_LARGE_TX_DATA_BYTES);
         assert!(is_wrapped_mint(&t.data, MINT));
-        assert_eq!(data_cap_full(&t, true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
+        assert_eq!(
+            data_cap_full(&t, true, Some(MINT), Some(EP)),
+            MAX_LARGE_TX_DATA_BYTES
+        );
         assert!(block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP)).is_ok());
         // The first op of a new member also deploys its account (small initCode).
-        let first = op(&[0xFA; 20 + 600], &execute(MINT, 0, &mint_data(622_038)), &[0x9A; 5325], &[0x51; 5400]);
+        let first = op(
+            &[0xFA; 20 + 600],
+            &execute(MINT, 0, &mint_data(622_038)),
+            &[0x9A; 5325],
+            &[0x51; 5400],
+        );
         assert!(is_wrapped_mint(&handle_ops(&[first]), MINT));
     }
 
@@ -573,21 +758,75 @@ mod wrapped_mint_tests {
     fn anything_else_through_the_entry_point_keeps_the_normal_cap() {
         let cap = |data: Vec<u8>| data_cap_full(&tx_to(EP, data), true, Some(MINT), Some(EP));
         // another target, value, another selector inside, a non-execute account call
-        assert_eq!(cap(handle_ops(&[op(&[], &execute([0x33; 20], 0, &mint_data(1000)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
-        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 1, &mint_data(1000)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute([0x33; 20], 0, &mint_data(1000)),
+                &[1; 10],
+                &[2; 10]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 1, &mint_data(1000)),
+                &[1; 10],
+                &[2; 10]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
         let mut other_sel = mint_data(1000);
         other_sel[0] = 0xcf;
-        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &other_sel), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &other_sel),
+                &[1; 10],
+                &[2; 10]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
         let mut not_execute = execute(MINT, 0, &mint_data(1000));
         not_execute[0] = 0x00;
-        assert_eq!(cap(handle_ops(&[op(&[], &not_execute, &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[op(&[], &not_execute, &[1; 10], &[2; 10])])),
+            MAX_TX_DATA_BYTES
+        );
         // two ops, zero ops
-        assert_eq!(cap(handle_ops(&[mint_op(1000), mint_op(1000)])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[mint_op(1000), mint_op(1000)])),
+            MAX_TX_DATA_BYTES
+        );
         assert_eq!(cap(handle_ops(&[])), MAX_TX_DATA_BYTES);
         // large bytes outside the mint: initCode, paymasterAndData or signature over their bounds
-        assert_eq!(cap(handle_ops(&[op(&[0xFA; 300_000], &execute(MINT, 0, &mint_data(10)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
-        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &mint_data(10)), &[1; 300_000], &[2; 10])])), MAX_TX_DATA_BYTES);
-        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &mint_data(10)), &[1; 10], &[2; 300_000])])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[0xFA; 300_000],
+                &execute(MINT, 0, &mint_data(10)),
+                &[1; 10],
+                &[2; 10]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &mint_data(10)),
+                &[1; 300_000],
+                &[2; 10]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &mint_data(10)),
+                &[1; 10],
+                &[2; 300_000]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
         // trailing bytes after the canonical encoding, or a non-canonical offset
         let mut junk = handle_ops(&[mint_op(1000)]);
         junk.extend_from_slice(&[0u8; 400_000]);
@@ -597,11 +836,18 @@ mod wrapped_mint_tests {
         assert_eq!(cap(skew), MAX_TX_DATA_BYTES);
         let mut inner_junk = execute(MINT, 0, &mint_data(1000));
         inner_junk.extend_from_slice(&[0u8; 64]);
-        assert_eq!(cap(handle_ops(&[op(&[], &inner_junk, &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            cap(handle_ops(&[op(&[], &inner_junk, &[1; 10], &[2; 10])])),
+            MAX_TX_DATA_BYTES
+        );
         // truncated
         let full = handle_ops(&[mint_op(1000)]);
         for n in [0, 3, 4, 40, 100, full.len() - 1] {
-            assert_eq!(cap(full[..n].to_vec()), MAX_TX_DATA_BYTES, "truncated at {n}");
+            assert_eq!(
+                cap(full[..n].to_vec()),
+                MAX_TX_DATA_BYTES,
+                "truncated at {n}"
+            );
         }
     }
 
@@ -609,13 +855,36 @@ mod wrapped_mint_tests {
     fn the_wrap_counts_only_at_the_compiled_entry_point_on_tok1b() {
         let data = handle_ops(&[mint_op(622_038)]);
         // another address, no entry point / mint compiled yet, or off TOK1B
-        assert_eq!(data_cap_full(&tx_to([0x44; 20], data.clone()), true, Some(MINT), Some(EP)), MAX_TX_DATA_BYTES);
-        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), true, Some(MINT), None), MAX_TX_DATA_BYTES);
-        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), true, None, Some(EP)), MAX_TX_DATA_BYTES);
-        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), false, Some(MINT), Some(EP)), MAX_TX_DATA_BYTES);
+        assert_eq!(
+            data_cap_full(&tx_to([0x44; 20], data.clone()), true, Some(MINT), Some(EP)),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&tx_to(EP, data.clone()), true, Some(MINT), None),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&tx_to(EP, data.clone()), true, None, Some(EP)),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&tx_to(EP, data.clone()), false, Some(MINT), Some(EP)),
+            MAX_TX_DATA_BYTES
+        );
         // the existing direct targets are unchanged
-        assert_eq!(data_cap_full(&tx_to(STARK_VERIFY, data.clone()), true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
-        assert_eq!(data_cap_full(&tx_to(MINT, data), true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
+        assert_eq!(
+            data_cap_full(
+                &tx_to(STARK_VERIFY, data.clone()),
+                true,
+                Some(MINT),
+                Some(EP)
+            ),
+            MAX_LARGE_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&tx_to(MINT, data), true, Some(MINT), Some(EP)),
+            MAX_LARGE_TX_DATA_BYTES
+        );
     }
 
     #[test]
@@ -623,7 +892,9 @@ mod wrapped_mint_tests {
         assert_eq!(TOK1B_ENTRY_POINT, None);
         let e = check_entry_point_in_genesis(None, |_| 1).unwrap_err();
         assert!(e.contains("unset"), "{e}");
-        assert!(check_entry_point_in_genesis(Some(EP), |_| 0).unwrap_err().contains("no code"));
+        assert!(check_entry_point_in_genesis(Some(EP), |_| 0)
+            .unwrap_err()
+            .contains("no code"));
         assert!(check_entry_point_in_genesis(Some(EP), |_| 100).is_ok());
     }
 }

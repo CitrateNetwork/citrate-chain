@@ -152,6 +152,7 @@ Coordinate on the federation tracking issue with the MAC lane. Each step is anno
 - [ ] Key ceremony done: 5 + 3 holder addresses, ≥ 4 operator staker addresses, the faucet signer address. All in the genesis profile and the ceremony env.
 - [ ] Offline dry run of `genesis_ceremony.sh` with the final env passes.
 - [ ] TOK1B genesis only: `TOK1B_MEMBERSHIP_MINT` in `core/consensus/src/tx_size.rs` is set to the block-0 MemberSBTv2 address from the final book (never guessed), and the genesis builder's GenesisCheck runs `tx_size::check_compiled_membership_mint` over the block-0 state it built: the address must have code in block 0. Until it is set only direct 0x0131 calls may carry large (up to 960 KiB) calldata, so every mint through the contract would fail. The constant is consensus source: re-declare `consensus/FINGERPRINT.toml` in the same PR as the TOK1B entry in `tok1b_hardening::TOK1B_HARDENED_GENESES`.
+- [ ] TOK1B genesis only: `TOK1B_ENTRY_POINT` in the same file is set to the block-0 ERC-4337 EntryPoint from the final book and checked with `tx_size::check_compiled_entry_point` the same way. A member mints from its hybrid PQAccount (owner round 3 item 1 + round 8 item 5), so the mint arrives as `EntryPoint.handleOps([op])`; until both constants are set no wrapped mint gets the 960 KiB cap and every member mint is refused.
 
 ### 6.2 Reset the nodes
 
