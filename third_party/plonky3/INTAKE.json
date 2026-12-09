@@ -1,0 +1,66 @@
+{
+  "$comment": [
+    "B21 dependency intake for citrate-chain (same row shape as citrate-core release/dep-intake.json, L0-WP10). Every package this change adds to Cargo.lock is in exactly one row's deps. citrate-core's own dep-intake.json gets matching rows when it bumps its citrate-chain pin to a rev that links citrate-stark (B21 M5/M6).",
+    "Checked: cargo deny check (advisories, bans, licenses, sources) clean on the build host with this lock; no elliptic-curve or pairing crate reachable (scripts/ci/plonky3_vendor.py no-curves)."
+  ],
+  "version": 1,
+  "rows": [
+    {
+      "deps": [
+        "cargo:p3-air", "cargo:p3-challenger", "cargo:p3-commit", "cargo:p3-dft", "cargo:p3-field",
+        "cargo:p3-fri", "cargo:p3-keccak", "cargo:p3-koala-bear", "cargo:p3-matrix", "cargo:p3-maybe-rayon",
+        "cargo:p3-mds", "cargo:p3-merkle-tree", "cargo:p3-monty-31", "cargo:p3-poseidon1", "cargo:p3-poseidon2",
+        "cargo:p3-poseidon2-air", "cargo:p3-security", "cargo:p3-symmetric", "cargo:p3-uni-stark", "cargo:p3-util"
+      ],
+      "lane": "TOK1B",
+      "wp": "B21 STARK-CHAIN item 1 (ADR_BN254_DEPRECATION M1 prerequisite)",
+      "reason": "Hash-based STARK proving and verification for anonymous membership (AIR_MEMBERSHIP_V1) and precompile 0x0131, replacing BN254 Groth16 (Semaphore) in block 0. Vendored as path crates at third_party/plonky3 from upstream rev 0d803737 (v0.8.0+224), unmodified source, tests/benches/dev-dependencies stripped; byte-pinned by MANIFEST.sha256. p3-poseidon2-air is deprecated upstream and is owned here.",
+      "licence": "MIT OR Apache-2.0",
+      "reviewer": "pending: independent class C review (review_queue.md)",
+      "supply_chain": {
+        "skill": "supply-chain-risk-auditor",
+        "result": "pass-with-notes",
+        "notes": "Plonky3 is maintained by Polygon Zero / the Plonky3 contributors and used in production by SP1 and others. Only upstream audit: Least Authority 2024, which predates the hiding (zero-knowledge) PCS and MMCS used here; hiding-path correctness fixes landed as late as 2026-10 (#2438, #2580, #2368). The hiding path is in the B21 M7 independent review scope. Vendoring removes the git/registry fetch from the trust path; an update is a reviewed re-vendor at a new rev. No build scripts and no proc-macro crates in the vendored tree. `unsafe` is used in the field SIMD backends (monty-31 x86/aarch64) and also in p3-field (helpers.rs transmute_copy, vectorized.rs, extension flatten/reconstitute), p3-matrix, p3-util, p3-keccak, p3-dft, p3-merkle-tree, p3-challenger and p3-air; all of it is in the B21 M7 review scope (corrected 2026-12-08 after a supply-chain-risk-auditor pass). tiny-keccak (SHA3-384 transcript) has one maintainer and no release since 2024; RustCrypto sha3 is the alternative if that becomes a concern."
+      },
+      "origins": ["path+third_party/plonky3 (vendored from https://github.com/Plonky3/Plonky3 @ 0d803737b681774186cd283b1fd2d8e493655c82)"]
+    },
+    {
+      "deps": ["cargo:itertools", "cargo:num-bigint", "cargo:spin"],
+      "lane": "TOK1B",
+      "wp": "B21 STARK-CHAIN item 1",
+      "reason": "Transitive packages of the vendored Plonky3 crates new to this lock at these majors: itertools 0.15.0 (p3 iterator helpers), num-bigint 0.5.1 (p3-field / p3-security, constant generation and the soundness calculator), spin 0.12.3 (p3-util no_std once-cells).",
+      "licence": "MIT OR Apache-2.0",
+      "reviewer": "pending: independent class C review (review_queue.md)",
+      "supply_chain": {
+        "skill": "supply-chain-risk-auditor",
+        "result": "pass",
+        "notes": "Long-standing ecosystem crates from their usual maintainers (rust-itertools, rust-num, mvdnes/zesterer spin); earlier majors already in this lock."
+      },
+      "origins": ["registry+https://github.com/rust-lang/crates.io-index"]
+    },
+    {
+      "deps": ["cargo:postcard", "cargo:cobs", "cargo:embedded-io"],
+      "lane": "TOK1B",
+      "wp": "B21 STARK-CHAIN item 1",
+      "reason": "postcard 1.2.0 (with cobs 0.3.0, embedded-io 0.4.0/0.6.1) is the proof wire encoding read by 0x0131 (serde of p3_uni_stark::Proof); the precompile also bounds the input length and checks the decoded proof's shape before verifying.",
+      "licence": "MIT OR Apache-2.0",
+      "reviewer": "pending: independent class C review (review_queue.md)",
+      "supply_chain": {
+        "skill": "supply-chain-risk-auditor",
+        "result": "pass-with-notes",
+        "notes": "postcard is from jamesmunns (embedded Rust WG member), widely used. Note for review: postcard is a parser on untrusted consensus input; the 0x0131 fuzz target (B21 item 3) covers it."
+      },
+      "origins": ["registry+https://github.com/rust-lang/crates.io-index"]
+    },
+    {
+      "deps": ["cargo:hashbrown", "cargo:chacha20"],
+      "lane": "TOK1B",
+      "wp": "B21 STARK-CHAIN item 1",
+      "reason": "Version moves, not new packages: hashbrown 0.17.0 -> 0.17.2 (unified with p3 requirements); chacha20 0.10.1 -> 0.10.2 because 0.10.1 is yanked and is the StdRng core that draws the hiding masks and Merkle salts.",
+      "licence": "MIT OR Apache-2.0",
+      "reviewer": "pending: independent class C review (review_queue.md)",
+      "supply_chain": {"skill": "supply-chain-risk-auditor", "result": "pass", "notes": "Patch bumps within the existing majors; cargo deny advisories clean after the bump."},
+      "origins": ["registry+https://github.com/rust-lang/crates.io-index"]
+    }
+  ]
+}
