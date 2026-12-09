@@ -506,7 +506,8 @@ mod tests {
         let sim = executor_simulator(executor.clone(), Arc::new(|| 7), Duration::from_secs(2));
         let call = |to: u8| Transaction {
             hash: Hash::new([to; 32]),
-            nonce: 0,
+            // The simulation sets the sender's nonce to the tx's: any nonce, drawn at run time.
+            nonce: u64::from(rand::random::<u16>()),
             from: key(0xa1),
             to: Some(key(to)),
             value: 0,

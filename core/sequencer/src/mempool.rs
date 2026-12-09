@@ -2101,6 +2101,9 @@ mod tests {
                 })
             })
         };
+        // Each sender is fresh and the pool has no state reader: any nonce, drawn at run
+        // time (no fixed value).
+        let any = || u64::from(rand::random::<u16>());
         let call = |seed: u8, nonce: u64, first: u8| {
             let mut t = pba_native_tx(seed, nonce, 4);
             t.gas_price = 0;
@@ -2117,11 +2120,11 @@ mod tests {
             id: "peer-a".into(),
             ip: Some([192, 0, 2, 1].into()),
         };
-        pool.add_transaction_from(call(0x61, 3, 0x01), TxClass::Standard, src.clone())
+        pool.add_transaction_from(call(0x61, any(), 0x01), TxClass::Standard, src.clone())
             .await
             .expect("a call that simulates cleanly is admitted");
         let err = pool
-            .add_transaction_from(call(0x62, 3, 0xBA), TxClass::Standard, src.clone())
+            .add_transaction_from(call(0x62, any(), 0xBA), TxClass::Standard, src.clone())
             .await
             .expect_err("a reverting call is dropped");
         assert!(
@@ -2130,12 +2133,12 @@ mod tests {
         );
         // A relaying peer is never backed off for a revert (the call may have passed
         // simulation on the peer's state; REVIEWER-W2 on #636): its next clean call gets in.
-        pool.add_transaction_from(call(0x63, 3, 0x01), TxClass::Standard, src)
+        pool.add_transaction_from(call(0x63, any(), 0x01), TxClass::Standard, src)
             .await
             .expect("peer-a is not backed off");
         // Another peer is unaffected.
         pool.add_transaction_from(
-            call(0x64, 3, 0x01),
+            call(0x64, any(), 0x01),
             TxClass::Standard,
             TxSource::Peer {
                 id: "peer-b".into(),
@@ -2148,7 +2151,7 @@ mod tests {
         // TOK1B without a simulator: no zero-fee admission (fail closed).
         let closed = pba_pool().with_eoa_policy(policy);
         let err = closed
-            .add_transaction(call(0x65, 3, 0x01), TxClass::Standard)
+            .add_transaction(call(0x65, any(), 0x01), TxClass::Standard)
             .await
             .expect_err("no simulator, no admission");
         assert!(
@@ -2160,7 +2163,7 @@ mod tests {
         let before = calls.load(Ordering::SeqCst);
         let off = pba_pool().with_fee_exempt_simulator(sim);
         let _ = off
-            .add_transaction(pba_native_tx(0x66, 0, 0), TxClass::Standard)
+            .add_transaction(pba_native_tx(0x66, any(), 0), TxClass::Standard)
             .await;
         assert_eq!(calls.load(Ordering::SeqCst), before);
     }
@@ -2185,8 +2188,10 @@ mod tests {
                 source_burst: 3,
                 ..GuardConfig::default()
             });
+        // Fresh senders, no state reader: any nonce, drawn at run time.
+        let nonce = u64::from(rand::random::<u16>());
         let call = |seed: u8| {
-            let mut t = pba_native_tx(seed, 5, 0);
+            let mut t = pba_native_tx(seed, nonce, 0);
             t.gas_price = 0;
             let mut k = [0u8; 32];
             k[..20].copy_from_slice(&entry);
@@ -2253,8 +2258,10 @@ mod tests {
                     ..GuardConfig::default()
                 }),
         );
+        // Fresh senders, no state reader: any nonce, drawn at run time.
+        let nonce = u64::from(rand::random::<u16>());
         let call = |seed: u8| {
-            let mut t = pba_native_tx(seed, 5, 0);
+            let mut t = pba_native_tx(seed, nonce, 0);
             t.gas_price = 0;
             let mut k = [0u8; 32];
             k[..20].copy_from_slice(&entry);
