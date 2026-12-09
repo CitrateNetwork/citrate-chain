@@ -12,6 +12,14 @@
 //! the network cut) and the rehearsal node, so the hash the command prints is the block 0 the
 //! node runs.
 //!
+//! THE SOAK AND FINAL GENESES NEVER USE THE REHEARSAL PATH (lead rule 2026-12-09T07:05:08Z):
+//! they are cut through the real network-cut path. That path compiles `tok1b` into
+//! `COMPILED_GENESIS_PROFILES`, puts the TOK1B hash, its table rows and `GENESIS_ACTIVATIONS` row
+//! into the compiled tables, and sets the boot nodes. X17 is satisfied there by the merged
+//! pool-debit emission (#535/#537/#576), and there is no X17 waiver. The rehearsal path below is
+//! only for rehearsals and canaries with test keys. It cannot build a ceremony block 0 anyway: a
+//! `final` allocation is refused and the rehearsal note changes the hash.
+//!
 //! X17 STAYS: the `tok1b` profile is not in `genesis::COMPILED_GENESIS_PROFILES`, so a
 //! production build refuses it on every chain id until the network cut compiles the TOK1B hash,
 //! its table rows and the boot nodes (owner merge, after the pool-debit emission). The only way

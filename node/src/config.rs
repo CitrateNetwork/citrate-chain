@@ -361,7 +361,8 @@ pub struct ChainConfig {
     /// node builds its TOK1B block 0 from (`crate::tok1b_genesis`). Requires
     /// `genesis_profile = "tok1b"` and the env opt-in `CITRATE_TOK1B_REHEARSAL=1`; absent (the
     /// default, and every release config) the `tok1b` profile is refused until the network
-    /// cut compiles it (crosswalk X17).
+    /// cut compiles it (crosswalk X17). Never used for the soak or final genesis: those are cut
+    /// through the network-cut path (lead rule 2026-12-09T07:05:08Z).
     #[serde(default)]
     pub tok1b_rehearsal: Option<crate::tok1b_genesis::Tok1bRehearsalConfig>,
 }
