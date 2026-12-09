@@ -1196,10 +1196,13 @@ mod tests {
     /// allocation; test value).
     fn genesis_check_pass(alloc_json: &str) -> String {
         format!(
-            "schema=1\nalloc_sha256={}\nbook_sha256={}\nscript_commit={}\nchecks=53\nfailures=0\nresult=PASS\n",
+            "schema=1\nalloc_sha256={}\nbook_sha256={}\nscript_commit={}\nstate_root=0x{}\nchecks=53\nfailures=0\nresult=PASS\n",
             alloc_sha256(alloc_json),
             crate::tok1b_block0::book_sha256(alloc_json).expect("book"),
-            SCRIPT_COMMIT
+            SCRIPT_COMMIT,
+            hex::encode(
+                crate::tok1b_block0::alloc_state_root(&config_from_alloc_pinned(alloc_json, &pins()).expect("alloc").accounts)
+            )
         )
     }
 
@@ -3396,6 +3399,86 @@ mod tests {
             let e = run(&bad).expect_err(want).to_string();
             assert!(e.contains(want), "{want}: {e}");
         }
+    }
+
+    /// REVIEWER-X (#566 @4b848dd4): the PASS names the block-0 state root of the devnet it
+    /// checked, and the builder refuses unless that is the root of the allocation it builds.
+    #[test]
+    fn the_genesis_check_result_binds_the_checked_state_root() {
+        let alloc = fixture().to_string();
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |gc: &str| {
+            build_genesis_pinned(
+                &alloc,
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Rehearsal,
+                Some(TRANSFERS_PASS),
+                Some(gc),
+                &pins(),
+            )
+        };
+        let pass = genesis_check_pass(&alloc);
+        run(&pass).expect("the PASS names this allocation's root");
+        let line = pass.lines().find(|l| l.starts_with("state_root=")).expect("root line");
+        for (bad, want) in [
+            (pass.replace(&format!("{line}\n"), ""), "does not name the block-0 state root"),
+            (pass.replace(line, &format!("state_root=0x{}", "ab".repeat(32))), "another state"),
+            (pass.replace(line, "state_root=0x1234"), "does not name the block-0 state root"),
+        ] {
+            let e = run(&bad).expect_err(want).to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    /// The allocation's state root is the Ethereum/Citrate MPT account trie (mpt_state rules):
+    /// empty accounts absent, storage zero values absent, code hash KECCAK_EMPTY when codeless.
+    #[test]
+    fn the_alloc_state_root_follows_the_mpt_rules() {
+        use crate::genesis::GenesisAccount;
+        use crate::tok1b_block0::alloc_state_root;
+        use citrate_execution::state::mpt::{EMPTY_ROOT, KECCAK_EMPTY};
+        assert_eq!(alloc_state_root(&[]), EMPTY_ROOT);
+        let a = |b: u8, bal: u64, nonce: u64, code: Option<Vec<u8>>, st: Vec<([u8; 32], [u8; 32])>| GenesisAccount {
+            address: Address([b; 20]),
+            balance: U256::from(bal),
+            nonce,
+            code,
+            storage: st,
+        };
+        // An empty account never moves the root.
+        assert_eq!(alloc_state_root(&[a(1, 0, 0, None, vec![])]), EMPTY_ROOT);
+        let one = alloc_state_root(&[a(2, 5, 1, None, vec![])]);
+        assert_ne!(one, EMPTY_ROOT);
+        assert_eq!(alloc_state_root(&[a(1, 0, 0, None, vec![]), a(2, 5, 1, None, vec![])]), one);
+        // Code with the empty keccak is the same as no code.
+        assert_eq!(alloc_state_root(&[a(2, 5, 1, Some(vec![]), vec![])]), one);
+        // Storage and code move it.
+        assert_ne!(alloc_state_root(&[a(2, 5, 1, Some(vec![0x60]), vec![])]), one);
+        assert_ne!(alloc_state_root(&[a(2, 5, 1, None, vec![([1; 32], [2; 32])])]), one);
+        // Cross-check against the chain's own leaf encoding (mpt_state::encode_account) and
+        // trie builder: the same root the node commits under the MPT rule.
+        use citrate_execution::state::{mpt, mpt_state};
+        let code = vec![0x60u8, 0x80];
+        let st = vec![([1u8; 32], [2u8; 32]), ([3u8; 32], [0u8; 32])];
+        let mine = alloc_state_root(&[a(7, 9, 3, Some(code.clone()), st.clone())]);
+        let storage_root = mpt::root_from_sorted(
+            st.iter()
+                .filter_map(|(k, v)| {
+                    mpt_state::encode_storage_value(v).map(|e| (mpt_state::storage_trie_key(k).to_vec(), e))
+                })
+                .collect(),
+        );
+        let acct = citrate_execution::types::AccountState {
+            nonce: 3,
+            balance: U256::from(9u64),
+            code_hash: citrate_consensus::types::Hash::new(mpt::keccak(&code)),
+            ..Default::default()
+        };
+        let leaf = mpt_state::encode_account(&acct, &storage_root).expect("non-empty");
+        let want = mpt::root_from_sorted(vec![(mpt_state::account_trie_key(&[7; 20]).to_vec(), leaf)]);
+        assert_eq!(mine, want);
+        assert_ne!(KECCAK_EMPTY, [0u8; 32]);
     }
 
     #[test]
