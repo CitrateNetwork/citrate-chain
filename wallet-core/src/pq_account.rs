@@ -294,6 +294,11 @@ impl AccountConfig {
         Ok(())
     }
 
+    /// [`Self::validate_genesis_holder`] for the holder committed under book label `label`.
+    pub fn validate_genesis_holder_for(&self, _label: &str) -> Result<(), WalletError> {
+        self.validate_genesis_holder()
+    }
+
     /// The same rules as `PQAccount._validateConfig`, with the same codes, so
     /// the wallet refuses a config before it costs gas.
     pub fn validate(&self) -> Result<(), WalletError> {
@@ -872,6 +877,27 @@ pub struct GenesisHolder<'a> {
     /// The committed account config and the CREATE2 user salt from the ceremony book.
     pub config: &'a AccountConfig,
     pub user_salt: [u8; 32],
+}
+
+/// The one genesis-holder book label allowed a single hybrid signer pair (threshold 1).
+pub const GENESIS_SINGLE_SIGNER_LABEL: &str = "role:InitialAttestor";
+
+/// [`check_genesis_holder`] for the holder committed under book label `label`.
+pub fn check_genesis_holder_for_label(
+    factory: &[u8; 20],
+    implementation: &[u8; 20],
+    implementation_code: &[u8],
+    pinned_implementation_code_hash: &[u8; 32],
+    holder: &GenesisHolder<'_>,
+    _label: &str,
+) -> Result<(), WalletError> {
+    check_genesis_holder(
+        factory,
+        implementation,
+        implementation_code,
+        pinned_implementation_code_hash,
+        holder,
+    )
 }
 
 /// GenesisCheck PQ-HOLDERS for one holder (owner round 3 + D1, REVIEWER-2 on #541):
