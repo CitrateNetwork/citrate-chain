@@ -3344,12 +3344,19 @@ impl BlockProducer {
         // txs (`gas_price < canonical base fee`) so a produced block never trips the
         // receiver's reject rule (`settle_block_rewards`). Real txs pay >= 1 gwei, so
         // this is a no-op in practice; it just keeps producer and importer agreeing on
-        // block validity. Off for v1/legacy (no execute-on-receive).
+        // block validity. Off for v1/legacy (no execute-on-receive). On a TOK1B
+        // genesis every tx is fee-exempt (tok1b_eoa E-4), the same waiver the
+        // importer's class-A and class-B rules apply.
         let transactions: Vec<citrate_consensus::types::Transaction> = if self.emit_v2_headers {
+            let eoa = citrate_consensus::tok1b_eoa::process_policy();
             transactions
                 .into_iter()
                 .filter(|t| {
-                    t.gas_price >= citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS
+                    citrate_consensus::acceptance::pays_base_fee(
+                        t,
+                        citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS,
+                        eoa,
+                    )
                 })
                 .collect()
         } else {
@@ -4167,46 +4174,7 @@ impl BlockProducer {
     /// candidate does not fit is deferred with all its later nonces (they
     /// would be skipped on the nonce gap) and stays in the pool.
     fn pack_own_transactions(&self, candidates: &[Transaction]) -> Vec<Transaction> {
-        let mut out = Vec::new();
-        let mut declared: u64 = 0;
-        let mut deferred: std::collections::HashSet<PublicKey> = std::collections::HashSet::new();
-        let mut hashes: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-        let mut sender_nonces: std::collections::HashSet<(PublicKey, u64)> =
-            std::collections::HashSet::new();
-        let mut window = CandidateWindow::new(MAX_BLOCK_TXS, MAX_BLOCK_BYTES, usize::MAX);
-        for tx in candidates.iter().take(MAX_BLOCK_CANDIDATES) {
-            if window.is_full() {
-                break;
-            }
-            if deferred.contains(&tx.from)
-                || hashes.contains(&tx.hash)
-                || sender_nonces.contains(&(tx.from, tx.nonce))
-                || !window.fits(tx)
-            {
-                deferred.insert(tx.from);
-                continue;
-            }
-            match declared.checked_add(tx.gas_limit) {
-                Some(next) if next <= citrate_consensus::acceptance::INCLUDE_GAS_LIMIT => {
-                    declared = next;
-                }
-                _ => {
-                    deferred.insert(tx.from);
-                    continue;
-                }
-            }
-            window.record(tx);
-            hashes.insert(tx.hash);
-            sender_nonces.insert((tx.from, tx.nonce));
-            out.push(tx.clone());
-        }
-        debug!(
-            "packed {} own txs declaring {} gas ({} senders deferred)",
-            out.len(),
-            declared,
-            deferred.len()
-        );
-        out
+        pack_own(candidates, citrate_consensus::tok1b_eoa::process_policy())
     }
 
     /// Calculate transaction root. PBA-L1b-002: from the activation height the
@@ -4474,6 +4442,63 @@ impl BlockProducer {
             .map(|(k, v)| (k, v.clone()))
             .collect()
     }
+}
+
+/// The block's own list from `candidates` (see `pack_own_transactions`), under the TOK1B EOA
+/// policy: on a TOK1B genesis the direct EOA->factory calls also stay within
+/// `tok1b_eoa::BOOTSTRAP_GAS_BUDGET` (E-5); a factory call that does not fit is deferred
+/// (it stays in the pool) while other candidates keep filling the block.
+pub(crate) fn pack_own(
+    candidates: &[Transaction],
+    eoa: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> Vec<Transaction> {
+    use citrate_consensus::tok1b_eoa::{bootstrap_gas, BOOTSTRAP_GAS_BUDGET};
+    let mut out = Vec::new();
+    let mut declared: u64 = 0;
+    let mut bootstrap: u64 = 0;
+    let mut deferred: std::collections::HashSet<PublicKey> = std::collections::HashSet::new();
+    let mut hashes: std::collections::HashSet<Hash> = std::collections::HashSet::new();
+    let mut sender_nonces: std::collections::HashSet<(PublicKey, u64)> =
+        std::collections::HashSet::new();
+    let mut window = CandidateWindow::new(MAX_BLOCK_TXS, MAX_BLOCK_BYTES, usize::MAX);
+    for tx in candidates.iter().take(MAX_BLOCK_CANDIDATES) {
+        if window.is_full() {
+            break;
+        }
+        if deferred.contains(&tx.from)
+            || hashes.contains(&tx.hash)
+            || sender_nonces.contains(&(tx.from, tx.nonce))
+            || !window.fits(tx)
+        {
+            deferred.insert(tx.from);
+            continue;
+        }
+        let next = declared
+            .checked_add(tx.gas_limit)
+            .filter(|n| *n <= citrate_consensus::acceptance::INCLUDE_GAS_LIMIT);
+        // E-5 (TOK1B): direct factory calls share BOOTSTRAP_GAS_BUDGET; 0 elsewhere.
+        let next_bootstrap = bootstrap
+            .checked_add(bootstrap_gas(tx, eoa))
+            .filter(|b| *b <= BOOTSTRAP_GAS_BUDGET);
+        let (Some(next), Some(next_bootstrap)) = (next, next_bootstrap) else {
+            deferred.insert(tx.from);
+            continue;
+        };
+        declared = next;
+        bootstrap = next_bootstrap;
+        window.record(tx);
+        hashes.insert(tx.hash);
+        sender_nonces.insert((tx.from, tx.nonce));
+        out.push(tx.clone());
+    }
+    debug!(
+        "packed {} own txs declaring {} gas ({} of it bootstrap; {} senders deferred)",
+        out.len(),
+        declared,
+        bootstrap,
+        deferred.len()
+    );
+    out
 }
 
 /// PBA-L1a-004: state-aware block-gas budget for transaction selection.
@@ -5322,6 +5347,67 @@ mod tests {
                 producer_budget_case(prefix.to_vec(), 1_000_000_000).await;
             assert!(transfer_in, "prefix {prefix:?}: transfer must be included");
         }
+    }
+
+    /// TOK1B E-5: the producer packs direct EOA->factory calls only up to
+    /// BOOTSTRAP_GAS_BUDGET of declared gas, defers the rest (they stay in
+    /// the pool), and still fills the block with EntryPoint calls; the packed
+    /// list passes the importers' class-A rule. Every other genesis packs to
+    /// INCLUDE_GAS_LIMIT as before.
+    #[test]
+    fn pack_respects_the_tok1b_bootstrap_budget() {
+        use citrate_consensus::acceptance::{class_a_violation_with, INCLUDE_GAS_LIMIT};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable, BOOTSTRAP_GAS_BUDGET};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let call = |seed: u16, to: [u8; 20], gas: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&to);
+            let mut from = [0u8; 32];
+            from[..2].copy_from_slice(&seed.to_be_bytes());
+            from[2] = 0x5e;
+            let mut h = from;
+            h[31] = to[0];
+            Transaction {
+                hash: Hash::new(h),
+                from: PublicKey::new(from),
+                to: Some(PublicKey::new(k)),
+                gas_limit: gas,
+                ..Default::default()
+            }
+        };
+        // 1.5x the budget of factory calls, then EntryPoint calls.
+        let per = 500_000u64;
+        let n_factory = (BOOTSTRAP_GAS_BUDGET * 3 / 2) / per;
+        let mut candidates: Vec<Transaction> = (0..n_factory as u16)
+            .map(|i| call(i, factory, per))
+            .collect();
+        candidates.extend((0..40u16).map(|i| call(1_000 + i, entry, per)));
+
+        let packed = pack_own(&candidates, on);
+        let factory_gas: u64 = packed
+            .iter()
+            .filter(|t| citrate_consensus::tok1b_eoa::bootstrap_gas(t, on) > 0)
+            .map(|t| t.gas_limit)
+            .sum();
+        assert_eq!(factory_gas, BOOTSTRAP_GAS_BUDGET / per * per);
+        assert!(factory_gas <= BOOTSTRAP_GAS_BUDGET);
+        let entry_in = packed.len() as u64 - factory_gas / per;
+        assert_eq!(
+            entry_in, 40,
+            "EntryPoint calls fill past the bootstrap budget"
+        );
+        assert!(class_a_violation_with(&packed, 0, on).is_ok());
+
+        // Off TOK1B the same candidates pack by INCLUDE_GAS_LIMIT alone.
+        let off = pack_own(&candidates, EoaPolicy::Off);
+        let off_gas: u64 = off.iter().map(|t| t.gas_limit).sum();
+        assert!(off_gas <= INCLUDE_GAS_LIMIT);
+        assert!(off.len() > packed.len());
     }
 
     fn funded(state_db: &citrate_execution::StateDB, a: Address) {
