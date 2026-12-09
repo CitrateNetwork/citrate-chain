@@ -137,8 +137,8 @@ fn test_wal04_keystore_unlock_keeps_decrypted_keys_in_zeroize_friendly_form() {
     // lock(). Today, `KeyManager::lock()` calls `clear()` on the
     // unlocked_keys map, which drops the underlying SigningKey
     // structs. ed25519-dalek 2.x's SigningKey implements ZeroizeOnDrop
-    // automatically; secp256k1 SigningKey also zeroizes via the k256
-    // crate. Verify the locked state is empty.
+    // automatically; `Secp256k1Key` erases its scalar on drop
+    // (libsecp256k1 `non_secure_erase`). Verify the locked state is empty.
     let path = fresh_keystore();
     let km = KeyManager::new(&path);
     km.create_account("strongpassword12345", "test")

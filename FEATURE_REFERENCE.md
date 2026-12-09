@@ -176,6 +176,9 @@ These addresses handle runtime AI operations (inference, ZK proofs):
 - **Bonus**: +1% per inference in block, +0.5% per GB artifacts pinned
 
 ### Revenue Distribution (7-way + market maker)
+
+> Archive notice: this section describes a superseded tokenomics experiment; not the planned tokenomics. Final versions will be published before mainnet.
+
 ```
 Gas Fees → 10% Market Maker (pre-split)
          → 90% × { Validators 23%, Creators 30%, Infra 15%,
