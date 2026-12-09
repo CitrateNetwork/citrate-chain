@@ -4,7 +4,8 @@
 // When a NoiseKeypair is provided, all connections perform a Noise handshake first,
 // then run the application Hello/HelloAck over the encrypted channel.
 
-use crate::noise::{self, NoiseKeypair};
+use crate::fragment::{self, Reassembler, ReassemblyBudget};
+use crate::noise::{self, NoiseKeypair, NoiseSession};
 use crate::peer::{Direction, Peer, PeerId, PeerInfo, PeerManager};
 use crate::protocol::{NetworkMessage, ProtocolVersion};
 use crate::NetworkError;
@@ -117,6 +118,9 @@ pub struct NetworkTransport {
     /// When non-empty, only peers whose Noise public key hex is in this set can connect.
     /// When empty, all peers are allowed (open mode).
     allowed_peers: Arc<HashSet<String>>,
+    /// Bytes reserved by partial fragmented messages, shared by every connection
+    /// (protocol 1.4; `fragment::ReassemblyBudget`).
+    reassembly: Arc<ReassemblyBudget>,
 }
 
 const MAX_FRAME_LEN: usize = 1024 * 1024; // 1MB
@@ -161,6 +165,172 @@ fn fits_one_noise_message(msg: &NetworkMessage, len: usize, addr: SocketAddr) ->
     false
 }
 
+/// The wire payloads for one serialized message to one peer (protocol 1.4).
+///
+/// Unencrypted: the serialization as is (the 1 MiB frame codec bounds it). Encrypted: one
+/// Noise ciphertext when it fits one Noise message; otherwise, when the peer reassembles
+/// fragments (`fragments`), one ciphertext per [`NetworkMessage::Fragment`] (each fits one
+/// Noise message, `crate::fragment`); otherwise nothing (dropped and logged, as before
+/// 1.4). `Err` only when encryption itself fails (the caller closes the connection).
+fn wire_payloads(
+    msg: &NetworkMessage,
+    ser: Vec<u8>,
+    noise: Option<&NoiseSession>,
+    fragments: bool,
+    seq: &mut u32,
+    addr: SocketAddr,
+) -> Result<Vec<Vec<u8>>, NetworkError> {
+    let Some(ns) = noise else {
+        return Ok(vec![ser]);
+    };
+    if ser.len() <= noise::MAX_NOISE_PLAINTEXT_LEN {
+        return Ok(vec![ns.encrypt(&ser)?]);
+    }
+    if !fragments {
+        fits_one_noise_message(msg, ser.len(), addr);
+        return Ok(Vec::new());
+    }
+    let pieces = match fragment::split(&ser, *seq) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(
+                "dropping a {} message to {}: {} ({} bytes)",
+                msg.kind(),
+                addr,
+                e,
+                ser.len()
+            );
+            return Ok(Vec::new());
+        }
+    };
+    *seq = seq.wrapping_add(1);
+    let mut out = Vec::with_capacity(pieces.len());
+    for piece in &pieces {
+        let pser = bincode::serialize(piece)
+            .map_err(|e| NetworkError::ProtocolError(format!("fragment encode: {e}")))?;
+        out.push(ns.encrypt(&pser)?);
+    }
+    Ok(out)
+}
+
+/// Peer-score penalty for reassembly abuse: a partial message left to stall past
+/// `fragment::REASSEMBLY_TIMEOUT`, or a peer over its reassembly memory budget. The same
+/// weight as an invalid block (`gossip::SCORE_INVALID_BLOCK`); the connection is also
+/// dropped, as for every fragment error.
+const SCORE_REASSEMBLY_ABUSE: i32 = -25;
+
+/// Why an inbound plaintext was refused. The connection is dropped either way;
+/// `penalise` also charges [`SCORE_REASSEMBLY_ABUSE`] to the peer.
+#[derive(Debug)]
+struct InboundError {
+    reason: String,
+    penalise: bool,
+}
+
+impl std::fmt::Display for InboundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl From<String> for InboundError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            penalise: false,
+        }
+    }
+}
+
+impl From<fragment::FragmentError> for InboundError {
+    fn from(e: fragment::FragmentError) -> Self {
+        Self {
+            penalise: e.penalised(),
+            reason: e.to_string(),
+        }
+    }
+}
+
+/// One decrypted inbound plaintext, received at `now`, to the message it completes, if
+/// any (protocol 1.4).
+///
+/// A [`NetworkMessage::Fragment`] goes to the connection's reassembler: `Ok(None)` while
+/// the message is incomplete, the decoded message when it completes. Any other message
+/// while a fragmented one is incomplete, a malformed fragment sequence, a fragment past
+/// the partial's deadline, a peer over its reassembly budget, or a reassembled message
+/// that is itself a fragment is `Err` (the caller drops the connection, as for any decode
+/// failure, and penalises the peer when the error says so).
+fn inbound_message(
+    reasm: &mut Reassembler,
+    plaintext: &[u8],
+    now: Instant,
+) -> Result<Option<NetworkMessage>, InboundError> {
+    match NetworkMessage::decode_inbound(plaintext).map_err(|e| e.to_string())? {
+        NetworkMessage::Fragment {
+            seq,
+            index,
+            count,
+            total_len,
+            data,
+        } => match reasm.push(seq, index, count, total_len, data, now)? {
+            None => Ok(None),
+            Some(buf) => match NetworkMessage::decode_inbound(&buf).map_err(|e| e.to_string())? {
+                NetworkMessage::Fragment { .. } => {
+                    Err("a reassembled message is itself a fragment"
+                        .to_string()
+                        .into())
+                }
+                m => Ok(Some(m)),
+            },
+        },
+        _ if reasm.in_progress() => Err(fragment::FragmentError::Interleaved.into()),
+        m => Ok(Some(m)),
+    }
+}
+
+/// Resolves at `deadline` (a partial message's expiry); never when there is none. The
+/// reader selects on it with the socket, so a peer that stops sending mid-message is
+/// dropped even if it never sends another frame.
+async fn reassembly_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Writes `payloads` (one message's frames) in order. `false`: the connection is gone.
+///
+/// #149 — link 1 of the fleet deadlock. A bare `sink.send(..).await` parks FOREVER when
+/// the peer stops reading: the TCP window closes, no RST is ever sent, and there is no
+/// timeout. rpc-1 sat at Send-Q 535,288 bytes to boot1 in exactly this state. A parked
+/// writer stops draining this peer's send queue, which is what lets the queue fill and the
+/// whole node wedge (see `Peer::send`). Bound it: a peer that cannot absorb one frame in
+/// WRITE_TIMEOUT is gone, and dropping the connection releases the socket instead of
+/// holding a queue nobody drains.
+async fn send_payloads<S>(sink: &mut S, payloads: Vec<Vec<u8>>, addr: SocketAddr) -> bool
+where
+    S: futures::Sink<bytes::Bytes> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    for payload in payloads {
+        match tokio::time::timeout(WRITE_TIMEOUT, sink.send(bytes::Bytes::from(payload))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!("send to {} failed: {}", addr, e);
+                return false;
+            }
+            Err(_) => {
+                warn!(
+                    "send to {} timed out after {:?} — peer is not reading; closing",
+                    addr, WRITE_TIMEOUT
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl NetworkTransport {
     pub fn new(peer_manager: Arc<PeerManager>, local_id: PeerId, params: HandshakeParams) -> Self {
         Self {
@@ -169,6 +339,7 @@ impl NetworkTransport {
             params,
             noise_keypair: None,
             allowed_peers: Arc::new(HashSet::new()),
+            reassembly: ReassemblyBudget::new(),
         }
     }
 
@@ -204,6 +375,7 @@ impl NetworkTransport {
         let params = self.params.clone();
         let noise_kp = self.noise_keypair.clone();
         let allowed = self.allowed_peers.clone();
+        let reassembly = self.reassembly.clone();
 
         // CHAIN-B-A007 / NET-M7: per-IP inbound accept rate limiter. The PT-11
         // at-capacity check below stops a flood only once the peer table is
@@ -250,9 +422,10 @@ impl NetworkTransport {
                         let params = params.clone();
                         let noise_kp = noise_kp.clone();
                         let allowed = allowed.clone();
+                        let reassembly = reassembly.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_inbound(
-                                stream, remote, pm, local_id, params, noise_kp, allowed,
+                                stream, remote, pm, local_id, params, noise_kp, allowed, reassembly,
                             )
                             .await
                             {
@@ -302,6 +475,7 @@ impl NetworkTransport {
         let params = self.params.clone();
         let noise_kp = self.noise_keypair.clone();
         let allowed = self.allowed_peers.clone();
+        let reassembly = self.reassembly.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_outbound(
                 stream,
@@ -312,6 +486,7 @@ impl NetworkTransport {
                 noise_kp,
                 expected_id,
                 allowed,
+                reassembly,
             )
             .await
             {
@@ -351,6 +526,7 @@ fn pre_registration_timed_out(direction: &str, addr: SocketAddr) -> NetworkError
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_inbound(
     stream: TcpStream,
     addr: SocketAddr,
@@ -359,6 +535,7 @@ async fn handle_inbound(
     params: HandshakeParams,
     noise_keypair: Option<Arc<NoiseKeypair>>,
     allowed_peers: Arc<HashSet<String>>,
+    reassembly: Arc<ReassemblyBudget>,
 ) -> Result<(), NetworkError> {
     // Hardening: the Noise handshake, the Hello read and the HelloAck write all
     // run under one deadline. A peer that stops anywhere in this stage is
@@ -421,6 +598,7 @@ async fn handle_inbound(
     let peer_w = peer.clone();
     let id_w = remote_id.clone();
     tokio::spawn(async move {
+        let mut frag_seq: u32 = 0;
         loop {
             // Latched flag first: `notify_waiters` only wakes tasks already
             // parked, so a close that fires while we are mid-iteration would be
@@ -434,56 +612,34 @@ async fn handle_inbound(
                 m = to_wire_rx.recv() => m,
             };
             let Some(msg) = msg else { break };
-            match bincode::serialize(&msg) {
-                Ok(ser) => {
-                    let payload = if let Some(ref ns) = noise_w {
-                        if !fits_one_noise_message(&msg, ser.len(), addr) {
-                            continue;
-                        }
-                        match ns.encrypt(&ser) {
-                            Ok(ct) => ct,
-                            Err(e) => {
-                                warn!("encrypt failed: {}", e);
-                                break;
-                            }
-                        }
-                    } else {
-                        ser
-                    };
-                    // #149 — link 1 of the fleet deadlock. A bare
-                    // `sink.send(..).await` parks FOREVER when the peer stops
-                    // reading: the TCP window closes, no RST is ever sent, and
-                    // there is no timeout. rpc-1 sat at Send-Q 535,288 bytes to
-                    // boot1 in exactly this state. A parked writer stops draining
-                    // this peer's send queue, which is what lets the queue fill
-                    // and the whole node wedge (see `Peer::send`). Bound it: a
-                    // peer that cannot absorb one frame in WRITE_TIMEOUT is gone,
-                    // and dropping the connection releases the socket instead of
-                    // holding a queue nobody drains.
-                    match tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        sink.send(bytes::Bytes::from(payload)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            warn!("send to {} failed: {}", addr, e);
-                            break;
-                        }
-                        Err(_) => {
-                            warn!(
-                                "send to {} timed out after {:?} — peer is not reading; closing",
-                                addr, WRITE_TIMEOUT
-                            );
-                            break;
-                        }
-                    }
-                }
+            let ser = match bincode::serialize(&msg) {
+                Ok(ser) => ser,
                 Err(e) => {
                     warn!("encode failed: {}", e);
                     break;
                 }
+            };
+            // Protocol 1.4: an encrypted message over one Noise message is split for a
+            // peer that reassembles (`wire_payloads`), dropped for one that does not.
+            let fragments = noise_w.is_some()
+                && ser.len() > noise::MAX_NOISE_PLAINTEXT_LEN
+                && peer_w.speaks_fragments().await;
+            let payloads = match wire_payloads(
+                &msg,
+                ser,
+                noise_w.as_deref(),
+                fragments,
+                &mut frag_seq,
+                addr,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("encrypt failed: {}", e);
+                    break;
+                }
+            };
+            if !send_payloads(&mut sink, payloads, addr).await {
+                break;
             }
         }
         // #152 — A WRITER THAT EXITS QUIETLY LEAVES A CORPSE.
@@ -518,8 +674,10 @@ async fn handle_inbound(
     // the same close signal as the writer — otherwise the read side keeps the
     // connection alive even after the writer has gone.
     let noise_r = noise_session;
+    let mut reasm = Reassembler::new(reassembly, addr.ip());
     let (shutdown_r, closed_r) = peer.shutdown_handles();
     let mut msg_count = 0u32;
+    let mut frag_frames = 0u32;
     let mut window_start = std::time::Instant::now();
     const MAX_MSGS_PER_SEC: u32 = 200;
     loop {
@@ -529,6 +687,18 @@ async fn handle_inbound(
         let frame = tokio::select! {
             biased;
             _ = shutdown_r.notified() => break,
+            // Protocol 1.4: a partial message that stalls is dropped with its reservation.
+            _ = reassembly_deadline(reasm.deadline()) => {
+                if let Err(e) = reasm.expire(Instant::now()) {
+                    warn!("{} from {} — closing", e, addr);
+                    peer_manager
+                        .update_peer_score(&remote_id, SCORE_REASSEMBLY_ABUSE)
+                        .await;
+                    peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                    break;
+                }
+                continue;
+            }
             f = stream_rx.next() => match f {
                 Some(f) => f,
                 None => break,
@@ -537,12 +707,7 @@ async fn handle_inbound(
         if window_start.elapsed() > std::time::Duration::from_secs(1) {
             window_start = std::time::Instant::now();
             msg_count = 0;
-        }
-        msg_count = msg_count.saturating_add(1);
-        if msg_count > MAX_MSGS_PER_SEC {
-            warn!("rate limit exceeded from {} — closing", addr);
-            peer_manager.remove_peer_if_current(&remote_id, &peer).await;
-            break;
+            frag_frames = 0;
         }
         match frame {
             Ok(bytes) => {
@@ -558,19 +723,39 @@ async fn handle_inbound(
                 } else {
                     bytes.to_vec()
                 };
+                // Rate limit (protocol 1.4): a fragment frame counts against its own budget, a
+                // whole message against MAX_MSGS_PER_SEC, so one fragmented message is one message.
+                let over = if fragment::is_fragment_frame(&plaintext) {
+                    frag_frames = frag_frames.saturating_add(1);
+                    frag_frames > fragment::MAX_FRAGMENT_FRAMES_PER_SEC
+                } else {
+                    msg_count = msg_count.saturating_add(1);
+                    msg_count > MAX_MSGS_PER_SEC
+                };
+                if over {
+                    warn!("rate limit exceeded from {} — closing", addr);
+                    peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                    break;
+                }
                 // SECURITY (C-01 network variant): decode_inbound strips any
                 // peer-asserted `ecdsa_verified` flag at the deserialization
                 // boundary, so a gossiped tx can never claim a verification
                 // this node did not perform.
-                match NetworkMessage::decode_inbound(&plaintext) {
-                    Ok(msg) => {
+                match inbound_message(&mut reasm, &plaintext, Instant::now()) {
+                    Ok(Some(msg)) => {
                         peer_manager.forward_incoming(remote_id.clone(), msg).await;
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         // Was: break WITHOUT remove_peer — the peer stayed registered
                         // and counted after a decode failure, leaking an inbound slot
                         // (every other exit from this loop de-registers). De-register.
                         warn!("decode failed from {}: {}", addr, e);
+                        if e.penalise {
+                            peer_manager
+                                .update_peer_score(&remote_id, SCORE_REASSEMBLY_ABUSE)
+                                .await;
+                        }
                         peer_manager.remove_peer_if_current(&remote_id, &peer).await;
                         break;
                     }
@@ -862,6 +1047,7 @@ async fn handle_outbound(
     noise_keypair: Option<Arc<NoiseKeypair>>,
     expected_id: Option<PeerId>,
     allowed_peers: Arc<HashSet<String>>,
+    reassembly: Arc<ReassemblyBudget>,
 ) -> Result<(), NetworkError> {
     // Hardening: the Noise handshake, our Hello and the HelloAck read run
     // under the same deadline as inbound, so a dialled peer that stops
@@ -947,6 +1133,7 @@ async fn handle_outbound(
         let peer_w = peer.clone();
         let id_w = remote_id.clone();
         tokio::spawn(async move {
+            let mut frag_seq: u32 = 0;
             loop {
                 if closed_w.load(Ordering::SeqCst) {
                     break;
@@ -957,49 +1144,34 @@ async fn handle_outbound(
                     m = to_wire_rx.recv() => m,
                 };
                 let Some(msg) = msg else { break };
-                match bincode::serialize(&msg) {
-                    Ok(ser) => {
-                        let payload = if let Some(ref ns) = noise_w {
-                            if !fits_one_noise_message(&msg, ser.len(), addr) {
-                                continue;
-                            }
-                            match ns.encrypt(&ser) {
-                                Ok(ct) => ct,
-                                Err(e) => {
-                                    warn!("encrypt failed: {}", e);
-                                    break;
-                                }
-                            }
-                        } else {
-                            ser
-                        };
-                        // #149 — same bound as the inbound writer above; see the
-                        // note there for why an unbounded write is a fleet-wide
-                        // deadlock and not merely a slow peer.
-                        match tokio::time::timeout(
-                            WRITE_TIMEOUT,
-                            sink.send(bytes::Bytes::from(payload)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                warn!("send to {} failed: {}", addr, e);
-                                break;
-                            }
-                            Err(_) => {
-                                warn!(
-                                    "send to {} timed out after {:?} — peer is not reading; closing",
-                                    addr, WRITE_TIMEOUT
-                                );
-                                break;
-                            }
-                        }
-                    }
+                let ser = match bincode::serialize(&msg) {
+                    Ok(ser) => ser,
                     Err(e) => {
                         warn!("encode failed: {}", e);
                         break;
                     }
+                };
+                // Protocol 1.4: an encrypted message over one Noise message is split for a
+                // peer that reassembles (`wire_payloads`), dropped for one that does not.
+                let fragments = noise_w.is_some()
+                    && ser.len() > noise::MAX_NOISE_PLAINTEXT_LEN
+                    && peer_w.speaks_fragments().await;
+                let payloads = match wire_payloads(
+                    &msg,
+                    ser,
+                    noise_w.as_deref(),
+                    fragments,
+                    &mut frag_seq,
+                    addr,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("encrypt failed: {}", e);
+                        break;
+                    }
+                };
+                if !send_payloads(&mut sink, payloads, addr).await {
+                    break;
                 }
             }
             // #152 — same eviction contract as the inbound writer; see the note
@@ -1012,8 +1184,10 @@ async fn handle_outbound(
 
         // Reader loop with rate limiting — same close contract as inbound.
         let noise_r = noise_session;
+        let mut reasm = Reassembler::new(reassembly, addr.ip());
         let (shutdown_r, closed_r) = peer.shutdown_handles();
         let mut msg_count = 0u32;
+        let mut frag_frames = 0u32;
         let mut window_start = std::time::Instant::now();
         const MAX_MSGS_PER_SEC: u32 = 200;
         loop {
@@ -1023,6 +1197,18 @@ async fn handle_outbound(
             let frame = tokio::select! {
                 biased;
                 _ = shutdown_r.notified() => break,
+                // Protocol 1.4: a partial message that stalls is dropped with its reservation.
+                _ = reassembly_deadline(reasm.deadline()) => {
+                    if let Err(e) = reasm.expire(Instant::now()) {
+                        warn!("{} from {} — closing", e, addr);
+                        peer_manager
+                            .update_peer_score(&remote_id, SCORE_REASSEMBLY_ABUSE)
+                            .await;
+                        peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                        break;
+                    }
+                    continue;
+                }
                 f = stream_rx.next() => match f {
                     Some(f) => f,
                     None => break,
@@ -1031,12 +1217,7 @@ async fn handle_outbound(
             if window_start.elapsed() > std::time::Duration::from_secs(1) {
                 window_start = std::time::Instant::now();
                 msg_count = 0;
-            }
-            msg_count = msg_count.saturating_add(1);
-            if msg_count > MAX_MSGS_PER_SEC {
-                warn!("rate limit exceeded from {} — closing", addr);
-                peer_manager.remove_peer_if_current(&remote_id, &peer).await;
-                break;
+                frag_frames = 0;
             }
             match frame {
                 Ok(bytes) => {
@@ -1052,15 +1233,35 @@ async fn handle_outbound(
                     } else {
                         bytes.to_vec()
                     };
+                    // Rate limit (protocol 1.4): a fragment frame counts against its own budget, a
+                    // whole message against MAX_MSGS_PER_SEC, so one fragmented message is one message.
+                    let over = if fragment::is_fragment_frame(&plaintext) {
+                        frag_frames = frag_frames.saturating_add(1);
+                        frag_frames > fragment::MAX_FRAGMENT_FRAMES_PER_SEC
+                    } else {
+                        msg_count = msg_count.saturating_add(1);
+                        msg_count > MAX_MSGS_PER_SEC
+                    };
+                    if over {
+                        warn!("rate limit exceeded from {} — closing", addr);
+                        peer_manager.remove_peer_if_current(&remote_id, &peer).await;
+                        break;
+                    }
                     // SECURITY (C-01 network variant): sanitize at decode.
-                    match NetworkMessage::decode_inbound(&plaintext) {
-                        Ok(msg) => {
+                    match inbound_message(&mut reasm, &plaintext, Instant::now()) {
+                        Ok(Some(msg)) => {
                             peer_manager.forward_incoming(remote_id.clone(), msg).await;
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             // de-register on decode failure (was a bare break →
                             // leaked an outbound slot; see the inbound path).
                             warn!("decode failed from {}: {}", addr, e);
+                            if e.penalise {
+                                peer_manager
+                                    .update_peer_score(&remote_id, SCORE_REASSEMBLY_ABUSE)
+                                    .await;
+                            }
                             peer_manager.remove_peer_if_current(&remote_id, &peer).await;
                             break;
                         }
@@ -1084,4 +1285,190 @@ async fn handle_outbound(
 /// First 16 hex chars of a key, for logs.
 fn short_hex(hex: &str) -> String {
     hex.get(..16).unwrap_or(hex).to_string()
+}
+
+#[cfg(test)]
+mod fragment_wire_tests {
+    //! Protocol 1.4 fragmentation through real Noise sessions (in-memory handshake).
+    use super::*;
+    use citrate_consensus::types::Hash;
+
+    async fn sessions() -> (NoiseSession, NoiseSession) {
+        let server_kp = NoiseKeypair::generate().expect("keygen");
+        let client_kp = NoiseKeypair::generate().expect("keygen");
+        let (mut c, mut s) = tokio::io::duplex(1 << 16);
+        let (client, server) = tokio::join!(
+            noise::handshake_initiator(&mut c, &client_kp),
+            noise::handshake_responder(&mut s, &server_kp)
+        );
+        (client.expect("initiator"), server.expect("responder"))
+    }
+
+    fn addr() -> SocketAddr {
+        "127.0.0.1:9".parse().expect("addr")
+    }
+
+    fn big(hashes: usize) -> NetworkMessage {
+        NetworkMessage::GetTransactions {
+            hashes: (0..hashes)
+                .map(|i| Hash::new([(i % 251) as u8; 32]))
+                .collect(),
+        }
+    }
+
+    /// Sends `msg` from `tx` and feeds every frame to a fresh reassembler on `rx`.
+    fn transfer(
+        tx: &NoiseSession,
+        rx: &NoiseSession,
+        msg: &NetworkMessage,
+        fragments: bool,
+    ) -> (usize, Vec<NetworkMessage>) {
+        let ser = bincode::serialize(msg).expect("ser");
+        let mut seq = 0;
+        let frames = wire_payloads(msg, ser, Some(tx), fragments, &mut seq, addr()).expect("wire");
+        let mut reasm = Reassembler::new(ReassemblyBudget::new(), addr().ip());
+        let mut out = vec![];
+        for f in &frames {
+            assert!(f.len() <= 65_535, "every frame is one Noise message");
+            let pt = rx.decrypt(f).expect("decrypt");
+            if let Some(m) = inbound_message(&mut reasm, &pt, Instant::now()).expect("inbound") {
+                out.push(m);
+            }
+        }
+        assert!(!reasm.in_progress());
+        (frames.len(), out)
+    }
+
+    #[tokio::test]
+    async fn small_message_is_one_frame() {
+        let (a, b) = sessions().await;
+        let m = big(10);
+        let (n, out) = transfer(&a, &b, &m, true);
+        assert_eq!(n, 1);
+        assert_eq!(
+            bincode::serialize(&out[0]).unwrap(),
+            bincode::serialize(&m).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_message_is_fragmented_and_reassembled() {
+        let (a, b) = sessions().await;
+        for hashes in [2_200usize, 18_000, 32_000] {
+            let m = big(hashes);
+            let (n, out) = transfer(&a, &b, &m, true);
+            assert!(n >= 2, "{hashes} hashes: {n} frames");
+            assert_eq!(out.len(), 1);
+            assert_eq!(
+                bincode::serialize(&out[0]).unwrap(),
+                bincode::serialize(&m).unwrap(),
+                "{hashes} hashes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_message_to_a_pre_1_4_peer_is_dropped() {
+        let (a, b) = sessions().await;
+        let (n, out) = transfer(&a, &b, &big(2_200), false);
+        assert_eq!((n, out.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn message_over_the_reassembly_cap_is_dropped() {
+        let (a, b) = sessions().await;
+        // 33,000 hashes serialize to ~1.06 MB, over the 1 MiB cap.
+        let (n, out) = transfer(&a, &b, &big(33_000), true);
+        assert_eq!((n, out.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_message_between_fragments_is_a_protocol_error() {
+        let (a, b) = sessions().await;
+        let m = big(4_000);
+        let ser = bincode::serialize(&m).unwrap();
+        let mut seq = 0;
+        let frames = wire_payloads(&m, ser, Some(&a), true, &mut seq, addr()).unwrap();
+        let small = wire_payloads(
+            &big(1),
+            bincode::serialize(&big(1)).unwrap(),
+            Some(&a),
+            true,
+            &mut seq,
+            addr(),
+        )
+        .unwrap();
+        // Noise nonces are sequential: decrypt in send order, then feed out of order.
+        let pts: Vec<Vec<u8>> = frames.iter().map(|f| b.decrypt(f).unwrap()).collect();
+        let small_pt = b.decrypt(&small[0]).unwrap();
+        let mut reasm = Reassembler::new(ReassemblyBudget::new(), addr().ip());
+        let now = Instant::now();
+        assert!(inbound_message(&mut reasm, &pts[0], now).unwrap().is_none());
+        let e = inbound_message(&mut reasm, &small_pt, now).unwrap_err();
+        assert!(!e.penalise, "a framing error drops without a score penalty");
+    }
+
+    #[test]
+    fn a_reassembled_fragment_is_refused() {
+        // A Fragment whose payload is itself a serialized Fragment.
+        let inner = NetworkMessage::Fragment {
+            seq: 1,
+            index: 0,
+            count: 2,
+            total_len: 70_000,
+            data: vec![7u8; 69_000],
+        };
+        let ser = bincode::serialize(&inner).unwrap();
+        let outer = fragment::split(&ser, 2).unwrap();
+        let mut reasm = Reassembler::new(ReassemblyBudget::new(), addr().ip());
+        let mut last = Ok(None);
+        for f in &outer {
+            last = inbound_message(&mut reasm, &bincode::serialize(f).unwrap(), Instant::now());
+            if last.is_err() {
+                break;
+            }
+        }
+        assert!(last.is_err(), "nested fragment accepted");
+    }
+
+    /// Hardening (REVIEWER-3 on #625): a peer over its reassembly budget and a fragment
+    /// past the partial's deadline are refused with a score penalty.
+    #[tokio::test]
+    async fn budget_and_deadline_violations_are_penalised() {
+        let (a, b) = sessions().await;
+        let m = big(4_000);
+        let ser = bincode::serialize(&m).unwrap();
+        let mut seq = 0;
+        let frames = wire_payloads(&m, ser.clone(), Some(&a), true, &mut seq, addr()).unwrap();
+        let pts: Vec<Vec<u8>> = frames.iter().map(|f| b.decrypt(f).unwrap()).collect();
+        // Deadline: fragment 1 arrives after the timeout.
+        let t0 = Instant::now();
+        let mut reasm = Reassembler::new(ReassemblyBudget::new(), addr().ip());
+        assert!(inbound_message(&mut reasm, &pts[0], t0).unwrap().is_none());
+        let e =
+            inbound_message(&mut reasm, &pts[1], t0 + fragment::REASSEMBLY_TIMEOUT).unwrap_err();
+        assert!(e.penalise, "{e}");
+        // Budget: a peer whose per-address budget cannot hold the message.
+        let tight = ReassemblyBudget::with_caps(ser.len() - 1, usize::MAX);
+        let mut reasm = Reassembler::new(tight.clone(), addr().ip());
+        let e = inbound_message(&mut reasm, &pts[0], t0).unwrap_err();
+        assert!(e.penalise, "{e}");
+        assert_eq!(tight.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_reader_timer_follows_the_partial_deadline() {
+        // A deadline already passed fires at once; no partial never fires.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            reassembly_deadline(Some(Instant::now())),
+        )
+        .await
+        .expect("an expired deadline fires");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), reassembly_deadline(None))
+                .await
+                .is_err()
+        );
+    }
 }

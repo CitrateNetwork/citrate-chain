@@ -28,11 +28,13 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// 1.3: answers ancestor sync (see [`Self::ANCESTOR_SYNC`]); 1.2 and
+    /// 1.4: sends and reassembles transport fragments for messages over one Noise
+    /// message (see [`Self::FRAGMENTS`]); 1.3: answers ancestor sync (see
+    /// [`Self::ANCESTOR_SYNC`]); 1.2 and
     /// later understand checkpoint certificate sync (see
     /// [`Self::CHECKPOINT_CERT_SYNC`]); 1.1 and later also verify chain-bound
     /// (V2) native transaction signatures (see [`Self::NATIVE_TX_V2`]).
-    pub const CURRENT: Self = Self::ANCESTOR_SYNC;
+    pub const CURRENT: Self = Self::FRAGMENTS;
 
     pub fn is_compatible(&self, other: &Self) -> bool {
         // Major version must match, minor/patch can differ
@@ -91,6 +93,22 @@ impl ProtocolVersion {
     /// Whether a peer that advertised this version answers ancestor sync.
     pub fn understands_ancestor_sync(&self) -> bool {
         self.major == Self::ANCESTOR_SYNC.major && self.minor >= Self::ANCESTOR_SYNC.minor
+    }
+
+    /// The first version whose nodes decode [`NetworkMessage::Fragment`] and
+    /// reassemble a message split across several Noise messages
+    /// (`crate::fragment`). Toward an older peer a message over one Noise message
+    /// is still dropped, as before. A minor bump: older nodes still accept this
+    /// version's handshake.
+    pub const FRAGMENTS: Self = Self {
+        major: 1,
+        minor: 4,
+        patch: 0,
+    };
+
+    /// Whether a peer that advertised this version reassembles fragments.
+    pub fn understands_fragments(&self) -> bool {
+        self.major == Self::FRAGMENTS.major && self.minor >= Self::FRAGMENTS.minor
     }
 }
 
@@ -408,6 +426,19 @@ pub enum NetworkMessage {
         tip_blue_work: u128,
         headers: Vec<BlockHeader>,
     },
+
+    // Transport fragmentation (protocol 1.4). Appended LAST so every existing variant
+    // keeps its wire discriminant. Produced and consumed only by the transport
+    // (`crate::fragment`): one piece of a serialized message too large for one Noise
+    // message. Sent only to peers that advertised [`ProtocolVersion::FRAGMENTS`]; never
+    // forwarded to a message handler.
+    Fragment {
+        seq: u32,
+        index: u16,
+        count: u16,
+        total_len: u32,
+        data: Vec<u8>,
+    },
 }
 
 /// One committee member's signature in a [`NetworkMessage::CheckpointCertificate`]:
@@ -514,6 +545,7 @@ impl NetworkMessage {
             Self::CheckpointCertificate { .. } => "CheckpointCertificate",
             Self::GetAncestor { .. } => "GetAncestor",
             Self::Ancestor { .. } => "Ancestor",
+            Self::Fragment { .. } => "Fragment",
         }
     }
 

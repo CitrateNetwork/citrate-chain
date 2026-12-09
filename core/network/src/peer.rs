@@ -294,6 +294,16 @@ impl Peer {
         None
     }
 
+    /// Whether this peer advertised [`ProtocolVersion::FRAGMENTS`] (reassembles a
+    /// message split across several Noise messages, `crate::fragment`).
+    pub async fn speaks_fragments(&self) -> bool {
+        self.info
+            .read()
+            .await
+            .version
+            .is_some_and(|v| v.understands_fragments())
+    }
+
     /// Whether this peer advertised [`ProtocolVersion::ANCESTOR_SYNC`].
     pub async fn speaks_ancestor_sync(&self) -> bool {
         self.info
