@@ -32,6 +32,7 @@ pub mod metrics_server;
 pub mod node_rpc;
 pub mod openai_api;
 pub mod rate_limit;
+pub mod rpc_client;
 pub mod rpc_limits;
 pub mod rpc_runtime;
 pub mod server;
