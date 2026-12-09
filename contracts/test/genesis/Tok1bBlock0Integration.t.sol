@@ -1000,6 +1000,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         }
         Tok1bVerifyingPaymaster pm = Tok1bVerifyingPaymaster(run.paymaster);
         assertEq(pm.owner(), run.holders[8], "owner = role:PaymasterOwner");
+        assertEq(pm.governance(), address(gov), "value out only through the governor's timelock");
         assertEq(address(pm.entryPoint()), run.entryPoint);
         assertEq(EntryPoint(payable(run.entryPoint)).balanceOf(address(pm)), PM_DEPOSIT, "deposit D");
         assertEq(run.entryPoint.balance, PM_DEPOSIT, "the EntryPoint holds exactly D");

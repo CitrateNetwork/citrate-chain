@@ -52,7 +52,7 @@ contract Tok1bGoNoGoTest is Test {
         impl = new PQAccount(address(ep));
         factory = new PQAccountFactory(impl);
         sponsorKey = SponsorKit.pk(9);
-        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), address(0x0A11), keccak256(sponsorKey), 1 ether);
+        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), address(0x0A11), address(0x60F), keccak256(sponsorKey), 1 ether);
         vm.deal(address(this), 10 ether);
         pm.deposit{value: 10 ether}(); // stands for the genesis deposit D
         counter = new Counter();

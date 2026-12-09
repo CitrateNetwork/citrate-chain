@@ -54,6 +54,7 @@ contract Tok1bVerifyingPaymasterTest is Test {
     EntryPoint internal ep;
     Tok1bVerifyingPaymaster internal pm;
     address internal owner = address(0x0A11);
+    address internal governance = address(0x60F);
     bytes internal key;
     uint256 internal constant CAP = 1 ether;
 
@@ -61,7 +62,7 @@ contract Tok1bVerifyingPaymasterTest is Test {
         vm.etch(address(0x0123), address(new MldsaOracle()).code);
         ep = new EntryPoint();
         key = SponsorKit.pk(1);
-        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, keccak256(key), CAP);
+        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, governance, keccak256(key), CAP);
     }
 
     function _op(bytes memory pmdHead, bytes memory k, bytes memory sig) internal view returns (PackedUserOperation memory op) {
@@ -92,6 +93,7 @@ contract Tok1bVerifyingPaymasterTest is Test {
 
     function test_ownerIsThePqAccountNeverTheDeployer() public view {
         assertEq(pm.owner(), owner);
+        assertEq(pm.governance(), governance);
         assertEq(address(pm.entryPoint()), address(ep));
         assertEq(pm.sponsorPkHash(), keccak256(key));
         assertEq(pm.maxCostPerOp(), CAP);
@@ -100,13 +102,17 @@ contract Tok1bVerifyingPaymasterTest is Test {
 
     function test_constructorRefusesZeroOwnerFactoryKeyOrCap() public {
         vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
-        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), address(0), keccak256(key), CAP);
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), address(0), governance, keccak256(key), CAP);
         vm.expectRevert(InitialAdmin.InitialAdmin_Create2Factory.selector);
-        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), InitialAdmin.CREATE2_FACTORY, keccak256(key), CAP);
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), InitialAdmin.CREATE2_FACTORY, governance, keccak256(key), CAP);
+        vm.expectRevert(InitialAdmin.InitialAdmin_Zero.selector);
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, address(0), keccak256(key), CAP);
+        vm.expectRevert(abi.encodeWithSelector(Tok1bVerifyingPaymaster.RoleOverlap.selector, owner));
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, owner, keccak256(key), CAP);
         vm.expectRevert(Tok1bVerifyingPaymaster.ZeroValue.selector);
-        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, bytes32(0), CAP);
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, governance, bytes32(0), CAP);
         vm.expectRevert(Tok1bVerifyingPaymaster.ZeroValue.selector);
-        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, keccak256(key), 0);
+        new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, governance, keccak256(key), 0);
     }
 
     // ── validation ──
@@ -170,7 +176,7 @@ contract Tok1bVerifyingPaymasterTest is Test {
 
     function test_onlyTheEntryPointValidates() public {
         PackedUserOperation memory op = _signed(0, 0);
-        vm.expectRevert("Sender not EntryPoint");
+        vm.expectRevert(Tok1bVerifyingPaymaster.NotEntryPoint.selector);
         pm.validatePaymasterUserOp(op, bytes32(0), CAP);
     }
 
@@ -188,6 +194,18 @@ contract Tok1bVerifyingPaymasterTest is Test {
         vm.expectRevert();
         pm.withdrawTo(payable(bad), 1);
         vm.stopPrank();
+        // REVIEWER-GEN: the owner PQAccount never moves the deposit or the stake: only governance
+        // (the SbtGovernor, whose every call waits out the governance timelock).
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Tok1bVerifyingPaymaster.NotGovernance.selector, owner));
+        pm.withdrawTo(payable(owner), 1);
+        vm.expectRevert(abi.encodeWithSelector(Tok1bVerifyingPaymaster.NotGovernance.selector, owner));
+        pm.withdrawStake(payable(owner));
+        vm.expectRevert(abi.encodeWithSelector(Tok1bVerifyingPaymaster.NotGovernance.selector, owner));
+        pm.unlockStake();
+        vm.expectRevert(abi.encodeWithSelector(Tok1bVerifyingPaymaster.NotGovernance.selector, owner));
+        pm.setOwner(address(0xBEEF));
+        vm.stopPrank();
         vm.startPrank(owner);
         pm.setSponsorKey(keccak256(SponsorKit.pk(3)));
         pm.setMaxCostPerOp(2 ether);
@@ -202,9 +220,14 @@ contract Tok1bVerifyingPaymasterTest is Test {
         pm.deposit{value: 5 ether}();
         assertEq(pm.getDeposit(), 5 ether);
         assertEq(ep.balanceOf(address(pm)), 5 ether);
-        vm.prank(owner);
+        vm.prank(governance);
         pm.withdrawTo(payable(address(0xC0DE)), 2 ether);
         assertEq(ep.balanceOf(address(pm)), 3 ether);
+        assertEq(address(0xC0DE).balance, 2 ether);
+        // Governance rotates the owner (e.g. after a key-handoff release).
+        vm.prank(governance);
+        pm.setOwner(address(0x0A12));
+        assertEq(pm.owner(), address(0x0A12));
     }
 }
 
@@ -218,13 +241,15 @@ contract PaymasterHandler is Test {
     }
 
     function strangerSets(address who, bytes32 h, uint256 cap, bool p) external {
-        vm.assume(who != owner);
+        vm.assume(who != owner && who != address(0x60F));
         vm.startPrank(who);
         try pm.setSponsorKey(h) {} catch {}
         try pm.setMaxCostPerOp(cap) {} catch {}
         try pm.setPaused(p) {} catch {}
-        try pm.transferOwnership(who) {} catch {}
+        try pm.setOwner(who) {} catch {}
         try pm.withdrawTo(payable(who), 1) {} catch {}
+        try pm.withdrawStake(payable(who)) {} catch {}
+        try pm.unlockStake() {} catch {}
         vm.stopPrank();
     }
 }
@@ -239,7 +264,7 @@ contract Tok1bVerifyingPaymasterInvariant is StdInvariant, Test {
     function setUp() public {
         ep = new EntryPoint();
         hash0 = keccak256(SponsorKit.pk(1));
-        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, hash0, 1 ether);
+        pm = new Tok1bVerifyingPaymaster(IEntryPoint(address(ep)), owner, address(0x60F), hash0, 1 ether);
         vm.deal(address(this), 3 ether);
         pm.deposit{value: 3 ether}();
         PaymasterHandler h = new PaymasterHandler(pm, owner);
