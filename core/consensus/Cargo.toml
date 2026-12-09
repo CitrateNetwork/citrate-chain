@@ -38,6 +38,11 @@ secp256k1 = { version = "0.27", features = ["recovery"] }
 # Audit M-05: zeroize secret material in consensus crypto paths.
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
 
+[features]
+# Test-only hooks (`tok1b_hardening::publish_for_tests`). Enabled only through
+# dev-dependencies of crates that test TOK1B-genesis rules; never in a node build.
+test-hooks = []
+
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
