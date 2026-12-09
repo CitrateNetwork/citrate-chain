@@ -176,6 +176,39 @@ pub const KEEP_LIST: [&str; 31] = [
     "InferenceRouter",
 ];
 
+/// The six V060 contracts that have no ceremony phase yet and are NOT in the SOAK block 0
+/// (lead decision 2026-12-09T09:18Z item 1). They stay on [`KEEP_LIST`], which is the FINAL
+/// profile; the soak profile is [`KEEP_LIST`] without them.
+pub const SOAK_EXCLUDED: [&str; 6] = [
+    "WorkMarket",
+    "FLRoundVerifier",
+    "GuardianCancellerV2",
+    "GuardianRecoveryModuleV2",
+    "OrgBudgets",
+    "WorkAttestations",
+];
+
+/// Which block-0 contract set the ceremony book commits to: its `keep_profile`, `soak` or
+/// `final`, written explicitly by the ceremony and never inferred from what is booked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepProfile {
+    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (25 names).
+    Soak,
+    /// The final genesis: the whole [`KEEP_LIST`] (31 names).
+    Final,
+}
+
+impl KeepProfile {
+    /// The book names this profile allows, in [`KEEP_LIST`] order.
+    pub fn keep_list(self) -> Vec<&'static str> {
+        KEEP_LIST
+            .iter()
+            .copied()
+            .filter(|n| self == KeepProfile::Final || !SOAK_EXCLUDED.contains(n))
+            .collect()
+    }
+}
+
 /// True for a TOK1B genesis config: it carries the protocol-held emission account.
 pub fn is_tok1b_config(cfg: &GenesisConfig) -> bool {
     cfg.accounts
@@ -1596,6 +1629,7 @@ mod tests {
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
         let mut v = json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
+            "keep_profile": "final",
             "buckets": buckets,
             "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
                 "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT,
@@ -3820,6 +3854,105 @@ mod tests {
         let mut r = fixture();
         r["inputs_status"] = json!("rehearsal");
         run(&r, BuildMode::Rehearsal).expect("rehearsal subset");
+    }
+
+    /// [`final_fixture`] cut for the SOAK (lead decision 2026-12-09T09:18Z item 1): the six
+    /// V060 contracts without a ceremony phase are not booked and have no account.
+    fn soak_final_fixture() -> Value {
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        for name in SOAK_EXCLUDED {
+            let at = v["contracts"][name].as_str().expect("booked").to_string();
+            v["contracts"].as_object_mut().expect("c").remove(name);
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .retain(|a| a["address"] != at.as_str());
+        }
+        v
+    }
+
+    #[test]
+    fn the_soak_keep_list_is_the_full_list_without_the_six_v060_contracts() {
+        assert_eq!(SOAK_EXCLUDED.len(), 6);
+        for name in [
+            "FLRoundVerifier",
+            "WorkMarket",
+            "WorkAttestations",
+            "GuardianRecoveryModuleV2",
+            "OrgBudgets",
+            "GuardianCancellerV2",
+        ] {
+            assert!(SOAK_EXCLUDED.contains(&name), "{name} is out of the soak");
+            assert!(KEEP_LIST.contains(&name), "{name} stays in the final list");
+        }
+        let soak = KeepProfile::Soak.keep_list();
+        assert_eq!(soak.len(), 25);
+        assert!(SOAK_EXCLUDED.iter().all(|n| !soak.contains(n)));
+        assert!(soak.iter().all(|n| KEEP_LIST.contains(n)));
+        assert_eq!(KeepProfile::Final.keep_list(), KEEP_LIST.to_vec());
+    }
+
+    #[test]
+    fn the_keep_profile_is_explicit_never_inferred() {
+        let mut v = fixture();
+        v.as_object_mut().expect("o").remove("keep_profile");
+        refused(&v, "keep_profile");
+        for bad in ["", "both", "SOAK", "rehearsal"] {
+            let mut v = fixture();
+            v["keep_profile"] = json!(bad);
+            refused(&v, "keep_profile");
+        }
+        // The rehearsal subset passes under either profile.
+        let mut v = fixture();
+        v["keep_profile"] = json!("soak");
+        config_from_alloc_pinned(&v.to_string(), &pins()).expect("soak subset");
+    }
+
+    #[test]
+    fn a_soak_ceremony_books_exactly_the_soak_list_and_refuses_the_six() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value| {
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Ceremony,
+                Some(TRANSFERS_PASS),
+            )
+        };
+        run(&soak_final_fixture()).expect("the soak list, in Ceremony mode");
+        // The same 25-name book under the FINAL profile is short of the six.
+        let mut v = soak_final_fixture();
+        v["keep_profile"] = json!("final");
+        let e = run(&v).expect_err("final needs all").to_string();
+        assert!(e.contains("is missing"), "{e}");
+        // The full book under the SOAK profile: each of the six is refused, in either mode.
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        let e = run(&v).expect_err("soak refuses the six").to_string();
+        assert!(e.contains("excluded from the soak block 0"), "{e}");
+        for name in SOAK_EXCLUDED {
+            let mut v = soak_final_fixture();
+            let at = format!("0xf1{}{:02x}", "00".repeat(18), name.len());
+            v["contracts"][name] = json!(at.clone());
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+            sort_accounts(&mut v);
+            let e = run(&v).expect_err("excluded").to_string();
+            assert!(
+                e.contains(&format!("{name} is excluded from the soak block 0")),
+                "{e}"
+            );
+            let mut r = v.clone();
+            r["inputs_status"] = json!("rehearsal");
+            let e = config_from_alloc_pinned(&r.to_string(), &pins())
+                .expect_err("excluded in a rehearsal too")
+                .to_string();
+            assert!(e.contains("excluded from the soak block 0"), "{e}");
+        }
     }
 
     #[test]
