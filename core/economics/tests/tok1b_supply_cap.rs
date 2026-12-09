@@ -66,6 +66,8 @@ const EOAS: [[u8; 20]; 3] = [[0xA1; 20], [0xA2; 20], [0xA3; 20]];
 const RECORDER: [u8; 20] = [0xC1; 20];
 const REFUSER: [u8; 20] = [0xC2; 20];
 const FORWARDER: [u8; 20] = [0xC3; 20];
+/// A second accepting recorder: a second beta identity.
+const RECORDER2: [u8; 20] = [0xC4; 20];
 
 fn precompile() -> [u8; 20] {
     let mut p = [0u8; 20];
@@ -129,6 +131,10 @@ fn genesis_executor() -> Executor {
     fwd.extend_from_slice(&POOL);
     fwd.extend_from_slice(&[0x5a, 0xf1, 0x00]);
     e.set_code(&Address(FORWARDER), fwd);
+    e.set_code(
+        &Address(RECORDER2),
+        vec![0x34, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00],
+    );
     e
 }
 
@@ -142,6 +148,7 @@ fn universe() -> Vec<[u8; 20]> {
         RECORDER,
         REFUSER,
         FORWARDER,
+        RECORDER2,
         precompile(),
     ];
     v.extend_from_slice(&EOAS);
@@ -289,12 +296,44 @@ fn check_supply(e: &Executor, at: &str) {
     for a in EOAS {
         assert_eq!(balance(e, a), 0, "{at}: a codeless coinbase was paid");
     }
+    // INV-E9 (owner round 8, D1): no identity's cumulative beta exceeds 0.5% of the beta pool.
+    for a in [RECORDER, RECORDER2, FORWARDER, REFUSER] {
+        assert!(
+            beta_received(e, a) <= beta_cap(),
+            "{at}: identity {a:?} above its beta cap"
+        );
+    }
+}
+
+/// INV-E9: the per-identity cap, 0.5% of the beta pool (generated constants).
+fn beta_cap() -> u128 {
+    citrate_economics::tok1b_split::identity_cap(
+        citrate_economics::tok1b_split::beta_pool().expect("beta pool"),
+    )
+    .expect("cap")
+}
+
+/// The cumulative beta an identity (payee) has received, as the settlement records it.
+fn beta_received(e: &Executor, a: [u8; 20]) -> u128 {
+    e.state_db()
+        .get_storage(&Address(POOL), &ts::beta_received_key(&Address(a)))
+        .and_then(|b| ts::unword(&b))
+        .unwrap_or(0)
+}
+
+/// What an accepting recorder's own code has recorded (slot 0: every grain it received).
+fn recorded(e: &Executor, a: [u8; 20]) -> u128 {
+    e.state_db()
+        .get_storage(&Address(a), &[0u8; 32])
+        .map(|b| U256::from_big_endian(&b).as_u128())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Eoa(usize),
     Recorder,
+    Recorder2,
     Refuser,
     Forwarder,
     Precompile,
@@ -306,6 +345,7 @@ impl Kind {
         match self {
             Self::Eoa(i) => EOAS[i % EOAS.len()],
             Self::Recorder => RECORDER,
+            Self::Recorder2 => RECORDER2,
             Self::Refuser => REFUSER,
             Self::Forwarder => FORWARDER,
             Self::Precompile => precompile(),
@@ -318,6 +358,7 @@ fn kind() -> impl Strategy<Value = Kind> {
     prop_oneof![
         4 => (0usize..3).prop_map(Kind::Eoa),
         3 => Just(Kind::Recorder),
+        2 => Just(Kind::Recorder2),
         1 => Just(Kind::Refuser),
         1 => Just(Kind::Forwarder),
         1 => Just(Kind::Precompile),
@@ -379,6 +420,17 @@ fn run_chain(t0: Option<u64>, chain: &[AcceptingBlock]) {
         settle_mergeset(&e, height, now, &blues, &reds)
             .unwrap_or_else(|err| panic!("block {height} {b:?} rejected: {err:?}"));
         check_supply(&e, &format!("block {height} {b:?}"));
+        if t0.is_none() {
+            // Beta only: everything a recorder ever received is beta.
+            for a in [RECORDER, RECORDER2] {
+                assert!(
+                    recorded(&e, a) <= beta_cap(),
+                    "block {height}: identity {a:?} received {} > cap {}",
+                    recorded(&e, a),
+                    beta_cap()
+                );
+            }
+        }
     }
 }
 
@@ -688,4 +740,58 @@ fn a_compiled_mainnet_t0_before_the_chain_clock_refuses_start_up() {
         .expect_err("refused")
         .to_string();
     assert!(err.contains("D4") && err.contains(&t0.to_string()), "{err}");
+}
+
+/// INV-E9 (owner round 8 turns FL payouts on in the soak; spec review D1): no identity's
+/// cumulative beta exceeds BETA_PER_IDENTITY_CAP_BPS of the beta pool. Two payees share
+/// monthly blocks through the whole beta: each is paid exactly up to its cap, the excess is
+/// not redistributed (it stays in the pool, forfeited), and supply is conserved.
+#[test]
+fn no_identity_receives_more_than_its_beta_cap() {
+    let _l = lock();
+    let _r = Reset;
+    install(None);
+    let e = genesis_executor();
+    for height in 1..=14u64 {
+        settle_mergeset(
+            &e,
+            height,
+            BETA_START + height * month(),
+            &[RECORDER, RECORDER2],
+            &[],
+        )
+        .expect("settles");
+        check_supply(&e, &format!("height {height}"));
+    }
+    for a in [RECORDER, RECORDER2] {
+        assert_eq!(recorded(&e, a), beta_cap(), "paid exactly up to the cap");
+        assert_eq!(balance(&e, a), beta_cap());
+        assert_eq!(beta_received(&e, a), beta_cap());
+    }
+    assert_eq!(slot_value(&e, slot::PAID_OUT), Some(2 * beta_cap()));
+    assert_eq!(balance(&e, POOL), allocation() - 2 * beta_cap());
+    assert!(
+        slot_value(&e, slot::FORFEITED).unwrap_or(0) > 0,
+        "the capped excess stayed in the pool"
+    );
+}
+
+/// The cap counts BETA only (INV-E9): after mainnet T0 the base schedule is paid to an
+/// identity that already holds its whole beta cap.
+#[test]
+fn the_cap_counts_beta_only_and_base_emission_after_t0_is_still_paid() {
+    let _l = lock();
+    let _r = Reset;
+    install(Some(earliest_t0()));
+    let e = genesis_executor();
+    for height in 1..=24u64 {
+        settle_mergeset(&e, height, BETA_START + height * month(), &[RECORDER], &[])
+            .expect("settles");
+        check_supply(&e, &format!("height {height}"));
+    }
+    assert_eq!(beta_received(&e, RECORDER), beta_cap());
+    assert!(
+        recorded(&e, RECORDER) > beta_cap(),
+        "base emission after T0 is paid on top of the capped beta"
+    );
 }
