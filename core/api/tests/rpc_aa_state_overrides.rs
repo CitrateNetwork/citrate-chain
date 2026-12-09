@@ -327,3 +327,45 @@ async fn overrides_are_bounded_and_strict() {
         );
     }
 }
+
+// Found by the real-bundler e2e (2026-12-09, host 2): the bundler decodes every
+// simulation failure from the JSON-RPC error's `data` (geth puts the revert
+// bytes there), and reads UserOp hashes through a deployless `eth_call` (no
+// `to`: the constructor reverts with the result). Without `data` the bundler
+// crashes ("Cannot read properties of undefined (reading 'slice')") instead of
+// reporting the AA error; without a `to`-less call it logs every bundle as a
+// failed handleOps.
+
+/// PUSH4 <word> PUSH1 0 MSTORE PUSH1 4 PUSH1 28 REVERT: reverts with 4 bytes.
+fn revert_with(word: [u8; 4]) -> Vec<u8> {
+    let mut c = vec![0x63];
+    c.extend_from_slice(&word);
+    c.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xfd]);
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revert_carries_its_data_like_geth() {
+    let n = node(revert_with([0xde, 0xad, 0xbe, 0xef]));
+    let call = json!({"from": EOA_HEX, "to": CONTRACT_HEX, "data": "0x01"});
+    for method in ["eth_call", "eth_estimateGas"] {
+        let v = rpc(&n, method, json!([call, "latest"])).await;
+        assert_eq!(v["error"]["data"], "0xdeadbeef", "{method}: {v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eth_call_without_to_simulates_a_creation() {
+    let n = node(vec![0x00]);
+    let init = format!("0x{}", hex::encode(revert_with([0xca, 0xfe, 0xba, 0xbe])));
+    let v = rpc(
+        &n,
+        "eth_call",
+        json!([{"from": EOA_HEX, "data": init}, "latest"]),
+    )
+    .await;
+    assert_eq!(v["error"]["data"], "0xcafebabe", "{v}");
+    // Neither a `to` nor data: nothing to run.
+    let v = rpc(&n, "eth_call", json!([{"from": EOA_HEX}, "latest"])).await;
+    assert!(v["error"].is_object(), "{v}");
+}
