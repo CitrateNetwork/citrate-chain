@@ -63,8 +63,9 @@ contract Tok1bGenesisCheckScript is Script {
     }
 
     /// Every account of the allocation file with a non-zero balance.
-    function fundedFrom(string memory alloc) public pure returns (address[] memory out) {
-        uint256 n = abi.decode(vm.parseJson(alloc, ".accounts.length"), (uint256));
+    function fundedFrom(string memory alloc) public view returns (address[] memory out) {
+        uint256 n;
+        while (vm.keyExistsJson(alloc, string.concat(".accounts[", vm.toString(n), "]"))) ++n;
         address[] memory tmp = new address[](n);
         uint256 m;
         for (uint256 k; k < n; ++k) {

@@ -57,8 +57,10 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     }
 
     /// The committed holder configs from the K3 roster file (public halves only).
-    function holdersFrom(string memory json) public pure returns (Tok1bCeremony.Holder[] memory h) {
-        uint256 n = abi.decode(vm.parseJson(json, ".holders.length"), (uint256));
+    function holdersFrom(string memory json) public view returns (Tok1bCeremony.Holder[] memory h) {
+        // Foundry JSONPath has neither `.length` nor multi-value wildcards: probe the indices.
+        uint256 n;
+        while (vm.keyExistsJson(json, string.concat(".holders[", vm.toString(n), "]"))) ++n;
         require(n > 0, "TOK1B_HOLDERS_JSON: no holders");
         h = new Tok1bCeremony.Holder[](n);
         for (uint256 i; i < n; ++i) {
