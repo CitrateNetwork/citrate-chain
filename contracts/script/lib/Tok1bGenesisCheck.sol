@@ -196,6 +196,7 @@ contract Tok1bGenesisCheck {
         _c(r, address(sbt.membershipVerifier()) == b.membershipVerifier, "sbt.verifier==V2");
         _c(r, i.membershipMode != 0 && sbt.membershipMode() == i.membershipMode, "sbt.membershipMode");
         _c(r, address(ver.rootSource()) == b.attestors, "V2.rootSource==attestors");
+        _c(r, ver.rootGrace() == i.rootGrace && i.rootGrace >= 900, "V2.rootGrace==book");
         _c(r, ver.STARK_VERIFY() == address(0x0131), "V2.0x0131");
         // The two immutables block0_immutables.json takes as observed are pinned here.
         _c(r, ver.sbtScope() == uint256(keccak256(abi.encode("citrate-sbt/v1", block.chainid))), "V2.sbtScope");

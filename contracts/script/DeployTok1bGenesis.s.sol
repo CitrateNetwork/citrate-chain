@@ -33,6 +33,7 @@ import {PQAccount} from "../src/aa/pq/PQAccount.sol";
 ///         TOK1B_HOLDERS_OUT: label -> holder address.
 contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     uint64 internal constant OWNER_BACKSTOP = 1_830_297_599; // 2027-12-31T23:59:59Z
+    uint64 internal constant MIN_ROOT_GRACE = 900; // lead 2026-12-09
 
     string internal constant BACKSTOP_REQUIRED =
         "REQUIRED INPUT: GENESIS_MAINNET_BACKSTOP_TIMESTAMP must be 1830297599 (2027-12-31T23:59:59Z, lead decision 2026-11-30)";
@@ -51,6 +52,12 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         // The attestor itself is the role:InitialAttestor PQAccount, set by the ceremony (D6).
         p.initialAttestors[0] = AttestorRegistry.InitialAttestor(address(0), 1, uint32(cap), uint16(govCap));
         p.rootGrace = uint64(vm.envUint("TOK1B_ROOT_GRACE_SECONDS"));
+        // Lead 2026-12-09: the soak book sets 3600; never under 900 s, never over the verifier's
+        // MAX_ROOT_GRACE (1 day).
+        require(
+            p.rootGrace >= MIN_ROOT_GRACE && p.rootGrace <= 1 days,
+            "TOK1B_ROOT_GRACE_SECONDS: at least 900 s and at most 86400 s (lead 2026-12-09)"
+        );
         p.stakingRewardPeriodSeconds = vm.envUint("TOK1B_STAKING_REWARD_PERIOD_SECONDS");
         p.teamVestingStart = uint64(vm.envUint("TOK1B_TEAM_VESTING_START"));
         // D7: the owner's floor bounds (never in a repo file; the builder reads the same env).
