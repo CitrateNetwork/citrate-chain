@@ -170,8 +170,25 @@ contract Tok1bBlock0IntegrationTest is Test {
     }
 
     /// The genesis-holder shape (owner round 3 + D1, lead 14:12Z): HYBRID 3-of-5, a hybrid pair
-    /// per signer, 3 hybrid guardians 2-of-3, 14-day recovery delay. Test key hashes only.
+    /// per signer, 3 hybrid guardians 2-of-3, 14-day recovery delay; role:InitialAttestor alone
+    /// has ONE hybrid signer pair, threshold 1 (lead 2026-12-09, soak; citrate-pqc#30). Test key
+    /// hashes only.
     function _holderConfig(string memory label) internal pure returns (PQAccount.Config memory c) {
+        c = _fiveConfig(label);
+        if (keccak256(bytes(label)) == keccak256("role:InitialAttestor")) c = _oneSigner(c);
+    }
+
+    /// `c` cut to its first hybrid signer pair, threshold 1 (guardians unchanged).
+    function _oneSigner(PQAccount.Config memory c) internal pure returns (PQAccount.Config memory o) {
+        (bytes32 s0, address c0) = (c.signers[0], c.signerCosigners[0]);
+        o = c; // same memory struct: read the first pair before replacing the arrays
+        o.signers = new bytes32[](1);
+        o.signerCosigners = new address[](1);
+        (o.signers[0], o.signerCosigners[0]) = (s0, c0);
+        o.threshold = 1;
+    }
+
+    function _fiveConfig(string memory label) internal pure returns (PQAccount.Config memory c) {
         c.signers = _sorted(label, "signer", 5);
         c.guardians = _sorted(label, "guardian", 3);
         c.signerCosigners = new address[](5);
@@ -1113,6 +1130,110 @@ contract Tok1bBlock0IntegrationTest is Test {
     function _stand(uint256 i) internal returns (address a) {
         a = address(uint160(0xB00C0000 + i));
         vm.etch(a, hex"00");
+    }
+
+    /// GenesisCheck over a fresh ceremony cut with `p` (the in-memory soak block 0).
+    function _checkCut(Tok1bCeremony.Params memory p) internal returns (Tok1bGenesisCheck.Result memory res) {
+        vm.revertToState(preCeremony);
+        vm.mockCall(ED25519, bytes(""), abi.encode(uint256(1)));
+        vm.mockCall(P256_VERIFIER, bytes(""), abi.encode(uint256(1)));
+        vm.mockCall(MLDSA65, bytes(""), abi.encode(uint256(1)));
+        vm.deal(deployer, GAS_BUDGET + PM_DEPOSIT);
+        vm.startPrank(deployer, deployer);
+        Tok1bCeremony.Run memory r2 = Tok1bCeremony.run(p);
+        if (bytes(r2.failure).length == 0) Tok1bCeremony.relinquish(p);
+        vm.stopPrank();
+        assertEq(r2.failure, "", "the cut completes");
+        vm.etch(ED25519, "");
+        vm.etch(MLDSA65, "");
+        vm.clearMockedCalls();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        res = c.run(
+            Tok1bGenesisCheck.Input({
+                run: r2,
+                holders: p.holders,
+                ceremonyDeployer: deployer,
+                teamVestingStart: VEST_START,
+                latestGm: BACKSTOP,
+                checkBalances: false,
+                funded: new address[](0),
+                floorMin: FLOOR_SENTINEL,
+                floorMax: FLOOR_SENTINEL * 2,
+                membershipMode: 1,
+                paymasterDeposit: PM_DEPOSIT,
+                genesisTimestamp: uint64(block.timestamp),
+                goTime: uint64(block.timestamp) + 1 hours,
+                keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+                bookNames: _bookNames(r2),
+                bookAddrs: _bookAddrs(r2),
+                codeAccounts: _codeAccounts(r2)
+            })
+        );
+    }
+
+    /// Lead decision 2026-12-09 (soak; citrate-pqc#30): role:InitialAttestor is exactly one
+    /// hybrid signer pair (threshold 1) with 2-of-3 hybrid guardians and a 14-day delay; it is
+    /// the AttestorRegistry's registered attestor and holds no SALT. Every other holder is
+    /// 3-of-5; a holder below that is refused by name.
+    function test_09m_theInitialAttestorIsOneHybridSignerAndOnlyIt() public {
+        Tok1bCeremony.Params memory p = _params();
+        Tok1bGenesisCheck.Result memory res = _checkCut(p);
+        assertEq(res.failed, "", "the soak cut: attestor 1-of-1, every other holder 3-of-5");
+        assertGe(res.checks, 153 + 16 + 3, "a shape check per holder (16) + the attestor checks (3)");
+        // The attestor at 3-of-5: refused (its shape is exact).
+        p = _params();
+        p.holders[7].config = _fiveConfig("role:InitialAttestor");
+        res = _checkCut(p);
+        assertTrue(vm.contains(res.failed, "holder.role:InitialAttestor.shape"), res.failed);
+        assertTrue(vm.contains(res.failed, "attestor.config"), res.failed);
+        // Any other holder below 3-of-5: refused by name.
+        uint256[4] memory others = [uint256(0), 4, 8, 15]; // RESERVE_A, role:Guardian, role:PaymasterOwner, producer:6
+        for (uint256 k; k < others.length; ++k) {
+            p = _params();
+            p.holders[others[k]].config = _oneSigner(p.holders[others[k]].config);
+            res = _checkCut(p);
+            assertTrue(
+                vm.contains(res.failed, string.concat("holder.", p.holders[others[k]].label, ".shape")), res.failed
+            );
+        }
+        p = _params();
+        p.holders[5].config.threshold = 2; // role:Emergency 2-of-5
+        res = _checkCut(p);
+        assertTrue(vm.contains(res.failed, "holder.role:Emergency.shape"), res.failed);
+    }
+
+    /// The attestor holds no SALT and is the registry's active KYC-individual attestor.
+    function test_09n_theInitialAttestorIsRegisteredAndUnfunded() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: false,
+            funded: new address[](0),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours,
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
+        });
+        assertEq(c.run(i).failed, "");
+        address a = run.holders[7];
+        vm.deal(a, 1);
+        assertTrue(vm.contains(c.run(i).failed, "attestor.noSalt"), "a funded attestor is refused");
+        vm.deal(a, 0);
+        vm.mockCall(run.attestors, abi.encodeCall(AttestorRegistry.isActive, (a)), abi.encode(false));
+        assertTrue(vm.contains(c.run(i).failed, "attestor.registered"), "an inactive attestor is refused");
     }
 
     /// The ceremony book's names and addresses (the TOK1B phase + the deployable V060 phase).
