@@ -385,6 +385,11 @@ fn config_from_alloc_pinned(
                     "paymaster deposit: zero (the block-0 paymaster is funded)",
                 ));
             }
+            if d > U256::from(crate::tok1b_block0::PAYMASTER_DEPOSIT_MAX_GRAINS) {
+                return Err(invalid(
+                    "paymaster deposit: above the cap PAYMASTER_DEPOSIT_MAX_GRAINS (1,000,000 SALT)",
+                ));
+            }
             let ep_acct = accounts
                 .iter()
                 .find(|a| a.address == ep)
@@ -4290,7 +4295,11 @@ mod tests {
         let cap = crate::tok1b_block0::PAYMASTER_DEPOSIT_MAX_GRAINS;
         assert_eq!(cap, 1_000_000u128 * 10u128.pow(18), "0.1% of the supply");
         build(&with_paymaster(cap)).expect("at the cap");
-        assert!(err(&with_paymaster(cap + 1)).contains("above the cap"), "{}", err(&with_paymaster(cap + 1)));
+        assert!(
+            err(&with_paymaster(cap + 1)).contains("above the cap"),
+            "{}",
+            err(&with_paymaster(cap + 1))
+        );
     }
 
     // ── GENESIS-NODE T-1 (lead 2026-12-09): block 0's timestamp comes from the book ──

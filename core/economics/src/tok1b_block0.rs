@@ -357,6 +357,11 @@ pub const ROLE_LABELS: [&str; 5] = [
     "role:PaymasterOwner",
 ];
 
+/// The most TREASURY may put in the paymaster's genesis deposit (REVIEWER-GEN, 2026-12-09: an
+/// explicit, bounded ceremony-book input): 1,000,000 SALT, 0.1% of the supply. The same cap is
+/// `Tok1bCeremony.PAYMASTER_DEPOSIT_MAX` and a GenesisCheck item.
+pub const PAYMASTER_DEPOSIT_MAX_GRAINS: u128 = 1_000_000_000_000_000_000_000_000;
+
 /// Book name of the verifying paymaster (owner round 7 item 8b).
 pub const BOOK_PAYMASTER: &str = "Paymaster";
 
