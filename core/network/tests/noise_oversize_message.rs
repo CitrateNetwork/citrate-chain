@@ -71,51 +71,83 @@ async fn connect(a: &Node, b: &Node) {
     }
 }
 
-/// RED before the fix: the oversized message made the writer `break`, so the
-/// marker sent after it never arrived and the peer was removed.
+/// Protocol 1.4: a message over one Noise message is fragmented and reassembled,
+/// in order, and the connection carries on (r1007 1552 wedge: before 1.4 it was dropped;
+/// before that fix it tore the connection down).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversized_message_is_dropped_and_the_connection_survives() {
+async fn an_oversized_message_is_fragmented_and_arrives_in_order() {
     let a = node().await;
     let mut b = node().await;
     connect(&a, &b).await;
 
-    // 2,200 hashes serialize to ~70 KB: over the 65,519-byte Noise plaintext
-    // cap and under the 1 MiB frame cap, the same shape as the 74,543-byte
-    // height-1553 reply.
-    let oversized = NetworkMessage::GetTransactions {
-        hashes: vec![Hash::new([9; 32]); 2_200],
-    };
-    assert!(
-        bincode::serialized_size(&oversized).expect("size") > 65_535 - 16,
-        "the test message must exceed the Noise plaintext cap"
-    );
-    let marker = NetworkMessage::GetTransactions {
-        hashes: vec![Hash::new([1; 32])],
-    };
+    // ~70 KB (the height-1553 shape) and ~576 KB (a STARK membership mint's size class),
+    // both under the 1 MiB reassembly cap.
+    let sizes = [2_200usize, 18_000];
     let to_b = a.pm.get_peer(&b.id).expect("b connected to a");
-    to_b.send(oversized).await.expect("queue oversized");
-    to_b.send(marker).await.expect("queue marker");
+    for n in sizes {
+        let m = NetworkMessage::GetTransactions {
+            hashes: vec![Hash::new([9; 32]); n],
+        };
+        assert!(bincode::serialized_size(&m).expect("size") > 65_535 - 16);
+        to_b.send(m).await.expect("queue oversized");
+    }
+    to_b.send(NetworkMessage::GetTransactions {
+        hashes: vec![Hash::new([1; 32])],
+    })
+    .await
+    .expect("queue marker");
 
-    let got = tokio::time::timeout(Duration::from_secs(10), async {
+    let got = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut lens = vec![];
         while let Some((from, msg)) = b.incoming.recv().await {
+            assert_eq!(from, a.id);
             if let NetworkMessage::GetTransactions { hashes } = msg {
-                return Some((from, hashes));
+                lens.push(hashes.len());
+                if lens.len() == 3 {
+                    return lens;
+                }
+            }
+        }
+        lens
+    })
+    .await
+    .expect("the fragmented messages did not all arrive");
+    assert_eq!(
+        got,
+        vec![2_200, 18_000, 1],
+        "both oversized messages, then the marker, in order"
+    );
+    assert!(a.pm.get_peer(&b.id).is_some(), "connection kept");
+}
+
+/// Over the 1 MiB reassembly cap a message is still dropped, and the connection survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_over_the_reassembly_cap_is_dropped_and_the_connection_survives() {
+    let a = node().await;
+    let mut b = node().await;
+    connect(&a, &b).await;
+    let too_big = NetworkMessage::GetTransactions {
+        hashes: vec![Hash::new([9; 32]); 33_000],
+    };
+    assert!(bincode::serialized_size(&too_big).expect("size") > 1024 * 1024);
+    let to_b = a.pm.get_peer(&b.id).expect("b connected to a");
+    to_b.send(too_big).await.expect("queue oversized");
+    to_b.send(NetworkMessage::GetTransactions {
+        hashes: vec![Hash::new([1; 32])],
+    })
+    .await
+    .expect("queue marker");
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some((_, msg)) = b.incoming.recv().await {
+            if let NetworkMessage::GetTransactions { hashes } = msg {
+                return Some(hashes);
             }
         }
         None
     })
     .await
-    .expect("the message after the oversized one never arrived: the connection was torn down")
-    .expect("incoming channel open");
-
-    assert_eq!(got.0, a.id, "delivered from a");
-    assert_eq!(
-        got.1,
-        vec![Hash::new([1; 32])],
-        "only the marker arrives; the oversized message is dropped, not split"
-    );
-    assert!(
-        a.pm.get_peer(&b.id).is_some(),
-        "a must keep b connected after dropping one oversized message"
-    );
+    .expect("the marker never arrived")
+    .expect("incoming open");
+    assert_eq!(got, vec![Hash::new([1; 32])]);
+    assert!(a.pm.get_peer(&b.id).is_some());
 }
