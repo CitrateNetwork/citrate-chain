@@ -464,9 +464,6 @@ enum GenesisCommands {
         /// A prior-genesis nonce-floor snapshot (repeat for each earlier 40204 genesis).
         #[arg(long, required = true)]
         prior: Vec<PathBuf>,
-        /// Block 0's timestamp (unix seconds), chosen by the ceremony.
-        #[arg(long)]
-        genesis_timestamp: u64,
         /// `rehearsal` (allocation inputs_status = rehearsal; block 0 carries the rehearsal
         /// note) or `ceremony` (final).
         #[arg(long, value_enum)]
@@ -870,7 +867,6 @@ async fn node_main() -> Result<()> {
                     genesis_check,
                     transfers_result,
                     prior,
-                    genesis_timestamp,
                     mode,
                 },
         }) => {
@@ -883,7 +879,6 @@ async fn node_main() -> Result<()> {
                 genesis_check,
                 transfers_result,
                 prior,
-                genesis_timestamp,
                 producer: None,
             };
             let built = tok1b_genesis::build(&src, mode)?;

@@ -401,6 +401,7 @@ mod tests {
             genesis_hash_recorder: [0x42; 20],
             pq_account_factory: [0x43; 20],
             entry_point: [0x44; 20],
+            membership_mint: [0x45; 20],
         };
         let want = SystemTable {
             pq_account_factory: [0x43; 20],

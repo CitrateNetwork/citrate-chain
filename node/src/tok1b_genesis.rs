@@ -67,8 +67,6 @@ pub struct Tok1bRehearsalConfig {
     /// Final-head nonce-floor snapshots of every earlier 40204 genesis
     /// (`tok1b-nonce-floor-snapshot/1`); at least one.
     pub prior: Vec<PathBuf>,
-    /// Block 0's timestamp (unix seconds), chosen by the ceremony.
-    pub genesis_timestamp: u64,
     /// The label of this producer's coinbase PQAccount in the ceremony book (`pq_accounts`,
     /// owner round 7 item 8a). A producing rehearsal node takes its coinbase from the book,
     /// never from `[mining] coinbase` (which may only repeat it).
@@ -137,6 +135,7 @@ impl BuiltTok1bGenesis {
             genesis_hash_recorder: self.tables.genesis_hash_recorder,
             pq_account_factory: self.tables.factory,
             entry_point: self.tables.entry_point,
+            membership_mint: self.tables.membership_mint,
         }
     }
 }
@@ -177,17 +176,18 @@ pub fn build_with_inputs(
         .collect::<Result<Vec<_>>>()?;
     let config = tok1b::build_genesis(&alloc, &prior, inputs, mode, Some(&transfers), Some(&check))
         .map_err(|e| anyhow!("TOK1B builder refused the allocation: {e}"))?;
-    if src.genesis_timestamp == 0 {
-        bail!("the TOK1B genesis timestamp must be set (unix seconds, chosen by the ceremony)");
-    }
-    let ceremony_block = block0(&config, src.genesis_timestamp)?;
+    // Block 0's timestamp is the book's `genesis_timestamp` (the builder checks it is set, at or
+    // before go time and not before any deployedAt; #561 a92f06f9, GENESIS-NODE T-1).
+    let genesis_timestamp = tok1b::genesis_timestamp(&alloc)
+        .map_err(|e| anyhow!("TOK1B genesis timestamp: {e}"))?;
+    let ceremony_block = block0(&config, genesis_timestamp)?;
     let ceremony_equivalent_hash = *ceremony_block.header.block_hash.as_bytes();
     // A rehearsal block 0 carries the rehearsal note, so its hash is never the ceremony's.
     let (config, block) = match mode {
         BuildMode::Ceremony => (config, ceremony_block),
         BuildMode::Rehearsal => {
             let marked = with_rehearsal_note(config)?;
-            let b = block0(&marked, src.genesis_timestamp)?;
+            let b = block0(&marked, genesis_timestamp)?;
             (marked, b)
         }
     };
@@ -205,7 +205,7 @@ pub fn build_with_inputs(
         );
     }
     Ok(BuiltTok1bGenesis {
-        timestamp: src.genesis_timestamp,
+        timestamp: genesis_timestamp,
         genesis_hash,
         state_root: *block.state_root.as_bytes(),
         config,
@@ -518,7 +518,6 @@ mod tests {
             genesis_check: "check.result".into(),
             transfers_result: "transfers.result".into(),
             prior: vec!["prior.json".into()],
-            genesis_timestamp: 1_830_297_600,
             producer: None,
         }
     }
@@ -559,13 +558,15 @@ mod tests {
             genesis_check = "c.result"
             transfers_result = "t.result"
             prior = ["p.json"]
-            genesis_timestamp = 1830297600
         "#;
         let s: Tok1bRehearsalConfig = toml::from_str(ok).expect("full section");
-        assert_eq!(s.genesis_timestamp, 1_830_297_600);
-        assert!(toml::from_str::<Tok1bRehearsalConfig>(
-            &ok.replace("genesis_timestamp = 1830297600", "")
-        )
+        assert_eq!(s.prior.len(), 1);
+        assert!(toml::from_str::<Tok1bRehearsalConfig>(&ok.replace("prior = [\"p.json\"]", ""))
+            .is_err());
+        // Block 0's timestamp comes from the book, never from the node config.
+        assert!(toml::from_str::<Tok1bRehearsalConfig>(&format!(
+            "{ok}\ngenesis_timestamp = 1830297600"
+        ))
         .is_err());
         assert!(toml::from_str::<Tok1bRehearsalConfig>(&format!("{ok}\nextra = 1")).is_err());
     }
@@ -593,7 +594,6 @@ mod tests {
                     .to_string()
                     .as_str(),
             )],
-            genesis_timestamp: 1,
             producer: None,
         };
         // Test values (not the ceremony's): one sentinel for both floor bounds (no real bound
@@ -797,6 +797,24 @@ mod tests {
         assert_eq!(
             citrate_consensus::hardening::rules_for_genesis(40204, &hash),
             Some(citrate_consensus::hardening::TOK1B_ACTIVATIONS)
+        );
+        // STARK mode 1 (owner round 8): the tx-size rule's per-genesis rows (chain#627) resolve
+        // the registered rehearsal once the node publishes the TOK1B hardening for it.
+        assert!(citrate_consensus::tok1b_hardening::init_for_genesis(
+            40204,
+            Some(&hash)
+        ));
+        assert_eq!(
+            citrate_consensus::tok1b_hardening::rehearsal_membership_mint(),
+            Some([0x45; 20])
+        );
+        assert_eq!(
+            citrate_consensus::tok1b_hardening::rehearsal_entry_point(),
+            Some([0x44; 20])
+        );
+        assert_eq!(
+            citrate_consensus::tok1b_hardening::genesis_hash_recorder(),
+            Some([0x42; 20])
         );
         println!("TOK1B rehearsal parity ok 0x{}", hex::encode(hash));
     }

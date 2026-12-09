@@ -107,6 +107,10 @@ pub struct RehearsalGenesis {
     pub pq_account_factory: [u8; 20],
     /// The block-0 ERC-4337 EntryPoint (bootstrap-EOA system table).
     pub entry_point: [u8; 20],
+    /// The block-0 membership mint contract (MemberSBTv2; the `TOK1B_MEMBERSHIP_MINT` row the
+    /// tx-size rule exempts, chain#627). STARK mode 1 member mints arrive wrapped in
+    /// `EntryPoint.handleOps`, so the tx-size rule reads both this and [`Self::entry_point`].
+    pub membership_mint: [u8; 20],
 }
 
 static REHEARSAL: OnceLock<RehearsalGenesis> = OnceLock::new();
@@ -148,6 +152,7 @@ pub fn check_rehearsal(r: &RehearsalGenesis) -> Result<(), String> {
         ),
         ("PQAccountFactory", r.pq_account_factory),
         ("EntryPoint", r.entry_point),
+        ("membership mint (MemberSBTv2)", r.membership_mint),
     ] {
         if a == [0u8; 20] {
             return Err(format!(
@@ -202,6 +207,26 @@ pub fn rehearsal_in(
 /// The registered rehearsal for `(chain_id, genesis)`, if this process registered one for it.
 pub fn rehearsal_for(chain_id: u64, genesis: Option<&[u8; 32]>) -> Option<RehearsalGenesis> {
     rehearsal_in(registered_rehearsal().as_ref(), chain_id, genesis)
+}
+
+/// The membership mint of the rehearsal TOK1B genesis this process is running (registered and
+/// published active by [`init_for_genesis`]), else `None`. The per-genesis rows that are compiled
+/// constants elsewhere (chain#627 `tx_size::TOK1B_MEMBERSHIP_MINT` / `TOK1B_ENTRY_POINT`) fall back
+/// to these so a rehearsal devnet runs the same STARK mint size rule as the cut.
+pub fn rehearsal_membership_mint() -> Option<[u8; 20]> {
+    if !active() {
+        return None;
+    }
+    registered_rehearsal().map(|r| r.membership_mint)
+}
+
+/// The EntryPoint of the rehearsal TOK1B genesis this process is running (see
+/// [`rehearsal_membership_mint`]).
+pub fn rehearsal_entry_point() -> Option<[u8; 20]> {
+    if !active() {
+        return None;
+    }
+    registered_rehearsal().map(|r| r.entry_point)
 }
 
 /// The ValidatorRegistryV2 whose genesis hash a node on `(chain_id, genesis)` records: the
@@ -332,6 +357,7 @@ mod tests {
             genesis_hash_recorder: [0x42; 20],
             pq_account_factory: [0x43; 20],
             entry_point: [0x44; 20],
+            membership_mint: [0x45; 20],
         }
     }
 
@@ -373,6 +399,9 @@ mod tests {
         let mut zero_ep = rehearsal([0x5a; 32]);
         zero_ep.entry_point = [0; 20];
         assert!(check_rehearsal(&zero_ep).is_err());
+        let mut zero_mint = rehearsal([0x5a; 32]);
+        zero_mint.membership_mint = [0; 20];
+        assert!(check_rehearsal(&zero_mint).is_err());
         assert_eq!(check_rehearsal(&rehearsal([0x5a; 32])), Ok(()));
     }
 
@@ -398,6 +427,8 @@ mod tests {
     #[test]
     fn no_rehearsal_is_registered_by_default() {
         assert_eq!(registered_rehearsal(), None);
+        assert_eq!(rehearsal_membership_mint(), None);
+        assert_eq!(rehearsal_entry_point(), None);
         assert!(!is_tok1b_genesis(40204, Some(&[0x5a; 32])));
         assert_eq!(resolve_recorder(40204, Some(&[0x5a; 32])), None);
     }

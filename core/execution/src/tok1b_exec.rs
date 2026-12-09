@@ -103,6 +103,7 @@ mod tests {
             genesis_hash_recorder: [0x42; 20],
             pq_account_factory: [0x43; 20],
             entry_point: [0x44; 20],
+            membership_mint: [0x45; 20],
         };
         assert!(rule_for_genesis_with(Some(&r), 40204, Some(&[0x5a; 32])));
         assert!(!rule_for_genesis_with(Some(&r), 40204, Some(&[0x5b; 32])));
