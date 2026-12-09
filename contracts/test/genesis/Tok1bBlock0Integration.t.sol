@@ -1440,6 +1440,31 @@ contract Tok1bBlock0IntegrationTest is Test {
         }
     }
 
+    /// The GenesisCheck script reads EVERY ceremony address back from the book it checks: the 19
+    /// core names, the Paymaster and all V060 / owner-round-8 names. One it does not read stays
+    /// zero and fails `book.<name>` on the devnet (the 2026-12-09 re-cut dry run: the 11 round-8
+    /// names were never read, so the on-devnet check could not pass).
+    function test_10n_theCheckScriptReadsEveryBookAddress() public {
+        if (!_ready()) return;
+        string memory book = new DeployTok1bGenesis().bookJson(deployer, run, Tok1bBlock0Book.PROFILE_SOAK);
+        Tok1bCeremony.Run memory r = new Tok1bGenesisCheckScript().runFrom(book);
+        string[19] memory n = Tok1bCeremony.names();
+        address[19] memory want = Tok1bCeremony.addresses(run);
+        address[19] memory got = Tok1bCeremony.addresses(r);
+        for (uint256 k; k < n.length; ++k) {
+            assertEq(got[k], want[k], n[k]);
+        }
+        string[] memory vn = Tok1bCeremony.v060Names();
+        address[] memory vw = Tok1bCeremony.v060Addresses(run);
+        address[] memory vg = Tok1bCeremony.v060Addresses(r);
+        assertEq(vg.length, vw.length);
+        for (uint256 k; k < vn.length; ++k) {
+            assertTrue(vw[k] != address(0), vn[k]);
+            assertEq(vg[k], vw[k], vn[k]);
+        }
+        assertEq(r.paymaster, run.paymaster, "Paymaster");
+    }
+
     /// GenesisCheck asserts the book equals the profile's list (owner round 8: the full list in the
     /// soak too), that no code account lies outside the book, the committed PQAccounts and the
     /// Arachnid factory, and the profile itself.

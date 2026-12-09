@@ -25,11 +25,9 @@ contract Tok1bGenesisCheckScript is Script {
         return vm.parseJsonAddress(book, string.concat(".contracts.", name));
     }
 
-    function input() public returns (Tok1bGenesisCheck.Input memory i) {
-        string memory book = vm.readFile(vm.envString("TOK1B_BOOK"));
-        string memory holdersOut = vm.readFile(vm.envString("TOK1B_HOLDERS_OUT"));
-        i.holders = new DeployTok1bGenesis().holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
-        Tok1bCeremony.Run memory r;
+    /// Every ceremony address the check reads, from the book (holders excluded: they come from
+    /// TOK1B_HOLDERS_OUT in `input`).
+    function runFrom(string memory book) public pure returns (Tok1bCeremony.Run memory r) {
         r.attestors = _book(book, "AttestorRegistry");
         r.membershipVerifier = _book(book, "CitrateMembershipVerifierV2");
         r.validatorRegistry = _book(book, "ValidatorRegistryV2");
@@ -58,6 +56,13 @@ contract Tok1bGenesisCheckScript is Script {
             _book(book, "SenderCreator") == Tok1bCeremony.senderCreatorOf(r.entryPoint),
             "book: SenderCreator is not CREATE(EntryPoint, 1)"
         );
+    }
+
+    function input() public returns (Tok1bGenesisCheck.Input memory i) {
+        string memory book = vm.readFile(vm.envString("TOK1B_BOOK"));
+        string memory holdersOut = vm.readFile(vm.envString("TOK1B_HOLDERS_OUT"));
+        i.holders = new DeployTok1bGenesis().holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
+        Tok1bCeremony.Run memory r = runFrom(book);
         r.holders = new address[](i.holders.length);
         for (uint256 k; k < i.holders.length; ++k) {
             r.holders[k] = vm.parseJsonAddress(holdersOut, string.concat('.["', i.holders[k].label, '"]'));
