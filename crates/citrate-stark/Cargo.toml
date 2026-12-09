@@ -8,6 +8,10 @@ description = "B21: hash-based STARK proofs for Citrate (Plonky3 uni-stark, Koal
 
 [features]
 default = []
+# Mutation harness only (scripts/ci/stark_mutation.sh): lets the membership AIR drop one
+# constraint by id (env CITRATE_STARK_MUTANT or MembershipAir::without_constraint).
+# Never enabled by a production crate; the plonky3-vendor CI job checks the node tree.
+mutation = []
 # Multi-threaded proving (prover side only; the node verifier stays single-threaded).
 parallel = [
     "p3-maybe-rayon/parallel",
@@ -42,3 +46,8 @@ postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 tiny-keccak = { version = "2.0.2", features = ["sha3", "keccak"] }
 
 [dev-dependencies]
+
+[[test]]
+name = "mutation_sanity"
+path = "tests/mutation_sanity.rs"
+required-features = ["mutation"]
