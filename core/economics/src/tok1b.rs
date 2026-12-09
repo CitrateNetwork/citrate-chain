@@ -1206,7 +1206,11 @@ mod tests {
             if v["contracts"].get(name).is_some() {
                 continue;
             }
-            let at = format!("0xf0{}{i:02x}", "00".repeat(18));
+            let at = if name == "SenderCreator" {
+                h(&crate::tok1b_block0::create_address(&addr20(ENTRY_POINT_AT), 1))
+            } else {
+                format!("0xf0{}{i:02x}", "00".repeat(18))
+            };
             v["contracts"][name] = json!(at.clone());
             v["accounts"]
                 .as_array_mut()
@@ -3594,11 +3598,77 @@ mod tests {
         assert_eq!(crate::tok1b_validators::PK_LENGTH_MARKER, 2 * 1952 + 1);
     }
 
+    // ── lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator, and no other child ──
+
+    fn with_code_at(mut v: Value, at: &str) -> Value {
+        v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+        sort_accounts(&mut v);
+        v
+    }
+
+    #[test]
+    fn the_sender_creator_is_booked_at_the_entry_points_first_create_address() {
+        let ep = addr20(ENTRY_POINT_AT);
+        let sc = h(&crate::tok1b_block0::create_address(&ep, 1));
+        // keccak256(rlp([sender, nonce]))[12..]: the EVM CREATE rule (vectors below).
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        build(&v).expect("SenderCreator at CREATE(EntryPoint, 1), pinned");
+        // Booked anywhere else: refused.
+        let other = h(&crate::tok1b_block0::create_address(&ep, 2));
+        let mut v = with_code_at(fixture(), &other);
+        v["contracts"]["SenderCreator"] = json!(other);
+        refused(&v, "SenderCreator: not the EntryPoint's first CREATE child");
+        // Booked without an EntryPoint: refused.
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        v["contracts"].as_object_mut().expect("c").remove("EntryPoint");
+        acct_mut(&mut v, ENTRY_POINT_AT)["code"] = json!(null);
+        assert!(err(&v).contains("SenderCreator"), "{}", err(&v));
+        // Its runtime is pinned like every book contract.
+        let mut v = with_code_at(fixture(), &sc);
+        v["contracts"]["SenderCreator"] = json!(sc);
+        acct_mut(&mut v, &sc)["code"] = json!("0x6081");
+        refused(&v, "SenderCreator: runtime code does not match");
+    }
+
+    #[test]
+    fn create_address_matches_known_vectors() {
+        use crate::tok1b_block0::create_address;
+        // The classic CREATE vectors (sender 0x6ac7ea33..., nonces 0 and 1) and the canonical
+        // ERC-4337 v0.7 deployment: EntryPoint 0x0000000071727De22E5E9d8BAf0edAc6f37da032
+        // created its SenderCreator at nonce 1.
+        let s = addr20("0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0");
+        assert_eq!(h(&create_address(&s, 0)), "0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d");
+        assert_eq!(h(&create_address(&s, 1)), "0x343c43a37d37dff08ae8c4a11544c718abb4fcf8");
+        let ep = addr20("0x0000000071727de22e5e9d8baf0edac6f37da032");
+        assert_eq!(h(&create_address(&ep, 1)), "0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c");
+    }
+
+    #[test]
+    fn any_other_unbooked_child_is_still_refused() {
+        let ep = addr20(ENTRY_POINT_AT);
+        // The EntryPoint's second CREATE child, the factory's, a protocol contract's: never
+        // admitted by a generic child rule.
+        for (parent, n) in [(ep, 2u8), (ep, 1), (FACTORY_AT, 1), (addr20(TREASURY_AT), 1)] {
+            let at = h(&crate::tok1b_block0::create_address(&parent, n));
+            refused(
+                &with_code_at(fixture(), &at),
+                "code that is neither a bucket holder, a keep-list book entry nor the Arachnid factory",
+            );
+        }
+    }
+
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 29);
+        assert_eq!(KEEP_LIST.len(), 30);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 29, "no name twice");
+        assert_eq!(unique.len(), 30, "no name twice");
+        // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
+        assert!(KEEP_LIST.contains(&"SenderCreator"));
         // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.
         assert!(KEEP_LIST.contains(&"TeamVesting"));
         // B21 G1/G2 and B22: the STARK verifier and the PQ account set are in, Semaphore is out.
