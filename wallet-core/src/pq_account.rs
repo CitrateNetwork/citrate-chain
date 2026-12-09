@@ -294,6 +294,36 @@ impl AccountConfig {
         Ok(())
     }
 
+    /// [`Self::validate_genesis_holder`] for the holder committed under book label `label`.
+    /// Lead decision 2026-12-09 (soak; citrate-pqc#30): the label
+    /// [`GENESIS_SINGLE_SIGNER_LABEL`] (`role:InitialAttestor`, the identity service's SBT
+    /// attestor key) is exactly ONE hybrid signer pair, threshold 1, with the same 3 hybrid
+    /// guardians (threshold >= 2) and 14-day timelock. Every other label is the 3-of-5 shape.
+    pub fn validate_genesis_holder_for(&self, label: &str) -> Result<(), WalletError> {
+        if label != GENESIS_SINGLE_SIGNER_LABEL {
+            return self.validate_genesis_holder();
+        }
+        self.validate()?;
+        let bad = |what: &str| {
+            Err(WalletError::KeyGeneration(format!(
+                "not a genesis holder config: {what}"
+            )))
+        };
+        if self.mode != Mode::Hybrid {
+            return bad("mode must be HYBRID");
+        }
+        if self.signers.len() != 1 || self.threshold != 1 {
+            return bad("role:InitialAttestor must be 1 hybrid signer (threshold 1)");
+        }
+        if self.guardians.len() != 3 || self.guardian_threshold < 2 {
+            return bad("needs 3 hybrid guardians, threshold >= 2");
+        }
+        if self.recovery_delay != 14 * 86_400 {
+            return bad("recovery timelock must be 14 days");
+        }
+        Ok(())
+    }
+
     /// The same rules as `PQAccount._validateConfig`, with the same codes, so
     /// the wallet refuses a config before it costs gas.
     pub fn validate(&self) -> Result<(), WalletError> {
@@ -874,6 +904,29 @@ pub struct GenesisHolder<'a> {
     pub user_salt: [u8; 32],
 }
 
+/// The one genesis-holder book label allowed a single hybrid signer pair (threshold 1).
+pub const GENESIS_SINGLE_SIGNER_LABEL: &str = "role:InitialAttestor";
+
+/// [`check_genesis_holder`] for the holder committed under book label `label`: the same
+/// checks, with the config shape of [`AccountConfig::validate_genesis_holder_for`].
+pub fn check_genesis_holder_for_label(
+    factory: &[u8; 20],
+    implementation: &[u8; 20],
+    implementation_code: &[u8],
+    pinned_implementation_code_hash: &[u8; 32],
+    holder: &GenesisHolder<'_>,
+    label: &str,
+) -> Result<(), WalletError> {
+    holder.config.validate_genesis_holder_for(label)?;
+    check_holder_body(
+        factory,
+        implementation,
+        implementation_code,
+        pinned_implementation_code_hash,
+        holder,
+    )
+}
+
 /// GenesisCheck PQ-HOLDERS for one holder (owner round 3 + D1, REVIEWER-2 on #541):
 /// the implementation's runtime code hashes to the pinned value, the holder address is
 /// exactly the factory's CREATE2 address for its committed config and salt, the first 44
@@ -888,11 +941,28 @@ pub fn check_genesis_holder(
     pinned_implementation_code_hash: &[u8; 32],
     holder: &GenesisHolder<'_>,
 ) -> Result<(), WalletError> {
+    holder.config.validate_genesis_holder()?;
+    check_holder_body(
+        factory,
+        implementation,
+        implementation_code,
+        pinned_implementation_code_hash,
+        holder,
+    )
+}
+
+/// Everything [`check_genesis_holder`] checks except the config shape.
+fn check_holder_body(
+    factory: &[u8; 20],
+    implementation: &[u8; 20],
+    implementation_code: &[u8],
+    pinned_implementation_code_hash: &[u8; 32],
+    holder: &GenesisHolder<'_>,
+) -> Result<(), WalletError> {
     let bad = |what: String| Err(WalletError::KeyGeneration(format!("PQ-HOLDERS: {what}")));
     if keccak(implementation_code) != *pinned_implementation_code_hash {
         return bad("PQAccount implementation code hash does not match the pin".into());
     }
-    holder.config.validate_genesis_holder()?;
     let want = predict_account_address(factory, implementation, holder.config, &holder.user_salt);
     if want != holder.address {
         return bad(format!(

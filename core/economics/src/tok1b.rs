@@ -1526,6 +1526,28 @@ mod tests {
         .normalized()
     }
 
+    /// `holder_config` cut to ONE hybrid signer pair, threshold 1 (guardians unchanged).
+    fn one_signer_config(label: &str, i: u8) -> AccountConfig {
+        let c = holder_config(label, i);
+        AccountConfig {
+            signers: vec![c.signers[0]],
+            signer_cosigners: vec![c.signer_cosigners[0]],
+            threshold: 1,
+            ..c
+        }
+        .normalized()
+    }
+
+    /// The soak config of a role or producer label (lead decision 2026-12-09, citrate-pqc#30):
+    /// `role:InitialAttestor` has one hybrid signer pair; every other label is 3-of-5.
+    fn role_config(label: &str, i: u8) -> AccountConfig {
+        if label == "role:InitialAttestor" {
+            one_signer_config(label, i)
+        } else {
+            holder_config(label, i)
+        }
+    }
+
     fn book_config(c: &AccountConfig) -> Value {
         json!({
             "signers": c.signers.iter().map(|x| h(x)).collect::<Vec<_>>(),
@@ -1592,7 +1614,7 @@ mod tests {
                 .chain(crate::tok1b_block0::PRODUCER_LABELS.iter())
                 .copied(),
         ) {
-            let rcfg = holder_config(label, k);
+            let rcfg = role_config(label, k);
             let (at, entry) = holder(label, &rcfg);
             pq.insert(h(&at), entry);
             accounts.push(json!({"address": h(&at), "balance": "0x0", "nonce": 1,
@@ -2212,6 +2234,61 @@ mod tests {
         a["address"] = json!(h(&at));
         a["storage"] = storage_json(cfg);
         sort_accounts(v);
+    }
+
+    /// Replace the holder committed under `label` (a role, producer or beneficiary) by the
+    /// factory account for `cfg`: consistent address, code, storage and book entry.
+    fn relabel(v: &mut Value, label: &str, cfg: &AccountConfig) {
+        let old = v["pq_accounts"]
+            .as_object()
+            .expect("pq")
+            .iter()
+            .find(|(_, e)| e["label"] == json!(label))
+            .map(|(a, _)| a.clone())
+            .expect("label");
+        let (at, entry) = holder(label, cfg);
+        let pq = v["pq_accounts"].as_object_mut().expect("pq");
+        pq.remove(&old);
+        pq.insert(h(&at), entry);
+        if v["team_vesting"]["beneficiary"] == json!(old) {
+            v["team_vesting"]["beneficiary"] = json!(h(&at));
+        }
+        let a = acct_mut(v, &old);
+        a["address"] = json!(h(&at));
+        a["storage"] = storage_json(cfg);
+        sort_accounts(v);
+    }
+
+    /// Lead decision 2026-12-09 (soak, citrate-pqc#30): `role:InitialAttestor` is exactly one
+    /// hybrid signer pair (threshold 1), guardians 2-of-3 hybrid, 14 days; no other holder may
+    /// have fewer than 3-of-5.
+    #[test]
+    fn only_the_initial_attestor_may_be_one_of_one() {
+        build(&fixture()).expect("the soak attestor, 1-of-1");
+        // The attestor at 3-of-5 is refused: its shape is exact.
+        let mut v = fixture();
+        relabel(
+            &mut v,
+            "role:InitialAttestor",
+            &holder_config("role:InitialAttestor", 23),
+        );
+        refused(&v, "1 hybrid signer");
+        // Any other label at 1-of-1 is refused.
+        for (i, label) in (1u8..).zip([
+            "role:Guardian",
+            "role:Emergency",
+            "role:Orchestrator",
+            "role:PaymasterOwner",
+            "producer:3",
+            "producer:6",
+        ]) {
+            let mut v = fixture();
+            relabel(&mut v, label, &one_signer_config(label, i));
+            refused(&v, "3-of-5");
+        }
+        let mut v = fixture();
+        rehome(&mut v, "RESERVE_A", &one_signer_config("RESERVE_A", 9));
+        refused(&v, "3-of-5");
     }
 
     #[test]
@@ -4327,11 +4404,18 @@ mod tests {
                 build(&v).is_err(),
                 "{label}: a role whose stored config differs is refused"
             );
-            // Two co-signers the same (rules 16/17: distinct co-signers).
+            // Two co-signers the same (rules 15/17: distinct co-signers; the one-signer attestor
+            // reuses a guardian's).
             let mut v = fixture();
             let at = role_at(&v, label);
             let cs = v["pq_accounts"][&at]["config"]["signer_cosigners"].clone();
-            v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
+            let gs = v["pq_accounts"][&at]["config"]["guardian_cosigners"].clone();
+            let dup = if cs.as_array().map_or(0, Vec::len) > 1 {
+                (1, cs[0].clone())
+            } else {
+                (0, gs[0].clone())
+            };
+            v["pq_accounts"][&at]["config"]["signer_cosigners"][dup.0] = dup.1;
             assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
         }
     }

@@ -15,7 +15,8 @@
 //!   zero bytes after it (a chain that pads code appends zeros);
 //! * wallet-core's `check_genesis_holder` holds: the holder is exactly the factory's CREATE2
 //!   address for its committed config and salt, the config has the genesis shape (HYBRID, 3-of-5
-//!   signers, 3 hybrid guardians with threshold >= 2, 14-day timelock), and the first
+//!   signers, or 1-of-1 for `role:InitialAttestor` alone; 3 hybrid guardians with threshold
+//!   >= 2, 14-day timelock), and the first
 //!   [`CLONE_RUNTIME_LEN`] bytes of its code are the ERC-1167 clone of the pinned implementation;
 //! * the account's storage is exactly what `PQAccount.initialize` writes for that config
 //!   ([`expected_storage`]): nothing else, so an allocation file cannot carry an account whose
@@ -41,7 +42,7 @@
 
 use crate::genesis::{GenesisAccount, GenesisError};
 use citrate_wallet_core::pq_account::{
-    check_genesis_holder, clone_runtime_code, expected_genesis_storage, AccountConfig,
+    check_genesis_holder_for_label, clone_runtime_code, expected_genesis_storage, AccountConfig,
     GenesisHolder, Mode,
 };
 
@@ -379,12 +380,15 @@ pub fn check_pq_holders(
             config: &config,
             user_salt,
         };
-        check_genesis_holder(
+        // The shape depends on the label: role:InitialAttestor alone is 1-of-1 (lead decision
+        // 2026-12-09, soak); every other holder is 3-of-5.
+        check_genesis_holder_for_label(
             &factory,
             &implementation,
             impl_code,
             &pins.implementation.keccak,
             &holder,
+            &entry.label,
         )
         .map_err(|e| invalid(format!("{hex_at} ({}): {e}", entry.label)))?;
         // Defense in depth: the builder's own layout table agrees with wallet-core's writer.
