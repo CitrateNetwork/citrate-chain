@@ -11,8 +11,10 @@ use citrate_economics::tok1b_split::{
     allocate_beta, beta_pool, identity_cap, period_payout, split, BetaClaim, SplitError, TierTable,
 };
 
-fn grains(salt: u128) -> u128 {
-    salt * g::GRAINS_PER_SALT
+/// Whole SALT (the token) to grains. The parameter is a token amount, not a cryptographic
+/// salt (CodeQL rust/hard-coded-cryptographic-value matches the name).
+fn grains(whole_tokens: u128) -> u128 {
+    whole_tokens * g::GRAINS_PER_SALT
 }
 
 fn month_release() -> u128 {
