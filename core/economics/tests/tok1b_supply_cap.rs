@@ -481,3 +481,38 @@ fn a_tok1b_genesis_without_an_emission_profile_refuses_to_start() {
         Ok(Some(_))
     ));
 }
+
+/// The per-block reward path (`settle_block_rewards`, basic credits) is a mint as well: on a
+/// TOK1B genesis it refuses any non-zero basic credit, so it can never raise supply past the
+/// cap either.
+#[test]
+fn a_tok1b_genesis_never_credits_a_legacy_basic_reward() {
+    let _l = lock();
+    let _r = Reset;
+    citrate_consensus::tok1b_hardening::publish_for_tests(true);
+    let e = genesis_executor();
+    let credits = [(Address(EOAS[0]), U256::from(1u64))];
+    let err = block_on(e.settle_block_rewards(
+        1,
+        EOAS[0],
+        [0x55; 32],
+        citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS,
+        &[],
+        &[],
+        &credits,
+    ))
+    .expect_err("no basic reward mint on a TOK1B genesis");
+    assert!(format!("{err:?}").contains("X17"), "{err:?}");
+    check_supply(&e, "after the refused basic credit");
+    // Zero credits (nothing minted) still settle.
+    block_on(e.settle_block_rewards(
+        1,
+        EOAS[0],
+        [0x55; 32],
+        citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS,
+        &[],
+        &[],
+        &[(Address(EOAS[0]), U256::zero())],
+    ))
+    .expect("a zero credit mints nothing");
+}
