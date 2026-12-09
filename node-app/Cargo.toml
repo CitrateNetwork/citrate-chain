@@ -26,3 +26,5 @@ citrate-sequencer = { path = "../core/sequencer" }
 citrate-network = { path = "../core/network" }
 # PBA-L1a-003: same precompile feature set as citrate-node, so eth_call agrees.
 citrate-execution = { path = "../core/execution", features = ["commd-fold-verify"] }
+# Publishes the TOK1B genesis flag (0x0123 / strict 0x0120) like the node does.
+citrate-consensus = { path = "../core/consensus" }

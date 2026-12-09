@@ -262,6 +262,13 @@ pub fn replay(
             return Ok(report);
         }
     }
+    // TOK1B: the genesis-keyed rules the node publishes at start-up (strict
+    // signatures, the bootstrap-only EOA system table), from the same block-0
+    // hash, so `tx_auth::verify_for_block` judges a transaction as the node
+    // did. Every other genesis publishes "off".
+    let g = *genesis.as_bytes();
+    citrate_consensus::tok1b_hardening::init_for_genesis(cfg.chain_id, Some(&g));
+    citrate_consensus::tok1b_eoa::init_for_genesis(cfg.chain_id, Some(&g));
     let mut state = exec::State::genesis_of(cfg);
     // The applied chain's (height, hash) so far: C's BLOCKHASH window.
     let mut ancestors: Vec<(u64, Hash)> = Vec::new();
