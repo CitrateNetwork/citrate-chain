@@ -57,7 +57,7 @@ contract MemberSBTv2Test is Test {
         );
         vm.etch(P.STARK, P.oracleCode());
         ver = new CitrateMembershipVerifierV2(reg, GRACE);
-        sbt = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        sbt = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher, 1);
         reg.bindGovernor(address(regGov));
         reg.bindSunset(address(new SunsetHarness()));
         reg.bindMinter(address(sbt));
@@ -132,11 +132,11 @@ contract MemberSBTv2Test is Test {
 
     function test_constructor_validates() public {
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW, slasher);
+        new MemberSBTv2(AttestorRegistry(address(0)), ver, gov, WINDOW, slasher, 1);
         vm.expectRevert(abi.encodeWithSelector(NonRevocationReproof.RevocationLimitOutOfBounds.selector, uint64(0)));
-        new MemberSBTv2(reg, ver, gov, 0, slasher);
+        new MemberSBTv2(reg, ver, gov, 0, slasher, 1);
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        new MemberSBTv2(reg, ver, address(0), WINDOW, slasher);
+        new MemberSBTv2(reg, ver, address(0), WINDOW, slasher, 1);
     }
 
     // ── BDD F2: member mints with a zero-knowledge proof ───────────────
@@ -386,7 +386,7 @@ contract MemberSBTv2Test is Test {
     /// change one, so it can never suspend through a slasher it controls.
     function test_slasher_immutable_noGovernanceBind() public {
         vm.expectRevert(MemberSBTv2.ZeroAddress.selector);
-        new MemberSBTv2(reg, ver, gov, WINDOW, address(0));
+        new MemberSBTv2(reg, ver, gov, WINDOW, address(0), 1);
         vm.prank(gov);
         (bool ok,) = address(sbt).call(abi.encodeWithSignature("bindSlasher(address)", stranger));
         assertFalse(ok);
@@ -524,7 +524,7 @@ contract MemberSBTv2Test is Test {
     // ── block-0 deploy method (lead 2026-11-30 ~09:00Z; TOK-REV-6) ──────
 
     function test_bindGovernor_onlyCeremonyDeployerOnceThenSeal() public {
-        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher, 1);
         assertEq(fresh.ceremonyDeployer(), address(this));
         assertFalse(fresh.isSealed());
         vm.prank(stranger);
@@ -548,7 +548,7 @@ contract MemberSBTv2Test is Test {
     }
 
     function test_mint_beforeSeal_reverts() public {
-        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher);
+        MemberSBTv2 fresh = new MemberSBTv2(reg, ver, address(this), WINDOW, slasher, 1);
         CitrateMembershipVerifierV2.MembershipProofV2 memory p =
             _proofMsg(ROOT, N_ALICE, ver.mintMessage(address(fresh), alice));
         vm.expectRevert(MemberSBTv2.NotSealed.selector);
@@ -583,7 +583,7 @@ contract MemberSBTv2Test is Test {
         bytes memory slasherCode = type(ClassGovernorHarness).creationCode; // VR2 stand-in
         address slasherAddr = _predict(factory, keccak256("vr2"), slasherCode);
         bytes memory sbtCode = abi.encodePacked(
-            type(MemberSBTv2).creationCode, abi.encode(regAddr, verAddr, address(this), WINDOW, slasherAddr)
+            type(MemberSBTv2).creationCode, abi.encode(regAddr, verAddr, address(this), WINDOW, slasherAddr, uint8(1))
         );
         address sbtAddr = _predict(factory, salt, sbtCode);
 

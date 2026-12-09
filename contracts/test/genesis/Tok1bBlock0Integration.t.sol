@@ -10,6 +10,10 @@ import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
 import {Vr2GenesisCheck} from "../../src/consensus/Vr2GenesisCheck.sol";
 import {Tok1bGenesisCheck} from "../../script/lib/Tok1bGenesisCheck.sol";
+import {ProviderRegistry} from "../../src/amc/ProviderRegistry.sol";
+import {DatasetRegistry} from "../../src/data/DatasetRegistry.sol";
+import {ModelRegistry} from "../../src/ModelRegistry.sol";
+import {InferenceRouter} from "../../src/InferenceRouter.sol";
 import {ValidatorRegistryV2} from "../../src/consensus/ValidatorRegistryV2.sol";
 import {NodeGrantPool} from "../../src/econ/NodeGrantPool.sol";
 import {Treasury} from "../../src/econ/Treasury.sol";
@@ -75,6 +79,9 @@ contract Tok1bBlock0IntegrationTest is Test {
     address internal constant ED25519 = address(0x0120);
     address internal constant MLDSA65 = address(0x0123);
     uint64 internal constant VEST_START = T0;
+    /// A TEST SENTINEL for the owner's floor bounds (never a real value; the real ones are ceremony
+    /// inputs that no repo file carries).
+    uint256 internal constant FLOOR_SENTINEL = 424242;
     /// EIP-2935 history-storage predeploy (an anvil Prague dump carries it; TOK-CEREMONY F1).
     address internal constant EIP2935 = 0x0000F90827F1C53a10cb7A02335B175320002935;
 
@@ -109,6 +116,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     uint256 internal reproofs;
 
     address internal deployer = address(0xCE2E);
+    uint256 internal preCeremony;
     Tok1bCeremony.Run internal run;
 
     // ───────────────────────────── the ceremony (CREATE2) ─────────────────────────────
@@ -127,9 +135,21 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.rootGrace = GRACE;
         p.stakingRewardPeriodSeconds = REWARD_PERIOD;
         p.teamVestingStart = VEST_START;
-        string[4] memory labels = ["RESERVE_A", "RESERVE_B", "RESERVE_C", "beneficiary:TeamVesting"];
-        p.holders = new Tok1bCeremony.Holder[](4);
-        for (uint256 i; i < 4; ++i) {
+        string[8] memory labels = [
+            "RESERVE_A",
+            "RESERVE_B",
+            "RESERVE_C",
+            "beneficiary:TeamVesting",
+            "role:Guardian",
+            "role:Emergency",
+            "role:Orchestrator",
+            "role:InitialAttestor"
+        ];
+        p.holders = new Tok1bCeremony.Holder[](8);
+        p.floorMin = FLOOR_SENTINEL;
+        p.membershipMode = 1;
+        p.floorMax = FLOOR_SENTINEL * 2;
+        for (uint256 i; i < 8; ++i) {
             p.holders[i] = Tok1bCeremony.Holder(labels[i], keccak256(bytes(labels[i])), _holderConfig(labels[i]));
         }
     }
@@ -177,11 +197,14 @@ contract Tok1bBlock0IntegrationTest is Test {
         // hand back every grain, so "the deployer holds no SALT" is a real check.
         vm.deal(deployer, GAS_BUDGET);
         Tok1bCeremony.Params memory p = _params();
+        preCeremony = vm.snapshotState();
         vm.startPrank(deployer, deployer);
         run = Tok1bCeremony.run(p);
         if (bytes(run.failure).length == 0) Tok1bCeremony.relinquish(p);
         vm.stopPrank();
         if (bytes(run.failure).length != 0) return;
+        // D6: the roles are the factory PQAccounts the ceremony created.
+        (guardian, emergency, orchestrator, kycA) = (run.holders[4], run.holders[5], run.holders[6], run.holders[7]);
         sunset = PrivilegedSunset(run.sunset);
         attestors = AttestorRegistry(run.attestors);
         ver = CitrateMembershipVerifierV2(run.membershipVerifier);
@@ -813,7 +836,10 @@ contract Tok1bBlock0IntegrationTest is Test {
             teamVestingStart: VEST_START,
             latestGm: BACKSTOP,
             checkBalances: true,
-            funded: f
+            funded: f,
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "the policy holds");
@@ -846,6 +872,115 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertTrue(vm.contains(r.failed, "funded.sum==cap"), r.failed);
     }
 
+    /// Lead decision D6: guardian, emergency, orchestrator and the initial attestor are the
+    /// committed factory PQAccounts, bound where each contract reads them; a ceremony without a
+    /// role PQAccount stops before any contract is built.
+    function test_09g_everyRoleIsAFactoryPqAccount() public {
+        if (!_ready()) return;
+        PQAccountFactory f = PQAccountFactory(run.pqFactory);
+        Tok1bCeremony.Params memory p = _params();
+        for (uint256 k = 4; k < 8; ++k) {
+            assertEq(run.holders[k], f.getAddress(p.holders[k].config, p.holders[k].userSalt), p.holders[k].label);
+            assertGt(run.holders[k].code.length, 0, p.holders[k].label);
+        }
+        assertEq(treasury.guardian(), guardian, "Treasury guardian = role:Guardian");
+        assertEq(gov.guardian(), guardian, "SbtGovernor guardian = role:Guardian");
+        assertEq(attestors.guardian(), guardian, "AttestorRegistry guardian = role:Guardian");
+        assertEq(pauser.emergency(), emergency, "EmergencyPause emergency = role:Emergency");
+        assertEq(parameters.emergency(), emergency, "GovernedParameters emergency = role:Emergency");
+        assertEq(pool.orchestrator(), orchestrator, "NodeGrantPool orchestrator = role:Orchestrator");
+        assertTrue(attestors.hasScope(kycA, 1), "the initial attestor is role:InitialAttestor");
+        // Without one role: a fresh ceremony (from the pre-ceremony state) stops, naming it.
+        Tok1bCeremony.Holder[] memory h = new Tok1bCeremony.Holder[](7);
+        for (uint256 k; k < 7; ++k) {
+            h[k] = p.holders[k]; // role:InitialAttestor dropped
+        }
+        p.holders = h;
+        vm.revertToState(preCeremony);
+        vm.startPrank(deployer, deployer);
+        Tok1bCeremony.Run memory r2 = Tok1bCeremony.run(p);
+        vm.stopPrank();
+        assertEq(r2.failure, "holders: exactly one role:InitialAttestor PQAccount (lead decision D6)");
+        assertEq(r2.attestors, address(0), "nothing that names a role was built");
+    }
+
+    /// Owner round 7 item 5: the same ceremony cut in the AttestorRegistry fallback mode builds,
+    /// passes the shipped GenesisCheck with that mode, and refuses a mode the book did not cut.
+    function test_09i_theCeremonyCutsTheAttestorFallback() public {
+        Tok1bCeremony.Params memory p = _params();
+        p.membershipMode = 2;
+        vm.revertToState(preCeremony);
+        vm.deal(deployer, GAS_BUDGET);
+        vm.startPrank(deployer, deployer);
+        Tok1bCeremony.Run memory r2 = Tok1bCeremony.run(p);
+        if (bytes(r2.failure).length == 0) Tok1bCeremony.relinquish(p);
+        vm.stopPrank();
+        assertEq(r2.failure, "", "the fallback ceremony completes");
+        MemberSBTv2 s2 = MemberSBTv2(r2.memberSbt);
+        assertEq(s2.membershipMode(), s2.MODE_ATTESTOR());
+        vm.etch(ED25519, "");
+        vm.etch(MLDSA65, "");
+        vm.clearMockedCalls();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: r2,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: false,
+            funded: new address[](0),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 2
+        });
+        Tok1bGenesisCheck.Result memory res = c.run(i);
+        assertEq(res.failed, "", "GenesisCheck passes on the fallback cut");
+        i.membershipMode = 1;
+        res = c.run(i);
+        assertTrue(vm.contains(res.failed, "sbt.membershipMode"), res.failed);
+        // The role:InitialAttestor PQAccount mints through the attestor path.
+        vm.prank(r2.holders[7]);
+        assertEq(s2.mintByAttestor(alice, keccak256("person alice")), 1);
+    }
+
+    /// Lead decision D5: the six V060 keep-list contracts that take no classical owner are in
+    /// block 0, governed by the SbtGovernor, the guardian seat is role:Guardian.
+    function test_09j_theV060PhaseHasNoClassicalOwner() public {
+        if (!_ready()) return;
+        address[6] memory va = Tok1bCeremony.v060Addresses(run);
+        for (uint256 i; i < 6; ++i) {
+            assertGt(va[i].code.length, 0, Tok1bCeremony.v060Names()[i]);
+            assertTrue(Tok1bBlock0Book.isKept(Tok1bCeremony.v060Names()[i]));
+        }
+        ProviderRegistry pr = ProviderRegistry(run.providerRegistry);
+        assertEq(pr.governance(), address(gov));
+        assertEq(pr.guardian(), guardian, "the guardian seat is role:Guardian");
+        assertEq(DatasetRegistry(run.datasetRegistry).governance(), address(gov));
+        ModelRegistry mr = ModelRegistry(run.modelRegistry);
+        assertTrue(mr.hasRole(0x00, address(gov)) && !mr.hasRole(0x00, deployer));
+        assertEq(address(InferenceRouter(run.inferenceRouter).modelRegistry()), run.modelRegistry);
+    }
+
+    /// Lead decision D7: the owner's floor bounds are GovernedParameters' emission.topup_trigger_floor,
+    /// at the storage positions the Rust builder reads (slot 0 mapping; value, min, max, maxStep,
+    /// exists): a layout tripwire for core tok1b_block0::check_floor_bounds.
+    function test_09h_theFloorBoundsAreBlock0Config() public {
+        if (!_ready()) return;
+        bytes32 id = keccak256("emission.topup_trigger_floor");
+        assertEq(id, Tok1bCeremony.TOPUP_TRIGGER_FLOOR);
+        (uint256 mn, uint256 mx, uint256 step) = parameters.bounds(id);
+        assertEq(mn, FLOOR_SENTINEL);
+        assertEq(mx, FLOOR_SENTINEL * 2);
+        assertEq(step, FLOOR_SENTINEL);
+        assertEq(parameters.value(id), FLOOR_SENTINEL, "starts at the minimum");
+        uint256 base = uint256(keccak256(abi.encode(id, uint256(0))));
+        uint256[5] memory want = [FLOOR_SENTINEL, FLOOR_SENTINEL, FLOOR_SENTINEL * 2, FLOOR_SENTINEL, uint256(1)];
+        for (uint256 k; k < 5; ++k) {
+            assertEq(uint256(vm.load(address(parameters), bytes32(base + k))), want[k], "Param word (builder layout)");
+        }
+    }
+
     /// The ONE GenesisCheck the dry run and the ceremony run (script/Tok1bGenesisCheck.s.sol over a
     /// node started from the allocation) passes on this ceremony once the allocation step has
     /// placed every bucket, and names what it refuses.
@@ -868,9 +1003,13 @@ contract Tok1bBlock0IntegrationTest is Test {
             teamVestingStart: VEST_START,
             latestGm: BACKSTOP,
             checkBalances: true,
-            funded: _funded()
+            funded: _funded(),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
+        emit log_named_uint("genesischeck.checks", r.checks); // the step 22b minimum tracks this
         assertEq(r.failed, "", "no failing check");
         assertEq(r.failures, 0);
         assertGt(r.checks, 60, "the whole book is checked");
@@ -991,7 +1130,12 @@ contract Tok1bBlock0IntegrationTest is Test {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
         }
         assertFalse(vm.keyExistsJson(book, ".contracts.SemaphoreVerifier"), "no Semaphore verifier (ADR G1)");
-        assertEq(vm.parseJsonKeys(book, ".contracts").length, 18, "exactly the TOK1B set");
+        assertEq(vm.parseJsonKeys(book, ".contracts").length, 24, "the TOK1B set (18) + the deployable V060 phase (6)");
+        string[6] memory vn = Tok1bCeremony.v060Names();
+        address[6] memory va = Tok1bCeremony.v060Addresses(run);
+        for (uint256 i; i < vn.length; ++i) {
+            assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", vn[i])), va[i], vn[i]);
+        }
         _assertCoreShape(book);
     }
 
