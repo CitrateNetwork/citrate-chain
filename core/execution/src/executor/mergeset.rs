@@ -426,19 +426,25 @@ impl Executor {
     /// Read one TOK1B emission slot of the pool holder: the working set, else the store
     /// (cached into the working set without marking it dirty). `Ok(None)` = never written.
     fn tok1b_read_slot(&self, pool: &Address, n: u64) -> Result<Option<u128>, ExecutionError> {
+        self.tok1b_read_key(pool, &crate::tok1b_settlement::slot_key(n))
+            .map_err(|e| ExecutionError::RewardSettlement(format!("TOK1B emission slot {n}: {e}")))
+    }
+
+    /// Read a TOK1B emission word of the pool holder under an arbitrary `key` (working set,
+    /// else the store, cached). `Ok(None)` = never written.
+    fn tok1b_read_key(&self, pool: &Address, key: &[u8]) -> Result<Option<u128>, ExecutionError> {
         use crate::tok1b_settlement as ts;
-        let key = ts::slot_key(n);
-        let raw = match self.state_db.get_storage(pool, &key) {
+        let raw = match self.state_db.get_storage(pool, key) {
             Some(v) => Some(v),
             None => match &self.state_store {
                 Some(store) => {
-                    let v = store.get_storage(pool, &key).map_err(|e| {
+                    let v = store.get_storage(pool, key).map_err(|e| {
                         ExecutionError::RewardSettlement(format!(
-                            "TOK1B emission slot {n} unreadable: {e}"
+                            "TOK1B emission word unreadable: {e}"
                         ))
                     })?;
                     if let Some(v) = &v {
-                        self.state_db.cache_storage(*pool, key.clone(), v.clone());
+                        self.state_db.cache_storage(*pool, key.to_vec(), v.clone());
                     }
                     v
                 }
@@ -448,7 +454,7 @@ impl Executor {
         match raw {
             None => Ok(None),
             Some(b) => ts::unword(&b).map(Some).ok_or_else(|| {
-                ExecutionError::RewardSettlement(format!("TOK1B emission slot {n} malformed"))
+                ExecutionError::RewardSettlement("TOK1B emission word malformed".into())
             }),
         }
     }
@@ -568,7 +574,11 @@ impl Executor {
         let rel = rule
             .step(prev_clock, &window, available)
             .map_err(|e| fail(format!("emission rule: {e}")))?;
-        if rel.new_clock < prev_clock || rel.consensus > rel.released || rel.released > available {
+        if rel.new_clock < prev_clock
+            || rel.consensus > rel.released
+            || rel.beta > rel.released
+            || rel.released > available
+        {
             return Err(fail(format!(
                 "emission rule returned an invalid release {rel:?} (clock {prev_clock}, \
                  available {available})"
@@ -661,11 +671,46 @@ impl Executor {
                 match route {
                     PayoutRoute::Retain => {}
                     PayoutRoute::EvmCall => {
-                        if let Some(received) =
-                            self.tok1b_pay_code_account(&pool, &to, share, header, value_semantics)?
-                        {
-                            paid = paid.saturating_add(share);
-                            inflow = inflow.saturating_add(received);
+                        // INV-E9 (owner round 8): the beta part of this share, pro rata to
+                        // the block's beta in its release, counts toward the payee's
+                        // per-identity cap; what is above the cap is not paid and stays in
+                        // the pool (forfeited, never redistributed).
+                        let beta_share = if rel.released == 0 {
+                            0
+                        } else {
+                            to_u128(
+                                U256::from(share)
+                                    .saturating_mul(U256::from(rel.beta))
+                                    .checked_div(U256::from(rel.released))
+                                    .unwrap_or_default(),
+                                "beta share",
+                            )?
+                        };
+                        let key = ts::beta_received_key(&to);
+                        let got_beta = self.tok1b_read_key(&pool, &key)?.unwrap_or(0);
+                        let beta_pay =
+                            beta_share.min(rule.beta_identity_cap().saturating_sub(got_beta));
+                        let pay = share
+                            .checked_sub(beta_share)
+                            .and_then(|v| v.checked_add(beta_pay))
+                            .ok_or_else(|| fail("capped share arithmetic".into()))?;
+                        if pay > 0 {
+                            if let Some(received) = self.tok1b_pay_code_account(
+                                &pool,
+                                &to,
+                                pay,
+                                header,
+                                value_semantics,
+                            )? {
+                                paid = paid.saturating_add(pay);
+                                inflow = inflow.saturating_add(received);
+                                if beta_pay > 0 {
+                                    let total = got_beta
+                                        .checked_add(beta_pay)
+                                        .ok_or_else(|| fail("beta total overflows".into()))?;
+                                    self.state_db.set_storage(pool, key, ts::word(total));
+                                }
+                            }
                         }
                     }
                 }

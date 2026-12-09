@@ -423,6 +423,7 @@ impl Tok1bRule {
             new_clock,
             released,
             consensus: split.consensus,
+            beta: e.beta,
         })
     }
 }
@@ -442,6 +443,13 @@ impl citrate_execution::tok1b_settlement::Tok1bEmissionRule for Tok1bRule {
     }
     fn pool_allocation(&self) -> u128 {
         self.pool_allocation
+    }
+    fn beta_identity_cap(&self) -> u128 {
+        // Built from generated constants at rule construction time would be equivalent; a
+        // constant that cannot be computed caps every identity at zero (fail closed).
+        crate::tok1b_split::beta_pool()
+            .and_then(crate::tok1b_split::identity_cap)
+            .unwrap_or(0)
     }
     fn step(
         &self,

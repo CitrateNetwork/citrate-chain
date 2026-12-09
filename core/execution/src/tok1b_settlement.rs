@@ -25,6 +25,11 @@
 //     holder itself; the share is recorded as forfeited, apart from the participation
 //     reserve. A reward is never stranded in a contract that cannot account for it, and
 //     never written to a codeless balance;
+//   * INV-E9 (owner round 8): the beta part of each paid share (pro rata to the block's beta
+//     in its release) counts toward the payee's per-identity cap, BETA_PER_IDENTITY_CAP_BPS
+//     of the beta pool; the cumulative beta per payee is kept in the pool holder under
+//     [`beta_received_key`]. What is above the cap is not paid and stays in the pool
+//     (forfeited, never redistributed). Base emission after T0 is not capped;
 //   * E1-2 runtime supply check: the settlement keeps a tracked upper bound of total supply
 //     (it starts at the supply cap, block 0 being at the cap) and REJECTS the block if that
 //     bound would exceed the cap, or if the pool debit differs from what recipients
@@ -65,6 +70,9 @@ pub struct Tok1bRelease {
     /// The consensus share of `released` (INV-E6), the only part paid out; the rest is
     /// retained in the pool.
     pub consensus: u128,
+    /// The part of `released` that is the beta release (INV-E7); the rest is the base
+    /// schedule. Never above `released`. The per-identity beta cap (INV-E9) counts it.
+    pub beta: u128,
 }
 
 /// The TOK1B emission rule as the executor sees it. Implemented by
@@ -80,6 +88,9 @@ pub trait Tok1bEmissionRule: Send + Sync + std::fmt::Debug {
     fn supply_cap(&self) -> u128;
     /// The EMISSION_POOL allocation in grains: cumulative outflow never exceeds it.
     fn pool_allocation(&self) -> u128;
+    /// INV-E9: the most beta (grains) one identity may receive in total,
+    /// BETA_PER_IDENTITY_CAP_BPS of the beta pool.
+    fn beta_identity_cap(&self) -> u128;
     /// One block's release: the clock moves from `prev_clock` over the `window` timestamps
     /// (oldest first, this block's last), limited by `pool_available` (the pool balance
     /// minus the participation reserve and the forfeited total, at most what is left of the
@@ -124,6 +135,18 @@ pub fn slot_key(n: u64) -> Vec<u8> {
         tail.copy_from_slice(&n.to_be_bytes());
     }
     k
+}
+
+/// The storage key, in the pool holder, of the cumulative beta paid to identity `a` (INV-E9;
+/// owner round 8). The identity the settlement knows is the payee: the coinbase, which with a
+/// reward policy active must be the proposer's registered staker. keccak256 of a domain tag
+/// and the address, so it never meets the small numbered slots above.
+pub fn beta_received_key(a: &Address) -> Vec<u8> {
+    use sha3::{Digest, Keccak256};
+    let mut h = Keccak256::new();
+    h.update(b"citrate/tok1b/emission/beta-received/v1");
+    h.update(a.0);
+    h.finalize().to_vec()
 }
 
 /// Encode a value as a 32-byte big-endian word.
