@@ -24,6 +24,9 @@ pub mod address;
 pub mod error;
 pub mod format;
 pub mod keys;
+/// Post-quantum smart accounts (ML-DSA-65 keys, PQAccount config, factory
+/// addresses, ERC-4337 v0.7 UserOp hashing): ADR_PQ_ACCOUNTS_2026-12-07.
+pub mod pq_account;
 // secp256k1 secret-key operations on libsecp256k1 (derivation, signing,
 // ECDH). Available in BOTH the lean `crypto` and the full `native` build.
 pub mod secp;
