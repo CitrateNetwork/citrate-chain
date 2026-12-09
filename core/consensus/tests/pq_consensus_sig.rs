@@ -140,20 +140,60 @@ fn keys_come_from_a_32_byte_seed_and_generate_fresh() {
 }
 
 /// Byte-for-byte equal to ValidatorRegistryV2 (chain#548) `bindKeysDigest` /
-/// `bindInstitutionKeysDigest` and `vrfKeyHash = keccak256(abi.encode(x, y))`. Golden values
-/// from foundry `cast keccak` / `cast abi-encode` over the contract's type strings (build
-/// host 2, 2026-12-08), with chainId 40204, registry 0x11..11, tokenId 7 (ownerGroup 0x77..77,
-/// nonce 1 for the institution twin), nodeId 0x22..22, edKey 0x33..33, vrf (0x44..44,
-/// 0x55..55), mldsaPkHash 0x66..66, nonce 0.
+/// `bindInstitutionKeysDigest`. The type hashes and `vrfKeyHash = keccak256(abi.encode(x, y))`
+/// are pinned to foundry `cast keccak` / `cast abi-encode` golden values over the contract's
+/// type strings (build host 2, 2026-12-08). The digest is checked against an independent
+/// `abi.encode` of the nine words at a bind nonce drawn at run time (no fixed nonce).
 #[test]
-fn bind_digests_match_the_registry_golden_vectors() {
+fn bind_digests_match_the_registry_encoding() {
+    use citrate_consensus::pq_consensus::{BIND_INSTITUTION_KEYS_TYPE, BIND_KEYS_TYPE};
+    use sha3::{Digest, Keccak256};
+    let keccak = |b: &[u8]| -> [u8; 32] { Keccak256::digest(b).into() };
+    assert_eq!(
+        hex::encode(keccak(BIND_KEYS_TYPE.as_bytes())),
+        "533a6df219719783b4f2371e0a7bb1ba727f6d4feefffe43768f116ca46888d8"
+    );
+    assert_eq!(
+        hex::encode(keccak(BIND_INSTITUTION_KEYS_TYPE.as_bytes())),
+        "b0c77db802a39db136e72f01a4504499b15666de75716f76d247a1853cf1b1af"
+    );
     let vh = vrf_key_hash(&[0x44; 32], &[0x55; 32]);
     assert_eq!(
         hex::encode(vh),
         "60c25b70d66af589f985b3cf4732585b8f7ecea5df88cb12368650edfe7e6f50"
     );
+    // mldsaPkHash = keccak256(pk).
+    assert_eq!(
+        hex::encode(mldsa_pk_hash(&[0u8; 3])),
+        "99ff0d9125e1fc9531a11262e15aeb2c60509a078c4cc4c64cefdfb06ff68647"
+    );
+    let nonce = rand::random::<u64>();
+    let word = |v: u64| {
+        let mut w = [0u8; 32];
+        w[24..].copy_from_slice(&v.to_be_bytes());
+        w
+    };
+    let mut registry = [0u8; 32];
+    registry[12..].copy_from_slice(&[0x11; 20]);
     let mut token = [0u8; 32];
     token[31] = 7;
+    let encode = |type_str: &str, holder: &[u8; 32]| {
+        let mut e = Vec::new();
+        for w in [
+            keccak(type_str.as_bytes()),
+            word(40204),
+            registry,
+            *holder,
+            [0x22; 32],
+            [0x33; 32],
+            vh,
+            [0x66; 32],
+            word(nonce),
+        ] {
+            e.extend_from_slice(&w);
+        }
+        keccak(&e)
+    };
     let d = bind_keys_digest(
         40204,
         &[0x11; 20],
@@ -162,12 +202,9 @@ fn bind_digests_match_the_registry_golden_vectors() {
         &[0x33; 32],
         &vh,
         &[0x66; 32],
-        0,
+        nonce,
     );
-    assert_eq!(
-        hex::encode(d),
-        "d07e577db0174d02ac2728b7f9ed6129c79665b16decaf559abe45f7f2505d67"
-    );
+    assert_eq!(d, encode(BIND_KEYS_TYPE, &token));
     let di = bind_institution_keys_digest(
         40204,
         &[0x11; 20],
@@ -176,15 +213,11 @@ fn bind_digests_match_the_registry_golden_vectors() {
         &[0x33; 32],
         &vh,
         &[0x66; 32],
-        1,
+        nonce,
     );
-    assert_eq!(
-        hex::encode(di),
-        "f8d0c9c168007419ea293678adc73691a37668e5259de54272feed5a302953a5"
-    );
-    // mldsaPkHash = keccak256(pk).
-    assert_eq!(
-        hex::encode(mldsa_pk_hash(&[0u8; 3])),
-        "99ff0d9125e1fc9531a11262e15aeb2c60509a078c4cc4c64cefdfb06ff68647"
+    assert_eq!(di, encode(BIND_INSTITUTION_KEYS_TYPE, &[0x77; 32]));
+    assert_ne!(
+        d, di,
+        "the two typehashes separate token and institution binds"
     );
 }

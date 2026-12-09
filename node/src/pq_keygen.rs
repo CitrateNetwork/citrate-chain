@@ -224,7 +224,8 @@ mod tests {
             registry: [0x11; 20],
             holder: Holder::Token(parse_token_id("7").expect("id")),
             node_id: [0x22; 32],
-            nonce: 0,
+            // Any bind nonce: drawn at run time (no fixed nonce value).
+            nonce: u64::from(rand::random::<u32>()),
         }
     }
 
@@ -272,7 +273,8 @@ mod tests {
     fn the_pop_verifies_over_the_registry_digest_of_this_hosts_keys() {
         let d = tempfile::tempdir().expect("dir");
         std::fs::write(d.path().join("proposer.key"), [9u8; 32]).expect("proposer");
-        let out = run(d.path(), &target(), true).expect("mint");
+        let t = target();
+        let out = run(d.path(), &t, true).expect("mint");
         let ed = citrate_consensus::crypto::block_signing_key_from_seed(&[9u8; 32])
             .verifying_key()
             .to_bytes();
@@ -292,7 +294,7 @@ mod tests {
             &ed,
             &vrf_key_hash(&x, &y),
             &mldsa_pk_hash(&pk),
-            0,
+            t.nonce,
         );
         assert_eq!(word(&out, "bind_digest"), digest.to_vec());
         assert!(verify_bind_pop(&pk, &digest, &pop));
@@ -305,11 +307,11 @@ mod tests {
             &ed,
             &vrf_key_hash(&x, &y),
             &mldsa_pk_hash(&pk),
-            1,
+            t.nonce.wrapping_add(1),
         );
         assert!(!verify_bind_pop(&pk, &other, &pop));
         // The institution twin signs a different digest.
-        let mut inst = target();
+        let mut inst = t.clone();
         inst.holder = Holder::Institution([0x77; 32]);
         let out_i = run(d.path(), &inst, false).expect("load");
         assert_ne!(out_i["bind_digest"], out["bind_digest"]);
