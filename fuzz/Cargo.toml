@@ -146,6 +146,11 @@ name = "fuzz_ecvrf_soundness"
 path = "fuzz_targets/fuzz_ecvrf_soundness.rs"
 doc = false
 
+[[bin]]
+name = "fuzz_fragment_reassembly"
+path = "fuzz_targets/fuzz_fragment_reassembly.rs"
+doc = false
+
 # ADR_PQ_ACCOUNTS_2026-12-07: 0x0123 ML-DSA-65 verify precompile.
 [[bin]]
 name = "fuzz_mldsa65_verify"
