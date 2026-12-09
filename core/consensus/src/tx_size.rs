@@ -446,3 +446,184 @@ mod tests {
         assert_eq!(TOK1B_MEMBERSHIP_MINT, None);
     }
 }
+
+/// Owner round 8 item 5 (STARK minting in the soak) + the bootstrap-only EOA rule (round 3
+/// item 1): a member mints from its hybrid PQAccount, so the mint reaches the chain inside an
+/// ERC-4337 `EntryPoint.handleOps` transaction, not as a call to the mint contract. These
+/// tests pin when such a transaction gets the large-input cap.
+#[cfg(test)]
+mod wrapped_mint_tests {
+    use super::*;
+    use crate::types::{Hash, PublicKey};
+
+    const EP: [u8; 20] = [0xE7; 20];
+    const MINT: [u8; 20] = [0x5B; 20];
+
+    fn evm(addr: [u8; 20]) -> PublicKey {
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&addr);
+        PublicKey::new(k)
+    }
+
+    fn w(n: usize) -> [u8; 32] {
+        let mut x = [0u8; 32];
+        x[24..].copy_from_slice(&(n as u64).to_be_bytes());
+        x
+    }
+
+    fn addr_word(a: [u8; 20]) -> [u8; 32] {
+        let mut x = [0u8; 32];
+        x[12..].copy_from_slice(&a);
+        x
+    }
+
+    fn tail(b: &[u8]) -> Vec<u8> {
+        let mut out = w(b.len()).to_vec();
+        out.extend_from_slice(b);
+        out.resize(32 + b.len().div_ceil(32) * 32, 0);
+        out
+    }
+
+    /// `PQAccount.execute(dest, value, data)`.
+    fn execute(dest: [u8; 20], value: usize, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xb6, 0x1d, 0x27, 0xf6];
+        out.extend_from_slice(&addr_word(dest));
+        out.extend_from_slice(&w(value));
+        out.extend_from_slice(&w(0x60));
+        out.extend_from_slice(&tail(data));
+        out
+    }
+
+    /// `MemberSBTv2.mint(...)` calldata stand-in: the selector and `n` proof-sized bytes.
+    fn mint_data(n: usize) -> Vec<u8> {
+        let mut d = vec![0x0c, 0x8e, 0x0e, 0x23];
+        d.resize(4 + n, 0xAB);
+        d
+    }
+
+    /// One packed op tuple (canonical ABI).
+    fn op(init: &[u8], call: &[u8], pm: &[u8], sig: &[u8]) -> Vec<u8> {
+        let tails = [tail(init), tail(call), tail(pm), tail(sig)];
+        let mut off = 9 * 32;
+        let mut offs = vec![];
+        for t in &tails {
+            offs.push(off);
+            off += t.len();
+        }
+        let mut out = vec![];
+        out.extend_from_slice(&addr_word([0xAC; 20])); // sender
+        out.extend_from_slice(&w(1)); // nonce
+        out.extend_from_slice(&w(offs[0]));
+        out.extend_from_slice(&w(offs[1]));
+        out.extend_from_slice(&[0x11; 32]); // accountGasLimits
+        out.extend_from_slice(&w(90_000)); // preVerificationGas
+        out.extend_from_slice(&[0x22; 32]); // gasFees
+        out.extend_from_slice(&w(offs[2]));
+        out.extend_from_slice(&w(offs[3]));
+        for t in &tails {
+            out.extend_from_slice(t);
+        }
+        out
+    }
+
+    /// `EntryPoint.handleOps(ops, beneficiary)` (v0.7, selector 0x765e827f).
+    fn handle_ops(ops: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0x76, 0x5e, 0x82, 0x7f];
+        out.extend_from_slice(&w(0x40));
+        out.extend_from_slice(&addr_word([0xBE; 20]));
+        out.extend_from_slice(&w(ops.len()));
+        let mut off = 32 * ops.len();
+        for o in ops {
+            out.extend_from_slice(&w(off));
+            off += o.len();
+        }
+        for o in ops {
+            out.extend_from_slice(o);
+        }
+        out
+    }
+
+    fn mint_op(proof: usize) -> Vec<u8> {
+        op(&[], &execute(MINT, 0, &mint_data(proof)), &[0x9A; 5325], &[0x51; 5400])
+    }
+
+    fn tx_to(to: [u8; 20], data: Vec<u8>) -> Transaction {
+        Transaction {
+            hash: Hash::new([1; 32]),
+            from: PublicKey::new([2; 32]),
+            to: Some(evm(to)),
+            data,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_handle_ops_mint_from_a_pq_account_gets_the_large_cap() {
+        let t = tx_to(EP, handle_ops(&[mint_op(622_038)]));
+        assert!(t.data.len() > MAX_TX_DATA_BYTES && t.data.len() < MAX_LARGE_TX_DATA_BYTES);
+        assert!(is_wrapped_mint(&t.data, MINT));
+        assert_eq!(data_cap_full(&t, true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
+        assert!(block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP)).is_ok());
+        // The first op of a new member also deploys its account (small initCode).
+        let first = op(&[0xFA; 20 + 600], &execute(MINT, 0, &mint_data(622_038)), &[0x9A; 5325], &[0x51; 5400]);
+        assert!(is_wrapped_mint(&handle_ops(&[first]), MINT));
+    }
+
+    #[test]
+    fn anything_else_through_the_entry_point_keeps_the_normal_cap() {
+        let cap = |data: Vec<u8>| data_cap_full(&tx_to(EP, data), true, Some(MINT), Some(EP));
+        // another target, value, another selector inside, a non-execute account call
+        assert_eq!(cap(handle_ops(&[op(&[], &execute([0x33; 20], 0, &mint_data(1000)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 1, &mint_data(1000)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        let mut other_sel = mint_data(1000);
+        other_sel[0] = 0xcf;
+        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &other_sel), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        let mut not_execute = execute(MINT, 0, &mint_data(1000));
+        not_execute[0] = 0x00;
+        assert_eq!(cap(handle_ops(&[op(&[], &not_execute, &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        // two ops, zero ops
+        assert_eq!(cap(handle_ops(&[mint_op(1000), mint_op(1000)])), MAX_TX_DATA_BYTES);
+        assert_eq!(cap(handle_ops(&[])), MAX_TX_DATA_BYTES);
+        // large bytes outside the mint: initCode, paymasterAndData or signature over their bounds
+        assert_eq!(cap(handle_ops(&[op(&[0xFA; 300_000], &execute(MINT, 0, &mint_data(10)), &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &mint_data(10)), &[1; 300_000], &[2; 10])])), MAX_TX_DATA_BYTES);
+        assert_eq!(cap(handle_ops(&[op(&[], &execute(MINT, 0, &mint_data(10)), &[1; 10], &[2; 300_000])])), MAX_TX_DATA_BYTES);
+        // trailing bytes after the canonical encoding, or a non-canonical offset
+        let mut junk = handle_ops(&[mint_op(1000)]);
+        junk.extend_from_slice(&[0u8; 400_000]);
+        assert_eq!(cap(junk), MAX_TX_DATA_BYTES);
+        let mut skew = handle_ops(&[mint_op(1000)]);
+        skew[4 + 31] = 0x60;
+        assert_eq!(cap(skew), MAX_TX_DATA_BYTES);
+        let mut inner_junk = execute(MINT, 0, &mint_data(1000));
+        inner_junk.extend_from_slice(&[0u8; 64]);
+        assert_eq!(cap(handle_ops(&[op(&[], &inner_junk, &[1; 10], &[2; 10])])), MAX_TX_DATA_BYTES);
+        // truncated
+        let full = handle_ops(&[mint_op(1000)]);
+        for n in [0, 3, 4, 40, 100, full.len() - 1] {
+            assert_eq!(cap(full[..n].to_vec()), MAX_TX_DATA_BYTES, "truncated at {n}");
+        }
+    }
+
+    #[test]
+    fn the_wrap_counts_only_at_the_compiled_entry_point_on_tok1b() {
+        let data = handle_ops(&[mint_op(622_038)]);
+        // another address, no entry point / mint compiled yet, or off TOK1B
+        assert_eq!(data_cap_full(&tx_to([0x44; 20], data.clone()), true, Some(MINT), Some(EP)), MAX_TX_DATA_BYTES);
+        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), true, Some(MINT), None), MAX_TX_DATA_BYTES);
+        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), true, None, Some(EP)), MAX_TX_DATA_BYTES);
+        assert_eq!(data_cap_full(&tx_to(EP, data.clone()), false, Some(MINT), Some(EP)), MAX_TX_DATA_BYTES);
+        // the existing direct targets are unchanged
+        assert_eq!(data_cap_full(&tx_to(STARK_VERIFY, data.clone()), true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
+        assert_eq!(data_cap_full(&tx_to(MINT, data), true, Some(MINT), Some(EP)), MAX_LARGE_TX_DATA_BYTES);
+    }
+
+    #[test]
+    fn entry_point_constant_is_unset_until_the_cut() {
+        assert_eq!(TOK1B_ENTRY_POINT, None);
+        let e = check_entry_point_in_genesis(None, |_| 1).unwrap_err();
+        assert!(e.contains("unset"), "{e}");
+        assert!(check_entry_point_in_genesis(Some(EP), |_| 0).unwrap_err().contains("no code"));
+        assert!(check_entry_point_in_genesis(Some(EP), |_| 100).is_ok());
+    }
+}
