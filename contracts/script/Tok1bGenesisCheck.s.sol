@@ -19,7 +19,9 @@ import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 ///         (label -> holder address, written by the same run), TOK1B_HOLDERS_JSON (the committed
 ///         K3 configs, public halves), TOK1B_ALLOC (the allocation: its funded and code accounts),
 ///         CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
-///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT.
+///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT, TOK1B_MEMBERSHIP_MODE,
+///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_PAYMASTER_GENESIS_DEPOSIT, TOK1B_GENESIS_TIMESTAMP,
+///         TOK1B_GO_TIME, TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN / _MAX (all required).
 contract Tok1bGenesisCheckScript is Script {
     function _book(string memory book, string memory name) internal pure returns (address) {
         return vm.parseJsonAddress(book, string.concat(".contracts.", name));
@@ -52,6 +54,18 @@ contract Tok1bGenesisCheckScript is Script {
         r.providerRegistry = _book(book, "ProviderRegistry");
         r.modelRegistry = _book(book, "ModelRegistry");
         r.inferenceRouter = _book(book, "InferenceRouter");
+        // Owner round 8: the six V060 contracts and their block-0 dependencies.
+        r.governanceTimelock = _book(book, "GovernanceTimelock");
+        r.guardianCancellerV2 = _book(book, "GuardianCancellerV2");
+        r.federatedRoundLedger = _book(book, "FederatedRoundLedger");
+        r.flRoundVerifier = _book(book, "FLRoundVerifier");
+        r.workMarket = _book(book, "WorkMarket");
+        r.guardianRecoveryV1 = _book(book, "GuardianRecoveryModule");
+        r.guardianRecoveryV2 = _book(book, "GuardianRecoveryModuleV2");
+        r.organizationSbt = _book(book, "OrganizationSBT");
+        r.agentSbt = _book(book, "AgentSBT");
+        r.orgBudgets = _book(book, "OrgBudgets");
+        r.workAttestations = _book(book, "WorkAttestations");
         require(
             _book(book, "SenderCreator") == Tok1bCeremony.senderCreatorOf(r.entryPoint),
             "book: SenderCreator is not CREATE(EntryPoint, 1)"
