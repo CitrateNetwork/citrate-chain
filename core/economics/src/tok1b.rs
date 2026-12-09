@@ -100,6 +100,10 @@ struct AllocFile {
     profile: String,
     /// `rehearsal` (N1-6) or `final` (the ceremony genesis, N2-1).
     inputs_status: String,
+    /// The block-0 contract set the ceremony committed to: `soak` or `final` ([`KeepProfile`];
+    /// lead decision 2026-12-09T09:18Z item 1). Required and never inferred.
+    #[serde(default)]
+    keep_profile: Option<String>,
     /// Neutral bucket identifier -> the block-0 contract holding it (every bucket except
     /// the emission pool, whose holder is [`EMISSION_POOL_ADDRESS`]).
     buckets: BTreeMap<String, String>,
@@ -175,6 +179,51 @@ pub const KEEP_LIST: [&str; 31] = [
     "ModelRegistry",
     "InferenceRouter",
 ];
+
+/// The six V060 contracts that have no ceremony phase yet and are NOT in the SOAK block 0
+/// (lead decision 2026-12-09T09:18Z item 1). They stay on [`KEEP_LIST`], which is the FINAL
+/// profile; the soak profile is [`KEEP_LIST`] without them.
+pub const SOAK_EXCLUDED: [&str; 6] = [
+    "WorkMarket",
+    "FLRoundVerifier",
+    "GuardianCancellerV2",
+    "GuardianRecoveryModuleV2",
+    "OrgBudgets",
+    "WorkAttestations",
+];
+
+/// Which block-0 contract set the ceremony book commits to: its `keep_profile`, `soak` or
+/// `final`, written explicitly by the ceremony and never inferred from what is booked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepProfile {
+    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (25 names).
+    Soak,
+    /// The final genesis: the whole [`KEEP_LIST`] (31 names).
+    Final,
+}
+
+impl KeepProfile {
+    /// The book's `keep_profile`: exactly `soak` or `final`; absent or anything else refused.
+    fn from_book(v: Option<&str>) -> Result<Self, GenesisError> {
+        match v {
+            Some("soak") => Ok(KeepProfile::Soak),
+            Some("final") => Ok(KeepProfile::Final),
+            other => Err(invalid(format!(
+                "keep_profile {other:?}: the ceremony book must say \"soak\" or \"final\" \
+                 (never inferred from what is booked)"
+            ))),
+        }
+    }
+
+    /// The book names this profile allows, in [`KEEP_LIST`] order.
+    pub fn keep_list(self) -> Vec<&'static str> {
+        KEEP_LIST
+            .iter()
+            .copied()
+            .filter(|n| self == KeepProfile::Final || !SOAK_EXCLUDED.contains(n))
+            .collect()
+    }
+}
 
 /// True for a TOK1B genesis config: it carries the protocol-held emission account.
 pub fn is_tok1b_config(cfg: &GenesisConfig) -> bool {
@@ -260,6 +309,7 @@ fn config_from_alloc_pinned(
             f.inputs_status
         )));
     }
+    let keep = KeepProfile::from_book(f.keep_profile.as_deref())?;
 
     let mut accounts = Vec::with_capacity(f.accounts.len());
     let mut prev: Option<[u8; 20]> = None;
@@ -490,7 +540,7 @@ fn config_from_alloc_pinned(
             "bucket {EMISSION_BUCKET}: the protocol account is not in the alloc"
         )));
     }
-    check_code_accounts(&f, &accounts, &holder_set)?;
+    check_code_accounts(&f, keep, &accounts, &holder_set)?;
     crate::tok1b_block0::check_codeless_storage(&accounts, &EMISSION_POOL_ADDRESS.0)?;
     let immutables = crate::tok1b_block0::check_book_code(
         &f.contracts,
@@ -599,11 +649,13 @@ fn config_from_alloc_pinned(
     Ok(cfg)
 }
 
-/// Every account with code is a bucket holder, a `contracts` book entry on [`KEEP_LIST`], or
-/// the Arachnid factory with its pinned runtime; every book entry is a distinct account with
-/// code in the alloc.
+/// Every account with code is a bucket holder, a `contracts` book entry on the profile's keep
+/// list ([`KeepProfile::keep_list`]), or the Arachnid factory with its pinned runtime; every
+/// book entry is a distinct account with code in the alloc. A soak book naming one of
+/// [`SOAK_EXCLUDED`] is refused, so the six have no code in a soak block 0.
 fn check_code_accounts(
     f: &AllocFile,
+    keep: KeepProfile,
     accounts: &[GenesisAccount],
     holders: &HashSet<Address>,
 ) -> Result<(), GenesisError> {
@@ -612,8 +664,15 @@ fn check_code_accounts(
         ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE as ARACHNID_CODE,
     };
     let mut book: HashMap<Address, &str> = HashMap::new();
+    let allowed = keep.keep_list();
     for (name, a) in &f.contracts {
-        if !KEEP_LIST.contains(&name.as_str()) {
+        if keep == KeepProfile::Soak && SOAK_EXCLUDED.contains(&name.as_str()) {
+            return Err(invalid(format!(
+                "contract {name} is excluded from the soak block 0 (no ceremony phase; lead \
+                 decision 2026-12-09T09:18Z)"
+            )));
+        }
+        if !allowed.contains(&name.as_str()) {
             return Err(invalid(format!(
                 "contract {name} is not on the block-0 keep list"
             )));
@@ -672,22 +731,25 @@ fn check_code_accounts(
     Ok(())
 }
 
-/// A ceremony genesis carries the whole block-0 set: its book (`contracts`) names exactly
-/// [`KEEP_LIST`], no more and no fewer (REVIEWER-H 84ead25b; a rehearsal may book a subset).
+/// A ceremony genesis carries the whole block-0 set of its profile: its book (`contracts`)
+/// names exactly [`KeepProfile::keep_list`] (31 for `final`, 25 for `soak`), no more and no
+/// fewer (REVIEWER-H 84ead25b; lead 2026-12-09T09:18Z; a rehearsal may book a subset).
 fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
     let v: serde_json::Value =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    let keep = KeepProfile::from_book(v.get("keep_profile").and_then(|p| p.as_str()))?;
+    let want = keep.keep_list();
     let booked: HashSet<&str> = v
         .get("contracts")
         .and_then(|c| c.as_object())
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    if let Some(missing) = KEEP_LIST.iter().find(|n| !booked.contains(**n)) {
+    if let Some(missing) = want.iter().find(|n| !booked.contains(**n)) {
         return Err(invalid(format!(
-            "a ceremony genesis books the whole keep list: {missing} is missing"
+            "a ceremony genesis books the whole {keep:?} keep list: {missing} is missing"
         )));
     }
-    if booked.len() != KEEP_LIST.len() {
+    if booked.len() != want.len() {
         return Err(invalid("a ceremony genesis books exactly the keep list"));
     }
     Ok(())
@@ -1596,6 +1658,7 @@ mod tests {
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
         let mut v = json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
+            "keep_profile": "final",
             "buckets": buckets,
             "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
                 "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT,
@@ -3820,6 +3883,105 @@ mod tests {
         let mut r = fixture();
         r["inputs_status"] = json!("rehearsal");
         run(&r, BuildMode::Rehearsal).expect("rehearsal subset");
+    }
+
+    /// [`final_fixture`] cut for the SOAK (lead decision 2026-12-09T09:18Z item 1): the six
+    /// V060 contracts without a ceremony phase are not booked and have no account.
+    fn soak_final_fixture() -> Value {
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        for name in SOAK_EXCLUDED {
+            let at = v["contracts"][name].as_str().expect("booked").to_string();
+            v["contracts"].as_object_mut().expect("c").remove(name);
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .retain(|a| a["address"] != at.as_str());
+        }
+        v
+    }
+
+    #[test]
+    fn the_soak_keep_list_is_the_full_list_without_the_six_v060_contracts() {
+        assert_eq!(SOAK_EXCLUDED.len(), 6);
+        for name in [
+            "FLRoundVerifier",
+            "WorkMarket",
+            "WorkAttestations",
+            "GuardianRecoveryModuleV2",
+            "OrgBudgets",
+            "GuardianCancellerV2",
+        ] {
+            assert!(SOAK_EXCLUDED.contains(&name), "{name} is out of the soak");
+            assert!(KEEP_LIST.contains(&name), "{name} stays in the final list");
+        }
+        let soak = KeepProfile::Soak.keep_list();
+        assert_eq!(soak.len(), 25);
+        assert!(SOAK_EXCLUDED.iter().all(|n| !soak.contains(n)));
+        assert!(soak.iter().all(|n| KEEP_LIST.contains(n)));
+        assert_eq!(KeepProfile::Final.keep_list(), KEEP_LIST.to_vec());
+    }
+
+    #[test]
+    fn the_keep_profile_is_explicit_never_inferred() {
+        let mut v = fixture();
+        v.as_object_mut().expect("o").remove("keep_profile");
+        refused(&v, "keep_profile");
+        for bad in ["", "both", "SOAK", "rehearsal"] {
+            let mut v = fixture();
+            v["keep_profile"] = json!(bad);
+            refused(&v, "keep_profile");
+        }
+        // The rehearsal subset passes under either profile.
+        let mut v = fixture();
+        v["keep_profile"] = json!("soak");
+        config_from_alloc_pinned(&v.to_string(), &pins()).expect("soak subset");
+    }
+
+    #[test]
+    fn a_soak_ceremony_books_exactly_the_soak_list_and_refuses_the_six() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value| {
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Ceremony,
+                Some(TRANSFERS_PASS),
+            )
+        };
+        run(&soak_final_fixture()).expect("the soak list, in Ceremony mode");
+        // The same 25-name book under the FINAL profile is short of the six.
+        let mut v = soak_final_fixture();
+        v["keep_profile"] = json!("final");
+        let e = run(&v).expect_err("final needs all").to_string();
+        assert!(e.contains("is missing"), "{e}");
+        // The full book under the SOAK profile: each of the six is refused, in either mode.
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        let e = run(&v).expect_err("soak refuses the six").to_string();
+        assert!(e.contains("excluded from the soak block 0"), "{e}");
+        for name in SOAK_EXCLUDED {
+            let mut v = soak_final_fixture();
+            let at = format!("0xf1{}{:02x}", "00".repeat(18), name.len());
+            v["contracts"][name] = json!(at.clone());
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+            sort_accounts(&mut v);
+            let e = run(&v).expect_err("excluded").to_string();
+            assert!(
+                e.contains(&format!("{name} is excluded from the soak block 0")),
+                "{e}"
+            );
+            let mut r = v.clone();
+            r["inputs_status"] = json!("rehearsal");
+            let e = config_from_alloc_pinned(&r.to_string(), &pins())
+                .expect_err("excluded in a rehearsal too")
+                .to_string();
+            assert!(e.contains("excluded from the soak block 0"), "{e}");
+        }
     }
 
     #[test]
