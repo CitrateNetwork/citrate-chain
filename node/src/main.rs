@@ -2201,6 +2201,30 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
     // disk-reload restart runs the same function).
     boot_state::hydrate_state_db(&storage, &state_db)?;
 
+    // Spec review D4 (start-up check, not a consensus rule): a release whose compiled TOK1B
+    // mainnet T0 is earlier than the emission clock this chain has already reached would skip
+    // the base schedule between them. Read the clock from the pool holder's state and refuse.
+    if let Some(profile) = running_genesis.as_ref().and_then(|g| {
+        citrate_consensus::tok1b_profile::emission_profile_for_genesis(config.chain.chain_id, g)
+    }) {
+        let pool = citrate_execution::types::Address(profile.emission_pool_holder);
+        let key = citrate_execution::tok1b_settlement::slot_key(
+            citrate_execution::tok1b_settlement::slot::CLOCK,
+        );
+        let clock_word = match state_db.get_storage(&pool, &key) {
+            Some(w) => Some(w),
+            None => storage
+                .state
+                .get_storage(&pool, &key)
+                .map_err(|e| anyhow::anyhow!("TOK1B emission clock unreadable: {e}"))?,
+        };
+        citrate_economics::tok1b_emission::check_mainnet_t0_against_clock(
+            profile.mainnet_t0_secs,
+            clock_word.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
+
     // MCP + inference service
     let mcp = Arc::new(citrate_mcp::MCPService::new(storage.clone()));
     // Provider address from config.mining.coinbase (hex 0x...)

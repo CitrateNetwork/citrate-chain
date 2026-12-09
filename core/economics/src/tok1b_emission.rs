@@ -292,6 +292,12 @@ pub enum RuleError {
     /// The genesis is a TOK1B genesis (its block 0 holds the whole cap) but has no emission
     /// profile: the legacy settlement would mint past the cap (crosswalk X17).
     NoProfileOnTok1bGenesis,
+    /// Spec review D4: the compiled mainnet T0 is earlier than the emission clock the chain has
+    /// already reached, so the base schedule between T0 and that clock would never be
+    /// released (and beta paid after T0 not deducted). Refused at node start-up.
+    T0BeforeChainClock { t0: u64, clock: u128 },
+    /// The emission clock slot of the pool holder is not a 32-byte word.
+    ClockSlotMalformed,
 }
 
 impl std::fmt::Display for RuleError {
@@ -308,6 +314,18 @@ impl std::fmt::Display for RuleError {
                 "TOK1B mainnet T0 {t0} is before the minimum beta end {earliest}"
             ),
             Self::Params(e) => write!(f, "TOK1B emission parameters: {e}"),
+            Self::T0BeforeChainClock { t0, clock } => write!(
+                f,
+                "TOK1B compiled mainnet T0 {t0} is earlier than the chain's emission clock \
+                 {clock}: the base schedule between them would be skipped, so the node refuses \
+                 to start (D4); ship a T0 at or after the clock at activation"
+            ),
+            Self::ClockSlotMalformed => {
+                write!(
+                    f,
+                    "TOK1B emission clock slot of the pool holder is malformed"
+                )
+            }
             Self::NoProfileOnTok1bGenesis => write!(
                 f,
                 "TOK1B genesis without a TOK1B emission profile: block 0 holds the 1B cap and \
@@ -470,4 +488,23 @@ pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> Result<boo
             Ok(true)
         }
     }
+}
+
+/// Spec review D4 (lead decision 2026-12-09; a start-up check, not a consensus rule): at
+/// activation, a compiled mainnet T0 must not be earlier than the emission clock the chain has
+/// already reached. `clock_word` is the pool holder's clock slot as stored (`None` before the
+/// first TOK1B settlement, when the clock is still the beta start).
+pub fn check_mainnet_t0_against_clock(
+    t0: Option<u64>,
+    clock_word: Option<&[u8]>,
+) -> Result<(), RuleError> {
+    let (Some(t0), Some(w)) = (t0, clock_word) else {
+        return Ok(());
+    };
+    let clock =
+        citrate_execution::tok1b_settlement::unword(w).ok_or(RuleError::ClockSlotMalformed)?;
+    if clock > u128::from(t0) {
+        return Err(RuleError::T0BeforeChainClock { t0, clock });
+    }
+    Ok(())
 }
