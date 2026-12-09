@@ -1367,6 +1367,14 @@ mod tests {
         pq.insert(h(&ben), bentry);
         accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
             "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
+        // Lead decision D6: every privileged role is a committed, unfunded hybrid PQAccount.
+        for (k, label) in (50u8..).zip(crate::tok1b_block0::ROLE_LABELS) {
+            let rcfg = holder_config(label, k);
+            let (at, entry) = holder(label, &rcfg);
+            pq.insert(h(&at), entry);
+            accounts.push(json!({"address": h(&at), "balance": "0x0", "nonce": 1,
+                "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&rcfg)}));
+        }
         let tvg = bucket_grains("TEAM_VESTING").expect("bucket");
         buckets.insert("TEAM_VESTING".to_string(), json!(TEAM_VESTING_AT));
         let mut owner = [0u8; 32];
@@ -3854,6 +3862,55 @@ mod tests {
                 &with_code_at(fixture(), &at),
                 "code that is neither a bucket holder, a keep-list book entry nor the Arachnid factory",
             );
+        }
+    }
+
+    // ── lead decision D6: every privileged role is a factory hybrid PQAccount in block 0 ──
+
+    fn role_at(v: &Value, label: &str) -> String {
+        v["pq_accounts"]
+            .as_object()
+            .expect("pq")
+            .iter()
+            .find(|(_, e)| e["label"] == label)
+            .map(|(a, _)| a.clone())
+            .expect("role committed")
+    }
+
+    #[test]
+    fn every_role_is_a_committed_unfunded_pq_account() {
+        assert_eq!(
+            crate::tok1b_block0::ROLE_LABELS,
+            ["role:Guardian", "role:Emergency", "role:Orchestrator", "role:InitialAttestor"]
+        );
+        build(&fixture()).expect("four role PQAccounts, unfunded, validated");
+        for label in crate::tok1b_block0::ROLE_LABELS {
+            // Missing.
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+            assert!(err(&v).contains("committed exactly once") || err(&v).contains("neither a bucket holder"), "{label}: {}", err(&v));
+            // Funded (a role never holds SALT; the supply stays the cap).
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            acct_mut(&mut v, &at)["balance"] = json!("0x1");
+            let t = holder_of(&v, "TREASURY");
+            let tb = U256::from_str_radix(acct_mut(&mut v, &t)["balance"].as_str().expect("b").trim_start_matches("0x"), 16).expect("u");
+            acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
+            assert!(err(&v).contains("holds SALT") || err(&v).contains("is not"), "{label}: {}", err(&v));
+            // Stored config off the committed one.
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            let st = acct_mut(&mut v, &at)["storage"].as_object_mut().expect("st");
+            let k = st.keys().next().expect("slot").clone();
+            st.insert(k, json!(h(&[0x77u8; 32])));
+            assert!(build(&v).is_err(), "{label}: a role whose stored config differs is refused");
+            // Two co-signers the same (rules 16/17: distinct co-signers).
+            let mut v = fixture();
+            let at = role_at(&v, label);
+            let cs = v["pq_accounts"][&at]["config"]["signer_cosigners"].clone();
+            v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
+            assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
         }
     }
 
