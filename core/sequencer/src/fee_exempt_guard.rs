@@ -303,11 +303,11 @@ impl Bucket {
     fn strike(&mut self, base: Duration, max: Duration, now: Instant) {
         self.strikes = self.strikes.saturating_add(1).min(32);
         self.last_strike = Some(now);
+        // `strikes` is capped at 32, so the doubling exponent is at most 31 and a plain
+        // shift of a u32 cannot overflow (`strike_backoff_exponent_stays_below_32`).
         let shift = self.strikes.saturating_sub(1).min(31);
-        let backoff = base
-            .checked_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
-            .unwrap_or(max)
-            .min(max);
+        debug_assert!(shift < u32::BITS, "backoff exponent {shift} out of range");
+        let backoff = base.checked_mul(1u32 << shift).unwrap_or(max).min(max);
         self.cooldown_until = now.checked_add(backoff);
         self.last_seen = now;
     }
@@ -824,6 +824,29 @@ mod tests {
             g.admit(&other, &sender(11), t + Duration::from_secs(61)),
             Ok(())
         );
+    }
+
+    /// The doubling exponent stays below 32 however many strikes pile up (the plain shift
+    /// in `strike` relies on it), and the backoff never exceeds `backoff_max`.
+    #[test]
+    fn strike_backoff_exponent_stays_below_32() {
+        let now = Instant::now();
+        let (base, max) = (Duration::from_secs(2), Duration::from_secs(900));
+        let mut b = Bucket::new(1, now);
+        for i in 1..=200u32 {
+            b.strike(base, max, now);
+            assert!(b.strikes <= 32, "strikes {}", b.strikes);
+            assert!(b.strikes.saturating_sub(1) < u32::BITS);
+            let until = b.cooldown_until.expect("cooldown set");
+            let backoff = until.saturating_duration_since(now);
+            assert!(backoff <= max, "strike {i}: {backoff:?}");
+            if i == 1 {
+                assert_eq!(backoff, base);
+            }
+            if i >= 10 {
+                assert_eq!(backoff, max, "strike {i} saturates");
+            }
+        }
     }
 
     #[test]
