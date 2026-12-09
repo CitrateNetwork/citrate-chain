@@ -1337,6 +1337,7 @@ dependencies = [
  "hmac",
  "k256",
  "keccak-hasher",
+ "libcrux-ml-dsa",
  "lru 0.16.4",
  "ndarray",
  "ndarray-rand",
@@ -1763,6 +1764,7 @@ dependencies = [
  "rand 0.10.2",
  "serde",
  "tiny-keccak",
+ "zeroize",
 ]
 
 [[package]]
@@ -4565,6 +4567,7 @@ dependencies = [
  "anyhow",
  "axum",
  "citrate-api",
+ "citrate-consensus",
  "citrate-execution",
  "citrate-network",
  "citrate-sequencer",

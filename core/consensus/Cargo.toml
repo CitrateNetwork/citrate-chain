@@ -43,6 +43,11 @@ zeroize = { version = "1.7", features = ["zeroize_derive"] }
 # 0.0.12); one verifier for precompile and consensus.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
+[features]
+# Test-only hooks (`tok1b_hardening::publish_for_tests`). Enabled only through
+# dev-dependencies of crates that test TOK1B-genesis rules; never in a node build.
+test-hooks = []
+
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
