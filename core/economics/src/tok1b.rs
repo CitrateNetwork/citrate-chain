@@ -1387,7 +1387,12 @@ mod tests {
         accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
             "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
         // Lead decision D6: every privileged role is a committed, unfunded hybrid PQAccount.
-        for (k, label) in (20u8..).zip(crate::tok1b_block0::ROLE_LABELS) {
+        for (k, label) in (20u8..).zip(
+            crate::tok1b_block0::ROLE_LABELS
+                .iter()
+                .chain(crate::tok1b_block0::PRODUCER_LABELS.iter())
+                .copied(),
+        ) {
             let rcfg = holder_config(label, k);
             let (at, entry) = holder(label, &rcfg);
             pq.insert(h(&at), entry);
@@ -4038,6 +4043,38 @@ mod tests {
             Some(TRANSFERS_PASS),
         )
         .expect("rehearsal subset");
+    }
+
+    // ── owner round 7 item 8a: one factory PQAccount coinbase per producer ──
+
+    #[test]
+    fn every_producer_has_a_committed_unfunded_coinbase_pq_account() {
+        let labels = crate::tok1b_block0::PRODUCER_LABELS;
+        assert_eq!(labels.len(), 7);
+        for (i, l) in labels.iter().enumerate() {
+            assert_eq!(*l, format!("producer:{i}"), "the label carries the producer index");
+        }
+        let v = fixture();
+        build(&v).expect("seven producer coinbases");
+        // The tables name them by producer index, for the node's coinbase config.
+        let t = genesis_tables_pinned(&v.to_string(), [7u8; 32], &pins()).expect("tables");
+        assert_eq!(t.producer_coinbases.len(), 7);
+        for (i, a) in t.producer_coinbases.iter().enumerate() {
+            assert_eq!(h(a), role_at(&v, &format!("producer:{i}")), "producer {i}");
+        }
+        assert_eq!(t.to_json()["PRODUCER_COINBASES"][3][0], 3);
+        // Missing one, funding one: refused like every role.
+        let mut v = fixture();
+        let at = role_at(&v, "producer:6");
+        v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+        assert!(build(&v).is_err(), "a missing producer coinbase is refused");
+        let mut v = fixture();
+        let at = role_at(&v, "producer:0");
+        acct_mut(&mut v, &at)["balance"] = json!("0x1");
+        let t = holder_of(&v, "TREASURY");
+        let tb = U256::from_str_radix(acct_mut(&mut v, &t)["balance"].as_str().expect("b").trim_start_matches("0x"), 16).expect("u");
+        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
+        assert!(build(&v).is_err(), "a funded producer coinbase is refused");
     }
 
     #[test]
