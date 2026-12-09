@@ -257,6 +257,12 @@ impl State {
         };
         let mut created: u64 = 0;
         let base_fee = c.header.base_fee_per_gas;
+        // TOK1B E-4: every transaction is in the fee-exempt class (the rule
+        // admits only zero-fee transactions), so the base-fee skip is waived.
+        let fee_exempt = matches!(
+            citrate_consensus::tok1b_eoa::process_policy(),
+            citrate_consensus::tok1b_eoa::EoaPolicy::Tok1b(_)
+        );
         let pba = match cfg.pba_hardening_height {
             Some(h) => citrate_consensus::hardening::PbaHardening::at(h),
             None => citrate_consensus::hardening::PbaHardening::off(),
@@ -276,7 +282,7 @@ impl State {
                 // undecodable shape (empty calldata and no recipient).
                 let skip = if (pba.active_at(height)
                     && citrate_consensus::tx_auth::verify_for_block(tx, cfg.chain_id).is_err())
-                    || tx.gas_price < base_fee
+                    || (!fee_exempt && tx.gas_price < base_fee)
                 {
                     Some(SkipKind::Invalid)
                 } else if tx.gas_limit > ACCEPT_GAS_LIMIT.saturating_sub(cumulative) {
