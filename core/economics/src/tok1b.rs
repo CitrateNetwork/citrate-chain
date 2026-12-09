@@ -634,7 +634,7 @@ pub fn build_genesis(
 fn build_genesis_pinned(
     alloc_json: &str,
     prior: &[crate::nonce_floor::PriorChainSnapshot],
-    _inputs: &crate::tok1b_inputs::CeremonyInputs,
+    inputs: &crate::tok1b_inputs::CeremonyInputs,
     mode: BuildMode,
     transfers_result: Option<&str>,
     genesis_check_result: Option<&str>,
@@ -660,6 +660,18 @@ fn build_genesis_pinned(
     let mut cfg = config_from_alloc_pinned(alloc_json, pins)?;
     if mode == BuildMode::Ceremony {
         check_book_is_keep_list(alloc_json)?;
+    }
+    {
+        let book: BTreeMap<String, String> = serde_json::from_str::<serde_json::Value>(alloc_json)
+            .ok()
+            .and_then(|v| v.get("contracts").cloned())
+            .and_then(|c| serde_json::from_value(c).ok())
+            .unwrap_or_default();
+        crate::tok1b_block0::check_floor_bounds(
+            &book,
+            &cfg.accounts,
+            inputs.topup_trigger_floor_bounds(),
+        )?;
     }
     crate::tok1b_block0::check_genesis_check_result(
         alloc_json,
@@ -1482,7 +1494,9 @@ mod tests {
     }
 
     fn sentinel() -> u128 {
-        crate::tok1b_inputs::tests::SENTINEL_FLOOR.parse().expect("sentinel")
+        crate::tok1b_inputs::tests::SENTINEL_FLOOR
+            .parse()
+            .expect("sentinel")
     }
 
     /// The fixture account at `address` (hex).
@@ -3982,13 +3996,27 @@ mod tests {
     #[test]
     fn the_topup_floor_bounds_are_written_into_governed_parameters() {
         use crate::tok1b_block0::GOVERNED_PARAMS_FLOOR_ID;
-        assert_eq!(GOVERNED_PARAMS_FLOOR_ID, kk(b"emission.topup_trigger_floor"));
+        assert_eq!(
+            GOVERNED_PARAMS_FLOOR_ID,
+            kk(b"emission.topup_trigger_floor")
+        );
         let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
         let run = |v: &Value| {
-            build_genesis(&v.to_string(), std::slice::from_ref(&p), &inputs(), BuildMode::Ceremony, Some(TRANSFERS_PASS))
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Ceremony,
+                Some(TRANSFERS_PASS),
+            )
         };
         run(&final_fixture()).expect("the entered bounds are in block 0");
-        let gp = |v: &Value| v["contracts"]["GovernedParameters"].as_str().expect("gp").to_string();
+        let gp = |v: &Value| {
+            v["contracts"]["GovernedParameters"]
+                .as_str()
+                .expect("gp")
+                .to_string()
+        };
         // Not written at all, or written with other bounds: refused (the inputs are the owner's).
         for (st, why) in [
             (json!({}), "absent"),
@@ -4002,8 +4030,14 @@ mod tests {
             assert!(e.contains("top-up trigger floor"), "{why}: {e}");
         }
         // A rehearsal book without GovernedParameters has nothing to check.
-        build_genesis(&fixture().to_string(), &[p], &inputs(), BuildMode::Rehearsal, Some(TRANSFERS_PASS))
-            .expect("rehearsal subset");
+        build_genesis(
+            &fixture().to_string(),
+            &[p],
+            &inputs(),
+            BuildMode::Rehearsal,
+            Some(TRANSFERS_PASS),
+        )
+        .expect("rehearsal subset");
     }
 
     #[test]
