@@ -1071,6 +1071,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hmac",
+ "libcrux-ml-dsa",
  "p256",
  "rand 0.8.6",
  "rlp",
