@@ -213,6 +213,7 @@ contract Tok1bGenesisCheck {
                 h.code.length != 0 && PQAccount(payable(h)).currentConfigHash() == impl.configHash(i.holders[k].config),
                 string.concat(tag, ".config")
             );
+            _c(r, _genesisShape(i.holders[k].label, i.holders[k].config), string.concat(tag, ".shape"));
             if (i.checkBalances) {
                 (bool known, uint256 want) = _bucketOf(i.holders[k].label);
                 _c(r, known ? h.balance == want : h.balance == 0, string.concat(tag, ".balance"));
@@ -236,6 +237,7 @@ contract Tok1bGenesisCheck {
             _c(r, EMISSION_POOL.balance == E.ALLOCATION_EMISSION_POOL_GRAINS, "balance.EMISSION_POOL");
         }
         _roles(r, i);
+        _attestor(r, i, impl);
         _producersAndPaymaster(r, i);
         _genesisTime(r, i);
         _exclusive(r, i);
@@ -298,6 +300,40 @@ contract Tok1bGenesisCheck {
                 && pr.governance() != i.ceremonyDeployer,
             "v060.deployer.powerless"
         );
+    }
+
+    /// The genesis-holder shape (owner round 3 + D1): HYBRID, a hybrid pair per signer, 3 hybrid
+    /// guardians with threshold >= 2, a 14-day recovery delay, and 3-of-5 signers, except the
+    /// one label `role:InitialAttestor`, which is exactly 1 signer, threshold 1 (lead decision
+    /// 2026-12-09, soak; citrate-pqc#30; = wallet-core validate_genesis_holder_for).
+    function _genesisShape(string memory label, PQAccount.Config memory c) private pure returns (bool) {
+        bool one = keccak256(bytes(label)) == keccak256(bytes(Tok1bCeremony.ROLE_INITIAL_ATTESTOR));
+        (uint256 n, uint8 t) = one ? (uint256(1), uint8(1)) : (uint256(5), uint8(3));
+        return c.mode == PQAccount.Mode.HYBRID && c.signers.length == n && c.signerCosigners.length == n
+            && c.threshold == t && c.guardians.length == 3 && c.guardianCosigners.length == 3 && c.guardianThreshold >= 2
+            && c.recoveryDelay == 14 days;
+    }
+
+    /// The soak attestor (lead decision 2026-12-09): role:InitialAttestor's account is exactly 1
+    /// hybrid signer (threshold 1) with 2-of-3 hybrid guardians and a 14-day delay, stored on
+    /// chain as committed; it is the AttestorRegistry's active KYC-individual attestor; it holds
+    /// no SALT.
+    function _attestor(Result memory r, Input memory i, PQAccount impl) private view {
+        uint256 at = Tok1bCeremony.labelIndex(i.holders, Tok1bCeremony.ROLE_INITIAL_ATTESTOR);
+        bool known = at < i.holders.length && at < i.run.holders.length;
+        address a = known ? i.run.holders[at] : address(0);
+        PQAccount.Config memory c;
+        if (known) c = i.holders[at].config;
+        _c(
+            r,
+            known && a.code.length != 0 && c.signers.length == 1 && c.threshold == 1
+                && _genesisShape(Tok1bCeremony.ROLE_INITIAL_ATTESTOR, c)
+                && PQAccount(payable(a)).currentConfigHash() == impl.configHash(c),
+            "attestor.config (1 hybrid signer, 2-of-3 hybrid guardians, 14 days)"
+        );
+        AttestorRegistry ar = AttestorRegistry(i.run.attestors);
+        _c(r, a != address(0) && ar.isActive(a) && ar.hasScope(a, 1), "attestor.registered");
+        _c(r, a != address(0) && a.balance == 0, "attestor.noSalt");
     }
 
     function _roleAt(Input memory i, string memory label) private pure returns (address) {
