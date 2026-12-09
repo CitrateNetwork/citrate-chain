@@ -598,14 +598,63 @@ pub fn book_sha256(alloc_json: &str) -> Result<String, GenesisError> {
     Ok(hex::encode(Sha256::digest(s.as_bytes())))
 }
 
+/// The block-0 state root of `accounts` under the MPT state-root rule
+/// (`citrate_execution::state::mpt_state`): the secure account trie of RLP[nonce, balance,
+/// storage_root, code_hash], empty accounts absent, zero storage values absent, KECCAK_EMPTY for
+/// no code. A genesis carries no model permissions, so this is exactly Ethereum's state root for
+/// the same accounts: the root a devnet (anvil) loaded from the allocation reports for block 0.
+pub fn alloc_state_root(accounts: &[GenesisAccount]) -> [u8; 32] {
+    use citrate_execution::state::{mpt, mpt_state};
+    let mut leaves = Vec::with_capacity(accounts.len());
+    for a in accounts {
+        let storage_root = mpt::root_from_sorted(
+            a.storage
+                .iter()
+                .filter_map(|(k, v)| {
+                    mpt_state::encode_storage_value(v)
+                        .map(|e| (mpt_state::storage_trie_key(k).to_vec(), e))
+                })
+                .collect(),
+        );
+        let code = a.code.as_deref().unwrap_or(&[]);
+        let code_hash = if code.is_empty() {
+            mpt::KECCAK_EMPTY
+        } else {
+            mpt::keccak(code)
+        };
+        let empty = a.nonce == 0
+            && a.balance.is_zero()
+            && code_hash == mpt::KECCAK_EMPTY
+            && storage_root == mpt::EMPTY_ROOT;
+        if empty {
+            continue;
+        }
+        let mut payload = Vec::with_capacity(80);
+        mpt::rlp_append_bytes(&mut payload, mpt::trim_be(&a.nonce.to_be_bytes()));
+        let mut balance = [0u8; 32];
+        a.balance.to_big_endian(&mut balance);
+        mpt::rlp_append_bytes(&mut payload, mpt::trim_be(&balance));
+        mpt::rlp_append_bytes(&mut payload, &storage_root);
+        mpt::rlp_append_bytes(&mut payload, &code_hash);
+        leaves.push((
+            mpt_state::account_trie_key(&a.address.0).to_vec(),
+            mpt::rlp_list(&payload),
+        ));
+    }
+    mpt::root_from_sorted(leaves)
+}
+
 /// Refuse unless `result` is a GenesisCheck PASS for exactly `alloc_json`: `schema=1`,
 /// `alloc_sha256=` the allocation's sha256, `book_sha256=` its ceremony book's
 /// [`book_sha256`], `script_commit=` the 40-hex citrate-chain commit of the GenesisCheck script
-/// that ran (provenance, REVIEWER-H 84ead25b), `checks=` a positive count, `failures=0`,
-/// `result=PASS`, and no key repeated.
+/// that ran (provenance, REVIEWER-H 84ead25b), `state_root=` the block-0 state root of the
+/// devnet it checked, equal to `state_root` (the allocation's own, [`alloc_state_root`];
+/// REVIEWER-X on #566), `checks=` a positive count, `failures=0`, `result=PASS`, and no key
+/// repeated.
 pub fn check_genesis_check_result(
     alloc_json: &str,
     result: Option<&str>,
+    state_root: &[u8; 32],
 ) -> Result<(), GenesisError> {
     let text = result.ok_or_else(|| {
         invalid(format!(
@@ -655,6 +704,32 @@ pub fn check_genesis_check_result(
             "GenesisCheck result does not name the script commit it ran (script_commit = 40 \
              lowercase hex, not zero)",
         ));
+    }
+    let named = kv
+        .get("state_root")
+        .and_then(|r| r.strip_prefix("0x"))
+        .filter(|h| {
+            h.len() == 64
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .and_then(|h| hex::decode(h).ok());
+    match named {
+        None => {
+            return Err(invalid(
+                "GenesisCheck result does not name the block-0 state root it checked \
+                 (state_root = 0x + 64 lowercase hex)",
+            ))
+        }
+        Some(r) if r.as_slice() != state_root.as_slice() => {
+            return Err(invalid(format!(
+                "GenesisCheck result checked another state (state_root {:?}; this allocation's \
+                 block-0 state root is 0x{})",
+                kv.get("state_root"),
+                hex::encode(state_root)
+            )))
+        }
+        Some(_) => {}
     }
     let checks = kv
         .get("checks")

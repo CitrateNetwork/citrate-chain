@@ -655,7 +655,11 @@ fn build_genesis_pinned(
     if mode == BuildMode::Ceremony {
         check_book_is_keep_list(alloc_json)?;
     }
-    crate::tok1b_block0::check_genesis_check_result(alloc_json, genesis_check_result)?;
+    crate::tok1b_block0::check_genesis_check_result(
+        alloc_json,
+        genesis_check_result,
+        &crate::tok1b_block0::alloc_state_root(&cfg.accounts),
+    )?;
     check_no_bn254_verifier(&cfg)?;
     check_code_account_transfer_gate(&cfg, transfers_result)?;
     check_no_legacy_membership_stake(&cfg, prior)?;
@@ -1201,9 +1205,44 @@ mod tests {
             crate::tok1b_block0::book_sha256(alloc_json).expect("book"),
             SCRIPT_COMMIT,
             hex::encode(
-                crate::tok1b_block0::alloc_state_root(&config_from_alloc_pinned(alloc_json, &pins()).expect("alloc").accounts)
+                raw_state_root(alloc_json)
             )
         )
+    }
+
+    /// The block-0 state root of the allocation's raw `accounts` list (no validation: what a
+    /// devnet loaded from the file reports, whatever the builder later decides about it).
+    fn raw_state_root(alloc_json: &str) -> [u8; 32] {
+        let v: Value = serde_json::from_str(alloc_json).expect("json");
+        let hx = |s: &str| hex::decode(s.trim_start_matches("0x")).expect("hex");
+        let w32 = |s: &str| <[u8; 32]>::try_from(hx(s).as_slice()).expect("word");
+        let accounts: Vec<crate::genesis::GenesisAccount> = v["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .map(|a| crate::genesis::GenesisAccount {
+                address: Address(
+                    <[u8; 20]>::try_from(hx(a["address"].as_str().expect("a")).as_slice())
+                        .expect("20"),
+                ),
+                balance: U256::from_str_radix(
+                    a["balance"].as_str().expect("b").trim_start_matches("0x"),
+                    16,
+                )
+                .expect("bal"),
+                nonce: a["nonce"].as_u64().unwrap_or(0),
+                code: a["code"].as_str().map(hx),
+                storage: a["storage"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, x)| (w32(k), w32(x.as_str().expect("v"))))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        crate::tok1b_block0::alloc_state_root(&accounts)
     }
 
     /// A GenesisCheck script commit (test value).
@@ -3420,11 +3459,23 @@ mod tests {
         };
         let pass = genesis_check_pass(&alloc);
         run(&pass).expect("the PASS names this allocation's root");
-        let line = pass.lines().find(|l| l.starts_with("state_root=")).expect("root line");
+        let line = pass
+            .lines()
+            .find(|l| l.starts_with("state_root="))
+            .expect("root line");
         for (bad, want) in [
-            (pass.replace(&format!("{line}\n"), ""), "does not name the block-0 state root"),
-            (pass.replace(line, &format!("state_root=0x{}", "ab".repeat(32))), "another state"),
-            (pass.replace(line, "state_root=0x1234"), "does not name the block-0 state root"),
+            (
+                pass.replace(&format!("{line}\n"), ""),
+                "does not name the block-0 state root",
+            ),
+            (
+                pass.replace(line, &format!("state_root=0x{}", "ab".repeat(32))),
+                "another state",
+            ),
+            (
+                pass.replace(line, "state_root=0x1234"),
+                "does not name the block-0 state root",
+            ),
         ] {
             let e = run(&bad).expect_err(want).to_string();
             assert!(e.contains(want), "{want}: {e}");
@@ -3439,23 +3490,35 @@ mod tests {
         use crate::tok1b_block0::alloc_state_root;
         use citrate_execution::state::mpt::{EMPTY_ROOT, KECCAK_EMPTY};
         assert_eq!(alloc_state_root(&[]), EMPTY_ROOT);
-        let a = |b: u8, bal: u64, nonce: u64, code: Option<Vec<u8>>, st: Vec<([u8; 32], [u8; 32])>| GenesisAccount {
-            address: Address([b; 20]),
-            balance: U256::from(bal),
-            nonce,
-            code,
-            storage: st,
-        };
+        let a =
+            |b: u8, bal: u64, nonce: u64, code: Option<Vec<u8>>, st: Vec<([u8; 32], [u8; 32])>| {
+                GenesisAccount {
+                    address: Address([b; 20]),
+                    balance: U256::from(bal),
+                    nonce,
+                    code,
+                    storage: st,
+                }
+            };
         // An empty account never moves the root.
         assert_eq!(alloc_state_root(&[a(1, 0, 0, None, vec![])]), EMPTY_ROOT);
         let one = alloc_state_root(&[a(2, 5, 1, None, vec![])]);
         assert_ne!(one, EMPTY_ROOT);
-        assert_eq!(alloc_state_root(&[a(1, 0, 0, None, vec![]), a(2, 5, 1, None, vec![])]), one);
+        assert_eq!(
+            alloc_state_root(&[a(1, 0, 0, None, vec![]), a(2, 5, 1, None, vec![])]),
+            one
+        );
         // Code with the empty keccak is the same as no code.
         assert_eq!(alloc_state_root(&[a(2, 5, 1, Some(vec![]), vec![])]), one);
         // Storage and code move it.
-        assert_ne!(alloc_state_root(&[a(2, 5, 1, Some(vec![0x60]), vec![])]), one);
-        assert_ne!(alloc_state_root(&[a(2, 5, 1, None, vec![([1; 32], [2; 32])])]), one);
+        assert_ne!(
+            alloc_state_root(&[a(2, 5, 1, Some(vec![0x60]), vec![])]),
+            one
+        );
+        assert_ne!(
+            alloc_state_root(&[a(2, 5, 1, None, vec![([1; 32], [2; 32])])]),
+            one
+        );
         // Cross-check against the chain's own leaf encoding (mpt_state::encode_account) and
         // trie builder: the same root the node commits under the MPT rule.
         use citrate_execution::state::{mpt, mpt_state};
@@ -3465,7 +3528,8 @@ mod tests {
         let storage_root = mpt::root_from_sorted(
             st.iter()
                 .filter_map(|(k, v)| {
-                    mpt_state::encode_storage_value(v).map(|e| (mpt_state::storage_trie_key(k).to_vec(), e))
+                    mpt_state::encode_storage_value(v)
+                        .map(|e| (mpt_state::storage_trie_key(k).to_vec(), e))
                 })
                 .collect(),
         );
@@ -3476,7 +3540,8 @@ mod tests {
             ..Default::default()
         };
         let leaf = mpt_state::encode_account(&acct, &storage_root).expect("non-empty");
-        let want = mpt::root_from_sorted(vec![(mpt_state::account_trie_key(&[7; 20]).to_vec(), leaf)]);
+        let want =
+            mpt::root_from_sorted(vec![(mpt_state::account_trie_key(&[7; 20]).to_vec(), leaf)]);
         assert_eq!(mine, want);
         assert_ne!(KECCAK_EMPTY, [0u8; 32]);
     }
