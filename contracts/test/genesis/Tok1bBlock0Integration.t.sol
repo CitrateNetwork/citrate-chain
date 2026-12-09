@@ -877,7 +877,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.deal(run.holders[1], E.ALLOCATION_RESERVE_B_GRAINS - 1);
         i.teamVestingStart = VEST_START + 1;
         r = c.run(i);
-        assertEq(r.failures, 3, "balance + start + cliff");
+        assertEq(r.failures, 4, "balance + start + cliff + the funded list no longer sums to the cap");
         assertTrue(vm.contains(r.failed, "holder.RESERVE_B.balance"), r.failed);
         assertTrue(vm.contains(r.failed, "teamVesting.start"), r.failed);
         // The registry unsealed is refused by name (REGISTRY-V2's check and the seal check).

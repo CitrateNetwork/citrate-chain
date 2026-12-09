@@ -98,8 +98,8 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
     /// ceremony did not complete).
     function bookJson(address deployer, Tok1bCeremony.Run memory r) public view returns (string memory) {
         uint256 k = Tok1bCeremony.PHASE_COUNT;
-        string[17] memory n = Tok1bCeremony.names();
-        address[17] memory a = Tok1bCeremony.addresses(r);
+        string[18] memory n = Tok1bCeremony.names();
+        address[18] memory a = Tok1bCeremony.addresses(r);
         string[] memory names = new string[](k);
         address[] memory addrs = new address[](k);
         for (uint256 i; i < k; ++i) {

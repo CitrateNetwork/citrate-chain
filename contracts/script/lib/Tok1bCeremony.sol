@@ -198,6 +198,13 @@ library Tok1bCeremony {
         return abi.encodePacked(type(Tok1bTeamVesting).creationCode, abi.encode(beneficiary_, p.teamVestingStart));
     }
 
+    /// EntryPoint v0.7's SenderCreator: its constructor's only CREATE, at nonce 1 (lead decision
+    /// D: an explicit keep-list entry; the builder pins its runtime and this address).
+    function senderCreatorOf(address entryPoint_) internal pure returns (address) {
+        if (entryPoint_ == address(0)) return address(0);
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xd6), bytes1(0x94), entryPoint_, bytes1(0x01))))));
+    }
+
     /// Index of the TeamVesting beneficiary in `holders` (exactly one), else >= holders.length.
     function beneficiaryIndex(Holder[] memory holders) internal pure returns (uint256 at) {
         at = type(uint256).max;
@@ -490,7 +497,7 @@ library Tok1bCeremony {
         require(ok, "relinquish: the gas funder refused the return");
     }
 
-    uint256 internal constant PHASE_COUNT = 17;
+    uint256 internal constant PHASE_COUNT = 18;
 
     /// The TOK1B phase's block-0 contracts, by book name (= Tok1bBlock0Book.tok1b()).
     function names() internal pure returns (string[PHASE_COUNT] memory n) {
@@ -509,6 +516,7 @@ library Tok1bCeremony {
             "FeeRouter",
             "EmergencyPause",
             "EntryPoint",
+            "SenderCreator",
             "PQAccount",
             "PQAccountFactory",
             "TeamVesting"
@@ -531,6 +539,7 @@ library Tok1bCeremony {
             r.feeRouter,
             r.emergencyPause,
             r.entryPoint,
+            senderCreatorOf(r.entryPoint),
             r.pqImplementation,
             r.pqFactory,
             r.teamVesting
