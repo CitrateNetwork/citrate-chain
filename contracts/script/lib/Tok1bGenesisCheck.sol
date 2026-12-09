@@ -66,6 +66,9 @@ contract Tok1bGenesisCheck {
         uint8 membershipMode;
         /// D: the paymaster's genesis deposit (grains of TREASURY in the EntryPoint).
         uint256 paymasterDeposit;
+        /// The book's block-0 timestamp and the planned go time (GENESIS-NODE T-1).
+        uint64 genesisTimestamp;
+        uint64 goTime;
     }
 
     struct Result {
@@ -224,6 +227,7 @@ contract Tok1bGenesisCheck {
         }
         _roles(r, i);
         _producersAndPaymaster(r, i);
+        _genesisTime(r, i);
         _floor(r, i);
         _v060(r, i);
         if (i.checkBalances) _holderPolicy(r, i, f);
@@ -307,6 +311,21 @@ contract Tok1bGenesisCheck {
             "paymaster.deposit"
         );
         _c(r, !pm.paused() && pm.sponsorPkHash() != bytes32(0) && pm.maxCostPerOp() != 0, "paymaster.config");
+    }
+
+    /// GENESIS-NODE T-1: block 0's time is at or before go time and never before a block-0
+    /// contract's ceremony deploy time; on the devnet started from the allocation, block 0
+    /// carries it.
+    function _genesisTime(Result memory r, Input memory i) private view {
+        uint64 t = i.genesisTimestamp;
+        _c(r, t != 0 && t <= i.goTime, "genesis.timestamp<=goTime");
+        _c(
+            r,
+            Treasury(payable(i.run.treasury)).deployedAt() <= t
+                && NodeGrantPool(payable(i.run.grantPool)).deployedAt() <= t,
+            "genesis.timestamp>=deployedAt"
+        );
+        if (block.number == 0) _c(r, block.timestamp == t, "genesis.block0.timestamp");
     }
 
     /// D7: the owner's floor bounds are the block-0 GovernedParameters entry.
