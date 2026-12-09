@@ -29,6 +29,8 @@ members = [
     "faucet",
     "crates/citrate-hkdf-chain",
     "crates/citrate-commd",
+    # B21: hash-based STARK proofs (vendored Plonky3 in third_party/plonky3), verified by 0x0131.
+    "crates/citrate-stark",
     # HUP-S9.2: independent replay of a federated LoRA round (docs/fl/FL_ROUND_V1.md).
     "tools/fl-replay",
     # r1007 S3-3c: differential replay harness (recorder, reference executor, replay-diff).
@@ -63,7 +65,10 @@ default-members = [
 # citrate-chain#170 M2: the Nova/folding prover is its OWN workspace so its deps (nova-snark, bellpepper,
 # its halo2curves pin) never unify with the pinned PSE-halo2/ark-0.4 stack. The chain verifies only the
 # final wrapped proof; the fold prover runs out-of-process (like the citrate-sealer sidecar).
-exclude = ["core/federated", "crates/citrate-commd-fold", "crates/citrate-commd-verify"]
+# B21: third_party/plonky3 holds the vendored Plonky3 crates (path dependencies of
+# crates/citrate-stark, pinned by MANIFEST.sha256). Excluded so their stripped upstream
+# test targets are never members; scripts/ci/plonky3_vendor_check.sh gates them.
+exclude = ["core/federated", "crates/citrate-commd-fold", "crates/citrate-commd-verify", "third_party/plonky3"]
 resolver = "2"
 
 [workspace.package]
@@ -74,6 +79,25 @@ license = "Apache-2.0"
 repository = "https://github.com/CitrateNetwork/citrate-chain"
 
 [workspace.dependencies]
+# B21: vendored Plonky3 @ 0d803737 (third_party/plonky3/VENDOR.toml). Path-only: a
+# registry or git copy of a p3-* crate must never enter the lock.
+p3-air = { path = "third_party/plonky3/air" }
+p3-challenger = { path = "third_party/plonky3/challenger" }
+p3-commit = { path = "third_party/plonky3/commit" }
+p3-dft = { path = "third_party/plonky3/dft" }
+p3-field = { path = "third_party/plonky3/field" }
+p3-fri = { path = "third_party/plonky3/fri" }
+p3-keccak = { path = "third_party/plonky3/keccak" }
+p3-koala-bear = { path = "third_party/plonky3/koala-bear" }
+p3-matrix = { path = "third_party/plonky3/matrix" }
+p3-maybe-rayon = { path = "third_party/plonky3/maybe-rayon" }
+p3-merkle-tree = { path = "third_party/plonky3/merkle-tree" }
+p3-poseidon2 = { path = "third_party/plonky3/poseidon2" }
+p3-poseidon2-air = { path = "third_party/plonky3/poseidon2-air" }
+p3-security = { path = "third_party/plonky3/security" }
+p3-symmetric = { path = "third_party/plonky3/symmetric" }
+p3-uni-stark = { path = "third_party/plonky3/uni-stark" }
+
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }
 async-trait = "0.1"
@@ -177,6 +201,52 @@ overflow-checks = true
 [profile.dev]
 opt-level = 0
 debug = true
+
+# B21: the STARK stack is optimized even in dev/test builds. Unoptimized, one proof at
+# the pinned parameters (20-bit query grinding) takes minutes, which would stall
+# `cargo test --workspace`. Debug assertions and overflow checks stay on.
+[profile.dev.package.p3-air]
+opt-level = 3
+[profile.dev.package.p3-challenger]
+opt-level = 3
+[profile.dev.package.p3-commit]
+opt-level = 3
+[profile.dev.package.p3-dft]
+opt-level = 3
+[profile.dev.package.p3-field]
+opt-level = 3
+[profile.dev.package.p3-fri]
+opt-level = 3
+[profile.dev.package.p3-keccak]
+opt-level = 3
+[profile.dev.package.p3-koala-bear]
+opt-level = 3
+[profile.dev.package.p3-matrix]
+opt-level = 3
+[profile.dev.package.p3-maybe-rayon]
+opt-level = 3
+[profile.dev.package.p3-mds]
+opt-level = 3
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+[profile.dev.package.p3-monty-31]
+opt-level = 3
+[profile.dev.package.p3-poseidon1]
+opt-level = 3
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+[profile.dev.package.p3-poseidon2-air]
+opt-level = 3
+[profile.dev.package.p3-security]
+opt-level = 3
+[profile.dev.package.p3-symmetric]
+opt-level = 3
+[profile.dev.package.p3-uni-stark]
+opt-level = 3
+[profile.dev.package.p3-util]
+opt-level = 3
+[profile.dev.package.citrate-stark]
+opt-level = 3
 
 # The multi-node harness tests of citrate-node (split_heal_tests, sync_rejoin
 # and the other simulated-fleet tests) run here in CI (rust-ci.yml,

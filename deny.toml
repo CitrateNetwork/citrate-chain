@@ -122,12 +122,12 @@ ignore = [
     # workspace-wide change, tracked with the other REM-21 replacements.
     "RUSTSEC-2026-0543",
     # proc-macro-error2 unmaintained (RUSTSEC-2026-0173, informational). Reached
-    # only through hax-lib-macros, libcrux's proof tooling; libcrux-ml-kem (TOK1B
-    # hybrid P2P handshake, via citrate-pqc) brings hax-lib, and hax-lib-macros
-    # takes proc-macro-error2 only under `cfg(hax)`, which only the hax
-    # verification toolchain sets: the crate is in the lockfile but never
-    # compiles into a node (no build artifact on the build host). Same ignore
-    # and reason as citrate-pqc's audit.toml. Re-check at each libcrux bump.
+    # only through hax-lib-macros, libcrux's proof tooling, which libcrux-ml-dsa
+    # (0x0123 ML-DSA-65 precompile, ADR_PQ_ACCOUNTS_2026-12-07) and libcrux-ml-kem
+    # (TOK1B hybrid P2P handshake, via citrate-pqc) list under `cfg(hax)`; that
+    # cfg is set only by the hax verification toolchain, so the crate never
+    # compiles into a node. Same ignore and reason as citrate-pqc's audit.toml.
+    # Re-check at each libcrux bump; expires with that entry (2027-03-31).
     "RUSTSEC-2026-0173",
     # lru LruCache::pop use-after-free (RUSTSEC-2026-0253, CHAIN-B-E004) —
     # UNSOUND, NOT EXPLOITABLE here. The advisory requires a key whose `Drop`
