@@ -275,6 +275,11 @@ pub struct Executor {
     /// [`Executor::with_call_tracer`]), so the consensus executor always takes
     /// the untraced REVM path.
     call_tracer: Option<crate::trace::CallTraceHandle>,
+    /// TOK1B launch requirement: the ValidatorRegistryV2 whose `recordGenesisHash()` every
+    /// node calls at the end of blocks 1..=256 ([`Self::record_genesis_hash`]). Captured from
+    /// the process store (`citrate_consensus::tok1b_hardening::genesis_hash_recorder`) at
+    /// construction; `None` off TOK1B (r1005-r1007, devnets), where nothing changes.
+    genesis_hash_recorder: Option<[u8; 20]>,
 }
 
 /// Height at which contract-initiated native value transfers start working.
@@ -1033,7 +1038,15 @@ impl Executor {
                 citrate_consensus::hardening::pba_hardening_height().unwrap_or(u64::MAX),
             ),
             call_tracer: None,
+            genesis_hash_recorder: citrate_consensus::tok1b_hardening::genesis_hash_recorder(),
         }
+    }
+
+    /// TOK1B: set the genesis-hash recorder explicitly (tests; the node uses the process
+    /// store, see the field docs).
+    pub fn with_genesis_hash_recorder(mut self, registry: Option<[u8; 20]>) -> Self {
+        self.genesis_hash_recorder = registry;
+        self
     }
 
     /// Get the configured chain ID
@@ -1181,6 +1194,7 @@ impl Executor {
                 citrate_consensus::hardening::pba_hardening_height().unwrap_or(u64::MAX),
             ),
             call_tracer: None,
+            genesis_hash_recorder: citrate_consensus::tok1b_hardening::genesis_hash_recorder(),
         }
     }
 
@@ -2952,6 +2966,7 @@ impl Executor {
             // S3-7: a traced replay executor's simulation stays traced
             // (`debug_traceCall`); `None` on every other executor.
             call_tracer: self.call_tracer.clone(),
+            genesis_hash_recorder: self.genesis_hash_recorder,
         }
     }
 
@@ -3001,6 +3016,7 @@ impl Executor {
                     .load(std::sync::atomic::Ordering::SeqCst),
             ),
             call_tracer: None,
+            genesis_hash_recorder: self.genesis_hash_recorder,
         }
     }
 

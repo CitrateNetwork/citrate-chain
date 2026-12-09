@@ -22,12 +22,28 @@
 //! component that reads it is built.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 /// The geneses on which the TOK1B hardening applies, as (chain id, block-0 hash).
 /// Empty until GEN-S1 adds the TOK1B genesis (owner merge).
 pub const TOK1B_HARDENED_GENESES: &[(u64, [u8; 32])] = &[];
 
+/// TOK1B launch requirement (lead decision 2026-12-08, REVIEWER-3 on chain#626/#548): the
+/// ValidatorRegistryV2 genesis hash is recorded in the first blocks, while `blockhash(0)` is
+/// still readable. Per TOK1B genesis, the block-0 address of ValidatorRegistryV2, as (chain
+/// id, block-0 hash, registry address). Every node then makes the `recordGenesisHash()`
+/// system call at the end of each block at heights 1..=[`GENESIS_HASH_RECORD_LAST_HEIGHT`]
+/// (citrate-execution `Executor::record_genesis_hash`); the registry refuses every call after
+/// the first, so it records once. Empty until GEN-S1 fixes the block-0 addresses (owner
+/// merge, with [`TOK1B_HARDENED_GENESES`]).
+pub const TOK1B_GENESIS_HASH_RECORDERS: &[(u64, [u8; 32], [u8; 20])] = &[];
+
+/// The last height at which the record call is made: BLOCKHASH answers for the 256 most
+/// recent blocks only, so block 0's hash is readable up to height 256.
+pub const GENESIS_HASH_RECORD_LAST_HEIGHT: u64 = 256;
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORDER: RwLock<Option<[u8; 20]>> = RwLock::new(None);
 
 /// Whether `(chain_id, genesis)` is a TOK1B genesis in `table`. No genesis known: `false`.
 pub fn listed_in(table: &[(u64, [u8; 32])], chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
@@ -39,10 +55,33 @@ pub fn is_tok1b_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     listed_in(TOK1B_HARDENED_GENESES, chain_id, genesis)
 }
 
-/// Resolve from the compiled table and publish process-wide. Returns the published value.
+/// The ValidatorRegistryV2 address `table` lists for `(chain_id, genesis)`, if any.
+pub fn recorder_in(
+    table: &[(u64, [u8; 32], [u8; 20])],
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> Option<[u8; 20]> {
+    let g = genesis?;
+    table
+        .iter()
+        .find(|(c, h, _)| *c == chain_id && h == g)
+        .map(|(_, _, a)| *a)
+}
+
+/// Resolve from the compiled tables and publish process-wide. Returns the published value
+/// of [`active`]. The genesis-hash recorder is published only for a hardened genesis.
 pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     let on = is_tok1b_genesis(chain_id, genesis);
     ACTIVE.store(on, Ordering::SeqCst);
+    let recorder = if on {
+        recorder_in(TOK1B_GENESIS_HASH_RECORDERS, chain_id, genesis)
+    } else {
+        None
+    };
+    match RECORDER.write() {
+        Ok(mut r) => *r = recorder,
+        Err(p) => *p.into_inner() = recorder,
+    }
     on
 }
 
@@ -53,6 +92,15 @@ pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
 #[cfg(feature = "test-hooks")]
 pub fn publish_for_tests(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
+}
+
+/// The process-wide ValidatorRegistryV2 address whose genesis hash every node records in
+/// blocks 1..=256 (see [`TOK1B_GENESIS_HASH_RECORDERS`]). `None` off TOK1B.
+pub fn genesis_hash_recorder() -> Option<[u8; 20]> {
+    match RECORDER.read() {
+        Ok(r) => *r,
+        Err(p) => *p.into_inner(),
+    }
 }
 
 /// The process-wide value: `true` only on a TOK1B genesis. Default `false`.
@@ -78,6 +126,38 @@ mod tests {
             Some(&crate::hardening::R1007_GENESIS)
         ));
         assert!(!is_tok1b_genesis(40204, None));
+    }
+
+    #[test]
+    fn no_release_genesis_records_a_genesis_hash() {
+        for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            assert_eq!(
+                recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *chain_id, Some(genesis)),
+                None
+            );
+        }
+        // The two tables list the same geneses (ToB sharp-edges review): a recorder for a
+        // non-TOK1B genesis would change its state; a TOK1B genesis without one would skip the
+        // launch-required record and leave every ValidatorRegistryV2 exit waiting for the
+        // governance recovery.
+        for (c, h, _) in TOK1B_GENESIS_HASH_RECORDERS {
+            assert!(listed_in(TOK1B_HARDENED_GENESES, *c, Some(h)));
+        }
+        for (c, h) in TOK1B_HARDENED_GENESES {
+            assert!(
+                recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *c, Some(h)).is_some(),
+                "TOK1B genesis 0x{} has no genesis-hash recorder",
+                hex::encode(h)
+            );
+        }
+        let table = [(40204u64, [7u8; 32], [0x42u8; 20])];
+        assert_eq!(
+            recorder_in(&table, 40204, Some(&[7u8; 32])),
+            Some([0x42u8; 20])
+        );
+        assert_eq!(recorder_in(&table, 40204, Some(&[8u8; 32])), None);
+        assert_eq!(recorder_in(&table, 40205, Some(&[7u8; 32])), None);
+        assert_eq!(recorder_in(&table, 40204, None), None);
     }
 
     #[test]
