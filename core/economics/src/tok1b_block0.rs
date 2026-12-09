@@ -118,9 +118,11 @@ pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = &[];
 
 /// The length of one immutable reference in solc runtime code (a PUSH32 immediate).
 pub const IMMUTABLE_WORD: usize = 32;
-/// At most this many immutable references per pin (solc emits one per use; the block-0 set
-/// stays far below it). Bounds how much of a runtime a pin can leave unhashed.
-pub const MAX_IMMUTABLE_REFS: usize = 32;
+/// At most this many immutable references per pin (solc emits one per use). Bounds how much of
+/// a runtime a pin can leave unhashed: 64 x 32 B = 2 KiB, every one a verified PUSH32 immediate
+/// that feeds no jump. Raised from 32 after the 2026-12-09 soak dry run: MemberSBTv2 with the
+/// AttestorRegistry fallback has 33 (the largest of the block-0 set; SbtGovernor 24).
+pub const MAX_IMMUTABLE_REFS: usize = 64;
 
 const PUSH1: u8 = 0x60;
 const PUSH32: u8 = 0x7f;
