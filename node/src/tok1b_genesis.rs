@@ -234,12 +234,45 @@ pub fn book_pq_accounts(alloc_json: &str) -> Result<Vec<(String, [u8; 20])>> {
 /// PQAccount carries the label (owner round 7 item 8a: every producer's coinbase is its own
 /// block-0 PQAccount).
 pub fn producer_coinbase(book: &[(String, [u8; 20])], label: &str) -> Result<[u8; 20]> {
+    if !is_producer_label(label) {
+        bail!(
+            "producer {label:?}: a producer coinbase is a book PQAccount labelled \
+             {PRODUCER_LABEL_PREFIX}<index> (never a reserve, role or vesting account)"
+        );
+    }
     let mut hits = book.iter().filter(|(l, _)| l == label);
     match (hits.next(), hits.next()) {
         (Some((_, a)), None) => Ok(*a),
         (None, _) => bail!("the ceremony book has no PQAccount labelled {label:?} (producer)"),
         _ => bail!("the ceremony book labels more than one PQAccount {label:?}"),
     }
+}
+
+/// The ceremony book's label prefix for the producer coinbase PQAccounts (`producer:0` ..
+/// `producer:6`, GENESIS-BUILDER interface 2026-12-09T04:57:07Z).
+pub const PRODUCER_LABEL_PREFIX: &str = "producer:";
+
+/// Whether `label` is a producer coinbase label: the prefix and a decimal index.
+pub fn is_producer_label(label: &str) -> bool {
+    label
+        .strip_prefix(PRODUCER_LABEL_PREFIX)
+        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// On a rehearsal TOK1B genesis the coinbase must be one of the book's producer PQAccounts,
+/// not merely some code account (pure).
+pub fn check_coinbase_in_book(book: &[(String, [u8; 20])], coinbase: [u8; 20]) -> Result<()> {
+    if book
+        .iter()
+        .any(|(l, a)| *a == coinbase && is_producer_label(l))
+    {
+        return Ok(());
+    }
+    bail!(
+        "TOK1B rehearsal: coinbase 0x{} is not a producer PQAccount of the ceremony book \
+         ({PRODUCER_LABEL_PREFIX}<index>); set [chain.tok1b_rehearsal] producer",
+        hex::encode(coinbase)
+    )
 }
 
 /// The node's coinbase for a TOK1B producer: the book's address for its label. A
@@ -767,15 +800,34 @@ mod tests {
         let alloc = r#"{"pq_accounts":{
             "0x1111111111111111111111111111111111111111":{"label":"producer:1"},
             "0x2222222222222222222222222222222222222222":{"label":"producer:2"},
-            "0x3333333333333333333333333333333333333333":{"label":"dup"},
-            "0x4444444444444444444444444444444444444444":{"label":"dup"}}}"#;
+            "0x3333333333333333333333333333333333333333":{"label":"producer:5"},
+            "0x4444444444444444444444444444444444444444":{"label":"producer:5"},
+            "0x5555555555555555555555555555555555555555":{"label":"RESERVE_A"}}}"#;
         let book = book_pq_accounts(alloc).expect("book");
         assert_eq!(
             producer_coinbase(&book, "producer:2").expect("one"),
             [0x22; 20]
         );
         assert!(producer_coinbase(&book, "producer:9").is_err());
-        assert!(producer_coinbase(&book, "dup").is_err());
+        assert!(
+            producer_coinbase(&book, "producer:5").is_err(),
+            "duplicate label"
+        );
+        for not_a_producer in ["RESERVE_A", "producer:", "producer:x", "role:Guardian"] {
+            assert!(
+                producer_coinbase(&book, not_a_producer).is_err(),
+                "{not_a_producer}"
+            );
+        }
+        assert!(check_coinbase_in_book(&book, [0x11; 20]).is_ok());
+        assert!(
+            check_coinbase_in_book(&book, [0x55; 20]).is_err(),
+            "a reserve PQAccount"
+        );
+        assert!(
+            check_coinbase_in_book(&book, [0x66; 20]).is_err(),
+            "not in the book"
+        );
         let cb = [0x22u8; 20];
         assert_eq!(coinbase_from_book("", cb).expect("empty"), hex::encode(cb));
         assert_eq!(

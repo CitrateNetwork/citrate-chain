@@ -1835,6 +1835,14 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
                 encryption: storage_encryption.clone(),
             },
         )?);
+        // A rehearsal marks an EMPTY data directory before its block 0 is written, so a crash
+        // between the two never leaves an unmarked rehearsal block 0 behind (a directory that
+        // already holds a block 0 is never marked; the check below refuses a foreign one).
+        if let Some(h) = tok1b_rehearsal {
+            if !stored_genesis_present(&probe) {
+                tok1b_genesis::write_data_dir_marker(&config.storage.data_dir, h)?;
+            }
+        }
         if ensure_genesis_block(
             probe.clone(),
             config.chain.chain_id,
@@ -1868,7 +1876,6 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
                 hex::encode(h)
             );
         }
-        tok1b_genesis::write_data_dir_marker(&config.storage.data_dir, h)?;
     }
     Ok(PreparedChainDb {
         tok1b_producer_coinbase: tok1b_prepared.and_then(|r| r.producer_coinbase),
@@ -5689,6 +5696,14 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             cb20,
             code_hash,
         )?;
+        // A rehearsal producer's coinbase is one of the book's producer PQAccounts.
+        if let (true, Some(cb), Some(b)) = (
+            config.mining.enabled,
+            cb20,
+            tok1b_genesis::built_for(config.chain.chain_id),
+        ) {
+            tok1b_genesis::check_coinbase_in_book(&b.book_pq_accounts, cb)?;
+        }
     }
     if config.mining.enabled && coinbase_is_valid {
         info!("Starting block producer...");
