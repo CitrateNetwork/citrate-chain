@@ -16,6 +16,7 @@
     )
 )]
 pub mod block_builder;
+pub mod fee_exempt_guard;
 pub mod mempool;
 pub mod validator;
 

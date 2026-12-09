@@ -759,11 +759,7 @@ pub fn verify_with(
     }
     let pv = st.public_values();
     let run = || -> Result<(), VerifyError> {
-        let (p, rest): (Proof, &[u8]) =
-            postcard::take_from_bytes(proof).map_err(|_| VerifyError::Malformed)?;
-        if !rest.is_empty() {
-            return Err(VerifyError::Malformed);
-        }
+        let p = decode_proof(proof)?;
         if p.degree_bits != air.height().trailing_zeros() as usize + 1 {
             return Err(VerifyError::WrongHeight);
         }
@@ -773,6 +769,27 @@ pub fn verify_with(
         Ok(r) => r,
         Err(_) => Err(VerifyError::Panicked),
     }
+}
+
+/// Decodes proof bytes exactly as the verifier does: postcard, at most `MAX_PROOF_BYTES`, no
+/// trailing bytes. Decoding alone checks nothing about the proof. Postcard accepts
+/// over-long varints, so two byte strings can decode to one proof (the encoding is not
+/// unique; nothing on chain keys on proof bytes, and nullifiers stop a replayed mint).
+pub fn decode_proof(proof: &[u8]) -> Result<Proof, VerifyError> {
+    if proof.len() > MAX_PROOF_BYTES {
+        return Err(VerifyError::TooLarge);
+    }
+    let (p, rest): (Proof, &[u8]) =
+        postcard::take_from_bytes(proof).map_err(|_| VerifyError::Malformed)?;
+    if !rest.is_empty() {
+        return Err(VerifyError::Malformed);
+    }
+    Ok(p)
+}
+
+/// The canonical (shortest-varint) encoding of a proof, as `prove` emits it.
+pub fn encode_proof(p: &Proof) -> Option<Vec<u8>> {
+    postcard::to_allocvec(p).ok()
 }
 
 /// A witness with uniformly random secret and path (tests, benches, fixtures).
