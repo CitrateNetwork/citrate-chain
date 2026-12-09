@@ -10,6 +10,8 @@ import {PQAccountFactory} from "../../src/aa/pq/PQAccountFactory.sol";
 import {Tok1bTeamVesting} from "../../src/genesis/Tok1bTeamVesting.sol";
 import {Vr2GenesisCheck} from "../../src/consensus/Vr2GenesisCheck.sol";
 import {Tok1bGenesisCheck} from "../../script/lib/Tok1bGenesisCheck.sol";
+import {Tok1bVerifyingPaymaster} from "../../src/aa/pq/Tok1bVerifyingPaymaster.sol";
+import {EntryPoint} from "@account-abstraction/core/EntryPoint.sol";
 import {ProviderRegistry} from "../../src/amc/ProviderRegistry.sol";
 import {DatasetRegistry} from "../../src/data/DatasetRegistry.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
@@ -82,6 +84,8 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// A TEST SENTINEL for the owner's floor bounds (never a real value; the real ones are ceremony
     /// inputs that no repo file carries).
     uint256 internal constant FLOOR_SENTINEL = 424242;
+    /// D: the paymaster's genesis deposit in this harness (the real D is a ceremony input).
+    uint256 internal constant PM_DEPOSIT = 1 ether;
     /// EIP-2935 history-storage predeploy (an anvil Prague dump carries it; TOK-CEREMONY F1).
     address internal constant EIP2935 = 0x0000F90827F1C53a10cb7A02335B175320002935;
 
@@ -135,7 +139,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         p.rootGrace = GRACE;
         p.stakingRewardPeriodSeconds = REWARD_PERIOD;
         p.teamVestingStart = VEST_START;
-        string[8] memory labels = [
+        string[16] memory labels = [
             "RESERVE_A",
             "RESERVE_B",
             "RESERVE_C",
@@ -143,13 +147,24 @@ contract Tok1bBlock0IntegrationTest is Test {
             "role:Guardian",
             "role:Emergency",
             "role:Orchestrator",
-            "role:InitialAttestor"
+            "role:InitialAttestor",
+            "role:PaymasterOwner",
+            "producer:0",
+            "producer:1",
+            "producer:2",
+            "producer:3",
+            "producer:4",
+            "producer:5",
+            "producer:6"
         ];
-        p.holders = new Tok1bCeremony.Holder[](8);
+        p.holders = new Tok1bCeremony.Holder[](16);
+        p.paymasterSponsorPkHash = keccak256("test sponsor key");
+        p.paymasterMaxCostPerOp = 1 ether;
+        p.paymasterDeposit = PM_DEPOSIT;
         p.floorMin = FLOOR_SENTINEL;
         p.membershipMode = 1;
         p.floorMax = FLOOR_SENTINEL * 2;
-        for (uint256 i; i < 8; ++i) {
+        for (uint256 i; i < 16; ++i) {
             p.holders[i] = Tok1bCeremony.Holder(labels[i], keccak256(bytes(labels[i])), _holderConfig(labels[i]));
         }
     }
@@ -195,7 +210,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(keccak256(Tok1bCeremony.ARACHNID.code), ARACHNID_CODEHASH, "the Arachnid factory runtime");
         // The deployer starts with gas money, as on a priced ceremony devnet; the ceremony must
         // hand back every grain, so "the deployer holds no SALT" is a real check.
-        vm.deal(deployer, GAS_BUDGET);
+        vm.deal(deployer, GAS_BUDGET + PM_DEPOSIT);
         Tok1bCeremony.Params memory p = _params();
         preCeremony = vm.snapshotState();
         vm.startPrank(deployer, deployer);
@@ -381,7 +396,7 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// The whole ceremony completes: deploy (CREATE2, real init codes), bind, seal.
     function test_00_ceremonyCompletes() public {
         if (!_ready()) return;
-        address[18] memory a = Tok1bCeremony.addresses(run);
+        address[19] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < a.length; ++i) {
             assertTrue(a[i] != address(0) && a[i].code.length != 0, Tok1bCeremony.names()[i]);
         }
@@ -803,9 +818,10 @@ contract Tok1bBlock0IntegrationTest is Test {
     /// Every funded block-0 address (the allocation's non-zero balances; the dry run reads them
     /// from the allocation file).
     function _funded() internal view returns (address[] memory f) {
-        f = new address[](7);
+        f = new address[](8);
         (f[0], f[1], f[2], f[3]) = (address(treasury), address(pool), run.teamVesting, 0x000000000000000000000000000000c17a7eE001);
         (f[4], f[5], f[6]) = (run.holders[0], run.holders[1], run.holders[2]);
+        f[7] = run.entryPoint; // D of TREASURY, deposited for the paymaster
     }
 
     /// REVIEWER-X on #566: the holder-account policy. Every funded address is a factory PQAccount
@@ -816,16 +832,17 @@ contract Tok1bBlock0IntegrationTest is Test {
         _clearPrecompileMocks();
         Tok1bCeremony.Params memory p = _params();
         address[] memory f = _funded();
-        uint256[7] memory want = [
-            E.ALLOCATION_TREASURY_GRAINS,
+        uint256[8] memory want = [
+            E.ALLOCATION_TREASURY_GRAINS - PM_DEPOSIT,
             E.ALLOCATION_NODE_GRANT_POOL_GRAINS,
             E.ALLOCATION_TEAM_VESTING_GRAINS,
             E.ALLOCATION_EMISSION_POOL_GRAINS,
             E.ALLOCATION_RESERVE_A_GRAINS,
             E.ALLOCATION_RESERVE_B_GRAINS,
-            E.ALLOCATION_RESERVE_C_GRAINS
+            E.ALLOCATION_RESERVE_C_GRAINS,
+            PM_DEPOSIT
         ];
-        for (uint256 k; k < 7; ++k) {
+        for (uint256 k; k < 8; ++k) {
             vm.deal(f[k], want[k]);
         }
         Tok1bGenesisCheck c = new Tok1bGenesisCheck();
@@ -839,24 +856,25 @@ contract Tok1bBlock0IntegrationTest is Test {
             funded: f,
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
-            membershipMode: 1
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         assertEq(r.failed, "", "the policy holds");
         // A key (an EOA) holding SALT is refused by name.
-        address[] memory f2 = new address[](8);
-        for (uint256 k; k < 7; ++k) {
+        address[] memory f2 = new address[](9);
+        for (uint256 k; k < 8; ++k) {
             f2[k] = f[k];
         }
-        f2[7] = address(0xE0A);
-        vm.deal(f2[7], 1);
+        f2[8] = address(0xE0A);
+        vm.deal(f2[8], 1);
         vm.deal(f[0], want[0] - 1); // the supply stays the cap
         i.funded = f2;
         r = c.run(i);
         assertTrue(vm.contains(r.failed, "funded.policy"), r.failed);
         // A protocol contract that is not on the allow-list holding SALT is refused.
-        vm.deal(f2[7], 0);
-        f2[7] = address(router);
+        vm.deal(f2[8], 0);
+        f2[8] = address(router);
         vm.deal(address(router), 1);
         r = c.run(i);
         assertTrue(vm.contains(r.failed, "funded.policy"), r.failed);
@@ -910,7 +928,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         Tok1bCeremony.Params memory p = _params();
         p.membershipMode = 2;
         vm.revertToState(preCeremony);
-        vm.deal(deployer, GAS_BUDGET);
+        vm.deal(deployer, GAS_BUDGET + PM_DEPOSIT);
         vm.startPrank(deployer, deployer);
         Tok1bCeremony.Run memory r2 = Tok1bCeremony.run(p);
         if (bytes(r2.failure).length == 0) Tok1bCeremony.relinquish(p);
@@ -932,7 +950,8 @@ contract Tok1bBlock0IntegrationTest is Test {
             funded: new address[](0),
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
-            membershipMode: 2
+            membershipMode: 2,
+            paymasterDeposit: PM_DEPOSIT
         });
         Tok1bGenesisCheck.Result memory res = c.run(i);
         assertEq(res.failed, "", "GenesisCheck passes on the fallback cut");
@@ -962,6 +981,29 @@ contract Tok1bBlock0IntegrationTest is Test {
         assertEq(address(InferenceRouter(run.inferenceRouter).modelRegistry()), run.modelRegistry);
     }
 
+    /// Owner round 7 item 8: the seven producer coinbases are factory PQAccounts, and the
+    /// verifying paymaster is owned by role:PaymasterOwner, bound to the block-0 EntryPoint and
+    /// holds exactly D there.
+    function test_09k_producerCoinbasesAndThePaymaster() public {
+        if (!_ready()) return;
+        Tok1bCeremony.Params memory p = _params();
+        PQAccountFactory f = PQAccountFactory(run.pqFactory);
+        for (uint256 k = 9; k < 16; ++k) {
+            assertEq(p.holders[k].label, string.concat("producer:", vm.toString(k - 9)));
+            assertEq(run.holders[k], f.getAddress(p.holders[k].config, p.holders[k].userSalt));
+            assertGt(run.holders[k].code.length, 0, "a coinbase with code (E-6: rewards are credited)");
+            assertEq(run.holders[k].balance, 0, "unfunded at genesis");
+        }
+        Tok1bVerifyingPaymaster pm = Tok1bVerifyingPaymaster(run.paymaster);
+        assertEq(pm.owner(), run.holders[8], "owner = role:PaymasterOwner");
+        assertEq(address(pm.entryPoint()), run.entryPoint);
+        assertEq(EntryPoint(payable(run.entryPoint)).balanceOf(address(pm)), PM_DEPOSIT, "deposit D");
+        assertEq(run.entryPoint.balance, PM_DEPOSIT, "the EntryPoint holds exactly D");
+        assertEq(pm.sponsorPkHash(), keccak256("test sponsor key"));
+        assertEq(Tok1bCeremony.addresses(run)[15], run.paymaster, "booked as Paymaster");
+        assertTrue(Tok1bBlock0Book.isKept("Paymaster"));
+    }
+
     /// Lead decision D7: the owner's floor bounds are GovernedParameters' emission.topup_trigger_floor,
     /// at the storage positions the Rust builder reads (slot 0 mapping; value, min, max, maxStep,
     /// exists): a layout tripwire for core tok1b_block0::check_floor_bounds.
@@ -989,7 +1031,7 @@ contract Tok1bBlock0IntegrationTest is Test {
         _clearPrecompileMocks();
         Tok1bCeremony.Params memory p = _params();
         vm.deal(address(pool), E.ALLOCATION_NODE_GRANT_POOL_GRAINS);
-        vm.deal(address(treasury), E.ALLOCATION_TREASURY_GRAINS);
+        vm.deal(address(treasury), E.ALLOCATION_TREASURY_GRAINS - PM_DEPOSIT);
         vm.deal(run.teamVesting, E.ALLOCATION_TEAM_VESTING_GRAINS);
         vm.deal(0x000000000000000000000000000000c17a7eE001, E.ALLOCATION_EMISSION_POOL_GRAINS);
         vm.deal(run.holders[0], E.ALLOCATION_RESERVE_A_GRAINS);
@@ -1006,7 +1048,8 @@ contract Tok1bBlock0IntegrationTest is Test {
             funded: _funded(),
             floorMin: FLOOR_SENTINEL,
             floorMax: FLOOR_SENTINEL * 2,
-            membershipMode: 1
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT
         });
         Tok1bGenesisCheck.Result memory r = c.run(i);
         emit log_named_uint("genesischeck.checks", r.checks); // the step 22b minimum tracks this
@@ -1124,13 +1167,13 @@ contract Tok1bBlock0IntegrationTest is Test {
         DeployTok1bGenesis script = new DeployTok1bGenesis();
         string memory book = script.bookJson(deployer, run);
         assertFalse(vm.contains(book, "0x0000000000000000000000000000000000000000"), "no zero address");
-        string[18] memory n = Tok1bCeremony.names();
-        address[18] memory a = Tok1bCeremony.addresses(run);
+        string[19] memory n = Tok1bCeremony.names();
+        address[19] memory a = Tok1bCeremony.addresses(run);
         for (uint256 i; i < n.length; ++i) {
             assertEq(vm.parseJsonAddress(book, string.concat(".contracts.", n[i])), a[i], n[i]);
         }
         assertFalse(vm.keyExistsJson(book, ".contracts.SemaphoreVerifier"), "no Semaphore verifier (ADR G1)");
-        assertEq(vm.parseJsonKeys(book, ".contracts").length, 24, "the TOK1B set (18) + the deployable V060 phase (6)");
+        assertEq(vm.parseJsonKeys(book, ".contracts").length, 25, "the TOK1B set (19) + the deployable V060 phase (6)");
         string[6] memory vn = Tok1bCeremony.v060Names();
         address[6] memory va = Tok1bCeremony.v060Addresses(run);
         for (uint256 i; i < vn.length; ++i) {
@@ -1229,12 +1272,12 @@ contract Tok1bBlock0IntegrationTest is Test {
         return string(out);
     }
 
-    /// Keep list = TOK1B (the ceremony phase, 18) + the V060GenesisSpec set +
+    /// Keep list = TOK1B (the ceremony phase, 19) + the V060GenesisSpec set +
     /// ModelRegistry + InferenceRouter (lead decision 08:04Z), read from the specs themselves.
     function test_11a_theKeepListIsTheLeadDecision() public pure {
         string[] memory k = Tok1bBlock0Book.keepList();
-        assertEq(k.length, 30, "18 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
-        string[18] memory phase = Tok1bCeremony.names();
+        assertEq(k.length, 31, "19 TOK1B + 10 V060 + ModelRegistry + InferenceRouter (= core tok1b::KEEP_LIST)");
+        string[19] memory phase = Tok1bCeremony.names();
         for (uint256 i; i < phase.length; ++i) {
             assertTrue(Tok1bBlock0Book.isKept(phase[i]), phase[i]);
         }
@@ -1341,8 +1384,8 @@ contract Tok1bBlock0IntegrationTest is Test {
     function test_11e_theCeremonyPhaseFitsTheKeepList() public {
         if (!_ready()) return;
         (string[] memory n, address[] memory a) = _fullSet();
-        string[18] memory phase = Tok1bCeremony.names();
-        address[18] memory pa = Tok1bCeremony.addresses(run);
+        string[19] memory phase = Tok1bCeremony.names();
+        address[19] memory pa = Tok1bCeremony.addresses(run);
         for (uint256 i; i < phase.length; ++i) {
             assertEq(n[i], phase[i], "the keep list starts with the ceremony phase, in order");
             a[i] = pa[i];
