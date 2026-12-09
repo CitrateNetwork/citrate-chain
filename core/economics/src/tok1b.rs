@@ -100,6 +100,10 @@ struct AllocFile {
     profile: String,
     /// `rehearsal` (N1-6) or `final` (the ceremony genesis, N2-1).
     inputs_status: String,
+    /// The block-0 contract set the ceremony committed to: `soak` or `final` ([`KeepProfile`];
+    /// lead decision 2026-12-09T09:18Z item 1). Required and never inferred.
+    #[serde(default)]
+    keep_profile: Option<String>,
     /// Neutral bucket identifier -> the block-0 contract holding it (every bucket except
     /// the emission pool, whose holder is [`EMISSION_POOL_ADDRESS`]).
     buckets: BTreeMap<String, String>,
@@ -120,6 +124,14 @@ struct AllocFile {
     /// holds no key set at block 0).
     #[serde(default)]
     validators: Vec<crate::tok1b_validators::BookValidator>,
+    /// Grains of TREASURY deposited in the EntryPoint for the booked Paymaster (owner round 7
+    /// item 8b; a ceremony input, decimal). Required exactly when a Paymaster is booked.
+    #[serde(default)]
+    paymaster_deposit: Option<String>,
+    /// Block 0's timestamp (unix seconds): the node stamps block 0 with it (GENESIS-NODE T-1).
+    genesis_timestamp: u64,
+    /// The planned go time (unix seconds): block 0 is never later, or producers would wait.
+    go_time: u64,
     accounts: Vec<AllocAccount>,
 }
 
@@ -134,7 +146,7 @@ struct AllocFile {
 /// asserts the exact equality; this builder refuses anything outside it. `SenderCreator` is the
 /// EntryPoint v0.7 constructor's child, booked explicitly at CREATE(EntryPoint, 1) with a pinned
 /// runtime (lead decision D, 2026-12-08); there is no generic child-contract rule.
-pub const KEEP_LIST: [&str; 30] = [
+pub const KEEP_LIST: [&str; 31] = [
     "AttestorRegistry",
     "CitrateMembershipVerifierV2",
     "ValidatorRegistryV2",
@@ -153,6 +165,7 @@ pub const KEEP_LIST: [&str; 30] = [
     "PQAccountFactory",
     "EntryPoint",
     "SenderCreator",
+    "Paymaster",
     "WorkMarket",
     "FLRoundVerifier",
     "TaskVerifier",
@@ -166,6 +179,51 @@ pub const KEEP_LIST: [&str; 30] = [
     "ModelRegistry",
     "InferenceRouter",
 ];
+
+/// The six V060 contracts that have no ceremony phase yet and are NOT in the SOAK block 0
+/// (lead decision 2026-12-09T09:18Z item 1). They stay on [`KEEP_LIST`], which is the FINAL
+/// profile; the soak profile is [`KEEP_LIST`] without them.
+pub const SOAK_EXCLUDED: [&str; 6] = [
+    "WorkMarket",
+    "FLRoundVerifier",
+    "GuardianCancellerV2",
+    "GuardianRecoveryModuleV2",
+    "OrgBudgets",
+    "WorkAttestations",
+];
+
+/// Which block-0 contract set the ceremony book commits to: its `keep_profile`, `soak` or
+/// `final`, written explicitly by the ceremony and never inferred from what is booked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepProfile {
+    /// The soak genesis: [`KEEP_LIST`] without [`SOAK_EXCLUDED`] (25 names).
+    Soak,
+    /// The final genesis: the whole [`KEEP_LIST`] (31 names).
+    Final,
+}
+
+impl KeepProfile {
+    /// The book's `keep_profile`: exactly `soak` or `final`; absent or anything else refused.
+    fn from_book(v: Option<&str>) -> Result<Self, GenesisError> {
+        match v {
+            Some("soak") => Ok(KeepProfile::Soak),
+            Some("final") => Ok(KeepProfile::Final),
+            other => Err(invalid(format!(
+                "keep_profile {other:?}: the ceremony book must say \"soak\" or \"final\" \
+                 (never inferred from what is booked)"
+            ))),
+        }
+    }
+
+    /// The book names this profile allows, in [`KEEP_LIST`] order.
+    pub fn keep_list(self) -> Vec<&'static str> {
+        KEEP_LIST
+            .iter()
+            .copied()
+            .filter(|n| self == KeepProfile::Final || !SOAK_EXCLUDED.contains(n))
+            .collect()
+    }
+}
 
 /// True for a TOK1B genesis config: it carries the protocol-held emission account.
 pub fn is_tok1b_config(cfg: &GenesisConfig) -> bool {
@@ -251,6 +309,7 @@ fn config_from_alloc_pinned(
             f.inputs_status
         )));
     }
+    let keep = KeepProfile::from_book(f.keep_profile.as_deref())?;
 
     let mut accounts = Vec::with_capacity(f.accounts.len());
     let mut prev: Option<[u8; 20]> = None;
@@ -342,19 +401,70 @@ fn config_from_alloc_pinned(
 
     // Committed PQAccounts that hold no SALT: a protocol contract's beneficiary (code accounts
     // allowed in block 0, checked by PQ-HOLDERS).
-    let beneficiary_labels = [
-        crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL,
-        crate::tok1b_block0::ROLE_LABELS[0],
-        crate::tok1b_block0::ROLE_LABELS[1],
-        crate::tok1b_block0::ROLE_LABELS[2],
-        crate::tok1b_block0::ROLE_LABELS[3],
-    ];
+    let beneficiary_labels: Vec<&str> =
+        std::iter::once(crate::tok1b_block0::TEAM_VESTING_BENEFICIARY_LABEL)
+            .chain(crate::tok1b_block0::ROLE_LABELS.iter().copied())
+            .chain(crate::tok1b_block0::PRODUCER_LABELS.iter().copied())
+            .collect();
     let mut holder_set: HashSet<Address> = holders.keys().copied().collect();
     for (a, e) in &f.pq_accounts {
         if beneficiary_labels.contains(&e.label.as_str()) {
             holder_set.insert(address(a)?);
         }
     }
+
+    // Owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY into the
+    // EntryPoint, bound three ways: the book's D == the EntryPoint's balance == its recorded
+    // deposits[paymaster].deposit, and Treasury holds TREASURY - D.
+    let pm_entry = match (
+        f.contracts.get(crate::tok1b_block0::BOOK_PAYMASTER),
+        f.paymaster_deposit.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(pm), Some(d)) => {
+            let pm = address(pm)?;
+            let ep = f
+                .contracts
+                .get(crate::tok1b_pq::BOOK_ENTRY_POINT)
+                .map(|a| address(a))
+                .transpose()?
+                .ok_or_else(|| invalid("a Paymaster is booked without an EntryPoint"))?;
+            let d = U256::from_dec_str(d).map_err(|_| invalid("paymaster deposit: not decimal"))?;
+            if d.is_zero() {
+                return Err(invalid(
+                    "paymaster deposit: zero (the block-0 paymaster is funded)",
+                ));
+            }
+            if d > U256::from(crate::tok1b_block0::PAYMASTER_DEPOSIT_MAX_GRAINS) {
+                return Err(invalid(
+                    "paymaster deposit: above the cap PAYMASTER_DEPOSIT_MAX_GRAINS (1,000,000 SALT)",
+                ));
+            }
+            let ep_acct = accounts
+                .iter()
+                .find(|a| a.address == ep)
+                .ok_or_else(|| invalid("the EntryPoint is not in the alloc"))?;
+            let slot = crate::tok1b_block0::entry_point_deposit_slot(&pm.0);
+            let recorded = ep_acct
+                .storage
+                .iter()
+                .find(|(k, _)| *k == slot)
+                .map(|(_, v)| U256::from_big_endian(v))
+                .unwrap_or_default();
+            if ep_acct.balance != d || recorded != d {
+                return Err(invalid(
+                    "paymaster deposit: the book, the EntryPoint balance and deposits[paymaster] \
+                     must all equal D",
+                ));
+            }
+            Some((ep, d))
+        }
+        _ => {
+            return Err(invalid(
+                "paymaster deposit: given exactly when a Paymaster is booked",
+            ))
+        }
+    };
 
     let emission =
         U256::from(bucket_grains(EMISSION_BUCKET).ok_or_else(|| invalid("no emission bucket"))?);
@@ -381,8 +491,16 @@ fn config_from_alloc_pinned(
         }
         match holders.remove(&acct.address) {
             Some(id) => {
-                let want = bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?;
-                if acct.balance != U256::from(want) {
+                let mut want =
+                    U256::from(bucket_grains(id).ok_or_else(|| invalid(format!("bucket {id}")))?);
+                if id == "TREASURY" {
+                    if let Some((_, d)) = pm_entry {
+                        want = want.checked_sub(d).ok_or_else(|| {
+                            invalid("paymaster deposit: larger than the TREASURY bucket")
+                        })?;
+                    }
+                }
+                if acct.balance != want {
                     return Err(invalid(format!(
                         "bucket {id}: holder balance {} is not {want} grains",
                         acct.balance
@@ -396,6 +514,11 @@ fn config_from_alloc_pinned(
                 if !protocol_held.contains(&acct.address.0) {
                     held_by.insert(acct.address.0, (*id).to_string());
                 }
+                held = held
+                    .checked_add(acct.balance)
+                    .ok_or(GenesisError::ExceedsSupply)?;
+            }
+            None if pm_entry.is_some_and(|(ep, d)| ep == acct.address && acct.balance == d) => {
                 held = held
                     .checked_add(acct.balance)
                     .ok_or(GenesisError::ExceedsSupply)?;
@@ -417,7 +540,7 @@ fn config_from_alloc_pinned(
             "bucket {EMISSION_BUCKET}: the protocol account is not in the alloc"
         )));
     }
-    check_code_accounts(&f, &accounts, &holder_set)?;
+    check_code_accounts(&f, keep, &accounts, &holder_set)?;
     crate::tok1b_block0::check_codeless_storage(&accounts, &EMISSION_POOL_ADDRESS.0)?;
     let immutables = crate::tok1b_block0::check_book_code(
         &f.contracts,
@@ -446,6 +569,29 @@ fn config_from_alloc_pinned(
         &accounts,
         chain_id,
     )?;
+    // GENESIS-NODE T-1: block 0's time is the book's, at or before go time, and never before a
+    // block-0 contract's own ceremony deploy time (a `deployedAt` immutable).
+    if f.genesis_timestamp == 0 {
+        return Err(invalid("genesis_timestamp is zero"));
+    }
+    if f.genesis_timestamp > f.go_time {
+        return Err(invalid(format!(
+            "genesis_timestamp {} is after go time {} (producers would wait for block 0's time)",
+            f.genesis_timestamp, f.go_time
+        )));
+    }
+    for (c, vals) in &immutables {
+        if let Some(w) = vals.get("deployedAt") {
+            let t = U256::from_big_endian(w);
+            if t > U256::from(f.genesis_timestamp) {
+                return Err(invalid(format!(
+                    "{c}: deployedAt {t} is after genesis_timestamp {} (block 0 cannot predate \
+                     its own ceremony)",
+                    f.genesis_timestamp
+                )));
+            }
+        }
+    }
     let label_of = |a: &[u8; 20]| {
         f.pq_accounts
             .get(&format!("0x{}", hex::encode(a)))
@@ -460,6 +606,10 @@ fn config_from_alloc_pinned(
     )?;
     let mut exempt = protocol_held;
     exempt.push(EMISSION_POOL_ADDRESS.0);
+    if let Some((ep, _)) = pm_entry {
+        // Funded only with the verified paymaster deposit (checked above).
+        exempt.push(ep.0);
+    }
     crate::tok1b_pq::check_pq_holders(
         &f.contracts,
         &f.pq_accounts,
@@ -499,11 +649,13 @@ fn config_from_alloc_pinned(
     Ok(cfg)
 }
 
-/// Every account with code is a bucket holder, a `contracts` book entry on [`KEEP_LIST`], or
-/// the Arachnid factory with its pinned runtime; every book entry is a distinct account with
-/// code in the alloc.
+/// Every account with code is a bucket holder, a `contracts` book entry on the profile's keep
+/// list ([`KeepProfile::keep_list`]), or the Arachnid factory with its pinned runtime; every
+/// book entry is a distinct account with code in the alloc. A soak book naming one of
+/// [`SOAK_EXCLUDED`] is refused, so the six have no code in a soak block 0.
 fn check_code_accounts(
     f: &AllocFile,
+    keep: KeepProfile,
     accounts: &[GenesisAccount],
     holders: &HashSet<Address>,
 ) -> Result<(), GenesisError> {
@@ -512,8 +664,15 @@ fn check_code_accounts(
         ARACHNID_DETERMINISTIC_DEPLOYER_BYTECODE as ARACHNID_CODE,
     };
     let mut book: HashMap<Address, &str> = HashMap::new();
+    let allowed = keep.keep_list();
     for (name, a) in &f.contracts {
-        if !KEEP_LIST.contains(&name.as_str()) {
+        if keep == KeepProfile::Soak && SOAK_EXCLUDED.contains(&name.as_str()) {
+            return Err(invalid(format!(
+                "contract {name} is excluded from the soak block 0 (no ceremony phase; lead \
+                 decision 2026-12-09T09:18Z)"
+            )));
+        }
+        if !allowed.contains(&name.as_str()) {
             return Err(invalid(format!(
                 "contract {name} is not on the block-0 keep list"
             )));
@@ -572,22 +731,25 @@ fn check_code_accounts(
     Ok(())
 }
 
-/// A ceremony genesis carries the whole block-0 set: its book (`contracts`) names exactly
-/// [`KEEP_LIST`], no more and no fewer (REVIEWER-H 84ead25b; a rehearsal may book a subset).
+/// A ceremony genesis carries the whole block-0 set of its profile: its book (`contracts`)
+/// names exactly [`KeepProfile::keep_list`] (31 for `final`, 25 for `soak`), no more and no
+/// fewer (REVIEWER-H 84ead25b; lead 2026-12-09T09:18Z; a rehearsal may book a subset).
 fn check_book_is_keep_list(alloc_json: &str) -> Result<(), GenesisError> {
     let v: serde_json::Value =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    let keep = KeepProfile::from_book(v.get("keep_profile").and_then(|p| p.as_str()))?;
+    let want = keep.keep_list();
     let booked: HashSet<&str> = v
         .get("contracts")
         .and_then(|c| c.as_object())
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    if let Some(missing) = KEEP_LIST.iter().find(|n| !booked.contains(**n)) {
+    if let Some(missing) = want.iter().find(|n| !booked.contains(**n)) {
         return Err(invalid(format!(
-            "a ceremony genesis books the whole keep list: {missing} is missing"
+            "a ceremony genesis books the whole {keep:?} keep list: {missing} is missing"
         )));
     }
-    if booked.len() != KEEP_LIST.len() {
+    if booked.len() != want.len() {
         return Err(invalid("a ceremony genesis books exactly the keep list"));
     }
     Ok(())
@@ -809,6 +971,22 @@ pub fn build_genesis_from_env(
     )
 }
 
+/// Block 0's timestamp from the allocation's book (`genesis_timestamp`), for the node path
+/// (GENESIS-NODE T-1). The allocation is checked in full first.
+pub fn genesis_timestamp(alloc_json: &str) -> Result<u64, GenesisError> {
+    genesis_timestamp_pinned(alloc_json, &crate::tok1b_block0::BLOCK0_PINS)
+}
+
+fn genesis_timestamp_pinned(
+    alloc_json: &str,
+    pins: &crate::tok1b_block0::Block0Pins<'_>,
+) -> Result<u64, GenesisError> {
+    config_from_alloc_pinned(alloc_json, pins)?;
+    let f: AllocFile =
+        serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
+    Ok(f.genesis_timestamp)
+}
+
 /// The per-genesis tables (B21/B22 genesis cut, lead decision 2026-12-08T14:12:13Z) for the
 /// block 0 that `alloc_json` describes, whose block-0 hash is `genesis_hash` (the N1-4 hash
 /// command's output). The allocation is checked in full first (PQ-HOLDERS included).
@@ -827,12 +1005,25 @@ fn genesis_tables_pinned(
     let cfg = config_from_alloc_pinned(alloc_json, pins)?;
     let f: AllocFile =
         serde_json::from_str(alloc_json).map_err(|e| invalid(format!("parse: {e}")))?;
-    crate::tok1b_pq::genesis_tables(
+    let mut coinbases = Vec::with_capacity(crate::tok1b_block0::PRODUCER_LABELS.len());
+    for label in crate::tok1b_block0::PRODUCER_LABELS {
+        let at = f
+            .pq_accounts
+            .iter()
+            .find(|(_, e)| e.label == label)
+            .map(|(a, _)| address(a))
+            .transpose()?
+            .ok_or_else(|| invalid(format!("no {label} coinbase PQAccount")))?;
+        coinbases.push(at.0);
+    }
+    let mut t = crate::tok1b_pq::genesis_tables(
         cfg.chain_id,
         genesis_hash,
         &f.contracts,
         EMISSION_POOL_ADDRESS.0,
-    )
+    )?;
+    t.producer_coinbases = coinbases;
+    Ok(t)
 }
 
 /// keccak256 of the vendored SemaphoreVerifier's runtime code, compiled with the deploy
@@ -1109,6 +1300,9 @@ mod tests {
     ];
     const TEAM_VESTING_AT: &str = "0x00000000000000000000000000000000000000e3";
     const VEST_START: u64 = 1_800_000_000;
+    /// The block-0 timestamp of the fixtures (before the vesting start, which stays inside
+    /// Tok1bTeamVesting): GENESIS-NODE T-1.
+    const GENESIS_TS: u64 = 1_797_000_000;
 
     fn team_vesting_runtime_template() -> Vec<u8> {
         hex::decode(TEAM_VESTING_RUNTIME_HEX.trim()).expect("fixture hex")
@@ -1298,6 +1492,11 @@ mod tests {
             v["accounts"].as_array_mut().expect("accounts").push(acct);
         }
         sort_accounts(&mut v);
+        let pm = v["contracts"]["Paymaster"]
+            .as_str()
+            .expect("pm")
+            .to_string();
+        fund_paymaster(&mut v, &pm, 10u128.pow(24));
         v
     }
 
@@ -1325,6 +1524,28 @@ mod tests {
                 .collect(),
         }
         .normalized()
+    }
+
+    /// `holder_config` cut to ONE hybrid signer pair, threshold 1 (guardians unchanged).
+    fn one_signer_config(label: &str, i: u8) -> AccountConfig {
+        let c = holder_config(label, i);
+        AccountConfig {
+            signers: vec![c.signers[0]],
+            signer_cosigners: vec![c.signer_cosigners[0]],
+            threshold: 1,
+            ..c
+        }
+        .normalized()
+    }
+
+    /// The soak config of a role or producer label (lead decision 2026-12-09, citrate-pqc#30):
+    /// `role:InitialAttestor` has one hybrid signer pair; every other label is 3-of-5.
+    fn role_config(label: &str, i: u8) -> AccountConfig {
+        if label == "role:InitialAttestor" {
+            one_signer_config(label, i)
+        } else {
+            holder_config(label, i)
+        }
     }
 
     fn book_config(c: &AccountConfig) -> Value {
@@ -1387,8 +1608,13 @@ mod tests {
         accounts.push(json!({"address": h(&ben), "balance": "0x0", "nonce": 1,
             "code": h(&clone_runtime_code(&IMPL_AT)), "storage": storage_json(&bcfg)}));
         // Lead decision D6: every privileged role is a committed, unfunded hybrid PQAccount.
-        for (k, label) in (20u8..).zip(crate::tok1b_block0::ROLE_LABELS) {
-            let rcfg = holder_config(label, k);
+        for (k, label) in (20u8..).zip(
+            crate::tok1b_block0::ROLE_LABELS
+                .iter()
+                .chain(crate::tok1b_block0::PRODUCER_LABELS.iter())
+                .copied(),
+        ) {
+            let rcfg = role_config(label, k);
             let (at, entry) = holder(label, &rcfg);
             pq.insert(h(&at), entry);
             accounts.push(json!({"address": h(&at), "balance": "0x0", "nonce": 1,
@@ -1454,12 +1680,14 @@ mod tests {
         accounts.push(json!({"address": format!("0x{}", "aa".repeat(20)),
             "balance": "0x0", "nonce": 0}));
         let mut v = json!({"format": ALLOC_FORMAT, "profile": PROFILE, "inputs_status": "rehearsal",
+            "keep_profile": "final",
             "buckets": buckets,
             "contracts": {"PQAccount": h(&IMPL_AT), "PQAccountFactory": h(&FACTORY_AT),
                 "EntryPoint": ENTRY_POINT_AT, "ValidatorRegistryV2": VR2_AT,
                 "Treasury": TREASURY_AT, "NodeGrantPool": NODE_GRANT_POOL_AT,
                 "TeamVesting": TEAM_VESTING_AT},
             "team_vesting": {"beneficiary": h(&ben), "start": VEST_START},
+            "genesis_timestamp": GENESIS_TS, "go_time": GENESIS_TS + 3600,
             "immutables": {"Treasury": governance_binding(0xe1),
                 "NodeGrantPool": governance_binding(0xe2)},
             "pq_accounts": pq, "accounts": accounts});
@@ -2006,6 +2234,61 @@ mod tests {
         a["address"] = json!(h(&at));
         a["storage"] = storage_json(cfg);
         sort_accounts(v);
+    }
+
+    /// Replace the holder committed under `label` (a role, producer or beneficiary) by the
+    /// factory account for `cfg`: consistent address, code, storage and book entry.
+    fn relabel(v: &mut Value, label: &str, cfg: &AccountConfig) {
+        let old = v["pq_accounts"]
+            .as_object()
+            .expect("pq")
+            .iter()
+            .find(|(_, e)| e["label"] == json!(label))
+            .map(|(a, _)| a.clone())
+            .expect("label");
+        let (at, entry) = holder(label, cfg);
+        let pq = v["pq_accounts"].as_object_mut().expect("pq");
+        pq.remove(&old);
+        pq.insert(h(&at), entry);
+        if v["team_vesting"]["beneficiary"] == json!(old) {
+            v["team_vesting"]["beneficiary"] = json!(h(&at));
+        }
+        let a = acct_mut(v, &old);
+        a["address"] = json!(h(&at));
+        a["storage"] = storage_json(cfg);
+        sort_accounts(v);
+    }
+
+    /// Lead decision 2026-12-09 (soak, citrate-pqc#30): `role:InitialAttestor` is exactly one
+    /// hybrid signer pair (threshold 1), guardians 2-of-3 hybrid, 14 days; no other holder may
+    /// have fewer than 3-of-5.
+    #[test]
+    fn only_the_initial_attestor_may_be_one_of_one() {
+        build(&fixture()).expect("the soak attestor, 1-of-1");
+        // The attestor at 3-of-5 is refused: its shape is exact.
+        let mut v = fixture();
+        relabel(
+            &mut v,
+            "role:InitialAttestor",
+            &holder_config("role:InitialAttestor", 23),
+        );
+        refused(&v, "1 hybrid signer");
+        // Any other label at 1-of-1 is refused.
+        for (i, label) in (1u8..).zip([
+            "role:Guardian",
+            "role:Emergency",
+            "role:Orchestrator",
+            "role:PaymasterOwner",
+            "producer:3",
+            "producer:6",
+        ]) {
+            let mut v = fixture();
+            relabel(&mut v, label, &one_signer_config(label, i));
+            refused(&v, "3-of-5");
+        }
+        let mut v = fixture();
+        rehome(&mut v, "RESERVE_A", &one_signer_config("RESERVE_A", 9));
+        refused(&v, "3-of-5");
     }
 
     #[test]
@@ -2732,13 +3015,20 @@ mod tests {
         let e = check_contract_pin(&any_code, &vesting_pin(refs, kk(&zeroed)))
             .expect_err("every word")
             .to_string();
-        assert!(
-            e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
-            "{e}"
-        );
+        // Over the bound the count refuses it; within it (the real runtime has at most
+        // MAX_IMMUTABLE_REFS words since the bound was raised to 64), the PUSH32 rule does.
+        let want = if n > MAX_IMMUTABLE_REFS {
+            format!("more than {MAX_IMMUTABLE_REFS}")
+        } else {
+            "is not a PUSH32 immediate".to_string()
+        };
+        assert!(e.contains(&want), "{e}");
         // Within the bound, the first word is not a PUSH32 immediate.
-        let first: &'static [ImmutableRef<'static>] =
-            Box::leak(refs[..MAX_IMMUTABLE_REFS].to_vec().into_boxed_slice());
+        let first: &'static [ImmutableRef<'static>] = Box::leak(
+            refs[..n.min(MAX_IMMUTABLE_REFS)]
+                .to_vec()
+                .into_boxed_slice(),
+        );
         let e = check_contract_pin(&tv, &vesting_pin(first, kk(&tv)))
             .expect_err("every word within the bound")
             .to_string();
@@ -2773,6 +3063,38 @@ mod tests {
             e.contains(&format!("more than {MAX_IMMUTABLE_REFS}")),
             "{e}"
         );
+    }
+
+    /// The 2026-12-09 soak dry run: MemberSBTv2 with the AttestorRegistry fallback compiles to
+    /// 33 immutable references (8 names), one over the old bound of 32. The bound is 64: still at
+    /// most 2 KiB of a runtime unhashed, and every reference is a verified PUSH32 immediate.
+    #[test]
+    fn the_immutable_reference_bound_fits_the_block0_set() {
+        use crate::tok1b_block0::{check_contract_pin, MAX_IMMUTABLE_REFS};
+        assert_eq!(MAX_IMMUTABLE_REFS, 64);
+        let n = 33usize;
+        let mut code = Vec::new();
+        for _ in 0..n {
+            code.push(0x7f);
+            code.extend_from_slice(&[0u8; 32]);
+            code.push(0x50);
+        }
+        let refs: &'static [ImmutableRef<'static>] = Box::leak(
+            (0..n)
+                .map(|i| ImmutableRef {
+                    name: "w",
+                    offset: 1 + i * 34,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let pin = ContractPin {
+            name: "MemberSBTv2",
+            len: code.len(),
+            masked_keccak: kk(&code),
+            immutables: refs,
+        };
+        check_contract_pin(&code, &pin).expect("33 verified references fit");
     }
 
     #[test]
@@ -3640,6 +3962,105 @@ mod tests {
         run(&r, BuildMode::Rehearsal).expect("rehearsal subset");
     }
 
+    /// [`final_fixture`] cut for the SOAK (lead decision 2026-12-09T09:18Z item 1): the six
+    /// V060 contracts without a ceremony phase are not booked and have no account.
+    fn soak_final_fixture() -> Value {
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        for name in SOAK_EXCLUDED {
+            let at = v["contracts"][name].as_str().expect("booked").to_string();
+            v["contracts"].as_object_mut().expect("c").remove(name);
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .retain(|a| a["address"] != at.as_str());
+        }
+        v
+    }
+
+    #[test]
+    fn the_soak_keep_list_is_the_full_list_without_the_six_v060_contracts() {
+        assert_eq!(SOAK_EXCLUDED.len(), 6);
+        for name in [
+            "FLRoundVerifier",
+            "WorkMarket",
+            "WorkAttestations",
+            "GuardianRecoveryModuleV2",
+            "OrgBudgets",
+            "GuardianCancellerV2",
+        ] {
+            assert!(SOAK_EXCLUDED.contains(&name), "{name} is out of the soak");
+            assert!(KEEP_LIST.contains(&name), "{name} stays in the final list");
+        }
+        let soak = KeepProfile::Soak.keep_list();
+        assert_eq!(soak.len(), 25);
+        assert!(SOAK_EXCLUDED.iter().all(|n| !soak.contains(n)));
+        assert!(soak.iter().all(|n| KEEP_LIST.contains(n)));
+        assert_eq!(KeepProfile::Final.keep_list(), KEEP_LIST.to_vec());
+    }
+
+    #[test]
+    fn the_keep_profile_is_explicit_never_inferred() {
+        let mut v = fixture();
+        v.as_object_mut().expect("o").remove("keep_profile");
+        refused(&v, "keep_profile");
+        for bad in ["", "both", "SOAK", "rehearsal"] {
+            let mut v = fixture();
+            v["keep_profile"] = json!(bad);
+            refused(&v, "keep_profile");
+        }
+        // The rehearsal subset passes under either profile.
+        let mut v = fixture();
+        v["keep_profile"] = json!("soak");
+        config_from_alloc_pinned(&v.to_string(), &pins()).expect("soak subset");
+    }
+
+    #[test]
+    fn a_soak_ceremony_books_exactly_the_soak_list_and_refuses_the_six() {
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value| {
+            build_genesis(
+                &v.to_string(),
+                std::slice::from_ref(&p),
+                &inputs(),
+                BuildMode::Ceremony,
+                Some(TRANSFERS_PASS),
+            )
+        };
+        run(&soak_final_fixture()).expect("the soak list, in Ceremony mode");
+        // The same 25-name book under the FINAL profile is short of the six.
+        let mut v = soak_final_fixture();
+        v["keep_profile"] = json!("final");
+        let e = run(&v).expect_err("final needs all").to_string();
+        assert!(e.contains("is missing"), "{e}");
+        // The full book under the SOAK profile: each of the six is refused, in either mode.
+        let mut v = final_fixture();
+        v["keep_profile"] = json!("soak");
+        let e = run(&v).expect_err("soak refuses the six").to_string();
+        assert!(e.contains("excluded from the soak block 0"), "{e}");
+        for name in SOAK_EXCLUDED {
+            let mut v = soak_final_fixture();
+            let at = format!("0xf1{}{:02x}", "00".repeat(18), name.len());
+            v["contracts"][name] = json!(at.clone());
+            v["accounts"]
+                .as_array_mut()
+                .expect("a")
+                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+            sort_accounts(&mut v);
+            let e = run(&v).expect_err("excluded").to_string();
+            assert!(
+                e.contains(&format!("{name} is excluded from the soak block 0")),
+                "{e}"
+            );
+            let mut r = v.clone();
+            r["inputs_status"] = json!("rehearsal");
+            let e = config_from_alloc_pinned(&r.to_string(), &pins())
+                .expect_err("excluded in a rehearsal too")
+                .to_string();
+            assert!(e.contains("excluded from the soak block 0"), "{e}");
+        }
+    }
+
     #[test]
     fn the_arachnid_factory_carries_no_storage() {
         let mut v = fixture();
@@ -3936,7 +4357,8 @@ mod tests {
                 "role:Guardian",
                 "role:Emergency",
                 "role:Orchestrator",
-                "role:InitialAttestor"
+                "role:InitialAttestor",
+                "role:PaymasterOwner"
             ]
         );
         build(&fixture()).expect("four role PQAccounts, unfunded, validated");
@@ -3982,11 +4404,18 @@ mod tests {
                 build(&v).is_err(),
                 "{label}: a role whose stored config differs is refused"
             );
-            // Two co-signers the same (rules 16/17: distinct co-signers).
+            // Two co-signers the same (rules 15/17: distinct co-signers; the one-signer attestor
+            // reuses a guardian's).
             let mut v = fixture();
             let at = role_at(&v, label);
             let cs = v["pq_accounts"][&at]["config"]["signer_cosigners"].clone();
-            v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
+            let gs = v["pq_accounts"][&at]["config"]["guardian_cosigners"].clone();
+            let dup = if cs.as_array().map_or(0, Vec::len) > 1 {
+                (1, cs[0].clone())
+            } else {
+                (0, gs[0].clone())
+            };
+            v["pq_accounts"][&at]["config"]["signer_cosigners"][dup.0] = dup.1;
             assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
         }
     }
@@ -4040,11 +4469,179 @@ mod tests {
         .expect("rehearsal subset");
     }
 
+    // ── owner round 7 item 8a: one factory PQAccount coinbase per producer ──
+
+    #[test]
+    fn every_producer_has_a_committed_unfunded_coinbase_pq_account() {
+        let labels = crate::tok1b_block0::PRODUCER_LABELS;
+        assert_eq!(labels.len(), 7);
+        for (i, l) in labels.iter().enumerate() {
+            assert_eq!(
+                *l,
+                format!("producer:{i}"),
+                "the label carries the producer index"
+            );
+        }
+        let v = with_registry_and_sbt();
+        build(&v).expect("seven producer coinbases");
+        // The tables name them by producer index, for the node's coinbase config.
+        let t = genesis_tables_pinned(&v.to_string(), [7u8; 32], &pins()).expect("tables");
+        assert_eq!(t.producer_coinbases.len(), 7);
+        for (i, a) in t.producer_coinbases.iter().enumerate() {
+            assert_eq!(h(a), role_at(&v, &format!("producer:{i}")), "producer {i}");
+        }
+        assert_eq!(t.to_json()["PRODUCER_COINBASES"][3][0], 3);
+        // Missing one, funding one: refused like every role.
+        let mut v = fixture();
+        let at = role_at(&v, "producer:6");
+        v["pq_accounts"].as_object_mut().expect("pq").remove(&at);
+        assert!(build(&v).is_err(), "a missing producer coinbase is refused");
+        let mut v = fixture();
+        let at = role_at(&v, "producer:0");
+        acct_mut(&mut v, &at)["balance"] = json!("0x1");
+        let t = holder_of(&v, "TREASURY");
+        let tb = U256::from_str_radix(
+            acct_mut(&mut v, &t)["balance"]
+                .as_str()
+                .expect("b")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("u");
+        acct_mut(&mut v, &t)["balance"] = json!(format!("0x{:x}", tb - U256::one()));
+        assert!(build(&v).is_err(), "a funded producer coinbase is refused");
+    }
+
+    // ── owner round 7 item 8b: the paymaster's genesis deposit is carved from TREASURY ──
+
+    const PAYMASTER_AT: &str = "0x00000000000000000000000000000000000000d7";
+
+    /// The fixture with the paymaster booked and `d` grains of TREASURY deposited for it in the
+    /// EntryPoint (EntryPoint balance d, deposits[paymaster].deposit = d, Treasury = bucket - d).
+    fn with_paymaster(d: u128) -> Value {
+        let mut v = with_account(
+            fixture(),
+            json!({"address": PAYMASTER_AT, "balance": "0x0", "nonce": 1, "code": "0x6080"}),
+        );
+        v["contracts"]["Paymaster"] = json!(PAYMASTER_AT);
+        fund_paymaster(&mut v, PAYMASTER_AT, d);
+        v
+    }
+
+    /// Deposit `d` grains of TREASURY for the paymaster at `pm` in the fixture's EntryPoint.
+    fn fund_paymaster(v: &mut Value, pm: &str, d: u128) {
+        v["paymaster_deposit"] = json!(d.to_string());
+        let mut key = [0u8; 64];
+        key[12..32].copy_from_slice(&addr20(pm));
+        let slot = kk(&key); // StakeManager.deposits (slot 0)[paymaster].deposit
+        let mut w = [0u8; 32];
+        w[16..].copy_from_slice(&d.to_be_bytes());
+        acct_mut(v, ENTRY_POINT_AT)["balance"] = json!(format!("0x{d:x}"));
+        acct_mut(v, ENTRY_POINT_AT)["storage"] = if d == 0 {
+            json!({})
+        } else {
+            json!({h(&slot): h(&w)})
+        };
+        let t = holder_of(v, "TREASURY");
+        let tb = bucket_grains("TREASURY").expect("bucket");
+        acct_mut(v, &t)["balance"] = json!(format!("0x{:x}", tb - d));
+    }
+
+    #[test]
+    fn the_paymaster_deposit_is_carved_from_treasury_and_bound_three_ways() {
+        let d = 1_000_000u128 * 10u128.pow(18);
+        build(&with_paymaster(d))
+            .expect("Treasury - D, EntryPoint D, deposits[paymaster] = D, book D");
+        // The book's D differs.
+        let mut v = with_paymaster(d);
+        v["paymaster_deposit"] = json!((d + 1).to_string());
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // The EntryPoint's recorded deposit differs from its balance.
+        let mut v = with_paymaster(d);
+        acct_mut(&mut v, ENTRY_POINT_AT)["storage"] = json!({});
+        assert!(err(&v).contains("paymaster deposit"), "{}", err(&v));
+        // Treasury not reduced: the supply is over the cap.
+        let mut v = with_paymaster(d);
+        let t = holder_of(&v, "TREASURY");
+        acct_mut(&mut v, &t)["balance"] =
+            json!(format!("0x{:x}", bucket_grains("TREASURY").expect("b")));
+        assert!(build(&v).is_err(), "the deposit comes out of TREASURY");
+        // A funded EntryPoint without a booked paymaster is SALT outside the buckets.
+        let mut v = with_paymaster(d);
+        v["contracts"]
+            .as_object_mut()
+            .expect("c")
+            .remove("Paymaster");
+        v.as_object_mut().expect("o").remove("paymaster_deposit");
+        assert!(build(&v).is_err());
+        // Zero deposit: refused (a paymaster in block 0 is funded).
+        assert!(err(&with_paymaster(0)).contains("paymaster deposit"));
+        // REVIEWER-GEN: a fixed cap, the same in the builder and GenesisCheck.
+        let cap = crate::tok1b_block0::PAYMASTER_DEPOSIT_MAX_GRAINS;
+        assert_eq!(cap, 1_000_000u128 * 10u128.pow(18), "0.1% of the supply");
+        build(&with_paymaster(cap)).expect("at the cap");
+        assert!(
+            err(&with_paymaster(cap + 1)).contains("above the cap"),
+            "{}",
+            err(&with_paymaster(cap + 1))
+        );
+    }
+
+    // ── GENESIS-NODE T-1 (lead 2026-12-09): block 0's timestamp comes from the book ──
+
+    #[test]
+    fn the_genesis_timestamp_is_the_books_and_not_after_go_time() {
+        let v = fixture();
+        build(&v).expect("genesis_timestamp <= go_time");
+        assert_eq!(
+            genesis_timestamp_pinned(&v.to_string(), &pins()).expect("ts"),
+            GENESIS_TS
+        );
+        // Later than go time: producers would wait for it.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(GENESIS_TS + 3601);
+        assert!(err(&w).contains("go time"), "{}", err(&w));
+        // Zero or missing: refused.
+        let mut w = fixture();
+        w["genesis_timestamp"] = json!(0);
+        assert!(err(&w).contains("genesis_timestamp"), "{}", err(&w));
+        let mut w = fixture();
+        w.as_object_mut().expect("o").remove("genesis_timestamp");
+        assert!(build(&w).is_err());
+        // Never before a contract's ceremony deploy time (a deployedAt immutable).
+        let mut w = fixture();
+        let mut imm = [0u8; 20];
+        imm[12..].copy_from_slice(&(GENESIS_TS + 1).to_be_bytes());
+        acct_mut(&mut w, TREASURY_AT)["code"] = json!(h(&protocol_code(0xe1, imm)));
+        w["immutables"]["Treasury"] = json!({"governance": {"uint": (GENESIS_TS + 1).to_string()}});
+        // The stand-in names its immutable `governance`; rename the pin's name to deployedAt.
+        let mut cp = contract_pins();
+        for pin in cp.iter_mut().filter(|x| x.name == "Treasury") {
+            pin.immutables = &[ImmutableRef {
+                name: "deployedAt",
+                offset: 3,
+            }];
+        }
+        w["immutables"]["Treasury"] = json!({"deployedAt": {"uint": (GENESIS_TS + 1).to_string()}});
+        let e = config_from_alloc_pinned(
+            &w.to_string(),
+            &Block0Pins {
+                pq: pq_pins(),
+                contracts: &cp,
+            },
+        )
+        .expect_err("deployed after genesis")
+        .to_string();
+        assert!(e.contains("deployedAt"), "{e}");
+    }
+
     #[test]
     fn the_keep_list_is_the_lead_decision() {
-        assert_eq!(KEEP_LIST.len(), 30);
+        assert_eq!(KEEP_LIST.len(), 31);
         let unique: HashSet<&str> = KEEP_LIST.iter().copied().collect();
-        assert_eq!(unique.len(), 30, "no name twice");
+        assert_eq!(unique.len(), 31, "no name twice");
+        // Owner round 7 item 8b: the verifying paymaster is a block-0 contract.
+        assert!(KEEP_LIST.contains(&"Paymaster"));
         // Lead decision D (2026-12-08): EntryPoint v0.7's SenderCreator child is an explicit entry.
         assert!(KEEP_LIST.contains(&"SenderCreator"));
         // Owner round 6 item 5: the TEAM_VESTING wallet is a block-0 contract.

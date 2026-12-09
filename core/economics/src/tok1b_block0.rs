@@ -118,9 +118,11 @@ pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = &[];
 
 /// The length of one immutable reference in solc runtime code (a PUSH32 immediate).
 pub const IMMUTABLE_WORD: usize = 32;
-/// At most this many immutable references per pin (solc emits one per use; the block-0 set
-/// stays far below it). Bounds how much of a runtime a pin can leave unhashed.
-pub const MAX_IMMUTABLE_REFS: usize = 32;
+/// At most this many immutable references per pin (solc emits one per use). Bounds how much of
+/// a runtime a pin can leave unhashed: 64 x 32 B = 2 KiB, every one a verified PUSH32 immediate
+/// that feeds no jump. Raised from 32 after the 2026-12-09 soak dry run: MemberSBTv2 with the
+/// AttestorRegistry fallback has 33 (the largest of the block-0 set; SbtGovernor 24).
+pub const MAX_IMMUTABLE_REFS: usize = 64;
 
 const PUSH1: u8 = 0x60;
 const PUSH32: u8 = 0x7f;
@@ -336,12 +338,45 @@ pub const TEAM_VESTING_BENEFICIARY_LABEL: &str = "beneficiary:TeamVesting";
 /// address, pinned clone, stored config == committed config, distinct co-signers). The book's
 /// `immutables` bind the role words to them by label (`pq_account`), and GenesisCheck asserts
 /// each role binding in the contracts' state.
-pub const ROLE_LABELS: [&str; 4] = [
+/// The `pq_accounts` labels of the seven producer coinbases (owner round 7 item 8a): one factory
+/// hybrid PQAccount per producer, the label carrying the producer index. Unfunded and validated
+/// like the roles; the tables name them by index for the node's coinbase configuration.
+pub const PRODUCER_LABELS: [&str; 7] = [
+    "producer:0",
+    "producer:1",
+    "producer:2",
+    "producer:3",
+    "producer:4",
+    "producer:5",
+    "producer:6",
+];
+
+pub const ROLE_LABELS: [&str; 5] = [
     "role:Guardian",
     "role:Emergency",
     "role:Orchestrator",
     "role:InitialAttestor",
+    "role:PaymasterOwner",
 ];
+
+/// The most TREASURY may put in the paymaster's genesis deposit (REVIEWER-GEN, 2026-12-09: an
+/// explicit, bounded ceremony-book input): 1,000,000 SALT, 0.1% of the supply. The same cap is
+/// `Tok1bCeremony.PAYMASTER_DEPOSIT_MAX` and a GenesisCheck item.
+pub const PAYMASTER_DEPOSIT_MAX_GRAINS: u128 = 1_000_000_000_000_000_000_000_000;
+
+/// Book name of the verifying paymaster (owner round 7 item 8b).
+pub const BOOK_PAYMASTER: &str = "Paymaster";
+
+/// The EntryPoint's recorded deposit for `paymaster`: `StakeManager.deposits` is storage slot 0
+/// (EntryPoint v0.7: StakeManager, NonceManager, ReentrancyGuard in that order), and
+/// `DepositInfo.deposit` is the first word of the entry.
+pub fn entry_point_deposit_slot(paymaster: &[u8; 20]) -> [u8; 32] {
+    let mut b = [0u8; 64];
+    for (d, s) in b.iter_mut().skip(12).zip(paymaster.iter()) {
+        *d = *s;
+    }
+    Keccak256::digest(b).into()
+}
 
 /// Immutable names of `Tok1bTeamVesting` (OZ `VestingWallet._start`, `._duration`,
 /// `VestingWalletCliff._cliff`; the dry run names the references from the compile).
