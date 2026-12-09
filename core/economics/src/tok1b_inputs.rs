@@ -382,6 +382,10 @@ pub(crate) mod tests {
             r#""emission_topup_trigger_floor_min": 777,"#,
             "CONSTANT TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN = 777",
             "EMISSION_TOPUP_TRIGGER_FLOOR_MIN == 1_000",
+            // A zero is skipped, never the rest of the line (REVIEWER-GEN2, #566).
+            r#"require(m != 0, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN: 0 < min <= 777");"#,
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MIN = 0x30d40",
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MAX=00777",
         ] {
             assert!(line_assigns_a_floor_value(line), "missed: {line}");
         }
@@ -393,6 +397,10 @@ pub(crate) mod tests {
             r#""emission_topup_trigger_floor_max": null,"#,
             "| `emission_topup_trigger_floor_min` | fixed by the owner | INV-E5, INV-E8, INV-P1 (D-4) |",
             r#"    env: "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX","#,
+            // REVIEWER-GEN2 (#566): the deploy script's bounds check names no value; its only
+            // literal is 0, which can never be a floor (min > 0 is enforced, max >= min).
+            r#"        require(p.floorMin != 0 && p.floorMin <= p.floorMax, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN/MAX: 0 < min <= max");"#,
+            "EMISSION_TOPUP_TRIGGER_FLOOR_MIN must be > 0",
         ] {
             assert!(!line_assigns_a_floor_value(line), "false positive: {line}");
         }
