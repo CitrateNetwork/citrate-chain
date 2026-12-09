@@ -257,13 +257,16 @@ fn the_participation_share_stays_in_the_pool() {
     let _u = Uninstall;
     let _rule = install();
     let e = pool_executor();
-    // Window 11 starts full of beta-start stamps: six blocks move the median.
+    // Window 11 starts full of beta-start stamps: six blocks move the median. One day of
+    // beta keeps the consensus share below the INV-E9 per-identity cap (tested apart in
+    // tok1b_supply_cap.rs), so this test sees the split alone.
     for i in 1..=6u64 {
-        settle(&e, i, BETA_START + 2 * month(), PAYEE).expect("TOK1B settlement");
+        settle(&e, i, BETA_START + 86_400, PAYEE).expect("TOK1B settlement");
     }
     let paid = balance(&e, PAYEE);
     let reserve = slot_value(&e, slot::PARTICIPATION_RESERVED).expect("reserve written");
-    // An eligible account with accepting code is paid in full: nothing is forfeited.
+    // An eligible account with accepting code, below its beta cap, is paid in full:
+    // nothing is forfeited.
     assert_eq!(slot_value(&e, slot::FORFEITED), Some(0));
     let retained = reserve;
     let released = paid + retained;
