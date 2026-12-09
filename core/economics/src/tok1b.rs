@@ -1279,10 +1279,11 @@ mod tests {
                 format!("0xf0{}{i:02x}", "00".repeat(18))
             };
             v["contracts"][name] = json!(at.clone());
-            v["accounts"]
-                .as_array_mut()
-                .expect("accounts")
-                .push(json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"}));
+            let mut acct = json!({"address": at, "balance": "0x0", "nonce": 1, "code": "0x6080"});
+            if name == "GovernedParameters" {
+                acct["storage"] = floor_storage(sentinel(), sentinel());
+            }
+            v["accounts"].as_array_mut().expect("accounts").push(acct);
         }
         sort_accounts(&mut v);
         v
@@ -1452,6 +1453,36 @@ mod tests {
             "pq_accounts": pq, "accounts": accounts});
         sort_accounts(&mut v);
         v
+    }
+
+    /// The GovernedParameters storage the ceremony writes for the top-up trigger floor with the
+    /// test sentinel bounds (lead decision D7): value = min, bounds [min, max], maxStep =
+    /// max(1, max - min), exists.
+    fn floor_storage(min: u128, max: u128) -> Value {
+        use crate::tok1b_block0::{floor_param_base, GOVERNED_PARAMS_FLOOR_ID};
+        let base = floor_param_base(&GOVERNED_PARAMS_FLOOR_ID);
+        let word = |x: u128| {
+            let mut w = [0u8; 32];
+            w[16..].copy_from_slice(&x.to_be_bytes());
+            h(&w)
+        };
+        let slot = |k: u64| {
+            let mut s = [0u8; 32];
+            (primitive_types::U256::from_big_endian(&base) + primitive_types::U256::from(k))
+                .to_big_endian(&mut s);
+            h(&s)
+        };
+        let mut m = serde_json::Map::new();
+        m.insert(slot(0), json!(word(min)));
+        m.insert(slot(1), json!(word(min)));
+        m.insert(slot(2), json!(word(max)));
+        m.insert(slot(3), json!(word(std::cmp::max(1, max - min))));
+        m.insert(slot(4), json!(word(1)));
+        Value::Object(m)
+    }
+
+    fn sentinel() -> u128 {
+        crate::tok1b_inputs::tests::SENTINEL_FLOOR.parse().expect("sentinel")
     }
 
     /// The fixture account at `address` (hex).
@@ -3944,6 +3975,35 @@ mod tests {
             v["pq_accounts"][&at]["config"]["signer_cosigners"][1] = cs[0].clone();
             assert!(build(&v).is_err(), "{label}: duplicate co-signers refused");
         }
+    }
+
+    // ── lead decision D7: the top-up floor bounds are block-0 config, checked by the builder ──
+
+    #[test]
+    fn the_topup_floor_bounds_are_written_into_governed_parameters() {
+        use crate::tok1b_block0::GOVERNED_PARAMS_FLOOR_ID;
+        assert_eq!(GOVERNED_PARAMS_FLOOR_ID, kk(b"emission.topup_trigger_floor"));
+        let p = prior(vec![(format!("0x{}", "5a".repeat(20)), 1, false)]);
+        let run = |v: &Value| {
+            build_genesis(&v.to_string(), std::slice::from_ref(&p), &inputs(), BuildMode::Ceremony, Some(TRANSFERS_PASS))
+        };
+        run(&final_fixture()).expect("the entered bounds are in block 0");
+        let gp = |v: &Value| v["contracts"]["GovernedParameters"].as_str().expect("gp").to_string();
+        // Not written at all, or written with other bounds: refused (the inputs are the owner's).
+        for (st, why) in [
+            (json!({}), "absent"),
+            (floor_storage(sentinel() - 1, sentinel()), "min"),
+            (floor_storage(sentinel(), sentinel() + 1), "max"),
+        ] {
+            let mut v = final_fixture();
+            let at = gp(&v);
+            acct_mut(&mut v, &at)["storage"] = st;
+            let e = run(&v).expect_err(why).to_string();
+            assert!(e.contains("top-up trigger floor"), "{why}: {e}");
+        }
+        // A rehearsal book without GovernedParameters has nothing to check.
+        build_genesis(&fixture().to_string(), &[p], &inputs(), BuildMode::Rehearsal, Some(TRANSFERS_PASS))
+            .expect("rehearsal subset");
     }
 
     #[test]
