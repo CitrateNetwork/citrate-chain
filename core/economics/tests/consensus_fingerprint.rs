@@ -50,6 +50,7 @@ const PROFILES: &[&str] = &[
     "mainnet",
     "r1006",
     "r1007",
+    "tok1b",
 ];
 
 const NODE_GENESIS_SRC: &str = include_str!("../../../node/src/genesis.rs");
@@ -89,6 +90,9 @@ fn config_for(profile: &str) -> GenesisConfig {
         "mainnet" => GenesisConfig::mainnet().into_config(profile),
         "r1006" => GenesisConfig::r1006().into_config(profile),
         "r1007" => GenesisConfig::r1007().into_config(profile),
+        // The network cut's compiled TOK1B genesis (the embedded block-0 inputs through the one
+        // builder, exactly as the node builds it).
+        "tok1b" => citrate_economics::tok1b::compiled_genesis_config().into_config(profile),
         other => panic!("profile {other} has no config here; add it to config_for"),
     }
 }
@@ -98,10 +102,10 @@ fn config_for(profile: &str) -> GenesisConfig {
 /// the canonical genesis timestamp.
 fn genesis_lines(profile: &str) -> Vec<String> {
     let cfg = config_for(profile);
-    let timestamp = if profile == "r1007" {
-        citrate_economics::r1007::GENESIS_TIMESTAMP
-    } else {
-        CANONICAL_GENESIS_TIMESTAMP
+    let timestamp = match profile {
+        "r1007" => citrate_economics::r1007::GENESIS_TIMESTAMP,
+        "tok1b" => citrate_consensus::tok1b_cut::GENESIS_TIMESTAMP,
+        _ => CANONICAL_GENESIS_TIMESTAMP,
     };
     let ex = Arc::new(Executor::with_chain_id(
         Arc::new(StateDB::new()),
@@ -554,14 +558,18 @@ fn consensus_fingerprint_components() {
             retired_lines()
         }
     };
-    for p in PROFILES.iter().filter(|p| **p != "r1007") {
+    // r1007 and the TOK1B genesis root block 0 under the MPT rule (from 0); the others not.
+    let mpt = |p: &str| p == "r1007" || p == "tok1b";
+    for p in PROFILES.iter().filter(|p| !mpt(p)) {
         for l in lines_for(p) {
             let _ = writeln!(out, "genesis.{p}|{l}");
         }
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
-    for l in lines_for("r1007") {
-        let _ = writeln!(out, "genesis.r1007|{l}");
+    for p in PROFILES.iter().filter(|p| mpt(p)) {
+        for l in lines_for(p) {
+            let _ = writeln!(out, "genesis.{p}|{l}");
+        }
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(None);
     for l in params_lines() {
