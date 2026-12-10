@@ -22,7 +22,9 @@ import {Tok1bBlock0Book} from "./lib/Tok1bBlock0Book.sol";
 ///         CEREMONY_DEPLOYER_ADDRESS, TOK1B_TEAM_VESTING_START,
 ///         GENESIS_MAINNET_BACKSTOP_TIMESTAMP, TOK1B_GENESISCHECK_OUT, TOK1B_MEMBERSHIP_MODE,
 ///         TOK1B_ROOT_GRACE_SECONDS, TOK1B_PAYMASTER_GENESIS_DEPOSIT, TOK1B_GENESIS_TIMESTAMP,
-///         TOK1B_GO_TIME, TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN / _MAX (all required).
+///         TOK1B_GO_TIME, TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN / _MAX, WORKMARKET_DEFAULT_COORDINATOR_BOND,
+///         WORKMARKET_MIN_COORDINATOR_BOND, WORKMARKET_MIN_JOIN_BOND, TOK1B_PAYMASTER_SPONSOR_PK_HASH,
+///         TOK1B_PAYMASTER_MAX_COST_PER_OP (all required).
 contract Tok1bGenesisCheckScript is ScriptEnv {
     function _book(string memory book, string memory name) internal pure returns (address) {
         return vm.parseJsonAddress(book, string.concat(".contracts.", name));
@@ -92,6 +94,13 @@ contract Tok1bGenesisCheckScript is ScriptEnv {
         i.genesisTimestamp = uint64(vm.envUint("TOK1B_GENESIS_TIMESTAMP"));
         i.goTime = uint64(vm.envUint("TOK1B_GO_TIME"));
         i.rootGrace = uint64(vm.envUint("TOK1B_ROOT_GRACE_SECONDS"));
+        i.bookInputs = Tok1bGenesisCheck.BookInputs({
+            wmDefaultCoordinatorBond: vm.envUint("WORKMARKET_DEFAULT_COORDINATOR_BOND"),
+            wmMinCoordinatorBond: vm.envUint("WORKMARKET_MIN_COORDINATOR_BOND"),
+            wmMinJoinBond: vm.envUint("WORKMARKET_MIN_JOIN_BOND"),
+            paymasterSponsorPkHash: vm.envBytes32("TOK1B_PAYMASTER_SPONSOR_PK_HASH"),
+            paymasterMaxCostPerOp: vm.envUint("TOK1B_PAYMASTER_MAX_COST_PER_OP")
+        });
         i.floorMin = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN");
         i.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         string memory alloc = vm.readFile(vm.envString("TOK1B_ALLOC"));

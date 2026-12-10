@@ -59,6 +59,16 @@ import {WorkAttestations} from "../../src/amc/WorkAttestations.sol";
 ///         list, and in a soak block 0 the six V060 contracts without a ceremony phase are
 ///         absent (not booked, no code outside the book and the committed PQAccounts).
 contract Tok1bGenesisCheck {
+    /// Book inputs the ceremony writes into block-0 STORAGE (REVIEWER-GEN2 F1): WorkMarket's
+    /// bonds and the paymaster's sponsor key hash and per-op cap.
+    struct BookInputs {
+        uint256 wmDefaultCoordinatorBond;
+        uint256 wmMinCoordinatorBond;
+        uint256 wmMinJoinBond;
+        bytes32 paymasterSponsorPkHash;
+        uint256 paymasterMaxCostPerOp;
+    }
+
     /// The ceremony book's view of one block 0.
     struct Input {
         Tok1bCeremony.Run run; // book addresses (holders: same order as `holders`)
@@ -83,6 +93,10 @@ contract Tok1bGenesisCheck {
         uint64 goTime;
         /// The book's TOK1B_ROOT_GRACE_SECONDS (lead 2026-12-09: 3600 in the soak, >= 900).
         uint64 rootGrace;
+        /// The book's WorkMarket bonds (WORKMARKET_DEFAULT_COORDINATOR_BOND / _MIN_COORDINATOR_BOND /
+        /// _MIN_JOIN_BOND) and the paymaster's sponsor key hash and per-op cap
+        /// (TOK1B_PAYMASTER_SPONSOR_PK_HASH / _MAX_COST_PER_OP): block-0 storage written from them.
+        BookInputs bookInputs;
         /// The book's keep profile (Tok1bBlock0Book.PROFILE_SOAK / PROFILE_FINAL; lead decision
         /// 2026-12-09T09:18Z item 1), its names and addresses (every `contracts` entry).
         uint8 keepProfile;

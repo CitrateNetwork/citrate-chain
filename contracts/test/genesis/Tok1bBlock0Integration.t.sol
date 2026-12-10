@@ -895,6 +895,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -996,6 +997,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(r2),
             bookAddrs: _bookAddrs(r2),
@@ -1102,6 +1104,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1184,6 +1187,7 @@ contract Tok1bBlock0IntegrationTest is Test {
                 genesisTimestamp: uint64(block.timestamp),
                 goTime: uint64(block.timestamp) + 1 hours,
                 rootGrace: GRACE,
+                bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
                 bookNames: _bookNames(r2),
                 bookAddrs: _bookAddrs(r2),
@@ -1244,6 +1248,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1488,6 +1493,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
@@ -1550,6 +1556,93 @@ contract Tok1bBlock0IntegrationTest is Test {
         script.params();
     }
 
+    /// REVIEWER-GEN2 F1 (2026-12-10): the block-0 storage the ceremony writes from book inputs is
+    /// checked for EQUALITY with the book, not only non-zero: WorkMarket's three bonds and the
+    /// paymaster's sponsor key hash and per-op cap. Another book value fails exactly its item.
+    function test_09q_genesisCheckAssertsTheBondsAndTheSponsorFromTheBook() public {
+        if (!_ready()) return;
+        _clearPrecompileMocks();
+        Tok1bCeremony.Params memory p = _params();
+        Tok1bGenesisCheck c = new Tok1bGenesisCheck();
+        Tok1bGenesisCheck.Input memory i = Tok1bGenesisCheck.Input({
+            run: run,
+            holders: p.holders,
+            ceremonyDeployer: deployer,
+            teamVestingStart: VEST_START,
+            latestGm: BACKSTOP,
+            checkBalances: false,
+            funded: new address[](0),
+            floorMin: FLOOR_SENTINEL,
+            floorMax: FLOOR_SENTINEL * 2,
+            membershipMode: 1,
+            paymasterDeposit: PM_DEPOSIT,
+            genesisTimestamp: uint64(block.timestamp),
+            goTime: uint64(block.timestamp) + 1 hours,
+            rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
+            keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
+            bookNames: _bookNames(run),
+            bookAddrs: _bookAddrs(run),
+            codeAccounts: _codeAccounts(run)
+        });
+        Tok1bGenesisCheck.Result memory r = c.run(i);
+        assertEq(r.failed, "", "the book values pass");
+        uint256 base = r.checks;
+        i.bookInputs.wmDefaultCoordinatorBond += 1;
+        _failsOnly(c, i, "round8.workMarket.defaultCoordinatorBond==book", base);
+        i.bookInputs.wmDefaultCoordinatorBond -= 1;
+        i.bookInputs.wmMinCoordinatorBond += 1;
+        _failsOnly(c, i, "round8.workMarket.minCoordinatorBond==book", base);
+        i.bookInputs.wmMinCoordinatorBond -= 1;
+        i.bookInputs.wmMinJoinBond += 1;
+        _failsOnly(c, i, "round8.workMarket.minJoinBond==book", base);
+        i.bookInputs.wmMinJoinBond -= 1;
+        i.bookInputs.paymasterSponsorPkHash = keccak256("another sponsor key");
+        _failsOnly(c, i, "paymaster.sponsorPkHash==book", base);
+        i.bookInputs.paymasterSponsorPkHash = p.paymasterSponsorPkHash;
+        i.bookInputs.paymasterMaxCostPerOp += 1;
+        _failsOnly(c, i, "paymaster.maxCostPerOp==book", base);
+    }
+
+    function _bookInputs(Tok1bCeremony.Params memory p) internal pure returns (Tok1bGenesisCheck.BookInputs memory) {
+        return Tok1bGenesisCheck.BookInputs({
+            wmDefaultCoordinatorBond: p.workMarketDefaultCoordinatorBond,
+            wmMinCoordinatorBond: p.workMarketMinCoordinatorBond,
+            wmMinJoinBond: p.workMarketMinJoinBond,
+            paymasterSponsorPkHash: p.paymasterSponsorPkHash,
+            paymasterMaxCostPerOp: p.paymasterMaxCostPerOp
+        });
+    }
+
+    function _failsOnly(Tok1bGenesisCheck c, Tok1bGenesisCheck.Input memory i, string memory tag, uint256 base)
+        internal
+    {
+        Tok1bGenesisCheck.Result memory r = c.run(i);
+        assertEq(r.failed, tag, tag);
+        assertEq(r.failures, 1, tag);
+        assertEq(r.checks, base, "the same checks run");
+    }
+
+    /// REVIEWER-GEN2 nit: a WorkMarket bond above uint128 is refused, never truncated.
+    function test_10o_theScriptRefusesABondAboveUint128() public {
+        DeployTok1bGenesis script = new DeployTok1bGenesis();
+        _rootGraceEnv("3600");
+        vm.setEnv("TOK1B_STAKING_REWARD_PERIOD_SECONDS", "604800");
+        vm.setEnv("TOK1B_TEAM_VESTING_START", "1830297600");
+        vm.setEnv("TOK1B_MEMBERSHIP_MODE", "1");
+        vm.setEnv("TOK1B_PAYMASTER_SPONSOR_PK_HASH", vm.toString(keccak256("test sponsor key")));
+        vm.setEnv("TOK1B_PAYMASTER_MAX_COST_PER_OP", "1000000000000000000");
+        vm.setEnv("TOK1B_PAYMASTER_GENESIS_DEPOSIT", "1000000000000000000");
+        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN", "7");
+        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX", "8");
+        vm.setEnv("WORKMARKET_DEFAULT_COORDINATOR_BOND", "1000000000000000000000");
+        vm.setEnv("WORKMARKET_MIN_COORDINATOR_BOND", "100000000000000000000");
+        // 2^128: uint128(...) would truncate it to 0.
+        vm.setEnv("WORKMARKET_MIN_JOIN_BOND", "340282366920938463463374607431768211456");
+        vm.expectRevert(bytes("WORKMARKET_MIN_JOIN_BOND: above uint128"));
+        script.params();
+    }
+
     /// GenesisCheck asserts the verifier's rootGrace is the book's value (and within the bounds).
     function test_09p_genesisCheckAssertsTheRootGrace() public {
         if (!_ready()) return;
@@ -1571,6 +1664,7 @@ contract Tok1bBlock0IntegrationTest is Test {
             genesisTimestamp: uint64(block.timestamp),
             goTime: uint64(block.timestamp) + 1 hours,
             rootGrace: GRACE,
+            bookInputs: _bookInputs(p),
             keepProfile: Tok1bBlock0Book.PROFILE_SOAK,
             bookNames: _bookNames(run),
             bookAddrs: _bookAddrs(run),
