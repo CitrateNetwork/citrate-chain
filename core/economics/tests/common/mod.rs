@@ -64,6 +64,29 @@ pub fn bind_operator(e: &Executor, ed_key: [u8; 32], token: u64, owner: [u8; 20]
     live[31] = 7; // bindSeq, packed below `live`
     put(e, V2, l::word_at(&keys, l::KEYSET_LIVE_WORD), live);
     put(e, SBT, l::sbt_owner_slot(&t), address_word(owner));
+    set_status(e, token, l::SBT_STATUS_ACTIVE);
+    set_attested_until(e, token, u64::MAX >> 16);
+}
+
+/// MemberSBTv2 `_status[token]` (1 Active, 2 Suspended, 3 Lapsed, 0 None).
+pub fn set_status(e: &Executor, token: u64, status: u8) {
+    put(
+        e,
+        SBT,
+        l::sbt_status_slot(&u64_word(token)),
+        u64_word(u64::from(status)),
+    );
+}
+
+/// MemberSBTv2 `_untilHistory[token]`: one checkpoint (key 0) whose value is `until`, i.e.
+/// `attestedUntil(token) == until`.
+pub fn set_attested_until(e: &Executor, token: u64, until: u64) {
+    let base = l::sbt_until_slot(&u64_word(token));
+    put(e, SBT, base, u64_word(1));
+    let mut cp = [0u8; 32];
+    // Checkpoint208 { uint48 _key (offset 0) = 0, uint208 _value (offset 6) = until }.
+    cp[18..26].copy_from_slice(&until.to_be_bytes());
+    put(e, SBT, l::array_elem(&base, 0), cp);
 }
 
 /// `ed_key` bound as an institution group's key (KEY_INSTITUTION): no operator token.

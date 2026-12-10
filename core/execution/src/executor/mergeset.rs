@@ -531,8 +531,9 @@ impl Executor {
 
     /// D1 (owner decision 2026-12-10): with a TOK1B emission rule installed, resolve the payee
     /// of every distinct proposer key of `members` and of C itself in the rule's
-    /// ValidatorRegistryV2 (`tok1b_settlement::resolve_operator_owner`) on the CURRENT state,
-    /// which the caller guarantees is post(SP(C)): no transaction of the mergeset has run.
+    /// ValidatorRegistryV2 (`tok1b_settlement::resolve_operator_owner`, the operator token live
+    /// at C's timestamp) and require the owner to have code, all on the CURRENT state, which
+    /// the caller guarantees is post(SP(C)): no transaction of the mergeset has run.
     /// `None` without a rule (every other genesis). A read fault of the store is an error
     /// (node-local), never a refusal.
     fn tok1b_payees(
@@ -553,10 +554,21 @@ impl Executor {
             if out.contains_key(&key) {
                 continue;
             }
-            let payee =
-                crate::tok1b_settlement::resolve_operator_owner(&registry, &key, |a, k| {
-                    self.tok1b_read_word(a, k)
-                })?;
+            let payee = crate::tok1b_settlement::resolve_operator_owner(
+                &registry,
+                &key,
+                header.timestamp,
+                |a, k| self.tok1b_read_word(a, k),
+            )?
+            // R6.9 at the parent state (lead decision 2026-12-10): an owner that gets code only
+            // inside this block is not paid in it.
+            .and_then(|owner| {
+                if account_has_code(&self.resident_account(&owner).code_hash) {
+                    Ok(owner)
+                } else {
+                    Err(crate::tok1b_settlement::PayeeRefusal::OwnerWithoutCode)
+                }
+            });
             out.insert(key, payee);
         }
         Ok(Some(out))
@@ -858,7 +870,10 @@ impl Executor {
                 // Retained (forfeited, never debited): a reserved address; the pool holder
                 // itself (paying it would only move the share inside the pool); and an
                 // account WITHOUT code, which may not hold SALT on the TOK1B genesis (owner
-                // R6.9: its reward is never minted and the pool keeps it).
+                // R6.9: its reward is never minted and the pool keeps it). The payee's code was
+                // already required at the parent state (`tok1b_payees`); this post-state check
+                // only keeps the route fail-closed on its own (code is never removed from an
+                // existing account, so the two cannot disagree for a payee).
                 let route = if ts::is_reserved_address(&to)
                     || to == pool
                     || !account_has_code(&self.resident_account(&to).code_hash)

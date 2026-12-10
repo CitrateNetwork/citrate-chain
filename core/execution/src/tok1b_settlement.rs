@@ -235,6 +235,17 @@ pub mod v2_layout {
     pub const KEY_TOKEN: u8 = 1;
     /// MemberSBTv2 (ERC721 5.x) `mapping(uint256 tokenId => address) _owners`.
     pub const SBT_OWNERS_SLOT: u64 = 2;
+    /// MemberSBTv2 `mapping(uint256 tokenId => uint8) _status`.
+    pub const SBT_STATUS_SLOT: u64 = 9;
+    /// MemberSBTv2 `STATUS_ACTIVE`.
+    pub const SBT_STATUS_ACTIVE: u8 = 1;
+    /// MemberSBTv2 `mapping(uint256 tokenId => Checkpoints.Trace208) _untilHistory`: every
+    /// attestation pushes `attestedUntil` (`_onAttested`), so the latest checkpoint's value is
+    /// `attestedUntil(tokenId)`. A Trace208 is one dynamic array of Checkpoint208
+    /// `{uint48 _key (offset 0); uint208 _value (offset 6)}`, one word each.
+    pub const SBT_UNTIL_SLOT: u64 = 17;
+    /// Byte offset of `_value` in a Checkpoint208 word.
+    pub const CHECKPOINT_VALUE_OFFSET: usize = 6;
 
     /// The 32-byte big-endian word of `n`.
     pub fn slot_word(n: u64) -> [u8; 32] {
@@ -288,6 +299,24 @@ pub mod v2_layout {
     pub fn sbt_owner_slot(token_id: &[u8; 32]) -> [u8; 32] {
         mapping_slot(token_id, SBT_OWNERS_SLOT)
     }
+
+    /// The MemberSBTv2 `_status[tokenId]` slot.
+    pub fn sbt_status_slot(token_id: &[u8; 32]) -> [u8; 32] {
+        mapping_slot(token_id, SBT_STATUS_SLOT)
+    }
+
+    /// The MemberSBTv2 `_untilHistory[tokenId]` slot (its checkpoint array's length).
+    pub fn sbt_until_slot(token_id: &[u8; 32]) -> [u8; 32] {
+        mapping_slot(token_id, SBT_UNTIL_SLOT)
+    }
+
+    /// Element `i` (one word each) of the dynamic storage array whose length is at `base`:
+    /// keccak256(base) + i.
+    pub fn array_elem(base: &[u8; 32], i: u64) -> [u8; 32] {
+        use sha3::{Digest, Keccak256};
+        let start: [u8; 32] = Keccak256::digest(base).into();
+        word_at(&start, i)
+    }
 }
 
 /// Why a proposer has no payee (D1, owner decision 2026-12-10). Every case is decided from
@@ -305,6 +334,11 @@ pub enum PayeeRefusal {
     KeyNotLive,
     /// The operator token has no owner.
     NoOwner,
+    /// The operator token is not live (MemberSBTv2 isLive): not Active (none, suspended or
+    /// lapsed), or its attestation has expired at the paying block's time, or none exists.
+    TokenNotLive,
+    /// The owner had no code at the parent state (it may not hold SALT, R6.9).
+    OwnerWithoutCode,
     /// A storage word read is not a 32-byte word, or an address word has high bytes set.
     MalformedWord,
 }
@@ -317,6 +351,8 @@ impl std::fmt::Display for PayeeRefusal {
             Self::NotOperatorKey => "the proposer key is not bound to an operator token",
             Self::KeyNotLive => "the operator token's live key set is not this key",
             Self::NoOwner => "the operator token has no owner",
+            Self::TokenNotLive => "the operator token is not live (MemberSBTv2 isLive)",
+            Self::OwnerWithoutCode => "the operator owner had no code at the parent state",
             Self::MalformedWord => "a registry or SBT storage word is malformed",
         };
         f.write_str(s)
@@ -338,7 +374,10 @@ fn address_word(w: &[u8; 32]) -> Result<Address, PayeeRefusal> {
 /// beta cap counts, is `MemberSBTv2.ownerOf(tokenId)` where `tokenId` is the operator token
 /// the key is bound to in `registry` (ValidatorRegistryV2):
 /// `keyHolderOf(edKey)` is `KEY_TOKEN`, `keySetOf(tokenId)` is live with this `edKey`, and the
-/// registry is sealed with its `sbt` set. Anything else is a [`PayeeRefusal`].
+/// registry is sealed with its `sbt` set, and the token is live at `now` (MemberSBTv2
+/// `isLive`: `_status` Active and `now < attestedUntil`, the latest `_untilHistory` checkpoint;
+/// `now` is the paying accepting block's timestamp). Anything else is a [`PayeeRefusal`].
+/// Whether the owner has code is the caller's check (also at the parent state).
 ///
 /// `read(account, slot)` returns the stored 32-byte word (all zero when never written), or
 /// `Ok(None)` for a stored value that is not a word; its `Err` is a node-local read fault and
@@ -347,6 +386,7 @@ fn address_word(w: &[u8; 32]) -> Result<Address, PayeeRefusal> {
 pub fn resolve_operator_owner<E>(
     registry: &Address,
     ed_key: &[u8; 32],
+    now: u64,
     mut read: impl FnMut(&Address, &[u8; 32]) -> Result<Option<[u8; 32]>, E>,
 ) -> Result<Result<Address, PayeeRefusal>, E> {
     use v2_layout as l;
@@ -379,9 +419,27 @@ pub fn resolve_operator_owner<E>(
     if l::packed_byte(&live, l::KEYSET_LIVE_OFFSET) != 1 || bound != *ed_key {
         return Ok(Err(PayeeRefusal::KeyNotLive));
     }
-    match address_word(&word!(&sbt, l::sbt_owner_slot(&token_id))) {
-        Ok(a) if a.0 != [0u8; 20] => Ok(Ok(a)),
-        Ok(_) => Ok(Err(PayeeRefusal::NoOwner)),
-        Err(e) => Ok(Err(e)),
+    let owner = match address_word(&word!(&sbt, l::sbt_owner_slot(&token_id))) {
+        Ok(a) if a.0 != [0u8; 20] => a,
+        Ok(_) => return Ok(Err(PayeeRefusal::NoOwner)),
+        Err(e) => return Ok(Err(e)),
+    };
+    // isLive(tokenId) at `now`.
+    let status = word!(&sbt, l::sbt_status_slot(&token_id));
+    if l::packed_byte(&status, 0) != l::SBT_STATUS_ACTIVE {
+        return Ok(Err(PayeeRefusal::TokenNotLive));
     }
+    let until_base = l::sbt_until_slot(&token_id);
+    let len = primitive_types::U256::from_big_endian(&word!(&sbt, until_base));
+    if len.is_zero() || len > primitive_types::U256::from(u64::MAX) {
+        return Ok(Err(PayeeRefusal::TokenNotLive));
+    }
+    let last = len.low_u64().saturating_sub(1);
+    let cp = word!(&sbt, l::array_elem(&until_base, last));
+    // `_value` is the uint208 above the 6-byte key: the top 26 bytes of the word.
+    let until = primitive_types::U256::from_big_endian(cp.get(..26).unwrap_or_default());
+    if primitive_types::U256::from(now) >= until {
+        return Ok(Err(PayeeRefusal::TokenNotLive));
+    }
+    Ok(Ok(owner))
 }

@@ -62,6 +62,19 @@ const OTHER: [u8; 20] = [0xAD; 20];
 /// An account without code.
 const EOA: [u8; 20] = [0xAB; 20];
 
+/// One hour between accepting blocks: the owner stays far below its INV-E9 beta cap through
+/// every test here (at monthly steps it reaches the cap within a few blocks, after which a
+/// "not paid" assertion proves nothing).
+const STEP: u64 = 3_600;
+
+fn beta_cap() -> u128 {
+    citrate_economics::tok1b_split::identity_cap(
+        citrate_economics::tok1b_split::beta_pool().expect("beta pool"),
+    )
+    .expect("cap")
+}
+
+#[allow(dead_code)]
 fn month() -> u64 {
     u64::try_from(g::UNITS_SECONDS_PER_MONTH).expect("month fits u64")
 }
@@ -152,7 +165,7 @@ fn settle(
     coinbase: [u8; 20],
     txs: Vec<Transaction>,
 ) -> Result<(), ExecutionError> {
-    let ts_secs = BETA_START + height * month();
+    let ts_secs = BETA_START + height * STEP;
     let mut sp = block(
         0x50,
         height.saturating_sub(1).max(1),
@@ -391,13 +404,21 @@ fn the_payee_is_read_at_the_parent_state_unseal_in_block() {
         balance(&e, OWNER) > before,
         "paid in the unsealing block: resolved at the parent state"
     );
-    settle(&e, WARM + 2, OWNER, vec![]).expect("settles");
     let after = balance(&e, OWNER);
-    settle(&e, WARM + 3, OWNER, vec![]).expect("settles");
+    assert!(
+        after < beta_cap(),
+        "still below the beta cap: the next block would pay"
+    );
+    let forfeited = slot_value(&e, slot::FORFEITED);
+    settle(&e, WARM + 2, OWNER, vec![]).expect("settles");
     assert_eq!(
         balance(&e, OWNER),
         after,
         "unsealed from then on: no payout"
+    );
+    assert!(
+        slot_value(&e, slot::FORFEITED) > forfeited,
+        "the next block's share was released and forfeited, not capped away"
     );
 }
 
@@ -447,4 +468,122 @@ fn a_profile_without_a_registry_is_refused_and_the_rule_carries_it() {
     assert!(profile()
         .render()
         .contains(&format!("validator_registry_v2=0x{}", hex::encode(V2))));
+}
+
+/// Lead decision 2026-12-10 (REVIEWER-C2): the payee must hold a LIVE operator token at the
+/// parent state (MemberSBTv2 isLive: Active and attested at the paying block's time).
+#[test]
+fn a_suspended_or_lapsed_operator_token_is_not_paid() {
+    for status in [0u8, 2, 3] {
+        let _l = lock();
+        let _u = Uninstall;
+        install();
+        let e = genesis();
+        bind_operator(&e, KEY, TOKEN, OWNER);
+        common::set_status(&e, TOKEN, status);
+        settle_range(&e, 1, WARM, OWNER);
+        assert_unpaid(&e, &format!("status {status}"));
+    }
+}
+
+#[test]
+fn an_expired_attestation_is_not_paid_from_its_expiry() {
+    let _l = lock();
+    let _u = Uninstall;
+    install();
+    let e = genesis();
+    bind_operator(&e, KEY, TOKEN, OWNER);
+    // Attested until the timestamp of block WARM + 1: paid through WARM, not from WARM + 1
+    // (isLive is `now < attestedUntil`).
+    common::set_attested_until(&e, TOKEN, BETA_START + (WARM + 1) * STEP);
+    settle_range(&e, 1, WARM, OWNER);
+    let paid = balance(&e, OWNER);
+    assert!(paid > 0, "paid while attested");
+    let forfeited = slot_value(&e, slot::FORFEITED);
+    settle_range(&e, WARM + 1, WARM + 3, OWNER);
+    assert_eq!(
+        balance(&e, OWNER),
+        paid,
+        "not paid once the attestation expired"
+    );
+    assert!(
+        slot_value(&e, slot::FORFEITED) > forfeited,
+        "the share stayed in the pool"
+    );
+}
+
+#[test]
+fn a_token_with_no_attestation_is_not_paid() {
+    let _l = lock();
+    let _u = Uninstall;
+    install();
+    let e = genesis();
+    bind_operator(&e, KEY, TOKEN, OWNER);
+    let base = ts::v2_layout::sbt_until_slot(&ts::v2_layout::slot_word(TOKEN));
+    e.state_db()
+        .set_storage(Address(common::SBT), base.to_vec(), vec![0u8; 32]);
+    settle_range(&e, 1, WARM, OWNER);
+    assert_unpaid(&e, "no attestation checkpoint");
+}
+
+/// Lead decision 2026-12-10: the owner-has-code check reads the PARENT state too. An owner
+/// address that only gets code inside the paying block (CREATE by a transaction in it) is
+/// not paid in that block; from the next block it is.
+#[test]
+fn an_owner_given_code_inside_the_block_is_not_paid_in_that_block() {
+    use sha3::{Digest, Keccak256};
+    let _l = lock();
+    let _u = Uninstall;
+    install();
+    let e = genesis();
+    let sender = PublicKey::new([0x22; 32]);
+    let from = citrate_execution::address_utils::normalize_address(&sender);
+    e.set_balance(&from, U256::from(1_000_000_000_000_000_000u128));
+    // CREATE address of (sender, nonce 0): keccak256(rlp([sender, 0]))[12..].
+    let mut rlp = vec![0xd6, 0x94];
+    rlp.extend_from_slice(&from.0);
+    rlp.push(0x80);
+    let h = Keccak256::digest(&rlp);
+    let mut created = [0u8; 20];
+    created.copy_from_slice(&h[12..]);
+    bind_operator(&e, KEY, TOKEN, created);
+    settle_range(&e, 1, WARM, created);
+    assert_eq!(balance(&e, created), 0, "no code: never paid");
+    // Init code returning the recorder runtime (slot0 += msg.value).
+    let runtime = [0x34u8, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00];
+    let mut init = vec![
+        0x60, 0x09, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x09, 0x60, 0x00, 0xf3,
+    ];
+    init.extend_from_slice(&runtime);
+    let deploy = Transaction {
+        hash: Hash::new([0xF2; 32]),
+        nonce: 0,
+        from: sender,
+        to: None,
+        value: 0,
+        gas_limit: 1_000_000,
+        gas_price: 1_000_000_000,
+        data: init,
+        signature: Signature::new([1; 64]),
+        chain_id: Some(40204),
+        ecdsa_verified: true,
+        ..Default::default()
+    };
+    let forfeited = slot_value(&e, slot::FORFEITED);
+    settle(&e, WARM + 1, created, vec![deploy]).expect("settles");
+    assert!(
+        e.get_code_hash(&Address(created)) != citrate_consensus::types::Hash::default(),
+        "the transaction deployed code at the owner address"
+    );
+    assert_eq!(
+        balance(&e, created),
+        0,
+        "not paid: no code at the parent state"
+    );
+    assert!(
+        slot_value(&e, slot::FORFEITED) > forfeited,
+        "the share stayed in the pool"
+    );
+    settle(&e, WARM + 2, created, vec![]).expect("settles");
+    assert!(balance(&e, created) > 0, "paid from the next block");
 }
