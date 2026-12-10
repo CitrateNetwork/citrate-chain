@@ -926,10 +926,19 @@ async fn node_main() -> Result<()> {
                         .map_err(|e| anyhow::anyhow!("mempool dump {}: {e}", p.display()))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let encryption = at_rest_encryption_from_env()?;
-            let report = prior_snapshot::take(&data_dir, encryption.as_ref(), &expect, &docs)?;
-            prior_snapshot::write_new(&out, &report.json)?;
-            print!("{}", prior_snapshot::report_lines(&report, &out));
+            let pending_senders = prior_snapshot::pending_senders(&docs)?.len();
+            {
+                let encryption = at_rest_encryption_from_env()?;
+                let report = prior_snapshot::take(&data_dir, encryption.as_ref(), &expect, &docs)?;
+                prior_snapshot::write_new(&out, &report.json)?;
+            }
+            // The printed summary is made from the file as written (hashes and counts only).
+            let written = std::fs::read_to_string(&out)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
+            print!(
+                "{}",
+                prior_snapshot::summary_of_file(&written, &out, pending_senders)?
+            );
             return Ok(());
         }
         Some(Commands::ClearDisqualified) => {

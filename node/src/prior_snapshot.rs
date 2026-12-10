@@ -295,25 +295,30 @@ fn parse_address(value: &str) -> Result<[u8; 20]> {
         .map_err(|_| anyhow!("sender {value:?}: expected 20 bytes"))
 }
 
-/// The `KEY=value` lines the command prints (stdout), for the LOG and the go-day check.
-pub fn report_lines(r: &SnapshotReport, out: &Path) -> String {
-    format!(
+/// The `KEY=value` lines the command prints (stdout), for the LOG and the go-day check, made
+/// from the WRITTEN FILE's bytes only (`file` = what `out` holds) plus the number of pooled
+/// senders read from the mempool dumps: hashes and counts, and nothing that came from the data
+/// directory through the storage key reaches stdout. Refuses bytes that are not a snapshot.
+pub fn summary_of_file(file: &str, out: &Path, pending_senders: usize) -> Result<String> {
+    let s: PriorChainSnapshot =
+        serde_json::from_str(file).with_context(|| format!("{}: not a snapshot", out.display()))?;
+    let contracts = s.accounts.iter().filter(|a| a.has_code).count();
+    Ok(format!(
         "PRIOR_SNAPSHOT_SHA256={}\nPRIOR_SNAPSHOT_FILE={}\nSCHEMA={}\nCHAIN_ID={}\nGENESIS={}\n\
          HEAD_HEIGHT={}\nHEAD_HASH={}\nACCOUNTS={}\nCODELESS={}\nCONTRACTS={}\n\
-         PENDING_SENDERS={}\nLEGACY_EXCLUDED={}\n",
-        r.sha256,
+         PENDING_SENDERS={}\n",
+        hex::encode(Sha256::digest(file.as_bytes())),
         out.display(),
-        r.snapshot.schema,
-        r.snapshot.chain_id,
-        r.snapshot.genesis,
-        r.snapshot.head_height,
-        r.snapshot.head_hash,
-        r.snapshot.accounts.len(),
-        r.codeless,
-        r.contracts,
-        r.pending_senders,
-        r.legacy_excluded,
-    )
+        s.schema,
+        s.chain_id,
+        s.genesis,
+        s.head_height,
+        s.head_hash,
+        s.accounts.len(),
+        s.accounts.len().saturating_sub(contracts),
+        contracts,
+        pending_senders,
+    ))
 }
 
 /// Write `json` to `out`, refusing an existing file (a snapshot is evidence; never replaced).
@@ -345,9 +350,11 @@ mod tests {
         Hash::new(bytes)
     }
 
-    fn put_account(st: &StorageManager, addr: u8, nonce: u64, code: Option<&[u8]>) {
+    /// An account that has sent `tx_count` transactions (its account sequence number, not a
+    /// cryptographic nonce).
+    fn put_account(st: &StorageManager, addr: u8, tx_count: u64, code: Option<&[u8]>) {
         let mut acct = AccountState {
-            nonce,
+            nonce: tx_count,
             balance: U256::from(1u64),
             ..AccountState::default()
         };
@@ -620,13 +627,18 @@ mod tests {
     }
 
     #[test]
-    fn the_report_names_the_sha256_and_counts() {
+    fn the_summary_is_made_from_the_written_file_and_names_its_sha256_and_counts() {
         let (dir, genesis) = synthetic(2, true);
         let r = take(dir.path(), None, &genesis, &[]).expect("snapshot");
-        let lines = report_lines(&r, Path::new("/x/prior-r1007.json"));
+        let out = dir.path().join("prior-r1007.json");
+        write_new(&out, &r.json).expect("write");
+        let written = std::fs::read_to_string(&out).expect("read back");
+        let lines = summary_of_file(&written, &out, 0).expect("summary");
         assert!(lines.starts_with(&format!("PRIOR_SNAPSHOT_SHA256={}\n", r.sha256)));
         assert!(lines.contains("ACCOUNTS=4\nCODELESS=3\nCONTRACTS=1\n"));
         assert!(lines.contains("HEAD_HEIGHT=2\n"));
+        assert!(lines.ends_with("PENDING_SENDERS=0\n"));
+        assert!(summary_of_file("{}", &out, 0).is_err());
     }
 
     #[test]
