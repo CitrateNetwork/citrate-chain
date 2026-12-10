@@ -41,11 +41,11 @@ fn embedded(addr: [u8; 20]) -> PublicKey {
     PublicKey::new(b)
 }
 
-/// A native transfer at `nonce`, signed with the chain-bound (V2) digest for 40204: the
+/// A native transfer at account nonce `seq`, signed with the chain-bound (V2) digest for 40204: the
 /// bytes an r1007 wallet produced, valid on every 40204 genesis.
-fn r1007_signed(sk: &crypto::Ed25519SigningKey, nonce: u64) -> Transaction {
+fn r1007_signed(sk: &crypto::Ed25519SigningKey, seq: u64) -> Transaction {
     let mut tx = Transaction {
-        nonce,
+        nonce: seq,
         to: Some(embedded(PAYEE)),
         value: 1_000,
         gas_limit: 21_000,

@@ -4095,7 +4095,7 @@ mod tests {
         institution: bool,
         chain: u64,
         registry: [u8; 20],
-        nonce: u64,
+        bind_count: u64,
         ctx: &[u8],
     ) -> TestValidator {
         use libcrux_ml_dsa::ml_dsa_65::{generate_key_pair, sign};
@@ -4115,7 +4115,7 @@ mod tests {
             &vx,
             &vy,
             &pk,
-            nonce,
+            bind_count,
         );
         let pop = sign(&kp.signing_key, &d, ctx, [seed ^ 0x5a; 32]).expect("sign");
         let mut storage = Vec::new();
