@@ -19,6 +19,13 @@
 //     settlement, and a node refuses to start on a TOK1B genesis without an emission profile.
 //
 // The installed rule and the TOK1B flag are process-wide, so every test here holds `LOCK`.
+//
+// D1 payee (owner decision 2026-12-10): the payee is the ValidatorRegistryV2 operator owner of
+// the proposer's key. `settle_mergeset` binds each member's proposer key to its coinbase in the
+// block-0 registry (common::bind_operator) before the block runs, so the coinbase is always the
+// operator owner here; tok1b_v2_payee_settlement.rs covers every other case.
+
+mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -97,6 +104,7 @@ fn profile(t0: Option<u64>) -> Tok1bEmissionProfile {
         beta_start_secs: BETA_START,
         mainnet_t0_secs: t0,
         clock_window: u32::try_from(g::EMISSION_CLOCK_MEDIAN_WINDOW).expect("window fits"),
+        validator_registry_v2: common::V2,
     }
 }
 
@@ -135,6 +143,7 @@ fn genesis_executor() -> Executor {
         &Address(RECORDER2),
         vec![0x34, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00],
     );
+    common::seal(&e);
     e
 }
 
@@ -234,10 +243,12 @@ fn settle_mergeset(
     let mut blocks = Vec::new();
     for (i, cb) in blues.iter().enumerate() {
         let tag = 0x10u8.wrapping_add(u8::try_from(i).unwrap_or(0));
+        common::bind_operator(e, [tag; 32], u64::from(tag), *cb);
         blocks.push((member_block(tag, h, ts_secs, *cb), i == 0, false));
     }
     for (i, cb) in reds.iter().enumerate() {
         let tag = 0x30u8.wrapping_add(u8::try_from(i).unwrap_or(0));
+        common::bind_operator(e, [tag; 32], u64::from(tag), *cb);
         blocks.push((member_block(tag, h, ts_secs, *cb), false, true));
     }
     let members: Vec<AcceptedBlock<'_>> = blocks
@@ -620,6 +631,7 @@ fn the_priority_fee_vest_with_a_reward_policy_never_lifts_supply_past_the_cap() 
     const REGISTRY: [u8; 20] = [0x99; 20];
     const SHARE_BPS: u64 = 2_500;
     let proposer = [0x10u8; 32]; // the first blue member's proposer (tag 0x10)
+    common::bind_operator(&e, proposer, 0x10, RECORDER);
     let mut staker_of = std::collections::HashMap::new();
     staker_of.insert(proposer, RECORDER);
     *e.reward_policy_handle().write() = Some(EpochRewardPolicy {

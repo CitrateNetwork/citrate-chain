@@ -18,6 +18,8 @@
 //
 // The installed rule is process-wide, so every test here holds `LOCK`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use citrate_consensus::acceptance::{InclusionColor, ACCEPT_GAS_LIMIT};
@@ -64,6 +66,7 @@ fn profile() -> Tok1bEmissionProfile {
         beta_start_secs: BETA_START,
         mainnet_t0_secs: None,
         clock_window: u32::try_from(g::EMISSION_CLOCK_MEDIAN_WINDOW).expect("window fits"),
+        validator_registry_v2: common::V2,
     }
 }
 
@@ -145,6 +148,8 @@ fn settle(
     ts_secs: u64,
     coinbase: [u8; 20],
 ) -> Result<(), ExecutionError> {
+    // D1: the selected parent's proposer key is bound to `coinbase` as its operator owner.
+    common::bind_operator(e, [0x50; 32], 0x50, coinbase);
     let sp = block(0x50, height.saturating_sub(1).max(1), ts_secs, coinbase);
     let c = block(0x60, height, ts_secs, [0x77; 20]);
     let members = [AcceptedBlock {
@@ -185,6 +190,7 @@ fn payee_executor() -> Executor {
         &Address(PAYEE),
         vec![0x34, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55, 0x00],
     );
+    common::seal(&e);
     e
 }
 

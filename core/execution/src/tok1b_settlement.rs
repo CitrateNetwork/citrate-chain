@@ -25,6 +25,13 @@
 //     holder itself; the share is recorded as forfeited, apart from the participation
 //     reserve. A reward is never stranded in a contract that cannot account for it, and
 //     never written to a codeless balance;
+//   * PAYEE (D1, owner decision 2026-12-10): a proposer's share is paid only to the owner of
+//     the operator token its validator key is bound to in the block-0 ValidatorRegistryV2
+//     (keyHolderOf -> live keySetOf -> MemberSBTv2.ownerOf), read at the parent state of the
+//     accepting block ([`resolve_operator_owner`]), and only when the block's coinbase names
+//     that owner. No entry, an institution key, a key set not live or holding another key, no
+//     owner, an unsealed registry: not paid, the share stays in the pool (forfeited). The
+//     registry comes from the emission profile, so the policy is always on with the rule;
 //   * INV-E9 (owner round 8): the beta part of each paid share (pro rata to the block's beta
 //     in its release) counts toward the payee's per-identity cap, BETA_PER_IDENTITY_CAP_BPS
 //     of the beta pool; the cumulative beta per payee is kept in the pool holder under
@@ -91,6 +98,10 @@ pub trait Tok1bEmissionRule: Send + Sync + std::fmt::Debug {
     /// INV-E9: the most beta (grains) one identity may receive in total,
     /// BETA_PER_IDENTITY_CAP_BPS of the beta pool.
     fn beta_identity_cap(&self) -> u128;
+    /// The block-0 ValidatorRegistryV2 (owner decision 2026-12-10, D1): the payee of a
+    /// proposer's share, and the identity its beta cap counts, is the owner of the operator
+    /// token its validator key is bound to there ([`resolve_operator_owner`]).
+    fn validator_registry(&self) -> Address;
     /// One block's release: the clock moves from `prev_clock` over the `window` timestamps
     /// (oldest first, this block's last), limited by `pool_available` (the pool balance
     /// minus the participation reserve and the forfeited total, at most what is left of the
@@ -138,9 +149,10 @@ pub fn slot_key(n: u64) -> Vec<u8> {
 }
 
 /// The storage key, in the pool holder, of the cumulative beta paid to identity `a` (INV-E9;
-/// owner round 8). The identity the settlement knows is the payee: the coinbase, which with a
-/// reward policy active must be the proposer's registered staker. keccak256 of a domain tag
-/// and the address, so it never meets the small numbered slots above.
+/// owner round 8). The identity is the payee: the owner of the proposer's ValidatorRegistryV2
+/// operator token (owner decision 2026-12-10, [`resolve_operator_owner`]), which the
+/// settlement pays only when the block's coinbase names that same account. keccak256 of a
+/// domain tag and the address, so it never meets the small numbered slots above.
 pub fn beta_received_key(a: &Address) -> Vec<u8> {
     use sha3::{Digest, Keccak256};
     let mut h = Keccak256::new();
@@ -187,4 +199,189 @@ pub enum PayoutRoute {
 /// 0x01.. and the Citrate precompiles 0x1000..
 pub fn is_reserved_address(a: &Address) -> bool {
     a.0.iter().take(18).all(|b| *b == 0)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// D1 payee (owner decision 2026-12-10): proposer key -> ValidatorRegistryV2 operator owner.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The ValidatorRegistryV2 (chain#548) and MemberSBTv2 (chain#566, OpenZeppelin 5.x ERC721)
+/// storage the payee resolver reads, from `forge inspect ... storageLayout` at those heads.
+/// A layout change in either contract must change these; the forge test
+/// `contracts/test/consensus/ValidatorRegistryV2NodeLayout.t.sol` reads the registry through
+/// these numbers and compares the result with its views.
+pub mod v2_layout {
+    /// `IMemberSBTv2 sbt` (slot 0, the low 20 bytes).
+    pub const SBT_SLOT: u64 = 0;
+    /// `governor` (bytes 0..20) packed with `bool isSealed` at byte offset 20.
+    pub const SEALED_SLOT: u64 = 3;
+    /// Byte offset of `isSealed` in [`SEALED_SLOT`], counted from the low-order end.
+    pub const SEALED_OFFSET: usize = 20;
+    /// `mapping(uint256 tokenId => KeySet) _keys`.
+    pub const KEYS_SLOT: u64 = 13;
+    /// `mapping(bytes32 edKey => KeyHolder) _keyHolder`.
+    pub const KEY_HOLDER_SLOT: u64 = 18;
+    /// KeySet word 1: `bytes32 edKey`.
+    pub const KEYSET_ED_KEY_WORD: u64 = 1;
+    /// KeySet word 4: `uint64 bindSeq` (offset 0) packed with `bool live` (offset 8).
+    pub const KEYSET_LIVE_WORD: u64 = 4;
+    /// Byte offset of `live` in [`KEYSET_LIVE_WORD`], counted from the low-order end.
+    pub const KEYSET_LIVE_OFFSET: usize = 8;
+    /// KeyHolder word 0: `uint8 kind` (offset 0).
+    pub const HOLDER_KIND_WORD: u64 = 0;
+    /// KeyHolder word 1: `uint256 tokenId`.
+    pub const HOLDER_TOKEN_WORD: u64 = 1;
+    /// `KEY_TOKEN`: the key casts a token's individual weight (the operator path).
+    pub const KEY_TOKEN: u8 = 1;
+    /// MemberSBTv2 (ERC721 5.x) `mapping(uint256 tokenId => address) _owners`.
+    pub const SBT_OWNERS_SLOT: u64 = 2;
+
+    /// The 32-byte big-endian word of `n`.
+    pub fn slot_word(n: u64) -> [u8; 32] {
+        let mut w = [0u8; 32];
+        if let Some(tail) = w.get_mut(24..32) {
+            tail.copy_from_slice(&n.to_be_bytes());
+        }
+        w
+    }
+
+    /// Solidity mapping slot: keccak256(key . slot).
+    pub fn mapping_slot(key: &[u8; 32], slot: u64) -> [u8; 32] {
+        use sha3::{Digest, Keccak256};
+        let mut h = Keccak256::new();
+        h.update(key);
+        h.update(slot_word(slot));
+        h.finalize().into()
+    }
+
+    /// `base + n` as 256-bit big-endian (the n-th word of a struct at `base`), wrapping like
+    /// the EVM.
+    pub fn word_at(base: &[u8; 32], n: u64) -> [u8; 32] {
+        let sum = primitive_types::U256::from_big_endian(base)
+            .overflowing_add(n.into())
+            .0;
+        let mut out = [0u8; 32];
+        sum.to_big_endian(&mut out);
+        out
+    }
+
+    /// The byte at low-order `offset` of a big-endian word (a packed `uint8` / `bool`).
+    pub fn packed_byte(w: &[u8; 32], offset: usize) -> u8 {
+        31usize
+            .checked_sub(offset)
+            .and_then(|i| w.get(i))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The `_keyHolder[edKey]` struct base.
+    pub fn key_holder_base(ed_key: &[u8; 32]) -> [u8; 32] {
+        mapping_slot(ed_key, KEY_HOLDER_SLOT)
+    }
+
+    /// The `_keys[tokenId]` struct base.
+    pub fn key_set_base(token_id: &[u8; 32]) -> [u8; 32] {
+        mapping_slot(token_id, KEYS_SLOT)
+    }
+
+    /// The MemberSBTv2 `_owners[tokenId]` slot.
+    pub fn sbt_owner_slot(token_id: &[u8; 32]) -> [u8; 32] {
+        mapping_slot(token_id, SBT_OWNERS_SLOT)
+    }
+}
+
+/// Why a proposer has no payee (D1, owner decision 2026-12-10). Every case is decided from
+/// block state alone, so every node decides it alike; the share is not paid and stays in the
+/// pool (forfeited), as for a codeless coinbase (R6.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayeeRefusal {
+    /// The registry is not sealed (its MemberSBTv2 is not final).
+    RegistryNotSealed,
+    /// The registry names no MemberSBTv2.
+    NoMemberSbt,
+    /// The key is not a token (operator) key: unknown, or an institution group's key.
+    NotOperatorKey,
+    /// The token's key set is not live, or its live key set is another key (rotated out).
+    KeyNotLive,
+    /// The operator token has no owner.
+    NoOwner,
+    /// A storage word read is not a 32-byte word, or an address word has high bytes set.
+    MalformedWord,
+}
+
+impl std::fmt::Display for PayeeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::RegistryNotSealed => "the ValidatorRegistryV2 is not sealed",
+            Self::NoMemberSbt => "the ValidatorRegistryV2 names no MemberSBTv2",
+            Self::NotOperatorKey => "the proposer key is not bound to an operator token",
+            Self::KeyNotLive => "the operator token's live key set is not this key",
+            Self::NoOwner => "the operator token has no owner",
+            Self::MalformedWord => "a registry or SBT storage word is malformed",
+        };
+        f.write_str(s)
+    }
+}
+
+/// The address in the low 20 bytes of `w`, or `MalformedWord` if any high byte is set.
+fn address_word(w: &[u8; 32]) -> Result<Address, PayeeRefusal> {
+    let (hi, lo) = w.split_at(12);
+    if hi.iter().any(|b| *b != 0) {
+        return Err(PayeeRefusal::MalformedWord);
+    }
+    let mut a = [0u8; 20];
+    a.copy_from_slice(lo);
+    Ok(Address(a))
+}
+
+/// D1 (owner decision 2026-12-10): the payee of proposer key `ed_key`, and the identity its
+/// beta cap counts, is `MemberSBTv2.ownerOf(tokenId)` where `tokenId` is the operator token
+/// the key is bound to in `registry` (ValidatorRegistryV2):
+/// `keyHolderOf(edKey)` is `KEY_TOKEN`, `keySetOf(tokenId)` is live with this `edKey`, and the
+/// registry is sealed with its `sbt` set. Anything else is a [`PayeeRefusal`].
+///
+/// `read(account, slot)` returns the stored 32-byte word (all zero when never written), or
+/// `Ok(None)` for a stored value that is not a word; its `Err` is a node-local read fault and
+/// is passed through (never turned into a refusal another node would not make). The caller
+/// reads at the parent state of the accepting block, before any of its transactions run.
+pub fn resolve_operator_owner<E>(
+    registry: &Address,
+    ed_key: &[u8; 32],
+    mut read: impl FnMut(&Address, &[u8; 32]) -> Result<Option<[u8; 32]>, E>,
+) -> Result<Result<Address, PayeeRefusal>, E> {
+    use v2_layout as l;
+    macro_rules! word {
+        ($acct:expr, $slot:expr) => {
+            match read($acct, &$slot)? {
+                Some(w) => w,
+                None => return Ok(Err(PayeeRefusal::MalformedWord)),
+            }
+        };
+    }
+    let sealed = word!(registry, l::slot_word(l::SEALED_SLOT));
+    if l::packed_byte(&sealed, l::SEALED_OFFSET) != 1 {
+        return Ok(Err(PayeeRefusal::RegistryNotSealed));
+    }
+    let sbt = match address_word(&word!(registry, l::slot_word(l::SBT_SLOT))) {
+        Ok(a) if a.0 != [0u8; 20] => a,
+        Ok(_) => return Ok(Err(PayeeRefusal::NoMemberSbt)),
+        Err(e) => return Ok(Err(e)),
+    };
+    let holder = l::key_holder_base(ed_key);
+    let kind = word!(registry, l::word_at(&holder, l::HOLDER_KIND_WORD));
+    if l::packed_byte(&kind, 0) != l::KEY_TOKEN {
+        return Ok(Err(PayeeRefusal::NotOperatorKey));
+    }
+    let token_id = word!(registry, l::word_at(&holder, l::HOLDER_TOKEN_WORD));
+    let keys = l::key_set_base(&token_id);
+    let live = word!(registry, l::word_at(&keys, l::KEYSET_LIVE_WORD));
+    let bound = word!(registry, l::word_at(&keys, l::KEYSET_ED_KEY_WORD));
+    if l::packed_byte(&live, l::KEYSET_LIVE_OFFSET) != 1 || bound != *ed_key {
+        return Ok(Err(PayeeRefusal::KeyNotLive));
+    }
+    match address_word(&word!(&sbt, l::sbt_owner_slot(&token_id))) {
+        Ok(a) if a.0 != [0u8; 20] => Ok(Ok(a)),
+        Ok(_) => Ok(Err(PayeeRefusal::NoOwner)),
+        Err(e) => Ok(Err(e)),
+    }
 }
