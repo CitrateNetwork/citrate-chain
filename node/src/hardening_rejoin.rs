@@ -1437,13 +1437,19 @@ pub(crate) mod tests {
             Some("mainnet"),
             Some("r1006"),
             Some("r1007"),
-            Some(citrate_economics::tok1b::PROFILE),
         ] {
             assert!(
                 build(40204, profile).await.is_err(),
                 "{profile:?} built a 40204 block 0 in the TOK1B build"
             );
         }
+        // The network cut: the one 40204 block 0 this build makes is the compiled TOK1B genesis,
+        // a release genesis bound to 40204.
+        let tok1b = build(40204, Some(citrate_economics::tok1b::PROFILE))
+            .await
+            .expect("the compiled TOK1B genesis builds on 40204");
+        assert_eq!(tok1b, citrate_consensus::tok1b_cut::GENESIS);
+        assert!(check_genesis_chain(40204, &tok1b).is_ok());
         assert!(RELEASE_GENESIS.iter().all(|(id, _)| *id == 40204));
         // team_testnet now runs on a devnet chain id, but its block 0 is still the prior
         // 40204 team_testnet row, so the start-up chain check refuses it there. N1-4 replaces

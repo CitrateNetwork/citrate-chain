@@ -186,13 +186,14 @@ pub const RELEASE_GENESIS: &[(u64, [u8; 32])] = &[
     (40204, R1006_GENESIS),
     // r1007 (profile `r1007`: the r1006 ceremony state, its own note, MPT root from 0)
     (40204, R1007_GENESIS),
-    // TOK1B (profile `tok1b`: the network cut's genesis, crate::tok1b_cut)
-    (crate::tok1b_cut::CHAIN_ID, crate::tok1b_cut::GENESIS),
     // mainnet
     (
         40204,
         hex32("ba93d716ab8b005f1d7e61d369a65fc1d6a358d6a479e11b640815c74388ab01"),
     ),
+    // TOK1B (profile `tok1b`: the network cut's genesis, crate::tok1b_cut). Last, so the
+    // earlier rows keep their indices.
+    (crate::tok1b_cut::CHAIN_ID, crate::tok1b_cut::GENESIS),
 ];
 
 /// The r1006 genesis block (profile `r1006`: block 0 holds the ceremony's contracts).
@@ -1207,12 +1208,16 @@ mod tests {
     fn genesis_keyed_rules_r1005_none_r1006_zero_unknown_none() {
         let r1005 = RELEASE_GENESIS[0].1;
         assert_eq!(rules_for_genesis(40204, &r1005), None);
-        for (_, g) in RELEASE_GENESIS
-            .iter()
-            .filter(|(_, g)| *g != R1006_GENESIS && *g != R1007_GENESIS)
-        {
+        for (_, g) in RELEASE_GENESIS.iter().filter(|(_, g)| {
+            *g != R1006_GENESIS && *g != R1007_GENESIS && *g != crate::tok1b_cut::GENESIS
+        }) {
             assert_eq!(rules_for_genesis(40204, g), None, "{}", hex::encode(g));
         }
+        // The network cut's TOK1B genesis runs the TOK1B activations.
+        assert_eq!(
+            rules_for_genesis(crate::tok1b_cut::CHAIN_ID, &crate::tok1b_cut::GENESIS),
+            Some(TOK1B_ACTIVATIONS)
+        );
         let r = rules_for_genesis(40204, &R1006_GENESIS).expect("r1006 has rules");
         assert!(
             r.entries()

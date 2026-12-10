@@ -388,11 +388,15 @@ mod tests {
         assert_eq!(table_in(&tables, 40205, Some(&[7u8; 32])), None);
         assert_eq!(table_in(&tables, 40204, Some(&[8u8; 32])), None);
         assert_eq!(table_in(&tables, 40204, None), None);
-        // No release genesis carries a system table.
+        // No release genesis carries a system table except the network cut's TOK1B genesis.
         for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            let want = (*genesis == crate::tok1b_cut::GENESIS).then_some(SystemTable {
+                pq_account_factory: crate::tok1b_cut::PQ_ACCOUNT_FACTORY,
+                entry_point: crate::tok1b_cut::ENTRY_POINT,
+            });
             assert_eq!(
                 table_in(TOK1B_SYSTEM_TABLES, *chain_id, Some(genesis)),
-                None
+                want
             );
         }
     }

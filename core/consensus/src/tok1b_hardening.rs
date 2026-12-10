@@ -301,9 +301,11 @@ mod tests {
     #[test]
     fn no_release_genesis_is_hardened() {
         for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
-            assert!(
-                !is_tok1b_genesis(*chain_id, Some(genesis)),
-                "release genesis 0x{} must keep its rules",
+            assert_eq!(
+                is_tok1b_genesis(*chain_id, Some(genesis)),
+                *genesis == crate::tok1b_cut::GENESIS,
+                "release genesis 0x{} must keep its rules (only the network cut's TOK1B genesis \
+                 is hardened)",
                 hex::encode(genesis)
             );
         }
@@ -317,9 +319,11 @@ mod tests {
     #[test]
     fn no_release_genesis_records_a_genesis_hash() {
         for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            let want = (*genesis == crate::tok1b_cut::GENESIS)
+                .then_some(crate::tok1b_cut::VALIDATOR_REGISTRY_V2);
             assert_eq!(
                 recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *chain_id, Some(genesis)),
-                None
+                want
             );
         }
         // The two tables list the same geneses (ToB sharp-edges review): a recorder for a
