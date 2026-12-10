@@ -10601,8 +10601,10 @@ mod producer_panic_breaker {
     /// `quarantine_now` stops selection at once and clears the record.
     #[test]
     fn quarantine_now_stops_selection_immediately() {
-        let mut b = PanicBreaker::default();
-        b.suspects = vec![h(1), h(2)];
+        let mut b = PanicBreaker {
+            suspects: vec![h(1), h(2)],
+            ..Default::default()
+        };
         b.strikes.insert(h(2), 1);
         b.quarantine_now(h(2));
         assert!(b.is_quarantined(&h(2)));
