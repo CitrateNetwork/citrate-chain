@@ -28,6 +28,11 @@ pub struct Tok1bEmissionProfile {
     /// Number of selected-chain producer timestamps whose median is the emission clock.
     /// Odd and at least 1.
     pub clock_window: u32,
+    /// The block-0 ValidatorRegistryV2 (owner decision 2026-12-10, D1): the settlement pays a
+    /// proposer's share only to the owner of the operator token its validator key is bound to
+    /// there, and counts the beta cap (INV-E9) against that owner. Never zero: the policy is
+    /// always on with the profile.
+    pub validator_registry_v2: [u8; 20],
 }
 
 /// Why a profile is unusable. A node refuses to start on a genesis whose profile fails.
@@ -39,6 +44,8 @@ pub enum ProfileError {
     BadClockWindow(u32),
     /// T0 is before the beta start.
     T0BeforeBetaStart,
+    /// The ValidatorRegistryV2 is the zero address (the D1 payee policy would be off).
+    ZeroValidatorRegistry,
 }
 
 impl std::fmt::Display for ProfileError {
@@ -49,6 +56,9 @@ impl std::fmt::Display for ProfileError {
                 write!(f, "TOK1B emission clock window {n} (need odd, >= 1)")
             }
             Self::T0BeforeBetaStart => write!(f, "TOK1B mainnet T0 is before the beta start"),
+            Self::ZeroValidatorRegistry => {
+                write!(f, "TOK1B validator registry (V2) is the zero address")
+            }
         }
     }
 }
@@ -60,6 +70,9 @@ impl Tok1bEmissionProfile {
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.emission_pool_holder == [0u8; 20] {
             return Err(ProfileError::ZeroPoolHolder);
+        }
+        if self.validator_registry_v2 == [0u8; 20] {
+            return Err(ProfileError::ZeroValidatorRegistry);
         }
         if self.clock_window.checked_rem(2) != Some(1) {
             return Err(ProfileError::BadClockWindow(self.clock_window));
@@ -76,13 +89,15 @@ impl Tok1bEmissionProfile {
     /// (bound by GEN-S1 with the TOK1B genesis entry).
     pub fn render(&self) -> String {
         format!(
-            "emission_pool_holder=0x{},beta_start_secs={},mainnet_t0_secs={},clock_window={}",
+            "emission_pool_holder=0x{},beta_start_secs={},mainnet_t0_secs={},clock_window={},\
+             validator_registry_v2=0x{}",
             hex::encode(self.emission_pool_holder),
             self.beta_start_secs,
             self.mainnet_t0_secs
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "unset".into()),
-            self.clock_window
+            self.clock_window,
+            hex::encode(self.validator_registry_v2)
         )
     }
 }
@@ -107,4 +122,102 @@ pub fn emission_profile_for_genesis(
 /// No genesis loaded, or a genesis without a profile: `false` (never on by default).
 pub fn tok1b_emission_active(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     genesis.is_some_and(|g| emission_profile_for_genesis(chain_id, g).is_some())
+}
+
+/// Why a node build's compiled emission-profile row does not match the genesis book (the
+/// network-cut check, lead decision 2026-12-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRowError {
+    /// No row for this (chain id, genesis): the emission rule and the D1 payee policy are off.
+    Missing,
+    /// More than one row for this genesis.
+    Duplicate,
+    /// The row fails its own check.
+    Invalid(ProfileError),
+    /// The row's ValidatorRegistryV2 is not the book's: the D1 payee policy reads another
+    /// contract.
+    RegistryNotBook { row: [u8; 20], book: [u8; 20] },
+    /// The row's emission pool holder is not the book's emission account.
+    PoolNotBook { row: [u8; 20], book: [u8; 20] },
+}
+
+impl std::fmt::Display for ProfileRowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "TOK1B_EMISSION_PROFILES has no row for this genesis"),
+            Self::Duplicate => {
+                write!(
+                    f,
+                    "TOK1B_EMISSION_PROFILES lists this genesis more than once"
+                )
+            }
+            Self::Invalid(e) => write!(f, "TOK1B_EMISSION_PROFILES row: {e}"),
+            Self::RegistryNotBook { row, book } => write!(
+                f,
+                "TOK1B_EMISSION_PROFILES row validator_registry_v2 0x{} is not the book's \
+                 ValidatorRegistryV2 0x{}",
+                hex::encode(row),
+                hex::encode(book)
+            ),
+            Self::PoolNotBook { row, book } => write!(
+                f,
+                "TOK1B_EMISSION_PROFILES row emission_pool_holder 0x{} is not the book's \
+                 emission account 0x{}",
+                hex::encode(row),
+                hex::encode(book)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProfileRowError {}
+
+/// Network-cut check over `rows` (a node build's [`TOK1B_EMISSION_PROFILES`]): exactly one
+/// valid row for (`chain_id`, `genesis`), naming the book's ValidatorRegistryV2 (the D1 payee
+/// policy, owner decision 2026-12-10) and the book's emission account. Returns the row.
+pub fn check_emission_profile_rows(
+    rows: &[(u64, [u8; 32], Tok1bEmissionProfile)],
+    chain_id: u64,
+    genesis: &[u8; 32],
+    book_validator_registry: [u8; 20],
+    book_emission_account: [u8; 20],
+) -> Result<Tok1bEmissionProfile, ProfileRowError> {
+    let mut found = rows
+        .iter()
+        .filter(|(c, g, _)| *c == chain_id && g == genesis)
+        .map(|(_, _, p)| *p);
+    let row = found.next().ok_or(ProfileRowError::Missing)?;
+    if found.next().is_some() {
+        return Err(ProfileRowError::Duplicate);
+    }
+    row.validate().map_err(ProfileRowError::Invalid)?;
+    if row.validator_registry_v2 != book_validator_registry {
+        return Err(ProfileRowError::RegistryNotBook {
+            row: row.validator_registry_v2,
+            book: book_validator_registry,
+        });
+    }
+    if row.emission_pool_holder != book_emission_account {
+        return Err(ProfileRowError::PoolNotBook {
+            row: row.emission_pool_holder,
+            book: book_emission_account,
+        });
+    }
+    Ok(row)
+}
+
+/// [`check_emission_profile_rows`] over this build's compiled [`TOK1B_EMISSION_PROFILES`].
+pub fn check_compiled_emission_profile(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    book_validator_registry: [u8; 20],
+    book_emission_account: [u8; 20],
+) -> Result<Tok1bEmissionProfile, ProfileRowError> {
+    check_emission_profile_rows(
+        TOK1B_EMISSION_PROFILES,
+        chain_id,
+        genesis,
+        book_validator_registry,
+        book_emission_account,
+    )
 }

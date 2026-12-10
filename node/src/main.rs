@@ -112,6 +112,7 @@ mod sync_peer;
 mod sync_recovery;
 mod sync_rejoin;
 mod timing;
+mod tok1b_genesis;
 #[cfg(test)]
 mod tx_inclusion_tests;
 
@@ -313,6 +314,12 @@ enum Commands {
     /// Show genesis block information
     GenesisInfo,
 
+    /// TOK1B genesis tools (N1-4).
+    Genesis {
+        #[command(subcommand)]
+        command: GenesisCommands,
+    },
+
     /// Print this binary's consensus-alignment manifest (git SHA + features +
     /// consensus constants + a stable fingerprint). Diff the fingerprint against
     /// the fleet binary before a reroll to prove app↔fleet package alignment.
@@ -435,6 +442,39 @@ enum Commands {
     /// Interactive wizards for setup and deployment
     #[command(subcommand)]
     Wizard(citrate_cli::commands::wizard::WizardCommands),
+}
+
+#[derive(Subcommand)]
+enum GenesisCommands {
+    /// Build the TOK1B block 0 from the ceremony outputs through the genesis builder (which
+    /// refuses on any check failure) and print its hash, state root and the
+    /// `tok1b-genesis-tables/1` rows for the activation tables. Offline: opens no data
+    /// directory and starts nothing. The ceremony inputs are read from the env, as the
+    /// builder reads them.
+    Hash {
+        /// The ceremony allocation (`tok1b-genesis-alloc/4`).
+        #[arg(long)]
+        alloc: PathBuf,
+        /// The GenesisCheck PASS file.
+        #[arg(long)]
+        genesis_check: PathBuf,
+        /// The code-account value-transfer suite's PASS file.
+        #[arg(long)]
+        transfers_result: PathBuf,
+        /// A prior-genesis nonce-floor snapshot (repeat for each earlier 40204 genesis).
+        #[arg(long, required = true)]
+        prior: Vec<PathBuf>,
+        /// `rehearsal` (allocation inputs_status = rehearsal; block 0 carries the rehearsal
+        /// note) or `ceremony` (final).
+        #[arg(long, value_enum)]
+        mode: GenesisBuildMode,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum GenesisBuildMode {
+    Rehearsal,
+    Ceremony,
 }
 
 #[derive(Subcommand)]
@@ -715,6 +755,15 @@ async fn node_main() -> Result<()> {
                     .and_then(|st| st.blocks.get_block_by_height(0).ok().flatten())
                     .map(|h| *h.as_bytes())
             });
+            // N1-4: a TOK1B rehearsal config rebuilds and registers its block 0 here too, so
+            // the manifest reports the rules the node runs (refused exactly as the node is).
+            if let Some(c) = file_cfg.as_ref() {
+                tok1b_genesis::prepare_rehearsal(
+                    chain_id,
+                    c.chain.genesis_profile.as_deref(),
+                    c.chain.tok1b_rehearsal.as_ref(),
+                )?;
+            }
             let cmd_genesis: Option<[u8; 32]> =
                 from_data_dir.or_else(|| genesis::compiled_genesis_for_profile(profile.as_deref()));
             let g = cmd_genesis.as_ref();
@@ -811,6 +860,31 @@ async fn node_main() -> Result<()> {
         }
         Some(Commands::GenesisInfo) => {
             show_genesis_info()?;
+            return Ok(());
+        }
+        Some(Commands::Genesis {
+            command:
+                GenesisCommands::Hash {
+                    alloc,
+                    genesis_check,
+                    transfers_result,
+                    prior,
+                    mode,
+                },
+        }) => {
+            let mode = match mode {
+                GenesisBuildMode::Rehearsal => citrate_economics::tok1b::BuildMode::Rehearsal,
+                GenesisBuildMode::Ceremony => citrate_economics::tok1b::BuildMode::Ceremony,
+            };
+            let src = tok1b_genesis::Tok1bRehearsalConfig {
+                alloc,
+                genesis_check,
+                transfers_result,
+                prior,
+                producer: None,
+            };
+            let built = tok1b_genesis::build(&src, mode)?;
+            print!("{}", tok1b_genesis::hash_report(&built));
             return Ok(());
         }
         Some(Commands::ClearDisqualified) => {
@@ -1778,6 +1852,9 @@ fn verify_genesis_state_root(
 
 /// What [`prepare_chain_database`] hands the rest of `start_node`.
 struct PreparedChainDb {
+    /// TOK1B rehearsal producer: its coinbase PQAccount from the ceremony book (owner round 7
+    /// item 8a), set as the node's coinbase by `start_node`.
+    tok1b_producer_coinbase: Option<[u8; 20]>,
     /// Block 0 of the chain database `start_node` opens next: the genesis every
     /// genesis-pinned rule and every genesis-bound component is resolved for.
     running_genesis: Option<[u8; 32]>,
@@ -1821,6 +1898,18 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
             binding: resync_binding.clone(),
         },
     )?;
+    // N1-4: a TOK1B rehearsal config rebuilds its block 0 from the ceremony outputs through
+    // the builder and registers it with the TOK1B tables BEFORE the genesis build and every
+    // rule resolution below (a production config: nothing, and `tok1b` stays refused, X17).
+    let tok1b_prepared = tok1b_genesis::prepare_rehearsal_node(
+        config.chain.chain_id,
+        config.chain.genesis_profile.as_deref(),
+        config.chain.tok1b_rehearsal.as_ref(),
+    )?;
+    let tok1b_rehearsal = tok1b_prepared.map(|r| r.genesis_hash);
+    // A data directory that already holds a rehearsal block 0 runs only with that rehearsal
+    // rebuilt and registered (never under other rules).
+    tok1b_genesis::check_data_dir_marker(&config.storage.data_dir, tok1b_rehearsal)?;
     // Rules compiled for THIS chain's block 0 (keyed by genesis hash, not chain id: r1005
     // and r1006 share 40204). Read before any consensus or execution component exists.
     // Block 0 is written first when the store has none (the empty database a cold
@@ -1833,6 +1922,14 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
                 encryption: storage_encryption.clone(),
             },
         )?);
+        // A rehearsal marks an EMPTY data directory before its block 0 is written, so a crash
+        // between the two never leaves an unmarked rehearsal block 0 behind (a directory that
+        // already holds a block 0 is never marked; the check below refuses a foreign one).
+        if let Some(h) = tok1b_rehearsal {
+            if !stored_genesis_present(&probe) {
+                tok1b_genesis::write_data_dir_marker(&config.storage.data_dir, h)?;
+            }
+        }
         if ensure_genesis_block(
             probe.clone(),
             config.chain.chain_id,
@@ -1852,7 +1949,23 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
         drop(probe);
         g
     };
+    // The data directory's block 0 must be the rehearsal block 0 just rebuilt (a directory
+    // from another allocation or timestamp would run the TOK1B rules on a block 0 the builder
+    // never accepted).
+    if let Some(h) = tok1b_rehearsal {
+        if running_genesis != Some(h) {
+            anyhow::bail!(
+                "the data directory's block 0 ({}) is not the TOK1B rehearsal genesis 0x{} the \
+                 builder built from [chain.tok1b_rehearsal]; use a fresh data directory",
+                running_genesis
+                    .map(|g| format!("0x{}", hex::encode(g)))
+                    .unwrap_or_else(|| "none".into()),
+                hex::encode(h)
+            );
+        }
+    }
     Ok(PreparedChainDb {
+        tok1b_producer_coinbase: tok1b_prepared.and_then(|r| r.producer_coinbase),
         running_genesis,
         storage_encryption,
         recovery_policy,
@@ -1865,7 +1978,10 @@ async fn prepare_chain_database(config: &NodeConfig) -> Result<PreparedChainDb> 
 /// database).
 async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()> {
     info!("Starting Citrate node...");
+    // The TOK1B producer coinbase may be set from the ceremony book below.
+    let mut config = config;
     let PreparedChainDb {
+        tok1b_producer_coinbase,
         running_genesis,
         storage_encryption,
         recovery_policy,
@@ -1889,6 +2005,21 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             .map_err(|e| anyhow::anyhow!("invalid r1007 genesis: {e}"))?,
         genesis::r1006_rehearsal_from_env(),
     )?;
+    genesis::tok1b_boot_guard(
+        config.chain.chain_id,
+        config.chain.genesis_profile.as_deref(),
+        running_genesis.as_ref(),
+        citrate_consensus::tok1b_hardening::is_tok1b_genesis,
+    )?;
+    // Owner round 7 item 8a: a TOK1B rehearsal producer's coinbase is its PQAccount from the
+    // ceremony book ([mining] coinbase may only repeat it).
+    if let Some(cb) = tok1b_producer_coinbase {
+        config.mining.coinbase = tok1b_genesis::coinbase_from_book(&config.mining.coinbase, cb)?;
+        info!(
+            "TOK1B producer coinbase from the ceremony book: 0x{}",
+            config.mining.coinbase
+        );
+    }
     // r1007 (S3-6): the chain parameters compiled for this block 0; the node's
     // [checkpoint] section may only repeat them. Data source: GENESIS_CHAIN_PARAMS.
     let genesis_params = running_genesis.and_then(|g| {
@@ -5684,6 +5815,39 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         }
     }
 
+    // Owner round 7 item 8: on a TOK1B genesis the coinbase must be a code account (its own
+    // PQAccount); a codeless coinbase's reward burns (chain#634), so refuse to produce.
+    // Data source: the coinbase's code hash in the hydrated state (Executor::get_code_hash).
+    {
+        let cb20: Option<[u8; 20]> = if coinbase_is_valid {
+            hex::decode(coinbase_str)
+                .ok()
+                .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+        } else {
+            None
+        };
+        let code_hash = cb20
+            .map(|a| {
+                *executor
+                    .get_code_hash(&citrate_execution::types::Address(a))
+                    .as_bytes()
+            })
+            .unwrap_or([0u8; 32]);
+        tok1b_genesis::tok1b_coinbase_guard(
+            citrate_consensus::tok1b_hardening::active(),
+            config.mining.enabled,
+            cb20,
+            code_hash,
+        )?;
+        // A rehearsal producer's coinbase is one of the book's producer PQAccounts.
+        if let (true, Some(cb), Some(b)) = (
+            config.mining.enabled,
+            cb20,
+            tok1b_genesis::built_for(config.chain.chain_id),
+        ) {
+            tok1b_genesis::check_coinbase_in_book(&b.book_pq_accounts, cb)?;
+        }
+    }
     if config.mining.enabled && coinbase_is_valid {
         info!("Starting block producer...");
 

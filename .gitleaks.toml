@@ -32,6 +32,16 @@ regexTarget = "secret"
 regexes = ['''^0123456789012345678901234567890123456789Very_Long$''']
 
 [[allowlists]]
+description = "Public sha256 pin and file name of the Semaphore 4.13.0 depth-20 proving artifact (TOK1B I3-1)"
+# contracts/test/identity/zk/fixtures/gen-semaphore-fixtures.mjs (first commit of chain#525) pins
+# the sha256 of https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-20.zkey, a public
+# ceremony output (docs/tok1b/I3-1_MEMBERSHIP_CIRCUIT.md section 3), next to the property name
+# "zkey", which the generic-api-key rule misreads as a credential. Only these two exact values
+# are allowed; any other value next to a key-like name is still reported, in every file.
+regexTarget = "secret"
+regexes = ['''^33f9a067a80c7daf90e085449073613a9559a1904dd40aeb6d603afb7988c2cc$''', '''^semaphore-20\.zkey$''']
+
+[[allowlists]]
 description = "Crate name libcrux-sha3 in Cargo.lock dependency lists"
 # Cargo.lock lists "libcrux-secrets" (a key-like name) right above "libcrux-sha3" in
 # libcrux-ml-dsa's dependency array (0x0123 ML-DSA-65 precompile), and the generic-api-key

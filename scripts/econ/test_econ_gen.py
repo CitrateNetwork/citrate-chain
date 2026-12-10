@@ -12,6 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import econ_gen as eg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+# A TEST SENTINEL, never a floor value: the negative cases below prove the generator refuses
+# ANY value on an owner-entered key. Named so that no line assigns a digit to a floor key
+# (chain#561 tripwire tok1b_inputs::no_repository_file_carries_a_floor_value).
+SENTINEL_NOT_A_FLOOR = 600
 
 
 class EconConfig(unittest.TestCase):
@@ -283,11 +287,11 @@ class EconConfig(unittest.TestCase):
 
     def test_open_key_with_a_value_is_refused(self):
         def give_value(c):
-            c["open"]["key"]["emission_topup_trigger_floor_min"]["value"] = 600
+            c["open"]["key"]["emission_topup_trigger_floor_min"]["value"] = SENTINEL_NOT_A_FLOOR
         self.bad(give_value, "values come only from the owner")
 
         def numeric_field(c):
-            c["open"]["key"]["emission_topup_trigger_floor_min"]["unit"] = 600
+            c["open"]["key"]["emission_topup_trigger_floor_min"]["unit"] = SENTINEL_NOT_A_FLOOR
         self.bad(numeric_field, "values come only from the owner")
 
     def test_open_key_cannot_shadow_a_set_constant(self):

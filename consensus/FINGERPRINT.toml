@@ -11,7 +11,7 @@ version = 1
 "genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
 "genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
 params = "0x3a765dab8a2356b51f37c352bd1f2a2dfe7933d3f69d37b9e665bc4710751f0a"
-source = "0x1f1304c66cf9ab6edfe4b8e7641803b0cbe9ebdb89a52ee5b7c753a1dcb484f6"
+source = "0xed013c672fc10c61598e4009bc36a692641e089149686f5b58435f835e668d1f"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -103,9 +103,9 @@ params = [
   "genesis.r1007_timestamp=1794492000",
 ]
 source = [
-  "crates=citrate-commd,citrate-commd-fold,citrate-commd-verify,citrate-consensus,citrate-economics,citrate-execution,citrate-network,citrate-sequencer,citrate-signing,citrate-stark,citrate-storage,p3-air,p3-challenger,p3-commit,p3-dft,p3-field,p3-fri,p3-keccak,p3-koala-bear,p3-matrix,p3-maybe-rayon,p3-mds,p3-merkle-tree,p3-monty-31,p3-poseidon1,p3-poseidon2,p3-poseidon2-air,p3-security,p3-symmetric,p3-uni-stark,p3-util",
-  "files=642",
-  "lock=0x740bea52b6f237ed91df8a89958f0ac8be9da24019ee78fc7c220bfa657a4ee3",
+  "crates=citrate-commd,citrate-commd-fold,citrate-commd-verify,citrate-consensus,citrate-economics,citrate-execution,citrate-network,citrate-security,citrate-sequencer,citrate-signing,citrate-stark,citrate-storage,citrate-wallet-core,p3-air,p3-challenger,p3-commit,p3-dft,p3-field,p3-fri,p3-keccak,p3-koala-bear,p3-matrix,p3-maybe-rayon,p3-mds,p3-merkle-tree,p3-monty-31,p3-poseidon1,p3-poseidon2,p3-poseidon2-air,p3-security,p3-symmetric,p3-uni-stark,p3-util",
+  "files=665",
+  "lock=0xa6a8f4a7a833d17fd00b431c5f5cfa6e38d7e7aff37d927f23367ef03de386a4",
   "toolchain=1.96.0",
 ]
 vote_layout = [

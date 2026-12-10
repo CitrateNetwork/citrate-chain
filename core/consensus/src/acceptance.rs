@@ -139,7 +139,8 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
         txs,
         base_fee,
         crate::tok1b_hardening::active(),
-        crate::tx_size::TOK1B_MEMBERSHIP_MINT,
+        crate::tx_size::TOK1B_MEMBERSHIP_MINT
+            .or_else(crate::tok1b_hardening::rehearsal_membership_mint),
     )
 }
 

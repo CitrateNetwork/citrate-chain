@@ -68,6 +68,12 @@ fn split_equally(total: U256, n: usize) -> Vec<U256> {
     out
 }
 
+/// D1 (owner decision 2026-12-10): each member proposer key's payee on the TOK1B genesis, the
+/// owner of its ValidatorRegistryV2 operator token, resolved at the parent state, or why it
+/// has none.
+type Tok1bPayees =
+    std::collections::BTreeMap<[u8; 32], Result<Address, crate::tok1b_settlement::PayeeRefusal>>;
+
 /// One fee-and-reward recipient of an accepting block (spec 06 §3.8).
 struct Recipient {
     proposer: [u8; 32],
@@ -118,6 +124,9 @@ impl Executor {
         });
         let pba = self.pba_hardening();
         let base_fee = header.base_fee_per_gas;
+        // D1: who the TOK1B settlement may pay, read from post(SP(C)) before any of the
+        // mergeset's transactions runs, so none of them can change it.
+        let payees = self.tok1b_payees(header, members)?;
 
         let mut occurrences: Vec<Occurrence> = Vec::new();
         let mut executed: Vec<Transaction> = Vec::new();
@@ -177,11 +186,20 @@ impl Executor {
         }
 
         // TOK1B launch requirement: record ValidatorRegistryV2's genesis hash in blocks
-        // 1..=256 (a no-op off TOK1B and after the first success).
+        // 1..=256 (a no-op off TOK1B and after the first success). It writes only the
+        // registry's genesis-hash slots, never what the D1 payees were resolved from (and those
+        // were resolved before any of this block's execution anyway).
         self.record_genesis_hash(header);
 
-        self.settle_accepting_block(header, members, &executed, &receipts, emission)
-            .await?;
+        self.settle_accepting_block(
+            header,
+            members,
+            &executed,
+            &receipts,
+            emission,
+            payees.as_ref(),
+        )
+        .await?;
 
         let accepted = accepted_root(&occurrences);
         let receipt_commitment = receipt_root(&receipts);
@@ -327,6 +345,7 @@ impl Executor {
         executed: &[Transaction],
         receipts: &[TransactionReceipt],
         emission: EmissionFn<'_>,
+        payees: Option<&Tok1bPayees>,
     ) -> Result<(), ExecutionError> {
         use crate::block_rewards as br;
         let height = header.height;
@@ -337,7 +356,15 @@ impl Executor {
         if let Some(rule) = crate::tok1b_settlement::tok1b_emission_rule() {
             let policy = self.governing_reward_policy(height)?;
             return self
-                .settle_tok1b(header, members, executed, receipts, rule.as_ref(), policy)
+                .settle_tok1b(
+                    header,
+                    members,
+                    executed,
+                    receipts,
+                    rule.as_ref(),
+                    policy,
+                    payees,
+                )
                 .await;
         }
         // Crosswalk X17: a TOK1B genesis holds the whole cap in block 0, so the legacy
@@ -502,6 +529,89 @@ impl Executor {
         }
     }
 
+    /// D1 (owner decision 2026-12-10): with a TOK1B emission rule installed, resolve the payee
+    /// of every distinct proposer key of `members` and of C itself in the rule's
+    /// ValidatorRegistryV2 (`tok1b_settlement::resolve_operator_owner`, the operator token live
+    /// at C's timestamp) and require the owner to have code, all on the CURRENT state, which
+    /// the caller guarantees is post(SP(C)): no transaction of the mergeset has run.
+    /// `None` without a rule (every other genesis). A read fault of the store is an error
+    /// (node-local), never a refusal.
+    fn tok1b_payees(
+        &self,
+        header: &BlockHeader,
+        members: &[AcceptedBlock<'_>],
+    ) -> Result<Option<Tok1bPayees>, ExecutionError> {
+        let Some(rule) = crate::tok1b_settlement::tok1b_emission_rule() else {
+            return Ok(None);
+        };
+        let registry = rule.validator_registry();
+        let mut out = Tok1bPayees::new();
+        let keys = members
+            .iter()
+            .map(|m| *m.block.header.proposer_pubkey.as_bytes())
+            .chain(std::iter::once(*header.proposer_pubkey.as_bytes()));
+        for key in keys {
+            if out.contains_key(&key) {
+                continue;
+            }
+            let payee = crate::tok1b_settlement::resolve_operator_owner(
+                &registry,
+                &key,
+                header.timestamp,
+                |a, k| self.tok1b_read_word(a, k),
+            )?
+            // R6.9 at the parent state (lead decision 2026-12-10): an owner that gets code only
+            // inside this block is not paid in it.
+            .and_then(|owner| {
+                if account_has_code(&self.resident_account(&owner).code_hash) {
+                    Ok(owner)
+                } else {
+                    Err(crate::tok1b_settlement::PayeeRefusal::OwnerWithoutCode)
+                }
+            });
+            out.insert(key, payee);
+        }
+        Ok(Some(out))
+    }
+
+    /// One storage word of `acct` for the D1 payee resolver: the working set, else the store
+    /// (cached into the working set without marking it dirty). A slot never written is the zero
+    /// word; a shorter stored value is right-aligned (EVM SLOAD); a longer one is `Ok(None)`.
+    fn tok1b_read_word(
+        &self,
+        acct: &Address,
+        key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, ExecutionError> {
+        let raw = match self.state_db.get_storage(acct, key) {
+            Some(v) => Some(v),
+            None => match &self.state_store {
+                Some(store) => {
+                    let v = store.get_storage(acct, key).map_err(|e| {
+                        ExecutionError::RewardSettlement(format!(
+                            "TOK1B payee: registry word unreadable: {e}"
+                        ))
+                    })?;
+                    if let Some(v) = &v {
+                        self.state_db.cache_storage(*acct, key.to_vec(), v.clone());
+                    }
+                    v
+                }
+                None => None,
+            },
+        };
+        let Some(b) = raw else {
+            return Ok(Some([0u8; 32]));
+        };
+        let Some(pad) = 32usize.checked_sub(b.len()) else {
+            return Ok(None);
+        };
+        let mut w = [0u8; 32];
+        if let Some(dst) = w.get_mut(pad..) {
+            dst.copy_from_slice(&b);
+        }
+        Ok(Some(w))
+    }
+
     /// Read one TOK1B emission slot of the pool holder: the working set, else the store
     /// (cached into the working set without marking it dirty). `Ok(None)` = never written.
     fn tok1b_read_slot(&self, pool: &Address, n: u64) -> Result<Option<u128>, ExecutionError> {
@@ -550,7 +660,7 @@ impl Executor {
     /// share and every unpaid share stay in the pool, and the E1-2 supply checks reject the
     /// block on any violation. Priority fees vest as in the legacy §R' path (they were paid
     /// by the block's senders); `block_subsidy` is not paid (there is one emission).
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn settle_tok1b(
         &self,
         header: &BlockHeader,
@@ -559,6 +669,7 @@ impl Executor {
         receipts: &[TransactionReceipt],
         rule: &dyn crate::tok1b_settlement::Tok1bEmissionRule,
         policy: Option<crate::block_rewards::EpochRewardPolicy>,
+        payees: Option<&Tok1bPayees>,
     ) -> Result<(), ExecutionError> {
         use crate::block_rewards as br;
         use crate::tok1b_settlement::{self as ts, slot, PayoutRoute};
@@ -718,27 +829,51 @@ impl Executor {
         let mut inflow: u128 = 0;
         let mut minted: u128 = 0;
         for r in &recipients {
-            let eligible = match &policy {
-                None => true,
-                Some(p) => p.staker_of.get(&r.proposer) == Some(&r.coinbase),
+            // D1 (owner decision 2026-12-10): the payee, and the identity the beta cap counts,
+            // is the owner of the proposer key's ValidatorRegistryV2 operator token, resolved at
+            // the parent state; the coinbase must name that account (no proposer can redirect
+            // its share). Anything else is not paid and the share stays in the pool (forfeited).
+            // The legacy V1 staker map is not consulted on the TOK1B genesis.
+            let owner = match payees.and_then(|m| m.get(&r.proposer)) {
+                Some(Ok(o)) if o.0 == r.coinbase => *o,
+                Some(Ok(o)) => {
+                    warn!(
+                        "TOK1B settlement @ {height}: proposer {} names coinbase {}, not its \
+                         operator owner {}; its share stays in the emission pool",
+                        hex::encode(r.proposer),
+                        hex::encode(r.coinbase),
+                        hex::encode(o.0)
+                    );
+                    continue;
+                }
+                Some(Err(why)) => {
+                    warn!(
+                        "TOK1B settlement @ {height}: proposer {} has no payee ({why}); its \
+                         share stays in the emission pool",
+                        hex::encode(r.proposer)
+                    );
+                    continue;
+                }
+                None => {
+                    warn!(
+                        "TOK1B settlement @ {height}: no payee resolved for proposer {}; its \
+                         share stays in the emission pool",
+                        hex::encode(r.proposer)
+                    );
+                    continue;
+                }
             };
-            if !eligible {
-                warn!(
-                    "TOK1B settlement @ {height}: proposer {} with coinbase {} is not its \
-                     registered staker; its share stays in the emission pool",
-                    hex::encode(r.proposer),
-                    hex::encode(r.coinbase)
-                );
-                continue;
-            }
             let share = to_u128(r.emission, "share")?;
             if share > 0 {
-                let to = Address(r.coinbase);
+                let to = owner;
                 // Paid only to an account with code, through its code (the payout rule).
                 // Retained (forfeited, never debited): a reserved address; the pool holder
                 // itself (paying it would only move the share inside the pool); and an
                 // account WITHOUT code, which may not hold SALT on the TOK1B genesis (owner
-                // R6.9: its reward is never minted and the pool keeps it).
+                // R6.9: its reward is never minted and the pool keeps it). The payee's code was
+                // already required at the parent state (`tok1b_payees`); this post-state check
+                // only keeps the route fail-closed on its own (code is never removed from an
+                // existing account, so the two cannot disagree for a payee).
                 let route = if ts::is_reserved_address(&to)
                     || to == pool
                     || !account_has_code(&self.resident_account(&to).code_hash)

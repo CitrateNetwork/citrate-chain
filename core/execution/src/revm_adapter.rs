@@ -758,6 +758,10 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
         precompiles.extend(
             crate::precompiles::PURE_PRECOMPILE_ADDRESSES
                 .iter()
+                // B21 G4/G5: on a TOK1B genesis 0x0108 and 0x0130 are reserved (below).
+                .filter(|raw| {
+                    !(pq && crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(raw))
+                })
                 .map(|raw| {
                     (
                         RevmAddress::from_slice(raw),
@@ -808,6 +812,20 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
             );
         }
         if pq {
+            // B21 G4/G5: the retired pairing verifiers fail every call on a TOK1B genesis,
+            // registered whatever `hardened` says (the TOK1B genesis hardens from block 0).
+            precompiles.extend(
+                crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES
+                    .iter()
+                    .map(|raw| {
+                        (
+                            RevmAddress::from_slice(raw),
+                            ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
+                                CitrateReservedPrecompile,
+                            ))),
+                        )
+                    }),
+            );
             precompiles.extend(
                 crate::precompiles::PQ_PRECOMPILE_ADDRESSES
                     .iter()

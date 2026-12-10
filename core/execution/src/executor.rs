@@ -1598,9 +1598,9 @@ impl Executor {
         self.defer_persist.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Set account nonce
-    pub fn set_nonce(&self, address: &Address, nonce: u64) {
-        self.state_db.accounts.set_nonce(*address, nonce);
+    /// Set the account nonce (`count`: the EVM transaction counter, not a cryptographic nonce).
+    pub fn set_nonce(&self, address: &Address, count: u64) {
+        self.state_db.accounts.set_nonce(*address, count);
 
         // Persist eagerly unless deferring (see set_balance — review finding E).
         if !self.defer_persist() {

@@ -295,12 +295,13 @@ impl AccountConfig {
     }
 
     /// [`Self::validate_genesis_holder`] for the holder committed under book label `label`.
-    /// Lead decision 2026-12-09 (soak; citrate-pqc#30): the label
-    /// [`GENESIS_SINGLE_SIGNER_LABEL`] (`role:InitialAttestor`, the identity service's SBT
-    /// attestor key) is exactly ONE hybrid signer pair, threshold 1, with the same 3 hybrid
-    /// guardians (threshold >= 2) and 14-day timelock. Every other label is the 3-of-5 shape.
+    /// Lead decision 2026-12-09 (soak; citrate-pqc#30, #31): each label in
+    /// [`GENESIS_SINGLE_SIGNER_LABELS`] (`role:InitialAttestor`, the identity service's SBT
+    /// attestor key; `role:FLCoordinator` and `role:FLCommitter`, CUTOVER G-16) is exactly ONE
+    /// hybrid signer pair, threshold 1, with the same 3 hybrid guardians (threshold >= 2) and
+    /// 14-day timelock. Every other label is the 3-of-5 shape.
     pub fn validate_genesis_holder_for(&self, label: &str) -> Result<(), WalletError> {
-        if label != GENESIS_SINGLE_SIGNER_LABEL {
+        if !GENESIS_SINGLE_SIGNER_LABELS.contains(&label) {
             return self.validate_genesis_holder();
         }
         self.validate()?;
@@ -313,7 +314,7 @@ impl AccountConfig {
             return bad("mode must be HYBRID");
         }
         if self.signers.len() != 1 || self.threshold != 1 {
-            return bad("role:InitialAttestor must be 1 hybrid signer (threshold 1)");
+            return bad("a single-signer role must be 1 hybrid signer (threshold 1)");
         }
         if self.guardians.len() != 3 || self.guardian_threshold < 2 {
             return bad("needs 3 hybrid guardians, threshold >= 2");
@@ -906,6 +907,15 @@ pub struct GenesisHolder<'a> {
 
 /// The one genesis-holder book label allowed a single hybrid signer pair (threshold 1).
 pub const GENESIS_SINGLE_SIGNER_LABEL: &str = "role:InitialAttestor";
+
+/// The genesis-holder book labels allowed a single hybrid signer pair (threshold 1): the SBT
+/// attestor and, for the FL coordinator service (CUTOVER G-16, citrate-pqc#31), the FL
+/// coordinator and committer roles. Hot keys with limited authority, unfunded at genesis.
+pub const GENESIS_SINGLE_SIGNER_LABELS: [&str; 3] = [
+    GENESIS_SINGLE_SIGNER_LABEL,
+    "role:FLCoordinator",
+    "role:FLCommitter",
+];
 
 /// [`check_genesis_holder`] for the holder committed under book label `label`: the same
 /// checks, with the config shape of [`AccountConfig::validate_genesis_holder_for`].
