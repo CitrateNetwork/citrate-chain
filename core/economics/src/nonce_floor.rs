@@ -398,10 +398,10 @@ mod tests {
         format!("0x{}", hex::encode([b; 20]))
     }
 
-    fn acct(b: u8, nonce: u64, has_code: bool) -> PriorAccount {
+    fn acct(b: u8, next: u64, has_code: bool) -> PriorAccount {
         PriorAccount {
             address: addr(b),
-            nonce,
+            nonce: next,
             has_code,
         }
     }
