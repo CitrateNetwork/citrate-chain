@@ -127,9 +127,27 @@ class NetworkCut(unittest.TestCase):
         self.assertEqual(nc.main(["check", "--final", str(self.run_dir)]), 0)
 
     def test_a_final_label_is_not_a_placeholder(self):
-        write_run(self.run_dir, LABEL=b"final 2026-12-16T18:00Z\n")
+        write_run(self.run_dir, LABEL=b"FINAL 2026-12-16T18:00Z: gf.sh final host 1, host-2 MATCH\n")
         self.assertEqual(nc.main(["apply", "--final", str(self.run_dir)]), 0)
         self.assertIn("pub const PLACEHOLDER: bool = false;", (self.root / nc.OUT_CONSENSUS).read_text())
+
+    def placeholder_after_apply(self, **over):
+        write_run(self.run_dir, **over)
+        self.assertEqual(nc.main(["apply", "--final", str(self.run_dir)]), 0)
+        return "pub const PLACEHOLDER: bool = true;" in (self.root / nc.OUT_CONSENSUS).read_text()
+
+    def test_without_a_label_the_cut_is_a_placeholder(self):
+        # REVIEWER-C4 (#653 CHANGES 6290243330): a run dir without LABEL counted as final.
+        self.assertTrue(self.placeholder_after_apply(LABEL=None))
+
+    def test_only_a_label_that_says_final_makes_a_final_cut(self):
+        for label in (b"final 2026-12-16\n", b"2026-12-16 FINAL\n", b"rehearsal 3\n", b"go day\n", b"FINALE\n"):
+            for p in list(self.root.iterdir()):
+                import shutil
+                shutil.rmtree(p) if p.is_dir() else p.unlink()
+            for p in self.run_dir.iterdir():
+                p.unlink()
+            self.assertTrue(self.placeholder_after_apply(LABEL=label), label)
 
     def test_a_stale_prior_asset_is_removed_and_check_flags_it(self):
         write_run(self.run_dir)
