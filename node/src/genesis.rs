@@ -640,6 +640,30 @@ pub async fn initialize_genesis_with_dag(
 #[cfg(test)]
 pub(crate) const R1007_CHILD_ENV: &str = "CITRATE_R1007_GENESIS_CHILD";
 
+/// The compiled TOK1B genesis (network cut) builds under the MPT rule, which is process-wide, so
+/// its node-path tests run in a child process too (as the r1007 ones): [`tok1b_cut_child`].
+#[cfg(test)]
+pub(crate) const TOK1B_CUT_CHILD_ENV: &str = "CITRATE_TOK1B_CUT_CHILD";
+
+/// Run the test `test` of this binary alone in a child process with [`TOK1B_CUT_CHILD_ENV`] set
+/// (the child returns at once without it) and require that it passed.
+#[cfg(test)]
+pub(crate) fn tok1b_cut_child(test: &str) {
+    let exe = std::env::current_exe().expect("exe");
+    let out = std::process::Command::new(exe)
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(TOK1B_CUT_CHILD_ENV, "1")
+        .env_remove(citrate_execution::mpt_state_root::MPT_STATE_ROOT_ENV)
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child {test} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,20 +847,43 @@ mod tests {
         assert!(format!("{e:#}").contains("refused by this build"), "{e:#}");
         assert!(!COMPILED_GENESIS_PROFILES.contains(&"mainnet"));
         assert!(COMPILED_GENESIS_PROFILES.contains(&tok1b));
-        let h = build_with_profile(40204, Some(tok1b))
-            .await
-            .expect("the compiled TOK1B genesis builds on 40204");
-        assert_eq!(*h.as_bytes(), citrate_consensus::tok1b_cut::GENESIS);
+        // The tok1b build itself (MPT rule, process-wide) runs in a child:
+        // the_tok1b_profile_builds_the_compiled_cut_genesis_on_its_chain_only.
     }
 
     /// The network cut (B-2): with no rehearsal registered (a production build, and this test
-    /// binary), the `tok1b` profile builds exactly the compiled TOK1B genesis, on its chain id
-    /// only, and the compiled hash is the one the node resolves its rules for.
-    #[tokio::test]
-    async fn the_tok1b_profile_builds_the_compiled_cut_genesis_on_its_chain_only() {
+    /// binary), the `tok1b` profile builds exactly the compiled TOK1B genesis under the rule
+    /// main.rs publishes for it, on its chain id only, and the compiled hash is the one the node
+    /// resolves its rules for. In a child process (the MPT rule is process-wide).
+    #[test]
+    fn the_tok1b_profile_builds_the_compiled_cut_genesis_on_its_chain_only() {
+        super::tok1b_cut_child("genesis::tests::tok1b_cut_child_builds_the_compiled_genesis");
+    }
+
+    #[test]
+    fn tok1b_cut_child_builds_the_compiled_genesis() {
+        if std::env::var(super::TOK1B_CUT_CHILD_ENV).is_err() {
+            return;
+        }
         let tok1b = citrate_economics::tok1b::PROFILE;
-        let e = build_with_profile(crate::config::DEV_CHAIN_ID, Some(tok1b))
-            .await
+        crate::publish_mpt_rule_for_genesis_build(40204, Some(tok1b), None)
+            .expect("the TOK1B rule publishes");
+        assert_eq!(
+            citrate_execution::mpt_state_root::mpt_state_root_height(),
+            Some(0)
+        );
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let h = rt
+            .block_on(build_with_profile(40204, Some(tok1b)))
+            .expect("the compiled TOK1B genesis builds on 40204");
+        assert_eq!(*h.as_bytes(), citrate_consensus::tok1b_cut::GENESIS);
+        assert!(citrate_consensus::hardening::check_genesis_chain(
+            40204,
+            &citrate_consensus::tok1b_cut::GENESIS
+        )
+        .is_ok());
+        let e = rt
+            .block_on(build_with_profile(crate::config::DEV_CHAIN_ID, Some(tok1b)))
             .expect_err("the compiled TOK1B genesis is chain 40204's only");
         assert!(format!("{e:#}").contains("chain 40204 only"), "{e:#}");
         assert_eq!(
@@ -942,7 +989,10 @@ mod tests {
             );
             let rule = citrate_economics::tok1b_emission::resolve_rule(profile, true)
                 .expect("the compiled emission profile resolves the pool-debit rule");
-            assert!(rule.is_some(), "the compiled TOK1B genesis runs the pool-debit rule");
+            assert!(
+                rule.is_some(),
+                "the compiled TOK1B genesis runs the pool-debit rule"
+            );
         }
     }
 

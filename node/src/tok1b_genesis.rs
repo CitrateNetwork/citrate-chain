@@ -937,6 +937,16 @@ mod tests {
     /// system table and the D1 emission profile).
     #[test]
     fn the_compiled_tables_carry_the_compiled_genesis() {
+        crate::genesis::tok1b_cut_child(
+            "tok1b_genesis::tests::tok1b_cut_child_compiled_tables_carry_the_compiled_genesis",
+        );
+    }
+
+    #[test]
+    fn tok1b_cut_child_compiled_tables_carry_the_compiled_genesis() {
+        if std::env::var(crate::genesis::TOK1B_CUT_CHILD_ENV).is_err() {
+            return;
+        }
         use citrate_consensus::{
             tok1b_cut as cut, tok1b_eoa, tok1b_hardening, tok1b_profile, tx_size,
         };
@@ -987,6 +997,8 @@ mod tests {
     /// `scripts/genesis/tok1b/network_cut.py apply --final <final run>` writes the go-day ones.
     /// A placeholder cut can therefore never pass CI or merge.
     #[test]
+    // The point of the test: CI fails while the generated constant says placeholder.
+    #[allow(clippy::assertions_on_constants)]
     fn the_network_cut_carries_final_values() {
         assert!(
             !citrate_consensus::tok1b_cut::PLACEHOLDER,
