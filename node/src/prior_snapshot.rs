@@ -54,6 +54,9 @@ use std::sync::Arc;
 
 /// What [`take`] read, plus the rendered file and its sha256.
 #[derive(Debug, Clone)]
+// The command writes `json` and prints its summary from the written file (`summary_of_file`), so
+// the counts here are read by the tests only.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct SnapshotReport {
     pub snapshot: PriorChainSnapshot,
     /// The file bytes (canonical pretty JSON + `\n`).
