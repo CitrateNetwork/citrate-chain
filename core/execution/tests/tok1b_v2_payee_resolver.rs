@@ -15,6 +15,17 @@ const SBT: Address = Address([0x5B; 20]);
 const KEY: [u8; 32] = [0x50; 32];
 const TOKEN: u64 = 42;
 const OWNER: Address = Address([0xAC; 20]);
+/// The paying block's timestamp; the token is attested until `UNTIL`.
+const NOW: u64 = 1_900_000_000;
+const UNTIL: u64 = NOW + 1;
+
+fn until_word(until: u64) -> [u8; 32] {
+    // Checkpoint208 { uint48 _key (offset 0), uint208 _value (offset 6) }.
+    let mut w = [0u8; 32];
+    w[18..26].copy_from_slice(&until.to_be_bytes());
+    w[31] = 0x07; // a key below the value
+    w
+}
 
 type Store = HashMap<(Address, [u8; 32]), Vec<u8>>;
 /// One way to break `bound()`.
@@ -54,11 +65,20 @@ fn bound() -> Store {
     live[31] = 3; // bindSeq
     put(&mut s, V2, l::word_at(&k, l::KEYSET_LIVE_WORD), live);
     put(&mut s, SBT, l::sbt_owner_slot(&t), addr_word(OWNER));
+    put(&mut s, SBT, l::sbt_status_slot(&t), l::slot_word(1));
+    let until = l::sbt_until_slot(&t);
+    put(&mut s, SBT, until, l::slot_word(2));
+    put(&mut s, SBT, l::array_elem(&until, 0), until_word(1)); // superseded
+    put(&mut s, SBT, l::array_elem(&until, 1), until_word(UNTIL)); // latest
     s
 }
 
 fn resolve(s: &Store) -> Result<Address, PayeeRefusal> {
-    resolve_operator_owner(&V2, &KEY, |a, k| -> Result<Option<[u8; 32]>, ()> {
+    resolve_at(s, NOW)
+}
+
+fn resolve_at(s: &Store, now: u64) -> Result<Address, PayeeRefusal> {
+    resolve_operator_owner(&V2, &KEY, now, |a, k| -> Result<Option<[u8; 32]>, ()> {
         match s.get(&(*a, *k)) {
             None => Ok(Some([0u8; 32])),
             Some(v) if v.len() == 32 => {
@@ -94,6 +114,14 @@ fn slot_arithmetic_matches_cast_index() {
     assert_eq!(
         l::sbt_owner_slot(&l::slot_word(42)),
         hex32("2a41d6eb867ddcfeac667c3fe429f7b1dc4c811189b3ece5135425064920a1b7")
+    );
+    // cast index uint256 42 9 / 17 (MemberSBTv2 _status, _untilHistory).
+    assert_eq!(l::SBT_STATUS_SLOT, 9);
+    assert_eq!(l::SBT_UNTIL_SLOT, 17);
+    assert_eq!(
+        l::array_elem(&[0u8; 32], 0),
+        hex32("290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563"),
+        "keccak256(0): dynamic array data start"
     );
     // forge inspect at chain#548 / #566.
     assert_eq!(
@@ -193,7 +221,47 @@ fn every_missing_link_is_a_refusal() {
             PayeeRefusal::MalformedWord,
         ),
     ];
-    for (name, mutate, want) in cases {
+    let tl = t;
+    let live_cases: Vec<(&str, Mutation, PayeeRefusal)> = vec![
+        (
+            "status none",
+            Box::new(move |s| put(s, SBT, l::sbt_status_slot(&tl), [0u8; 32])),
+            PayeeRefusal::TokenNotLive,
+        ),
+        (
+            "suspended",
+            Box::new(move |s| put(s, SBT, l::sbt_status_slot(&tl), l::slot_word(2))),
+            PayeeRefusal::TokenNotLive,
+        ),
+        (
+            "lapsed",
+            Box::new(move |s| put(s, SBT, l::sbt_status_slot(&tl), l::slot_word(3))),
+            PayeeRefusal::TokenNotLive,
+        ),
+        (
+            "no attestation checkpoint",
+            Box::new(move |s| put(s, SBT, l::sbt_until_slot(&tl), [0u8; 32])),
+            PayeeRefusal::TokenNotLive,
+        ),
+        (
+            "attestation expired (until == now)",
+            Box::new(move |s| {
+                let u = l::sbt_until_slot(&tl);
+                put(s, SBT, l::array_elem(&u, 1), until_word(NOW))
+            }),
+            PayeeRefusal::TokenNotLive,
+        ),
+        (
+            "only the latest checkpoint counts",
+            Box::new(move |s| {
+                let u = l::sbt_until_slot(&tl);
+                put(s, SBT, l::array_elem(&u, 0), until_word(u64::MAX >> 16));
+                put(s, SBT, l::array_elem(&u, 1), until_word(NOW - 1))
+            }),
+            PayeeRefusal::TokenNotLive,
+        ),
+    ];
+    for (name, mutate, want) in cases.into_iter().chain(live_cases) {
         let mut s = bound();
         mutate(&mut s);
         assert_eq!(resolve(&s), Err(want), "{name}");
@@ -202,8 +270,19 @@ fn every_missing_link_is_a_refusal() {
 
 #[test]
 fn a_read_fault_is_passed_through_never_a_refusal() {
-    let r = resolve_operator_owner(&V2, &KEY, |_, _| -> Result<Option<[u8; 32]>, &str> {
+    let r = resolve_operator_owner(&V2, &KEY, NOW, |_, _| -> Result<Option<[u8; 32]>, &str> {
         Err("store down")
     });
     assert_eq!(r, Err("store down"));
+}
+
+#[test]
+fn liveness_is_judged_at_the_paying_blocks_time() {
+    let s = bound();
+    assert_eq!(
+        resolve_at(&s, UNTIL - 1),
+        Ok(OWNER),
+        "attested: now < attestedUntil"
+    );
+    assert_eq!(resolve_at(&s, UNTIL), Err(PayeeRefusal::TokenNotLive));
 }
