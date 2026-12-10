@@ -170,6 +170,18 @@ fn settle(
         .map(|_| ())
 }
 
+/// The emission clock is the median of the last `window` accepting-block timestamps (all at
+/// the beta start before the first block), so it moves, and something is released, only once
+/// more than half the window holds newer timestamps. Settle heights `from..=to`.
+fn settle_range(e: &Executor, from: u64, to: u64, coinbase: [u8; 20]) {
+    for h in from..=to {
+        settle(e, h, coinbase, vec![]).expect("not a block rejection");
+    }
+}
+
+/// Past the first half window: releases have started.
+const WARM: u64 = 8;
+
 fn slot_value(e: &Executor, n: u64) -> u128 {
     e.state_db()
         .get_storage(&Address(POOL), &ts::slot_key(n))
@@ -216,7 +228,7 @@ fn the_operator_owner_is_paid_and_is_the_capped_identity() {
     install();
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
-    settle(&e, 1, OWNER, vec![]).expect("settles");
+    settle_range(&e, 1, WARM, OWNER);
     let paid = balance(&e, OWNER);
     assert!(paid > 0, "the operator owner was paid");
     assert_eq!(slot_value(&e, slot::PAID_OUT), paid);
@@ -238,7 +250,7 @@ fn a_proposer_without_a_v2_key_is_not_paid() {
     let _u = Uninstall;
     install();
     let e = genesis();
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "unknown key");
 }
 
@@ -249,7 +261,7 @@ fn an_institution_group_key_is_not_paid() {
     install();
     let e = genesis();
     bind_institution_key(&e, KEY);
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "institution key");
 }
 
@@ -261,7 +273,7 @@ fn a_key_set_that_is_not_live_is_not_paid() {
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
     unbind(&e, TOKEN);
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "unbound key set");
 }
 
@@ -273,7 +285,7 @@ fn a_rotated_out_key_is_not_paid() {
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
     rotate(&e, TOKEN, [0x51; 32]);
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "rotated key");
 }
 
@@ -285,7 +297,7 @@ fn a_token_without_an_owner_is_not_paid() {
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
     clear_owner(&e, TOKEN);
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "no owner");
 }
 
@@ -296,7 +308,7 @@ fn an_owner_without_code_is_not_paid() {
     install();
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, EOA);
-    settle(&e, 1, EOA, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, EOA);
     assert_unpaid(&e, "codeless owner");
 }
 
@@ -309,7 +321,7 @@ fn a_coinbase_other_than_the_operator_owner_is_not_paid() {
     install();
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
-    settle(&e, 1, OTHER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OTHER);
     assert_unpaid(&e, "coinbase != owner");
 }
 
@@ -321,7 +333,7 @@ fn an_unsealed_registry_pays_no_one() {
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
     common::unseal(&e);
-    settle(&e, 1, OWNER, vec![]).expect("not a block rejection");
+    settle_range(&e, 1, WARM, OWNER);
     assert_unpaid(&e, "unsealed registry");
 }
 
@@ -362,8 +374,11 @@ fn the_payee_is_read_at_the_parent_state_unseal_in_block() {
     let e = genesis();
     bind_operator(&e, KEY, TOKEN, OWNER);
     // isSealed := 0 (PUSH1 0 PUSH1 3 SSTORE STOP).
+    settle_range(&e, 1, WARM, OWNER);
+    let before = balance(&e, OWNER);
+    assert!(before > 0, "releases have started (non-vacuous)");
     let tx = registry_call(vec![0x60, 0x00, 0x60, 0x03, 0x55, 0x00], &e);
-    settle(&e, 1, OWNER, vec![tx]).expect("settles");
+    settle(&e, WARM + 1, OWNER, vec![tx]).expect("settles");
     let sealed = e
         .state_db()
         .get_storage(&Address(V2), &ts::v2_layout::slot_word(3))
@@ -372,7 +387,18 @@ fn the_payee_is_read_at_the_parent_state_unseal_in_block() {
         sealed.iter().all(|b| *b == 0),
         "the transaction ran and unsealed"
     );
-    assert!(balance(&e, OWNER) > 0, "paid: resolved at the parent state");
+    assert!(
+        balance(&e, OWNER) > before,
+        "paid in the unsealing block: resolved at the parent state"
+    );
+    settle(&e, WARM + 2, OWNER, vec![]).expect("settles");
+    let after = balance(&e, OWNER);
+    settle(&e, WARM + 3, OWNER, vec![]).expect("settles");
+    assert_eq!(
+        balance(&e, OWNER),
+        after,
+        "unsealed from then on: no payout"
+    );
 }
 
 /// ... and one that seals it does not pay in that block, only from the next.
@@ -388,14 +414,20 @@ fn the_payee_is_read_at_the_parent_state_seal_in_block() {
     let mut code = vec![0x74, 0x01];
     code.extend_from_slice(&[0u8; 20]);
     code.extend_from_slice(&[0x60, 0x03, 0x55, 0x00]);
+    settle_range(&e, 1, WARM, OWNER);
+    assert_eq!(balance(&e, OWNER), 0, "unsealed: never paid");
+    assert!(
+        slot_value(&e, slot::FORFEITED) > 0,
+        "releases have started (non-vacuous)"
+    );
     let tx = registry_call(code, &e);
-    settle(&e, 1, OWNER, vec![tx]).expect("settles");
+    settle(&e, WARM + 1, OWNER, vec![tx]).expect("settles");
     assert_eq!(
         balance(&e, OWNER),
         0,
         "not paid: the parent registry was unsealed"
     );
-    settle(&e, 2, OWNER, vec![]).expect("settles");
+    settle(&e, WARM + 2, OWNER, vec![]).expect("settles");
     assert!(
         balance(&e, OWNER) > 0,
         "paid once the parent state is sealed"
