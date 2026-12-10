@@ -49,6 +49,33 @@ pub const REWARD_SNAPSHOT_RETENTION_EPOCHS: u64 =
     crate::canonical_apply::MAX_REORG_DEPTH.div_ceil(EPOCH) + 2;
 const _: () = assert!(REWARD_SNAPSHOT_RETENTION_EPOCHS >= 8);
 
+/// TOK1B clock-time vote epochs (chain#548 option B, `citrate_consensus::clock_epoch`):
+/// the node's label length and the economics the block-0 contracts compile in are one
+/// system, checked here at compile time against the generated constants
+/// (`economics/salt-economics.toml`).
+///
+/// Evidence for a vote labelled hour `L` is accepted by ValidatorRegistryV2 until
+/// `(L + 1) * EPOCH + W` (chain time). A token's weighted votes are labelled with the hour
+/// of a snapshot block stamped before the block that finalizes its exit (`T < T_exit`,
+/// chain time strictly increases along the chain), so that evidence expires before
+/// `T_exit + EPOCH + W`; NodeGrantPool unlocks its self-stake at `T_exit + U`. `U > W + EPOCH`
+/// keeps every such equivocation slashable for as long as its evidence is accepted
+/// (TLA+ `specs/tla/tok1b/ClockEpochEvidence.tla`, its `_unbond` negative).
+/// Assumption, owned by the TOK1B snapshot source (C2-2): a snapshot taken after a token's
+/// exit finalized gives it no weight.
+pub mod clock_epoch_invariants {
+    use citrate_consensus::clock_epoch::VOTE_EPOCH_SECONDS;
+    use citrate_economics::generated as g;
+
+    /// The label length bound into votes is the registry's COMMITTEE_EPOCH_SECONDS.
+    const _: () = assert!(g::COMMITTEE_EPOCH_SECONDS == VOTE_EPOCH_SECONDS as u128);
+    /// Self-stake stays locked past the latest evidence expiry of any weighted vote.
+    const _: () = assert!(
+        g::GRANT_POOL_UNBONDING_SECONDS
+            > g::COMMITTEE_EVIDENCE_WINDOW_SECONDS.saturating_add(g::COMMITTEE_EPOCH_SECONDS)
+    );
+}
+
 /// If `height` is the snapshot block S(E) = E*EPOCH - SNAPSHOT_LAG for some epoch E >= 1,
 /// return that epoch E. Otherwise None. This is the trigger predicate for a resync.
 pub fn snapshot_epoch_at(height: u64) -> Option<u64> {
@@ -230,7 +257,18 @@ impl RegistrySync {
     ///
     /// `snapshot_height` is used only for the view's block context; the STATE read is the
     /// executor's current state.
-    pub async fn sync_for_snapshot(&self, snapshot_height: u64) -> Result<usize, String> {
+    ///
+    /// `snapshot_ts` is the header timestamp of the applied block S(E) (TOK1B clock-time
+    /// vote epochs, `citrate_consensus::clock_epoch`). It is recorded with the set and in
+    /// the durable snapshot; `None` (the caller has no block, e.g. a boot recompute whose
+    /// canonical index misses S(E)) records the set untimed, which every non-TOK1B rule
+    /// accepts and which yields no vote label on TOK1B (fail closed). Data source: the
+    /// block the caller just applied.
+    pub async fn sync_for_snapshot(
+        &self,
+        snapshot_height: u64,
+        snapshot_ts: Option<u64>,
+    ) -> Result<usize, String> {
         let active_ret = self
             .view_call(active_set_selector().to_vec(), snapshot_height)
             .await?;
@@ -251,7 +289,7 @@ impl RegistrySync {
         // re-deriving it from a possibly-mutated mid-epoch tip. Non-fatal on failure
         // (the in-memory sync already succeeded); a boot with no durable snapshot
         // falls back to a live recompute.
-        let blob = encode_reward_snapshot(&policy, &entries, min_stake);
+        let blob = encode_reward_snapshot_timed(&policy, &entries, min_stake, snapshot_ts);
         if let Err(e) = self.storage.blocks.put_reward_snapshot(&blob) {
             tracing::warn!(
                 "VALIDATOR-S1: materialized epoch-{} snapshot but failed to persist it durably: {}",
@@ -292,10 +330,54 @@ impl RegistrySync {
         let n = mapped.len();
         // PSET-EPOCH: also keyed by S(E), so admission judges blocks of this
         // epoch against this set even after the node moves to a later epoch.
-        self.selector
-            .sync_active_set_at(policy.snapshot_height, mapped, min_stake)
+        self.install_set(policy.snapshot_height, snapshot_ts, mapped, min_stake)
             .await;
         Ok(n)
+    }
+
+    /// Install a snapshot set as the current set and in the per-epoch history, with the
+    /// snapshot block's time when known.
+    async fn install_set(
+        &self,
+        snapshot_height: u64,
+        snapshot_ts: Option<u64>,
+        mapped: Vec<(PublicKey, u128)>,
+        min_stake: u128,
+    ) {
+        match snapshot_ts {
+            Some(ts) => {
+                self.selector
+                    .sync_active_set_at_time(snapshot_height, ts, mapped, min_stake)
+                    .await
+            }
+            None => {
+                self.selector
+                    .sync_active_set_at(snapshot_height, mapped, min_stake)
+                    .await
+            }
+        }
+    }
+
+    /// The header timestamp of the block at `height` on this node's applied chain, from
+    /// the canonical height index (boot-time recompute only; the live paths pass the
+    /// applied block's own timestamp). `None` when the index or the block is missing.
+    fn canonical_block_timestamp(&self, height: u64) -> Option<u64> {
+        let hash = match self.storage.blocks.get_canonical_block_by_height(height) {
+            Ok(Some(h)) => h,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("TOK1B clock epoch: canonical index at {height} unreadable ({e})");
+                return None;
+            }
+        };
+        match self.storage.blocks.get_block(&hash) {
+            Ok(Some(b)) if b.header.height == height => Some(b.header.timestamp),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("TOK1B clock epoch: block {hash} at {height} unreadable ({e})");
+                None
+            }
+        }
     }
 
     /// VALIDATOR-S1 §R' (reorg in-loop): re-materialize ONLY the reward-policy half
@@ -473,6 +555,7 @@ impl RegistrySync {
         match self.storage.blocks.get_reward_snapshot() {
             Ok(Some(blob)) => {
                 let (policy, entries, min_stake) = decode_reward_snapshot(&blob)?;
+                let snap_ts = decode_snapshot_time(&blob)?;
                 let n = entries.len();
                 let epoch = policy.epoch;
                 let snap_h = policy.snapshot_height;
@@ -482,9 +565,7 @@ impl RegistrySync {
                     .map(|(pk, stake)| (PublicKey::new(pk), stake))
                     .collect();
                 let older = self.seed_older_proposer_sets(snap_h).await;
-                self.selector
-                    .sync_active_set_at(snap_h, mapped, min_stake)
-                    .await;
+                self.install_set(snap_h, snap_ts, mapped, min_stake).await;
                 return Ok(format!(
                     "durable epoch-{epoch} snapshot (S={snap_h}, {n} validators) reloaded, \
                      plus {older} earlier epoch set(s)"
@@ -499,7 +580,8 @@ impl RegistrySync {
         // Fallback: recompute from the persisted state at the greatest S(E) <= H.
         match greatest_snapshot_at(applied_height) {
             Some(s_e) => {
-                let n = self.sync_for_snapshot(s_e).await?;
+                let ts = self.canonical_block_timestamp(s_e);
+                let n = self.sync_for_snapshot(s_e, ts).await?;
                 Ok(format!(
                     "no durable snapshot; recomputed policy+selector from persisted state at S={s_e} ({n} validators)"
                 ))
@@ -541,7 +623,15 @@ impl RegistrySync {
                         .into_iter()
                         .map(|(pk, stake)| (PublicKey::new(pk), stake))
                         .collect();
-                    self.selector.record_snapshot(s_e, &mapped, min_stake).await;
+                    // An undecodable time trailer leaves the row untimed (no TOK1B label
+                    // for that epoch), never a guessed time.
+                    let ts = decode_snapshot_time(&blob).unwrap_or_else(|e| {
+                        tracing::warn!("PSET-EPOCH: snapshot S({s_e}) time trailer refused ({e})");
+                        None
+                    });
+                    self.selector
+                        .record_snapshot_at_time(s_e, ts, &mapped, min_stake)
+                        .await;
                     loaded = loaded.saturating_add(1);
                 }
                 Ok(_) => {}
@@ -668,6 +758,64 @@ pub(crate) fn encode_reward_snapshot(
         buf.extend_from_slice(&staker);
     }
     buf
+}
+
+/// TOK1B clock epochs: tag of the optional trailer that carries the timestamp of the
+/// snapshot block S(E) (`[tag u8 = 0x01][timestamp u64 BE]`, 9 bytes after the validator
+/// array). The trailer only appends: the v2 layout before it is unchanged, so an older
+/// binary (whose decoder reads the counted validator array and ignores what follows)
+/// still rehydrates the policy and set from a timed blob, and a blob without a trailer
+/// decodes with no time. No version bump: a bump would make every older blob and binary
+/// refuse the other, for a field only TOK1B reads.
+const SNAPSHOT_TIME_TAG: u8 = 0x01;
+const SNAPSHOT_TIME_TRAILER_LEN: usize = 9;
+
+/// [`encode_reward_snapshot`] plus, when `snapshot_ts` is known, the snapshot-time
+/// trailer (see [`SNAPSHOT_TIME_TAG`]).
+pub(crate) fn encode_reward_snapshot_timed(
+    policy: &citrate_execution::block_rewards::EpochRewardPolicy,
+    entries: &[([u8; 32], u128)],
+    min_stake: u128,
+    snapshot_ts: Option<u64>,
+) -> Vec<u8> {
+    let mut buf = encode_reward_snapshot(policy, entries, min_stake);
+    if let Some(ts) = snapshot_ts {
+        buf.push(SNAPSHOT_TIME_TAG);
+        buf.extend_from_slice(&ts.to_be_bytes());
+    }
+    buf
+}
+
+/// The snapshot block's timestamp carried by a reward-snapshot blob: `Ok(None)` when the
+/// blob ends at its validator array (written untimed, or by an older binary), `Ok(Some)`
+/// for a well-formed trailer, `Err` for anything else after the array (unknown tag,
+/// truncated or overlong trailer) and for a blob [`decode_reward_snapshot`] refuses.
+pub(crate) fn decode_snapshot_time(buf: &[u8]) -> Result<Option<u64>, String> {
+    let (_policy, entries, _min_stake) = decode_reward_snapshot(buf)?;
+    let end = entries
+        .len()
+        .checked_mul(68)
+        .and_then(|n| n.checked_add(REWARD_SNAPSHOT_HEADER_LEN))
+        .ok_or("snapshot size overflow")?;
+    let trailer = buf
+        .get(end..)
+        .ok_or("reward snapshot shorter than its array")?;
+    match trailer {
+        [] => Ok(None),
+        [tag, rest @ ..]
+            if *tag == SNAPSHOT_TIME_TAG && trailer.len() == SNAPSHOT_TIME_TRAILER_LEN =>
+        {
+            let ts: [u8; 8] = rest
+                .try_into()
+                .map_err(|_| "snapshot time trailer malformed".to_string())?;
+            Ok(Some(u64::from_be_bytes(ts)))
+        }
+        _ => Err(format!(
+            "unknown reward snapshot trailer ({} bytes, tag {:?})",
+            trailer.len(),
+            trailer.first()
+        )),
+    }
 }
 
 /// Bounds-checked forward reader over a reward-snapshot blob.
@@ -1436,5 +1584,123 @@ mod tests {
             ),
             "y is not eligible in epoch 3"
         );
+    }
+    /// TOK1B clock epochs (chain#548 option B): the durable snapshot carries the timestamp
+    /// of block S(E) as an optional trailer, so a restarted node derives the same vote
+    /// label as a node that stayed up. Old blobs (no trailer) decode with no time; any
+    /// other trailer is refused, never guessed.
+    #[test]
+    fn snapshot_time_trailer_round_trips_and_untimed_blobs_have_none() {
+        use citrate_execution::block_rewards::EpochRewardPolicy;
+        let policy = EpochRewardPolicy {
+            epoch: 2,
+            snapshot_height: 1800,
+            activation_height: 800,
+            registry: [0x99u8; 20],
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: 2500,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let entries = [([0xA1u8; 32], 32u128)];
+        let ts = 1_796_111_999u64;
+        let timed = encode_reward_snapshot_timed(&policy, &entries, 32, Some(ts));
+        let untimed = encode_reward_snapshot(&policy, &entries, 32);
+        assert_eq!(
+            timed.get(..untimed.len()),
+            Some(&untimed[..]),
+            "trailer only appends"
+        );
+        assert_eq!(decode_snapshot_time(&timed), Ok(Some(ts)));
+        assert_eq!(decode_snapshot_time(&untimed), Ok(None));
+        // The policy half decodes identically from both (an older binary reads it too).
+        let (p1, e1, m1) = decode_reward_snapshot(&timed).expect("timed decodes");
+        let (p2, e2, m2) = decode_reward_snapshot(&untimed).expect("untimed decodes");
+        assert_eq!((p1.snapshot_height, e1, m1), (p2.snapshot_height, e2, m2));
+        let mut bad = timed.clone();
+        if let Some(tag) = bad.get_mut(untimed.len()) {
+            *tag = 0x02;
+        }
+        assert!(decode_snapshot_time(&bad).is_err(), "unknown trailer tag");
+        let mut short = timed.clone();
+        short.pop();
+        assert!(decode_snapshot_time(&short).is_err(), "truncated trailer");
+    }
+
+    /// The restart path: `hydrate_on_boot` reloads each epoch's set WITH the time of its
+    /// snapshot block, latest and older epochs alike.
+    #[tokio::test]
+    async fn boot_rehydration_restores_snapshot_times() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = Arc::new(
+            citrate_storage::StorageManager::new(dir.path(), PruningConfig::default())
+                .expect("storage"),
+        );
+        let x = [0x11u8; 32];
+        let policy_at = |snapshot_height: u64| EpochRewardPolicy {
+            epoch: snapshot_epoch_at(snapshot_height).expect("boundary"),
+            snapshot_height,
+            activation_height: ACTIVATION,
+            registry: REG,
+            reward_minter: [0x50u8; 20],
+            priority_fee_share_bps: SHARE_BPS,
+            block_subsidy: U256::zero(),
+            staker_of: std::collections::HashMap::new(),
+        };
+        let (t2, t3) = (1_796_090_000u64, 1_796_093_700u64);
+        let s2 = encode_reward_snapshot_timed(&policy_at(1800), &[(x, 32)], 32, Some(t2));
+        let s3 = encode_reward_snapshot_timed(&policy_at(2800), &[(x, 32)], 32, Some(t3));
+        storage
+            .blocks
+            .put_reward_snapshot_at(1800, &s2)
+            .expect("put");
+        storage
+            .blocks
+            .put_reward_snapshot_at(2800, &s3)
+            .expect("put");
+        storage.blocks.put_reward_snapshot(&s3).expect("put latest");
+
+        let r = Arc::new(Executor::new(Arc::new(StateDB::new())));
+        let sel =
+            Arc::new(VrfProposerSelector::production().with_snapshot_schedule(EPOCH, SNAPSHOT_LAG));
+        let rs = RegistrySync::new(r, sel.clone(), REG, ACTIVATION, storage);
+        rs.hydrate_on_boot(2900).await.expect("hydrate");
+        assert_eq!(sel.snapshot_timestamp(2800).await, Some(t3));
+        assert_eq!(sel.snapshot_timestamp(1800).await, Some(t2));
+    }
+
+    /// The evidence window, the clock epoch and the unbonding time are one system: the
+    /// node's label length is the generated COMMITTEE_EPOCH_SECONDS the registry compiles
+    /// in, and self-stake stays locked past the latest expiry of evidence for any vote a
+    /// token cast with weight (see `clock_epoch_invariants`).
+    #[test]
+    fn clock_epoch_matches_the_economics_and_unbonding_outlasts_evidence() {
+        use citrate_consensus::clock_epoch::{evidence_accepted_until, vote_epoch_label};
+        use citrate_economics::generated as g;
+        assert_eq!(
+            u128::from(citrate_consensus::clock_epoch::VOTE_EPOCH_SECONDS),
+            g::COMMITTEE_EPOCH_SECONDS
+        );
+        let w = u64::try_from(g::COMMITTEE_EVIDENCE_WINDOW_SECONDS).expect("fits");
+        let u = u64::try_from(g::GRANT_POOL_UNBONDING_SECONDS).expect("fits");
+        // Worst case: the snapshot that last carried the token's weight is stamped one
+        // second before the block that finalizes its exit, at the start of an hour.
+        for exit_ts in [
+            1_796_083_201u64,
+            1_796_086_799,
+            1_796_086_800,
+            1_796_090_000,
+        ] {
+            for snapshot_ts in [exit_ts - 1, exit_ts - 3_600, exit_ts - 59] {
+                let until = evidence_accepted_until(vote_epoch_label(snapshot_ts), w);
+                let unlock = exit_ts + u;
+                assert!(
+                    unlock > until,
+                    "exit {exit_ts}, snapshot {snapshot_ts}: unlock {unlock} <= evidence until {until}"
+                );
+            }
+        }
+        // The margin on the TOK1B schedule: 21 d - 14 d - 1 h.
+        assert_eq!(u - w - 3_600, 7 * 86_400 - 3_600);
     }
 }
