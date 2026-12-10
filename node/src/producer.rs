@@ -10953,6 +10953,19 @@ mod producer_panic_breaker {
             "the transaction behind every pre-seal rejection must be evicted"
         );
         assert!(n.producer.panic_breaker.lock().is_quarantined(&bad));
+        assert!(
+            produced.len() >= 2,
+            "slots keep producing while the culprit is isolated ({} produced)",
+            produced.len()
+        );
+
+        // Production continues slot after slot once it is gone.
+        for _ in 0..3 {
+            match n.round().await {
+                RoundOutcome::Produced(hash) => produced.push(hash),
+                other => panic!("every following slot produces, got {other:?}"),
+            }
+        }
         let included: Vec<Hash> = produced
             .iter()
             .filter_map(|b| n.storage.blocks.get_block(b).ok().flatten())
@@ -10963,14 +10976,6 @@ mod producer_panic_breaker {
             "the other pending transaction is mined"
         );
         assert!(!included.contains(&bad));
-
-        // Production continues slot after slot once it is gone.
-        for _ in 0..3 {
-            assert!(
-                matches!(n.round().await, RoundOutcome::Produced(_)),
-                "every following slot produces"
-            );
-        }
     }
 
     async fn aborted_round_leaves_state_untouched(kind: TestFault) {
