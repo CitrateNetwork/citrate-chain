@@ -30,12 +30,27 @@ static CODE_ACCOUNT_TRANSFERS: AtomicBool = AtomicBool::new(false);
 
 /// Whether the rule applies to a node on `chain_id` whose block 0 is `genesis` (pure).
 /// No genesis loaded, or a genesis without an entry: `false`.
+/// A rehearsal TOK1B genesis this process registered (N1-4,
+/// `citrate_consensus::tok1b_hardening::register_rehearsal_genesis`) runs the rule too.
 pub fn rule_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
+    rule_for_genesis_with(
+        citrate_consensus::tok1b_hardening::registered_rehearsal().as_ref(),
+        chain_id,
+        genesis,
+    )
+}
+
+/// [`rule_for_genesis`] against the rehearsal `rehearsal` (pure).
+pub fn rule_for_genesis_with(
+    rehearsal: Option<&citrate_consensus::tok1b_hardening::RehearsalGenesis>,
+    chain_id: u64,
+    genesis: Option<&[u8; 32]>,
+) -> bool {
     genesis.is_some_and(|g| {
         TOK1B_EXEC_GENESES
             .iter()
             .any(|(c, h)| *c == chain_id && h == g)
-    })
+    }) || citrate_consensus::tok1b_hardening::rehearsal_in(rehearsal, chain_id, genesis).is_some()
 }
 
 /// Publish the rule for the genesis this node loaded, before any execution
@@ -76,5 +91,24 @@ mod tests {
             assert_ne!(*g, R1006_GENESIS);
             assert_ne!(*g, R1007_GENESIS);
         }
+    }
+
+    /// N1-4 (GENESIS-NODE): the TOK1B execution rule is on for a registered rehearsal TOK1B
+    /// genesis, for its own (chain id, hash) only.
+    #[test]
+    fn a_rehearsal_tok1b_genesis_runs_the_execution_rule() {
+        let r = citrate_consensus::tok1b_hardening::RehearsalGenesis {
+            chain_id: 40204,
+            genesis_hash: [0x5a; 32],
+            genesis_hash_recorder: [0x42; 20],
+            pq_account_factory: [0x43; 20],
+            entry_point: [0x44; 20],
+            membership_mint: [0x45; 20],
+        };
+        assert!(rule_for_genesis_with(Some(&r), 40204, Some(&[0x5a; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 40204, Some(&[0x5b; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 1337, Some(&[0x5a; 32])));
+        assert!(!rule_for_genesis_with(Some(&r), 40204, None));
+        assert!(!rule_for_genesis_with(None, 40204, Some(&[0x5a; 32])));
     }
 }
