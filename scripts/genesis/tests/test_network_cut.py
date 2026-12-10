@@ -38,9 +38,10 @@ def write_run(d: Path, **over):
                         "genesis_timestamp": 1796932056, "accounts": []}).encode()
     contracts = {"ValidatorRegistryV2": a(1), "MemberSBTv2": a(2), "EntryPoint": a(3), "PQAccountFactory": a(4),
                  "Treasury": a(5), "PQAccount": a(6), "AttestorRegistry": a(7), "ModelRegistry": a(8),
-                 "Paymaster": a(9)}
+                 "Paymaster": a(9), "GovernanceTimelock": a(0x0a)}
     holders = {f"producer:{i}": a(0x10 + i) for i in range(7)}
-    holders.update({"role:FLCoordinator": a(0x20), "role:FLCommitter": a(0x21), "role:InitialAttestor": a(0x22)})
+    holders.update({"role:FLCoordinator": a(0x20), "role:FLCommitter": a(0x21), "role:InitialAttestor": a(0x22),
+                    "role:Guardian": a(0x23)})
     tables = {"format": "tok1b-genesis-tables/1", "chain_id": 40204, "genesis_hash": G,
               "TOK1B_HARDENED_GENESES": [[40204, G]], "TOK1B_GENESIS_HASH_RECORDERS": [[40204, G, a(1)]],
               "TOK1B_MEMBERSHIP_MINT": a(2), "TOK1B_ENTRY_POINT": a(3),
@@ -110,6 +111,12 @@ class NetworkCut(unittest.TestCase):
         self.assertNotIn("aaStack", book)
         self.assertEqual(book["keepProfile"], "soak")
         self.assertNotIn("keepProfile", book["genesis"])
+        # Fields consumers read (REVIEWER-C4 item 2): rpcUrl, explorerUrl, precompiles, governance.
+        self.assertEqual(book["rpcUrl"], "https://rpc.citrate.ai")
+        self.assertEqual(book["explorerUrl"], "https://explorer.citrate.ai")
+        self.assertEqual(book["precompiles"]["StarkVerify"], "0x0000000000000000000000000000000000000131")
+        self.assertNotIn("InferenceProofVerify", book["precompiles"])
+        self.assertEqual(book["governance"], {"GOVERNANCE": a(0x0a), "GUARDIAN": a(0x23)})
         self.assertEqual(book["accounts"]["role:FLCoordinator"], a(0x20))
         self.assertIn('genesis_profile = "tok1b"', (self.root / nc.OUT_CONFIG).read_text())
         p = self.root / nc.OUT_CONSENSUS
@@ -172,12 +179,13 @@ class NetworkCut(unittest.TestCase):
     def test_refuses_a_book_that_disagrees_with_the_tables(self):
         self.refused(**{"book.json": json.dumps(book_doc({
             "ValidatorRegistryV2": a(0x19), "MemberSBTv2": a(2), "EntryPoint": a(3), "PQAccountFactory": a(4),
-            "PQAccount": a(6), "AttestorRegistry": a(7), "ModelRegistry": a(8), "Paymaster": a(9)})).encode()})
+            "PQAccount": a(6), "AttestorRegistry": a(7), "ModelRegistry": a(8), "Paymaster": a(9),
+            "GovernanceTimelock": a(0x0a)})).encode()})
 
     def test_refuses_a_book_core_would_not_take_as_a_tok1b_root_book(self):
         base = json.loads(json.dumps({"ValidatorRegistryV2": a(1), "MemberSBTv2": a(2), "EntryPoint": a(3),
                                       "PQAccountFactory": a(4), "PQAccount": a(6), "AttestorRegistry": a(7),
-                                      "ModelRegistry": a(8), "Paymaster": a(9)}))
+                                      "ModelRegistry": a(8), "Paymaster": a(9), "GovernanceTimelock": a(0x0a)}))
         cases = [
             book_doc(base, regenerator="scripts/addresses/emit_root_book.py"),
             book_doc(base, aaStack={"EntryPoint": a(3)}),
@@ -193,7 +201,8 @@ class NetworkCut(unittest.TestCase):
 
     def test_refuses_holders_whose_producers_are_not_the_coinbases(self):
         h = {f"producer:{i}": a(0x30 + i) for i in range(7)}
-        h.update({"role:FLCoordinator": a(0x20), "role:FLCommitter": a(0x21), "role:InitialAttestor": a(0x22)})
+        h.update({"role:FLCoordinator": a(0x20), "role:FLCommitter": a(0x21), "role:InitialAttestor": a(0x22),
+              "role:Guardian": a(0x23)})
         self.refused(**{"holders-out.json": json.dumps(h).encode()})
 
     def test_refuses_a_missing_prior_and_a_bad_boot_node(self):

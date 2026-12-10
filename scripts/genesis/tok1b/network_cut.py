@@ -21,8 +21,9 @@ then the FINGERPRINT re-declare (clean clone, host 2) and review of a value-only
                                (`citrate genesis prior-snapshot`), in file-name order
     bootnodes.txt              (optional) the soak boot list, one `noise_<key>@host:port` per line;
                                default: the r1007 fleet's boot1-3 + rpc (Noise keys survive a reroll)
-    LABEL                      (optional) one line naming the run, e.g. `final 2026-12-16T18:00Z`;
-                               a run whose label starts with `REHEARSAL` is a placeholder
+    LABEL                      one line naming the run. ONLY a label starting with `FINAL ` (e.g.
+                               `FINAL 2026-12-16T18:00Z: gf.sh final host 1, host-2 MATCH`) makes a
+                               final cut; no LABEL, or any other label, is a PLACEHOLDER (fail closed)
 
 What it writes (all generated; never edit by hand):
     core/consensus/src/tok1b_cut.rs          the genesis values every compiled table reads
@@ -43,6 +44,7 @@ on chain 40204, or a malformed address/hash. Deterministic: no clock, no network
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
@@ -62,6 +64,39 @@ OUT_CONSENSUS = "core/consensus/src/tok1b_cut.rs"
 OUT_ECONOMICS = "core/economics/src/tok1b_cut.rs"
 ASSETS = "core/economics/assets/tok1b"
 OUT_BOOK = "contracts/addresses/40204.json"
+FINAL_LABEL_PREFIX = "FINAL "
+# Root-book fields consumers read (check_address_code.py rpcUrl; explorer links; core#1680's TOK1B
+# book carries rpcUrl/explorerUrl too). Same hosts as r1007: the soak takes them over at the cut
+# (runbook E5 confirms rpc.citrate.ai answers chain 40204 with the new block 0).
+RPC_URL = "https://rpc.citrate.ai"
+EXPLORER_URL = "https://explorer.citrate.ai"
+# The precompiles a TOK1B node serves (core/execution/src/precompiles/mod.rs): r1007's set, minus
+# 0x0108 InferenceProofVerify (TOK1B_RETIRED_PRECOMPILE_ADDRESSES; 0x0130 was never in the book),
+# plus the post-quantum pair PQ_PRECOMPILE_ADDRESSES (0x0123 ML-DSA-65 verify, 0x0131 STARK verify).
+TOK1B_PRECOMPILES = {
+    "ModelDeploy": "0x0000000000000000000000000000000000000100",
+    "ModelInference": "0x0000000000000000000000000000000000000101",
+    "BatchInference": "0x0000000000000000000000000000000000000102",
+    "ModelMetadata": "0x0000000000000000000000000000000000000103",
+    "ModelBenchmark": "0x0000000000000000000000000000000000000105",
+    "ModelEncryption": "0x0000000000000000000000000000000000000106",
+    "TensorCommit": "0x0000000000000000000000000000000000000107",
+    "MerkleVerifyTensor": "0x0000000000000000000000000000000000000109",
+    "TensorMatmulQ16": "0x000000000000000000000000000000000000010a",
+    "TensorDotQ16": "0x000000000000000000000000000000000000010b",
+    "TensorSoftmaxQ16": "0x000000000000000000000000000000000000010c",
+    "TensorReluQ16": "0x000000000000000000000000000000000000010d",
+    "TensorLinearQ16": "0x000000000000000000000000000000000000010e",
+    "TensorTransposeQ16": "0x000000000000000000000000000000000000010f",
+    "BelnapAggregate": "0x0000000000000000000000000000000000000110",
+    "RoutingInference": "0x0000000000000000000000000000000000000111",
+    "Ed25519Verify": "0x0000000000000000000000000000000000000120",
+    "Mldsa65Verify": "0x0000000000000000000000000000000000000123",
+    "StarkVerify": "0x0000000000000000000000000000000000000131",
+    "X402Eip712Verify": "0x0000000000000000000000000000000000000200",
+    "X402TransferAuthVerify": "0x0000000000000000000000000000000000000201",
+    "X402BatchPaymentVerify": "0x0000000000000000000000000000000000000202",
+}
 # The marker core (sync-addresses.py, network-profile.py, addresses.rs; core#1680) recognises a TOK1B
 # block-0 root book by: the regenerator DeployTok1bGenesis.s.sol writes into its book.
 TOK1B_REGENERATOR = "contracts/script/DeployTok1bGenesis.s.sol"
@@ -129,11 +164,12 @@ class Run:
             raise CutError(f"{final}: no prior-*.json (the builder needs every earlier-genesis snapshot)")
         self.prior_raw = {p.name: p.read_bytes() for p in self.priors}
         label = final / "LABEL"
-        self.label = label.read_text().strip() if label.is_file() else f"run in {final.name}"
+        self.label = label.read_text().strip() if label.is_file() else f"no LABEL: run in {final.name}"
         self.extra = {n: (final / n).read_bytes() for n in ("LABEL", "bootnodes.txt") if (final / n).is_file()}
         if not self.label or "\n" in self.label or '"' in self.label or "\\" in self.label:
             raise CutError("LABEL: one line, no quotes or backslashes")
-        self.placeholder = self.label.upper().startswith("REHEARSAL")
+        # Fail closed: only a label that positively says FINAL makes a final cut (REVIEWER-C4).
+        self.placeholder = not (label.is_file() and self.label.startswith(FINAL_LABEL_PREFIX))
         self._read_builder()
         self._read_alloc()
         self._read_book()
@@ -220,6 +256,8 @@ class Run:
         missing = [n for n in CORE_TOK1B_REQUIRED if n not in self.contracts]
         if missing:
             raise CutError(f"book.json: lacks what core reads from a TOK1B root book: {missing}")
+        if "GovernanceTimelock" not in self.contracts:
+            raise CutError("book.json: no GovernanceTimelock (the root book's governance.GOVERNANCE)")
         paymasters = [n for n in self.contracts if "paymaster" in n.lower()]
         if len(paymasters) != 1:
             raise CutError(f"book.json: exactly one *Paymaster* contract is required, found {paymasters}")
@@ -232,7 +270,7 @@ class Run:
         for i, cb in enumerate(self.coinbases):
             if self.holders.get(f"producer:{i}") != cb:
                 raise CutError(f"holders-out.json: producer:{i} is not the TABLES coinbase")
-        for role in ("role:FLCoordinator", "role:FLCommitter", "role:InitialAttestor"):
+        for role in ("role:FLCoordinator", "role:FLCommitter", "role:InitialAttestor", "role:Guardian"):
             if role not in self.holders:
                 raise CutError(f"holders-out.json: no {role}")
 
@@ -386,8 +424,11 @@ def render_book(r: Run) -> str:
     book = {
         "chainId": CHAIN_ID,
         "chainName": "Citrate Network",
+        "rpcUrl": RPC_URL,
+        "explorerUrl": EXPLORER_URL,
         "genesisHash": r.genesis,
         "genesisTimestamp": r.timestamp,
+        "deployedAt": datetime.datetime.fromtimestamp(r.timestamp, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "deployer": r.deployer,
         "regenerator": TOK1B_REGENERATOR,
         "generator": "scripts/genesis/tok1b/network_cut.py",
@@ -401,6 +442,10 @@ def render_book(r: Run) -> str:
         "placeholder": r.placeholder,
         "contracts": dict(sorted(r.contracts.items())),
         "genesis": dict(sorted(r.genesis_addrs.items())),
+        "precompiles": dict(TOK1B_PRECOMPILES),
+        # The governance timelock (book GovernanceTimelock) and the guardian authority (the
+        # role:Guardian PQAccount holder), the r1007 root book's two governance keys.
+        "governance": {"GOVERNANCE": r.contracts["GovernanceTimelock"], "GUARDIAN": r.holders["role:Guardian"]},
         "keepProfile": r.keep_profile,
         "accounts": dict(sorted(r.holders.items())),
         "emissionPoolHolder": EMISSION_POOL,

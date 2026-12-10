@@ -63,6 +63,24 @@ class Tok1bRootBook(unittest.TestCase):
         self.assertEqual(len(paymasters), 1, paymasters)
         self.assertEqual([n for n in R1007_ONLY if n in b["contracts"]], [])
 
+    def test_keeps_the_fields_consumers_read(self):
+        b = self.book
+        self.assertTrue(b["rpcUrl"].startswith("https://"))
+        self.assertTrue(b["explorerUrl"].startswith("https://"))
+        self.assertEqual(b["governance"]["GOVERNANCE"], b["contracts"]["GovernanceTimelock"])
+        self.assertEqual(b["governance"]["GUARDIAN"], b["accounts"]["role:Guardian"])
+        # The TOK1B precompile set: r1007's minus the retired pairing verifier 0x0108, plus the
+        # post-quantum pair 0x0123 / 0x0131 (core/execution/src/precompiles/mod.rs).
+        r1007 = json.loads((ROOT / "contracts/addresses/r1007/40204.root.json").read_text())["precompiles"]
+        want = {k: v for k, v in r1007.items() if int(v, 16) != 0x108}
+        want["Mldsa65Verify"] = "0x" + "00" * 18 + "0123"
+        want["StarkVerify"] = "0x" + "00" * 18 + "0131"
+        self.assertEqual(b["precompiles"], want)
+        src = (ROOT / "core/execution/src/precompiles/mod.rs").read_text()
+        self.assertIn("verify::addresses::INFERENCE_PROOF_VERIFY, // 0x0108", src)
+        self.assertIn("mldsa65::MLDSA65_VERIFY,    // 0x0123", src)
+        self.assertIn("stark_verify::STARK_VERIFY, // 0x0131", src)
+
     def test_names_the_compiled_tok1b_genesis(self):
         self.assertEqual(self.book["genesisHash"], compiled_genesis())
 
