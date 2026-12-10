@@ -102,7 +102,99 @@ pub fn take_from_db(
     expect_genesis: &[u8; 32],
     pending_docs: &[String],
 ) -> Result<SnapshotReport> {
-    bail!("prior-snapshot: not wired yet (B-3 red)")
+    let blocks = BlockStore::new(db.clone());
+    let state = StateStore::new(db);
+
+    let genesis = blocks
+        .get_block_by_height(0)?
+        .ok_or_else(|| anyhow!("the data dir has no block 0: not a node data dir"))?;
+    if genesis.as_bytes() != expect_genesis {
+        bail!(
+            "the data dir's block 0 is {}, not the expected genesis {}: wrong data dir",
+            hex0x(genesis.as_bytes()),
+            hex0x(expect_genesis)
+        );
+    }
+
+    let (head_hash, head_height) = match blocks.get_applied_tip()? {
+        Some((hash, height)) => {
+            let header = blocks
+                .get_header(&hash)?
+                .ok_or_else(|| anyhow!("the applied tip {hash} has no stored header"))?;
+            if header.height != height {
+                bail!(
+                    "the applied tip {hash} records height {height}, its header says {}",
+                    header.height
+                );
+            }
+            (hash, height)
+        }
+        // A data dir that never executed past block 0: its state is block 0's.
+        None if blocks.get_latest_height()? == 0 => (genesis, 0),
+        None => bail!(
+            "the data dir holds blocks above 0 but no applied tip, so its state is not tied \
+             to a head; take the snapshot from a node that executed its chain"
+        ),
+    };
+
+    // The state-dump shape `nonce_floor::from_state_dump` reads (address order, code only
+    // where the account has code), so the has-code rule stays the one in nonce_floor.
+    let mut by_addr: BTreeMap<[u8; 20], Value> = BTreeMap::new();
+    for (address, account) in state.get_all_accounts()? {
+        let mut o = serde_json::Map::new();
+        o.insert("address".into(), json!(hex0x(&address.0)));
+        o.insert("nonce".into(), json!(account.nonce));
+        if let Some(code) = state.get_code(&account.code_hash)? {
+            if !code.is_empty() {
+                o.insert("code".into(), json!(hex0x(&code)));
+            }
+        }
+        if by_addr.insert(address.0, Value::Object(o)).is_some() {
+            bail!("address {} is stored twice", hex0x(&address.0));
+        }
+    }
+    let dump = json!({
+        "format": "citrate-state-dump-v1",
+        "accounts": by_addr.into_values().collect::<Vec<_>>(),
+    });
+    let chain_id = nonce_floor::floored_chain_id()?;
+    let snapshot = nonce_floor::from_state_dump(
+        &dump.to_string(),
+        chain_id,
+        &hex0x(genesis.as_bytes()),
+        head_height,
+        &hex0x(head_hash.as_bytes()),
+    )?;
+
+    let pending = pending_senders(pending_docs)?;
+    let pending_senders = pending.len();
+    let mut snapshot = nonce_floor::with_pending_senders(snapshot, pending)?;
+
+    let before = snapshot.accounts.len();
+    citrate_economics::tok1b::exclude_legacy_membership_stake(&mut snapshot)
+        .map_err(|e| anyhow!("{e}"))?;
+    let legacy_excluded = before.saturating_sub(snapshot.accounts.len());
+
+    // The builder's own acceptance check on the file it will read.
+    nonce_floor::compute_nonce_floors(
+        chain_id,
+        std::slice::from_ref(&snapshot),
+        nonce_floor::default_margin()?,
+    )?;
+
+    let json = render(&snapshot)?;
+    let sha256 = hex::encode(Sha256::digest(json.as_bytes()));
+    let contracts = snapshot.accounts.iter().filter(|a| a.has_code).count();
+    let codeless = snapshot.accounts.len().saturating_sub(contracts);
+    Ok(SnapshotReport {
+        snapshot,
+        json,
+        sha256,
+        codeless,
+        contracts,
+        pending_senders,
+        legacy_excluded,
+    })
 }
 
 /// The file bytes: canonical pretty JSON (the field order of [`PriorChainSnapshot`]) and a
@@ -136,7 +228,62 @@ struct MempoolTx {
 /// exactly that many; anything else is refused (a partial dump would leave a pooled sender
 /// unfloored).
 pub fn pending_senders(docs: &[String]) -> Result<Vec<PriorAccount>> {
-    bail!("prior-snapshot: mempool dumps not read yet (B-3 red)")
+    let mut next: BTreeMap<[u8; 20], u64> = BTreeMap::new();
+    for (i, doc) in docs.iter().enumerate() {
+        let v: Value =
+            serde_json::from_str(doc).with_context(|| format!("mempool dump {i}: not JSON"))?;
+        let pages: Vec<Value> = match v {
+            Value::Array(items) => items,
+            other => vec![other],
+        };
+        let mut total: Option<usize> = None;
+        let mut hashes: BTreeSet<String> = BTreeSet::new();
+        for page in pages {
+            let page = match page {
+                Value::Object(mut m) if m.contains_key("result") => {
+                    m.remove("result").unwrap_or(Value::Null)
+                }
+                other => other,
+            };
+            let page: MempoolPage = serde_json::from_value(page).with_context(|| {
+                format!("mempool dump {i}: not a citrate_getMempoolSnapshot result")
+            })?;
+            match total {
+                Some(t) if t != page.total_transactions => bail!(
+                    "mempool dump {i}: pages report {t} and {} transactions: not one dump",
+                    page.total_transactions
+                ),
+                _ => total = Some(page.total_transactions),
+            }
+            for tx in page.pending {
+                let hash = tx.hash.to_ascii_lowercase();
+                let addr = parse_address(&tx.from)
+                    .with_context(|| format!("mempool dump {i}: transaction {hash}"))?;
+                let pending_next = tx.nonce.checked_add(1).ok_or_else(|| {
+                    anyhow!("mempool dump {i}: transaction {hash}: nonce overflows")
+                })?;
+                let e = next.entry(addr).or_insert(0);
+                *e = (*e).max(pending_next);
+                hashes.insert(hash);
+            }
+        }
+        let total = total.unwrap_or(0);
+        if hashes.len() != total {
+            bail!(
+                "mempool dump {i}: {} distinct transactions across its pages, but the pool held \
+                 {total}: page the whole pool (offset/limit) before the halt",
+                hashes.len()
+            );
+        }
+    }
+    Ok(next
+        .into_iter()
+        .map(|(a, nonce)| PriorAccount {
+            address: hex0x(&a),
+            nonce,
+            has_code: false,
+        })
+        .collect())
 }
 
 fn parse_address(value: &str) -> Result<[u8; 20]> {
