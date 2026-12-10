@@ -577,6 +577,13 @@ impl Tok1bGenesisTables {
             "TOK1B_HARDENED_GENESES": [[self.chain_id, h(&self.genesis_hash)]],
             "TOK1B_GENESIS_HASH_RECORDERS": [[self.chain_id, h(&self.genesis_hash), h(&self.genesis_hash_recorder)]],
             "TOK1B_MEMBERSHIP_MINT": h(&self.membership_mint),
+            "TOK1B_ENTRY_POINT": h(&self.entry_point),
+            // D1: the TOK1B_EMISSION_PROFILES row's book-derived fields (the cut adds the clock
+            // window, beta start and T0 from the emission config).
+            "TOK1B_EMISSION_PROFILE_D1": {
+                "validator_registry_v2": h(&self.genesis_hash_recorder),
+                "emission_pool_holder": self.exempt_holders.first().map(|a| h(a)),
+            },
             "PRODUCER_COINBASES": self
                 .producer_coinbases
                 .iter()
@@ -649,7 +656,26 @@ pub fn check_compiled_tables(
     }
     let sys: Vec<_> = c.system.iter().filter(|r| this(r.0, &r.1)).collect();
     match sys.as_slice() {
-        [(_, _, f, e, x)] if *f == t.factory && *e == t.entry_point && *x == t.exempt_holders.as_slice() => Ok(()),
-        _ => bad("the bootstrap-EOA system table must carry the factory, EntryPoint and exempt list once"),
+        [(_, _, f, e, x)] if *f == t.factory && *e == t.entry_point && *x == t.exempt_holders.as_slice() => {}
+        _ => return bad("the bootstrap-EOA system table must carry the factory, EntryPoint and exempt list once"),
+    }
+    // chain#627: a wrapped mint gets the large tx-size cap only through the book's EntryPoint.
+    if c.entry_point != Some(t.entry_point) {
+        return bad("TOK1B_ENTRY_POINT must be the block-0 EntryPoint");
+    }
+    // D1 (owner 2026-12-10): the emission profile row turns on the operator-owner payee policy;
+    // it must name the book's ValidatorRegistryV2 and the book's (only exempt) emission account.
+    let [emission_account] = t.exempt_holders.as_slice() else {
+        return bad("the exempt list must be exactly the emission account");
+    };
+    match citrate_consensus::tok1b_profile::check_emission_profile_rows(
+        c.emission_profiles,
+        t.chain_id,
+        &t.genesis_hash,
+        t.genesis_hash_recorder,
+        *emission_account,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) => bad(&format!("TOK1B_EMISSION_PROFILES (D1 reward policy): {e}")),
     }
 }

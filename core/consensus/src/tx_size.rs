@@ -197,7 +197,11 @@ pub fn evm_to(tx: &Transaction) -> Option<[u8; 20]> {
 
 /// Whether `tx` calls a large-input target, given the genesis' mint contract.
 pub fn is_large_target_with(tx: &Transaction, mint: Option<[u8; 20]>) -> bool {
-    is_large_target_full(tx, mint, TOK1B_ENTRY_POINT)
+    is_large_target_full(
+        tx,
+        mint,
+        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
+    )
 }
 
 /// [`is_large_target_with`] with the EntryPoint given explicitly: 0x0131, the mint contract,
@@ -219,7 +223,12 @@ pub fn is_large_target_full(
 
 /// Data cap for `tx` given whether the TOK1B rules are active and the mint contract.
 pub fn data_cap_with(tx: &Transaction, tok1b: bool, mint: Option<[u8; 20]>) -> usize {
-    data_cap_full(tx, tok1b, mint, TOK1B_ENTRY_POINT)
+    data_cap_full(
+        tx,
+        tok1b,
+        mint,
+        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
+    )
 }
 
 /// [`data_cap_with`] with the EntryPoint given explicitly.
@@ -238,7 +247,11 @@ pub fn data_cap_full(
 
 /// Data cap for `tx` on this node's genesis.
 pub fn data_cap(tx: &Transaction) -> usize {
-    data_cap_with(tx, crate::tok1b_hardening::active(), TOK1B_MEMBERSHIP_MINT)
+    data_cap_with(
+        tx,
+        crate::tok1b_hardening::active(),
+        TOK1B_MEMBERSHIP_MINT.or_else(crate::tok1b_hardening::rehearsal_membership_mint),
+    )
 }
 
 /// Serialized (wire) size of `tx`; `usize::MAX` if it cannot be sized (never fits).
@@ -345,7 +358,11 @@ pub fn check_compiled_entry_point(code_len_at: impl Fn(&[u8; 20]) -> usize) -> R
 /// The TOK1B size rules over a block's transactions: each within its data cap, all
 /// together within [`MAX_BLOCK_TX_BYTES`]. `Err` names the first violation.
 pub fn block_size_violation(txs: &[Transaction], mint: Option<[u8; 20]>) -> Result<(), String> {
-    block_size_violation_full(txs, mint, TOK1B_ENTRY_POINT)
+    block_size_violation_full(
+        txs,
+        mint,
+        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
+    )
 }
 
 /// [`block_size_violation`] with the EntryPoint given explicitly.
