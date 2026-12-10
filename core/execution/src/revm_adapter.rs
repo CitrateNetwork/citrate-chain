@@ -943,6 +943,9 @@ pub fn execute_contract_create_traced(
     debug!("  Init code size: {} bytes", init_code.len());
     debug!("  Gas limit: {}", gas_limit);
 
+    // RPC-AA: an RPC call simulation copy runs without the EIP-3607 check.
+    let rpc_simulation = state_db.skips_eip3607();
+
     // Create database adapter with block hashes + optional write/journal capture
     let mut db = StateDBAdapter::new(state_db.clone())
         .with_block_hashes(block_ctx.block_hashes)
@@ -972,6 +975,12 @@ pub fn execute_contract_create_traced(
             $builder
                 .modify_cfg_env(|cfg| {
                     cfg.chain_id = chain_id;
+                    // RPC-AA: geth skips EIP-3607 for calls; so does an RPC
+                    // call simulation here (a bundler simulates from the
+                    // EntryPoint, a contract). `false` on every db that
+                    // executes blocks or admits transactions
+                    // (`StateDB::skips_eip3607`).
+                    cfg.disable_eip3607 = rpc_simulation;
                 })
                 // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
                 // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
@@ -1229,6 +1238,9 @@ pub fn execute_contract_call_traced(
     debug!("  Contract: {}", contract);
     debug!("  Calldata size: {} bytes", calldata.len());
 
+    // RPC-AA: an RPC call simulation copy runs without the EIP-3607 check.
+    let rpc_simulation = state_db.skips_eip3607();
+
     // Create database adapter with block hashes + optional write/journal capture
     let mut db = StateDBAdapter::new(state_db)
         .with_block_hashes(block_ctx.block_hashes)
@@ -1261,6 +1273,12 @@ pub fn execute_contract_call_traced(
             $builder
                 .modify_cfg_env(|cfg| {
                     cfg.chain_id = chain_id;
+                    // RPC-AA: geth skips EIP-3607 for calls; so does an RPC
+                    // call simulation here (a bundler simulates from the
+                    // EntryPoint, a contract). `false` on every db that
+                    // executes blocks or admits transactions
+                    // (`StateDB::skips_eip3607`).
+                    cfg.disable_eip3607 = rpc_simulation;
                 })
                 // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
                 // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-

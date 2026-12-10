@@ -55,6 +55,7 @@ pub mod metrics;
 pub mod parallel;
 pub mod precompiles;
 pub mod revm_adapter;
+pub mod sim_override;
 pub mod state;
 pub mod tensor;
 pub mod trace;
