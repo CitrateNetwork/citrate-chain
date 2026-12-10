@@ -11,8 +11,8 @@ version = 1
 "genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
 "genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
 "genesis.tok1b" = "0xba27f5bdb8031cb0f1f3c295e9ac464908ccd77329beceade9d73f1401e89852"
-params = "0x2b18e2c900aa8148df86e2f05b553980d2da1baa7edebea7062eb9c153697338"
-source = "0x4dbf1ffe8382647b1b15ed2389f6a3c6d0796441cf6d6b6a9383fc43c3b9c79d"
+params = "0x19c31f3f716dfd66811d97e180330246e7edf939b836ec827d749a9cc454df70"
+source = "0x3937e827bde5a290b4127800620b603c6554c555d778085513545df273ebd2d4"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -63,6 +63,7 @@ vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164
 ]
 params = [
   "chain_params.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=1000",
+  "chain_params.40204.0xb59a75101bb403f4bebe905e9ad06ee2c636bf0ddb47d63ce9303b23220c0141=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=18446744073709551615",
   "activations.40204.0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:unset",
   "activations.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0",
   "activations.40204.0xb59a75101bb403f4bebe905e9ad06ee2c636bf0ddb47d63ce9303b23220c0141=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0",
