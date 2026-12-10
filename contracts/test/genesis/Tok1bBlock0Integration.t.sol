@@ -1633,8 +1633,9 @@ contract Tok1bBlock0IntegrationTest is Test {
         vm.setEnv("TOK1B_PAYMASTER_SPONSOR_PK_HASH", vm.toString(keccak256("test sponsor key")));
         vm.setEnv("TOK1B_PAYMASTER_MAX_COST_PER_OP", "1000000000000000000");
         vm.setEnv("TOK1B_PAYMASTER_GENESIS_DEPOSIT", "1000000000000000000");
-        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN", "7");
-        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX", "8");
+        // Floor values only through the test sentinel (the repository floor tripwire refuses a literal).
+        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN", vm.toString(FLOOR_SENTINEL));
+        vm.setEnv("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX", vm.toString(FLOOR_SENTINEL + FLOOR_SENTINEL));
         vm.setEnv("WORKMARKET_DEFAULT_COORDINATOR_BOND", "1000000000000000000000");
         vm.setEnv("WORKMARKET_MIN_COORDINATOR_BOND", "100000000000000000000");
         // 2^128: uint128(...) would truncate it to 0.
