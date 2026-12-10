@@ -284,15 +284,6 @@ pub fn publish_for_tests(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
 }
 
-/// The process-wide ValidatorRegistryV2 address whose genesis hash every node records in
-/// blocks 1..=256 (see [`TOK1B_GENESIS_HASH_RECORDERS`]). `None` off TOK1B.
-pub fn genesis_hash_recorder() -> Option<[u8; 20]> {
-    match RECORDER.read() {
-        Ok(r) => *r,
-        Err(p) => *p.into_inner(),
-    }
-}
-
 /// The process-wide value: `true` only on a TOK1B genesis. Default `false`.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
