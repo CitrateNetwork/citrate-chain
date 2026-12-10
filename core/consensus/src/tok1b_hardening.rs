@@ -381,7 +381,10 @@ mod tests {
     fn known_geneses_cannot_be_registered_as_rehearsals() {
         for (_, g) in crate::hardening::RELEASE_GENESIS {
             let e = check_rehearsal(&rehearsal(*g)).expect_err("a release genesis is refused");
-            assert!(e.contains("release genesis"), "{e}");
+            assert!(
+                e.contains("release genesis"),
+                "the refusal names a release genesis"
+            );
         }
         for (_, g, _) in crate::hardening::GENESIS_ACTIVATIONS {
             assert!(check_rehearsal(&rehearsal(*g)).is_err());
