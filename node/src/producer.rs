@@ -2694,11 +2694,13 @@ impl BlockProducer {
 
     /// VALIDATOR-S1 (v5): if `height` is a snapshot boundary S(E), rebuild the shared
     /// proposer selector from the registry against the just-applied state. Called after a
-    /// block is persisted so the executor state == state at S(E).
-    async fn maybe_sync_registry(&self, height: u64) {
+    /// block is persisted so the executor state == state at S(E). `timestamp` is that
+    /// block's header timestamp (the TOK1B vote label input, `citrate_consensus::
+    /// clock_epoch`).
+    async fn maybe_sync_registry(&self, height: u64, timestamp: u64) {
         if let Some(rs) = &self.registry_sync {
             if let Some(epoch) = crate::registry_sync::snapshot_epoch_at(height) {
-                match rs.sync_for_snapshot(height).await {
+                match rs.sync_for_snapshot(height, Some(timestamp)).await {
                     Ok(n) => info!(
                         "VALIDATOR-S1: synced validator set for epoch {} at snapshot height {} ({} validators)",
                         epoch, height, n
@@ -3563,7 +3565,8 @@ impl BlockProducer {
         // VALIDATOR-S1 (v5): the executor state is now post-height H. If H is a snapshot
         // boundary S(E), rebuild the proposer selector from the registry as-of this state
         // so epoch-E membership is loaded before epoch-E blocks are validated.
-        self.maybe_sync_registry(block.header.height).await;
+        self.maybe_sync_registry(block.header.height, block.header.timestamp)
+            .await;
 
         // EXECUTE-ON-RECEIVE (step 2): update the IN-MEMORY applied-tip ring to this block
         // (the DURABLE tip was just advanced atomically with the state above). Keeps the
