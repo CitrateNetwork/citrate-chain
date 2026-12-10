@@ -176,6 +176,10 @@ impl Executor {
             }
         }
 
+        // TOK1B launch requirement: record ValidatorRegistryV2's genesis hash in blocks
+        // 1..=256 (a no-op off TOK1B and after the first success).
+        self.record_genesis_hash(header);
+
         self.settle_accepting_block(header, members, &executed, &receipts, emission)
             .await?;
 
@@ -191,6 +195,74 @@ impl Executor {
             receipt_root: receipt_commitment,
             state_root,
         })
+    }
+
+    /// TOK1B launch requirement (lead decision 2026-12-08, REVIEWER-3 on chain#626/#548):
+    /// at the end of every block at heights 1..=`GENESIS_HASH_RECORD_LAST_HEIGHT` (256), after
+    /// its transactions and before settlement, call `recordGenesisHash()` on the
+    /// ValidatorRegistryV2 this genesis lists (`tok1b_hardening::TOK1B_GENESIS_HASH_RECORDERS`),
+    /// from [`GENESIS_RECORD_CALLER`], value 0, gas price 0, under
+    /// [`crate::block_rewards::SYSTEM_CALL_GAS_LIMIT`], with the block's own NUMBER and
+    /// TIMESTAMP and the BLOCKHASH context already set for the block (which answers height 0
+    /// up to height 256). The registry records once (`genesisHash = blockhash(0)`,
+    /// `genesisHashSetAt = block.timestamp`) and refuses every later call; a refusal reverts
+    /// with no state change. Every node runs the same call on the same state, so the outcome
+    /// is deterministic. Off TOK1B (no recorder) nothing happens. A panic in the call is
+    /// contained (the call is dropped), as for the reward system call.
+    ///
+    /// Returns whether the call succeeded (it recorded the hash in this block).
+    pub(crate) fn record_genesis_hash(&self, header: &BlockHeader) -> bool {
+        let Some(registry) = self.genesis_hash_recorder else {
+            return false;
+        };
+        let height = header.height;
+        if height == 0
+            || height > citrate_consensus::tok1b_hardening::GENESIS_HASH_RECORD_LAST_HEIGHT
+        {
+            return false;
+        }
+        // A listed address without code is a wrong table entry: never call it (a call would
+        // touch accounts and report success with nothing recorded).
+        let code = self.resident_account(&Address(registry)).code_hash;
+        if code == Hash::default() || code == empty_code_hash() {
+            warn!(
+                "TOK1B: genesis-hash recorder 0x{} has no code; not called",
+                hex::encode(registry)
+            );
+            return false;
+        }
+        let value_semantics = crate::executor::value_semantics_at(height);
+        let block_ctx = self.get_block_context();
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::revm_adapter::execute_contract_call_with_context(
+                self.state_db.clone(),
+                Address(GENESIS_RECORD_CALLER),
+                Address(registry),
+                RECORD_GENESIS_HASH_SELECTOR.to_vec(),
+                U256::zero(),
+                crate::block_rewards::SYSTEM_CALL_GAS_LIMIT,
+                U256::zero(),
+                self.chain_id,
+                height,
+                header.timestamp,
+                block_ctx,
+                None,
+                None,
+                self.state_store.clone(),
+                value_semantics,
+            )
+        }));
+        match call {
+            Ok(Ok(_)) => {
+                tracing::info!("TOK1B: recorded the genesis hash at height {height}");
+                true
+            }
+            Ok(Err(_)) => false,
+            Err(_) => {
+                warn!("TOK1B: recordGenesisHash system call panicked at height {height}; dropped");
+                false
+            }
+        }
     }
 
     /// The class-B (and leftover stateless) checks made before a tx runs
@@ -260,27 +332,29 @@ impl Executor {
         let height = header.height;
         self.state_db.set_root_height(height);
 
+        // TOK1B genesis (an emission rule is installed): the pool-debit settlement. Every
+        // other genesis (r1005..r1007) continues below, unchanged.
+        if let Some(rule) = crate::tok1b_settlement::tok1b_emission_rule() {
+            let policy = self.governing_reward_policy(height)?;
+            return self
+                .settle_tok1b(header, members, executed, receipts, rule.as_ref(), policy)
+                .await;
+        }
+        // Crosswalk X17: a TOK1B genesis holds the whole cap in block 0, so the legacy
+        // settlement below (which mints) must never run on it. The node refuses to start
+        // there without an emission profile; this keeps the executor fail-closed as well.
+        if citrate_consensus::tok1b_hardening::active() {
+            return Err(ExecutionError::RewardSettlement(format!(
+                "TOK1B genesis without an emission rule at height {height}: refusing the \
+                 legacy minting settlement (X17)"
+            )));
+        }
+
         let em = emission(height, executed, receipts)?;
 
         // The §R' policy governing height(C) (the same gating as
         // `settle_block_rewards`).
-        let policy = match self.reward_policy.read().clone() {
-            Some(p) if height >= p.activation_height => Some(p),
-            Some(_) => None,
-            None => {
-                let activation = self
-                    .validator_activation_height
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if height >= activation {
-                    return Err(ExecutionError::RewardSettlement(format!(
-                        "VALIDATOR-S1 reward policy unmaterialized at height {height} \
-                         (>= activation {activation}); refusing to settle a divergent \
-                         (policy-less) block — epoch snapshot must be rehydrated"
-                    )));
-                }
-                None
-            }
-        };
+        let policy = self.governing_reward_policy(height)?;
         if policy.is_some() && header.base_fee_per_gas != br::CANONICAL_BASE_FEE_PER_GAS {
             return Err(ExecutionError::RewardSettlement(format!(
                 "base_fee_per_gas {} != canonical {}",
@@ -400,6 +474,515 @@ impl Executor {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The §R' policy governing `height` (the same gating as `settle_block_rewards`):
+    /// `None` below its activation; an error at or above the activation when the policy
+    /// was never materialized.
+    fn governing_reward_policy(
+        &self,
+        height: u64,
+    ) -> Result<Option<crate::block_rewards::EpochRewardPolicy>, ExecutionError> {
+        match self.reward_policy.read().clone() {
+            Some(p) if height >= p.activation_height => Ok(Some(p)),
+            Some(_) => Ok(None),
+            None => {
+                let activation = self
+                    .validator_activation_height
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if height >= activation {
+                    return Err(ExecutionError::RewardSettlement(format!(
+                        "VALIDATOR-S1 reward policy unmaterialized at height {height} \
+                         (>= activation {activation}); refusing to settle a divergent \
+                         (policy-less) block — epoch snapshot must be rehydrated"
+                    )));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Read one TOK1B emission slot of the pool holder: the working set, else the store
+    /// (cached into the working set without marking it dirty). `Ok(None)` = never written.
+    fn tok1b_read_slot(&self, pool: &Address, n: u64) -> Result<Option<u128>, ExecutionError> {
+        self.tok1b_read_key(pool, &crate::tok1b_settlement::slot_key(n))
+            .map_err(|e| ExecutionError::RewardSettlement(format!("TOK1B emission slot {n}: {e}")))
+    }
+
+    /// Read a TOK1B emission word of the pool holder under an arbitrary `key` (working set,
+    /// else the store, cached). `Ok(None)` = never written.
+    fn tok1b_read_key(&self, pool: &Address, key: &[u8]) -> Result<Option<u128>, ExecutionError> {
+        use crate::tok1b_settlement as ts;
+        let raw = match self.state_db.get_storage(pool, key) {
+            Some(v) => Some(v),
+            None => match &self.state_store {
+                Some(store) => {
+                    let v = store.get_storage(pool, key).map_err(|e| {
+                        ExecutionError::RewardSettlement(format!(
+                            "TOK1B emission word unreadable: {e}"
+                        ))
+                    })?;
+                    if let Some(v) = &v {
+                        self.state_db.cache_storage(*pool, key.to_vec(), v.clone());
+                    }
+                    v
+                }
+                None => None,
+            },
+        };
+        match raw {
+            None => Ok(None),
+            Some(b) => ts::unword(&b).map(Some).ok_or_else(|| {
+                ExecutionError::RewardSettlement("TOK1B emission word malformed".into())
+            }),
+        }
+    }
+
+    fn tok1b_write_slot(&self, pool: &Address, n: u64, v: u128) {
+        use crate::tok1b_settlement as ts;
+        self.state_db
+            .set_storage(*pool, ts::slot_key(n), ts::word(v));
+    }
+
+    /// TOK1B settlement of the accepting block C (see `crate::tok1b_settlement`): the
+    /// emission is released from the pool holder by the installed rule, the consensus share
+    /// is paid to the eligible blue recipients under the payout rule, the participation
+    /// share and every unpaid share stay in the pool, and the E1-2 supply checks reject the
+    /// block on any violation. Priority fees vest as in the legacy §R' path (they were paid
+    /// by the block's senders); `block_subsidy` is not paid (there is one emission).
+    #[allow(clippy::too_many_lines)]
+    async fn settle_tok1b(
+        &self,
+        header: &BlockHeader,
+        members: &[AcceptedBlock<'_>],
+        executed: &[Transaction],
+        receipts: &[TransactionReceipt],
+        rule: &dyn crate::tok1b_settlement::Tok1bEmissionRule,
+        policy: Option<crate::block_rewards::EpochRewardPolicy>,
+    ) -> Result<(), ExecutionError> {
+        use crate::block_rewards as br;
+        use crate::tok1b_settlement::{self as ts, slot, PayoutRoute};
+        let height = header.height;
+        let fail = |m: String| {
+            ExecutionError::RewardSettlement(format!("TOK1B settlement @ {height}: {m}"))
+        };
+        let to_u128 = |v: U256, what: &str| -> Result<u128, ExecutionError> {
+            if v > U256::from(u128::MAX) {
+                return Err(fail(format!("{what} exceeds u128")));
+            }
+            Ok(v.as_u128())
+        };
+        if policy.is_some() && header.base_fee_per_gas != br::CANONICAL_BASE_FEE_PER_GAS {
+            return Err(fail(format!(
+                "base_fee_per_gas {} != canonical {}",
+                header.base_fee_per_gas,
+                br::CANONICAL_BASE_FEE_PER_GAS
+            )));
+        }
+
+        // The pool holder is a protocol account without code: nothing but this settlement
+        // moves value out of it.
+        let pool = rule.pool_holder();
+        let pool_acct = self.resident_account(&pool);
+        if account_has_code(&pool_acct.code_hash) {
+            return Err(fail("the emission pool holder has code".into()));
+        }
+        let pool_before = to_u128(pool_acct.balance, "pool balance")?;
+
+        // Emission state.
+        let w = rule.window();
+        if w.checked_rem(2) != Some(1) {
+            return Err(fail(format!("clock window {w} (need odd, >= 1)")));
+        }
+        let w_u64 = u64::try_from(w).map_err(|_| fail("clock window".into()))?;
+        let beta = rule.beta_start();
+        let prev_clock = match self.tok1b_read_slot(&pool, slot::CLOCK)? {
+            Some(c) => u64::try_from(c).map_err(|_| fail("clock exceeds u64".into()))?,
+            None => beta,
+        };
+        let participation = self
+            .tok1b_read_slot(&pool, slot::PARTICIPATION_RESERVED)?
+            .unwrap_or(0);
+        let forfeited = self.tok1b_read_slot(&pool, slot::FORFEITED)?.unwrap_or(0);
+        let retained = participation
+            .checked_add(forfeited)
+            .ok_or_else(|| fail("retained totals overflow".into()))?;
+        let paid_out = self.tok1b_read_slot(&pool, slot::PAID_OUT)?.unwrap_or(0);
+        let tracked = self
+            .tok1b_read_slot(&pool, slot::TRACKED_SUPPLY)?
+            .unwrap_or(rule.supply_cap());
+        let head = self.tok1b_read_slot(&pool, slot::RING_HEAD)?.unwrap_or(0);
+        let head = u64::try_from(head)
+            .ok()
+            .filter(|h| *h < w_u64)
+            .ok_or_else(|| fail("ring head out of range".into()))?;
+        let mut ring: Vec<u64> = Vec::with_capacity(w);
+        for i in 0..w_u64 {
+            let n = slot::RING_BASE.saturating_add(i);
+            let v = match self.tok1b_read_slot(&pool, n)? {
+                Some(v) => u64::try_from(v).map_err(|_| fail("ring entry exceeds u64".into()))?,
+                None => beta,
+            };
+            ring.push(v);
+        }
+        // This block's timestamp replaces the oldest entry; the window is oldest first.
+        let head_i = usize::try_from(head).map_err(|_| fail("ring head".into()))?;
+        if let Some(e) = ring.get_mut(head_i) {
+            *e = header.timestamp;
+        }
+        let next_head = head.saturating_add(1).checked_rem(w_u64).unwrap_or(0);
+        let next_i = usize::try_from(next_head).map_err(|_| fail("ring head".into()))?;
+        let mut window: Vec<u64> = ring.get(next_i..).unwrap_or_default().to_vec();
+        window.extend_from_slice(ring.get(..next_i).unwrap_or_default());
+
+        // The release.
+        if retained > pool_before {
+            return Err(fail("retained total exceeds the pool balance".into()));
+        }
+        // Limited by the pool minus what is retained (the participation reserve and the
+        // forfeited shares are never released twice), and by what is left of the EMISSION_POOL
+        // allocation after everything released so far, so a value sent into the pool can never
+        // raise the release past the allocation (cumulative released <= allocation; paid out
+        // <= released).
+        let released_total = paid_out
+            .checked_add(retained)
+            .ok_or_else(|| fail("released total overflows".into()))?;
+        let available = pool_before
+            .saturating_sub(retained)
+            .min(rule.pool_allocation().saturating_sub(released_total));
+        let rel = rule
+            .step(prev_clock, &window, available)
+            .map_err(|e| fail(format!("emission rule: {e}")))?;
+        if rel.new_clock < prev_clock
+            || rel.consensus > rel.released
+            || rel.beta > rel.released
+            || rel.released > available
+        {
+            return Err(fail(format!(
+                "emission rule returned an invalid release {rel:?} (clock {prev_clock}, \
+                 available {available})"
+            )));
+        }
+
+        // Recipients: the blue blocks with a proposer share the consensus part.
+        let blues: Vec<&Block> = members
+            .iter()
+            .filter(|m| m.color.is_blue() && m.block.header.height > 0)
+            .map(|m| m.block)
+            .collect();
+        // The TOK1B release is one amount per accepting block, split among its blue blocks;
+        // it does not follow the legacy `EMISSION_ATTRIBUTION` constant and is never
+        // multiplied.
+        let shares = split_equally(U256::from(rel.consensus), blues.len());
+        let mut recipients: Vec<Recipient> = blues
+            .iter()
+            .zip(shares.iter())
+            .map(|(b, e)| Recipient {
+                proposer: *b.header.proposer_pubkey.as_bytes(),
+                coinbase: b.header.coinbase,
+                fee_blocks: vec![b.header.block_hash],
+                emission: *e,
+                subsidy: U256::zero(),
+            })
+            .collect();
+        let reds: Vec<&Block> = members
+            .iter()
+            .filter(|m| m.color == InclusionColor::Red)
+            .map(|m| m.block)
+            .collect();
+        if !reds.is_empty() {
+            match RED_FEE_RECIPIENT {
+                RedFeeRecipient::AcceptingBlock => recipients.push(Recipient {
+                    proposer: *header.proposer_pubkey.as_bytes(),
+                    coinbase: header.coinbase,
+                    fee_blocks: reds.iter().map(|b| b.header.block_hash).collect(),
+                    emission: U256::zero(),
+                    subsidy: U256::zero(),
+                }),
+                RedFeeRecipient::IncludingBlock => {
+                    for b in &reds {
+                        recipients.push(Recipient {
+                            proposer: *b.header.proposer_pubkey.as_bytes(),
+                            coinbase: b.header.coinbase,
+                            fee_blocks: vec![b.header.block_hash],
+                            emission: U256::zero(),
+                            subsidy: U256::zero(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let value_semantics = crate::executor::value_semantics_at(height);
+        let mut paid: u128 = 0;
+        let mut inflow: u128 = 0;
+        let mut minted: u128 = 0;
+        for r in &recipients {
+            let eligible = match &policy {
+                None => true,
+                Some(p) => p.staker_of.get(&r.proposer) == Some(&r.coinbase),
+            };
+            if !eligible {
+                warn!(
+                    "TOK1B settlement @ {height}: proposer {} with coinbase {} is not its \
+                     registered staker; its share stays in the emission pool",
+                    hex::encode(r.proposer),
+                    hex::encode(r.coinbase)
+                );
+                continue;
+            }
+            let share = to_u128(r.emission, "share")?;
+            if share > 0 {
+                let to = Address(r.coinbase);
+                // Paid only to an account with code, through its code (the payout rule).
+                // Retained (forfeited, never debited): a reserved address; the pool holder
+                // itself (paying it would only move the share inside the pool); and an
+                // account WITHOUT code, which may not hold SALT on the TOK1B genesis (owner
+                // R6.9: its reward is never minted and the pool keeps it).
+                let route = if ts::is_reserved_address(&to)
+                    || to == pool
+                    || !account_has_code(&self.resident_account(&to).code_hash)
+                {
+                    PayoutRoute::Retain
+                } else {
+                    PayoutRoute::EvmCall
+                };
+                match route {
+                    PayoutRoute::Retain => {}
+                    PayoutRoute::EvmCall => {
+                        // INV-E9 (owner round 8): the beta part of this share, pro rata to
+                        // the block's beta in its release, counts toward the payee's
+                        // per-identity cap; what is above the cap is not paid and stays in
+                        // the pool (forfeited, never redistributed).
+                        let beta_share = if rel.released == 0 {
+                            0
+                        } else {
+                            to_u128(
+                                U256::from(share)
+                                    .saturating_mul(U256::from(rel.beta))
+                                    .checked_div(U256::from(rel.released))
+                                    .unwrap_or_default(),
+                                "beta share",
+                            )?
+                        };
+                        let key = ts::beta_received_key(&to);
+                        let got_beta = self.tok1b_read_key(&pool, &key)?.unwrap_or(0);
+                        let beta_pay =
+                            beta_share.min(rule.beta_identity_cap().saturating_sub(got_beta));
+                        let pay = share
+                            .checked_sub(beta_share)
+                            .and_then(|v| v.checked_add(beta_pay))
+                            .ok_or_else(|| fail("capped share arithmetic".into()))?;
+                        if pay > 0 {
+                            if let Some(received) = self.tok1b_pay_code_account(
+                                &pool,
+                                &to,
+                                pay,
+                                header,
+                                value_semantics,
+                            )? {
+                                paid = paid.saturating_add(pay);
+                                inflow = inflow.saturating_add(received);
+                                if beta_pay > 0 {
+                                    let total = got_beta
+                                        .checked_add(beta_pay)
+                                        .ok_or_else(|| fail("beta total overflows".into()))?;
+                                    self.state_db.set_storage(pool, key, ts::word(total));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Priority fees of the blocks this recipient includes vest as in §R' (no
+            // subsidy: the TOK1B emission is the only emission).
+            let Some(p) = &policy else { continue };
+            let mut fee_txs: Vec<Transaction> = Vec::new();
+            let mut fee_receipts: Vec<TransactionReceipt> = Vec::new();
+            for (tx, rc) in executed.iter().zip(receipts.iter()) {
+                let including = rc.acceptance.as_ref().map(|a| a.including_block_hash);
+                if including.is_some_and(|h| r.fee_blocks.contains(&h)) {
+                    fee_txs.push(tx.clone());
+                    fee_receipts.push(rc.clone());
+                }
+            }
+            let fee_pool =
+                br::compute_priority_pool(&fee_txs, &fee_receipts, header.base_fee_per_gas)?;
+            let vest = br::total_vested(fee_pool, p.priority_fee_share_bps, U256::zero());
+            if vest.is_zero() {
+                continue;
+            }
+            // The vest is an EVM call: whatever its code sends into the pool is inflow, and
+            // nothing it runs may take value out of the pool.
+            let pool_pre = self.resident_account(&pool).balance;
+            let credited = self
+                .credit_validator_reward(p.reward_minter, p.registry, &r.proposer, vest, height)
+                .await?;
+            let pool_post = self.resident_account(&pool).balance;
+            let back = pool_post
+                .checked_sub(pool_pre)
+                .ok_or_else(|| fail("a vesting call debited the emission pool".into()))?;
+            inflow = inflow.saturating_add(to_u128(back, "pool inflow")?);
+            if credited {
+                minted = minted.saturating_add(to_u128(vest, "vest")?);
+            }
+        }
+
+        // E1-2: conservation and the supply cap.
+        let pool_after = to_u128(self.resident_account(&pool).balance, "pool balance")?;
+        let expected = pool_before
+            .checked_add(inflow)
+            .and_then(|v| v.checked_sub(paid))
+            .ok_or_else(|| fail("pool accounting underflow".into()))?;
+        if pool_after != expected {
+            return Err(fail(format!(
+                "pool debit mismatch: before {pool_before}, paid {paid}, inflow {inflow}, \
+                 after {pool_after}"
+            )));
+        }
+        let paid_out_after = paid_out
+            .checked_add(paid)
+            .ok_or_else(|| fail("paid-out total overflows".into()))?;
+        if paid_out_after > rule.pool_allocation() {
+            return Err(fail(format!(
+                "cumulative pool outflow {paid_out_after} exceeds the EMISSION_POOL \
+                 allocation {}",
+                rule.pool_allocation()
+            )));
+        }
+        // Priority fees left their senders and were credited to no one; the vest mints at
+        // most that. Base fees burn as well (not counted: the bound stays an upper bound).
+        let burned = match &policy {
+            Some(_) => to_u128(
+                br::compute_priority_pool(executed, receipts, header.base_fee_per_gas)?,
+                "priority pool",
+            )?,
+            None => 0,
+        };
+        let tracked_after = tracked
+            .checked_add(minted)
+            .map(|v| v.saturating_sub(burned))
+            .ok_or_else(|| fail("tracked supply overflows".into()))?;
+        if tracked_after > rule.supply_cap() {
+            return Err(fail(format!(
+                "total supply bound {tracked_after} would exceed the cap {}",
+                rule.supply_cap()
+            )));
+        }
+        // The participation share (Q16) is reserved; the consensus shares not paid
+        // (ineligible coinbase, refused, reserved address) are forfeited. Both stay in the pool.
+        let participation_share = rel
+            .released
+            .checked_sub(rel.consensus)
+            .ok_or_else(|| fail("consensus above the release".into()))?;
+        let forfeit = rel
+            .consensus
+            .checked_sub(paid)
+            .ok_or_else(|| fail("paid more than the consensus share".into()))?;
+        let participation_after = participation
+            .checked_add(participation_share)
+            .ok_or_else(|| fail("participation reserve overflows".into()))?;
+        let forfeited_after = forfeited
+            .checked_add(forfeit)
+            .ok_or_else(|| fail("forfeited total overflows".into()))?;
+
+        self.tok1b_write_slot(&pool, slot::CLOCK, u128::from(rel.new_clock));
+        self.tok1b_write_slot(&pool, slot::PARTICIPATION_RESERVED, participation_after);
+        self.tok1b_write_slot(&pool, slot::FORFEITED, forfeited_after);
+        self.tok1b_write_slot(&pool, slot::PAID_OUT, paid_out_after);
+        self.tok1b_write_slot(&pool, slot::TRACKED_SUPPLY, tracked_after);
+        self.tok1b_write_slot(&pool, slot::RING_HEAD, u128::from(next_head));
+        self.tok1b_write_slot(
+            &pool,
+            slot::RING_BASE.saturating_add(head),
+            u128::from(header.timestamp),
+        );
+        Ok(())
+    }
+
+    /// Pay `share` to the code account `to` by an EVM call from the pool holder (value,
+    /// empty calldata, gasless system call), so the contract's `receive()` / `fallback()`
+    /// accounting runs. Returns `Some(inflow)` when the call succeeded (inflow: what the
+    /// call sent back into the pool, e.g. a contract forwarding value to it), `None` when it
+    /// reverted or panicked (nothing moved; the share stays in the pool). Below the REVM
+    /// value-semantics activation the call's balance changes would be dropped, so the share
+    /// is not paid there either.
+    fn tok1b_pay_code_account(
+        &self,
+        pool: &Address,
+        to: &Address,
+        share: u128,
+        header: &BlockHeader,
+        value_semantics: crate::revm_adapter::ValueSemantics,
+    ) -> Result<Option<u128>, ExecutionError> {
+        let height = header.height;
+        if value_semantics != crate::revm_adapter::ValueSemantics::RevmAuthoritative {
+            warn!(
+                "TOK1B settlement @ {height}: REVM value semantics inactive; the share for \
+                 code account {} stays in the emission pool",
+                hex::encode(to.0)
+            );
+            return Ok(None);
+        }
+        let before = self.resident_account(pool).balance;
+        let block_ctx = self.get_block_context();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::revm_adapter::execute_contract_call_with_context(
+                self.state_db.clone(),
+                *pool,
+                *to,
+                Vec::new(),
+                U256::from(share),
+                crate::block_rewards::SYSTEM_CALL_GAS_LIMIT,
+                U256::zero(),
+                self.chain_id,
+                height,
+                header.timestamp,
+                block_ctx,
+                None,
+                None,
+                self.state_store.clone(),
+                value_semantics,
+            )
+        }));
+        match result {
+            Ok(Ok(_)) => {
+                let after = self.resident_account(pool).balance;
+                // after = before - share + inflow; a larger debit is impossible for a
+                // codeless account and rejects the block.
+                let back = after
+                    .checked_add(U256::from(share))
+                    .and_then(|v| v.checked_sub(before))
+                    .ok_or_else(|| {
+                        ExecutionError::RewardSettlement(format!(
+                            "TOK1B settlement @ {height}: the payout call debited the pool \
+                             by more than the share"
+                        ))
+                    })?;
+                if back > U256::from(u128::MAX) {
+                    return Err(ExecutionError::RewardSettlement(format!(
+                        "TOK1B settlement @ {height}: pool inflow exceeds u128"
+                    )));
+                }
+                Ok(Some(back.as_u128()))
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    "TOK1B settlement @ {height}: payout call to code account {} reverted \
+                     ({e}); the share stays in the emission pool",
+                    hex::encode(to.0)
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                warn!(
+                    "TOK1B settlement @ {height}: payout call to code account {} panicked; \
+                     the share stays in the emission pool",
+                    hex::encode(to.0)
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Apply chain block `block`: execute its mergeset `members` on the
@@ -525,6 +1108,21 @@ impl Executor {
     }
 }
 
+/// Whether an account with `code_hash` has code (neither unset nor the empty-code hash).
+fn account_has_code(code_hash: &Hash) -> bool {
+    *code_hash != Hash::default() && *code_hash != empty_code_hash()
+}
+
+/// `recordGenesisHash()` (ValidatorRegistryV2): `cast sig` == 0x31e0c6e5.
+pub(crate) const RECORD_GENESIS_HASH_SELECTOR: [u8; 4] = [0x31, 0xe0, 0xc6, 0xe5];
+
+/// The caller of the TOK1B genesis-hash system call (EIP-4788 style system address). The
+/// registry's `recordGenesisHash` is permissionless, so the caller carries no authority.
+pub(crate) const GENESIS_RECORD_CALLER: [u8; 20] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xfe,
+];
+
 /// keccak256 of the empty byte string: the code hash some paths store for an
 /// account deployed with empty code. Such an account has no code (EIP-3607).
 pub(super) fn empty_code_hash() -> Hash {
@@ -535,6 +1133,131 @@ pub(super) fn empty_code_hash() -> Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in registry: if slot 0 is zero, store BLOCKHASH(0) in slot 0 and TIMESTAMP in
+    /// slot 1; otherwise revert (recordGenesisHash's once-only rule).
+    ///   0x00 PUSH1 0 SLOAD ISZERO PUSH1 0x0b JUMPI PUSH1 0 DUP1 REVERT
+    ///   0x0b JUMPDEST PUSH1 0 BLOCKHASH PUSH1 0 SSTORE TIMESTAMP PUSH1 1 SSTORE STOP
+    const RECORDER_CODE: [u8; 23] = [
+        0x60, 0x00, 0x54, 0x15, 0x60, 0x0b, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00, 0x40,
+        0x60, 0x00, 0x55, 0x42, 0x60, 0x01, 0x55, 0x00,
+    ];
+    const REG: [u8; 20] = [0x5e; 20];
+    const G0: [u8; 32] = [0xA7; 32];
+
+    fn slot(n: u8) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[31] = n;
+        k
+    }
+
+    fn word(e: &Executor, n: u8) -> U256 {
+        e.state_db
+            .get_storage(&Address(REG), &slot(n))
+            .map(|v| U256::from_big_endian(&v))
+            .unwrap_or_default()
+    }
+
+    fn executor(recorder: Option<[u8; 20]>) -> Executor {
+        let e = Executor::new(std::sync::Arc::new(crate::StateDB::new()))
+            .with_genesis_hash_recorder(recorder);
+        e.set_code(&Address(REG), RECORDER_CODE.to_vec());
+        let mut hashes = std::collections::HashMap::new();
+        hashes.insert(0u64, G0);
+        e.set_block_context(crate::revm_adapter::BlockContext {
+            block_hashes: hashes,
+            ..Default::default()
+        });
+        e
+    }
+
+    fn header(height: u64, ts: u64) -> BlockHeader {
+        citrate_consensus::types::BlockBuilder::new()
+            .height(height)
+            .timestamp(ts)
+            .build_unhashed()
+            .header
+    }
+
+    #[test]
+    fn selector_is_record_genesis_hash() {
+        use sha3::{Digest, Keccak256};
+        let h = Keccak256::digest(b"recordGenesisHash()");
+        assert_eq!(h.get(..4), Some(&RECORD_GENESIS_HASH_SELECTOR[..]));
+    }
+
+    /// TOK1B: block 1 records blockhash(0) and its own timestamp; later blocks call again and
+    /// the registry refuses (no state change); the record is the first block's.
+    #[test]
+    fn tok1b_records_the_genesis_hash_in_the_first_block() {
+        let e = executor(Some(REG));
+        assert!(e.record_genesis_hash(&header(1, 1_796_083_201)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+        assert_eq!(word(&e, 1), U256::from(1_796_083_201u64));
+        let root = e.calculate_state_root();
+        assert!(
+            !e.record_genesis_hash(&header(2, 1_796_083_202)),
+            "refused once recorded"
+        );
+        assert_eq!(
+            word(&e, 1),
+            U256::from(1_796_083_201u64),
+            "first record kept"
+        );
+        assert_eq!(
+            e.calculate_state_root(),
+            root,
+            "a refused call changes no state"
+        );
+    }
+
+    /// A listed address without code (a wrong table entry) is never called: nothing is
+    /// touched and nothing is reported as recorded.
+    #[test]
+    fn an_address_without_code_is_not_called() {
+        let e = executor(Some([0x77; 20]));
+        let root = e.calculate_state_root();
+        assert!(!e.record_genesis_hash(&header(1, 10)));
+        assert_eq!(e.calculate_state_root(), root);
+    }
+
+    /// Only heights 1..=256 (BLOCKHASH(0) is readable there); never at genesis or later.
+    #[test]
+    fn the_record_window_is_heights_one_to_256() {
+        let e = executor(Some(REG));
+        assert!(!e.record_genesis_hash(&header(0, 10)));
+        assert!(!e.record_genesis_hash(&header(257, 10)));
+        assert_eq!(word(&e, 0), U256::zero());
+        assert!(e.record_genesis_hash(&header(256, 11)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+    }
+
+    /// Off TOK1B (no recorder) nothing is called, whatever the height.
+    #[test]
+    fn no_recorder_no_call() {
+        let e = executor(None);
+        let root = e.calculate_state_root();
+        for h in [1u64, 2, 256] {
+            assert!(!e.record_genesis_hash(&header(h, 10)));
+        }
+        assert_eq!(word(&e, 0), U256::zero());
+        assert_eq!(e.calculate_state_root(), root, "state untouched");
+    }
+
+    /// Wiring tripwire: execute_mergeset makes the call after the transactions and before
+    /// settlement.
+    #[test]
+    fn execute_mergeset_makes_the_record_call_before_settlement() {
+        let src = include_str!("mergeset.rs");
+        let at = src.find("pub async fn execute_mergeset(").expect("fn");
+        let body = src.get(at..).expect("body");
+        let rec = body
+            .find("self.record_genesis_hash(header);")
+            .expect("record call");
+        let settle = body.find("self.settle_accepting_block(").expect("settle");
+        let loop_end = body.find("occurrences.push(Occurrence {").expect("tx loop");
+        assert!(loop_end < rec && rec < settle);
+    }
 
     #[test]
     fn split_gives_the_remainder_to_the_first_share_and_sums_to_total() {
