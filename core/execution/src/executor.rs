@@ -2348,6 +2348,16 @@ impl Executor {
         // previous height with it.
         self.state_db.set_root_height(height);
 
+        // Crosswalk X17: a basic credit is a mint; a TOK1B genesis holds the whole cap in
+        // block 0, so no non-zero basic credit is ever applied there.
+        if citrate_consensus::tok1b_hardening::active()
+            && basic_credits.iter().any(|(_, a)| !a.is_zero())
+        {
+            return Err(ExecutionError::RewardSettlement(format!(
+                "TOK1B genesis: refusing a basic block-reward mint at height {height} (X17)"
+            )));
+        }
+
         // (1) basic block reward — identical to the pre-§R' credit loop, except
         // that on TOK1B a recipient without code earns nothing (E-6: it burns).
         for (addr, amount) in basic_credits {
