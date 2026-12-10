@@ -606,6 +606,16 @@ pub struct CompiledTables<'a> {
     pub membership_mint: Option<[u8; 20]>,
     /// (chain id, genesis hash, factory, entry point, exempt holders).
     pub system: &'a [SystemRow<'a>],
+    /// chain#627 `tx_size::TOK1B_ENTRY_POINT`: the EntryPoint whose wrapped mints get the large
+    /// tx-size cap (REVIEWER-C2 item 1).
+    pub entry_point: Option<[u8; 20]>,
+    /// chain#650 `tok1b_profile::TOK1B_EMISSION_PROFILES`: the emission profile rows, which carry
+    /// the D1 payee policy's ValidatorRegistryV2 (owner decision 2026-12-10).
+    pub emission_profiles: &'a [(
+        u64,
+        [u8; 32],
+        citrate_consensus::tok1b_profile::Tok1bEmissionProfile,
+    )],
 }
 
 /// Refuse a node build whose compiled tables do not carry exactly `t`'s rows for its genesis:

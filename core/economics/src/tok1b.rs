@@ -3364,11 +3364,14 @@ mod tests {
             a20(ENTRY_POINT_AT),
             &ex[..],
         )];
+        let prof = [(40_204u64, DRY_HASH, profile_row(a20(VR2_AT)))];
         let good = CompiledTables {
             hardened: &hardened,
             recorders: &rec,
             membership_mint: Some(a20(SBT_AT)),
             system: &sys,
+            entry_point: Some(a20(ENTRY_POINT_AT)),
+            emission_profiles: &prof,
         };
         check_compiled_tables(&t, &good).expect("consistent tables");
         // Today's node build carries no TOK1B row: refused (the cut adds every row together).
@@ -3377,8 +3380,16 @@ mod tests {
             recorders: &[],
             membership_mint: None,
             system: &[],
+            entry_point: None,
+            emission_profiles: &[],
         };
         assert!(check_compiled_tables(&t, &none).is_err());
+        // D1 (owner 2026-12-10): the emission profile row must name the book's
+        // ValidatorRegistryV2 (the operator-owner payee policy) and the book's emission account.
+        let other_vr2 = [(40_204u64, DRY_HASH, profile_row([0x6B; 20]))];
+        let mut other_pool_row = profile_row(a20(VR2_AT));
+        other_pool_row.emission_pool_holder = [0x6C; 20];
+        let other_pool = [(40_204u64, DRY_HASH, other_pool_row)];
         let wrong_rec = [(40_204u64, DRY_HASH, a20(SBT_AT))];
         let twice = [(40_204u64, DRY_HASH), (40_204u64, DRY_HASH)];
         let other_ex = [[0x01; 20]];
@@ -3394,35 +3405,70 @@ mod tests {
                 "hardened twice",
                 CompiledTables {
                     hardened: &twice,
-                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
                 },
             ),
             (
                 "recorder is not VR2",
                 CompiledTables {
                     recorders: &wrong_rec,
-                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
                 },
             ),
             (
                 "mint is not the SBT",
                 CompiledTables {
                     membership_mint: Some(a20(VR2_AT)),
-                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
                 },
             ),
             (
                 "exempt list differs",
                 CompiledTables {
                     system: &wrong_sys,
-                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
                 },
             ),
             (
                 "no system row",
                 CompiledTables {
                     system: &[],
-                    ..good_tables(&hardened, &rec, &sys, SBT_AT)
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
+                },
+            ),
+            (
+                "no EntryPoint row",
+                CompiledTables {
+                    entry_point: None,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
+                },
+            ),
+            (
+                "EntryPoint is not the book's",
+                CompiledTables {
+                    entry_point: Some(a20(SBT_AT)),
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
+                },
+            ),
+            (
+                "no emission profile row (D1 policy off)",
+                CompiledTables {
+                    emission_profiles: &[],
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
+                },
+            ),
+            (
+                "emission profile names another ValidatorRegistryV2",
+                CompiledTables {
+                    emission_profiles: &other_vr2,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
+                },
+            ),
+            (
+                "emission profile names another emission account",
+                CompiledTables {
+                    emission_profiles: &other_pool,
+                    ..good_tables(&hardened, &rec, &sys, SBT_AT, &prof)
                 },
             ),
         ] {
@@ -3437,12 +3483,30 @@ mod tests {
         rec: &'a [(u64, [u8; 32], [u8; 20])],
         sys: &'a [SysRow<'a>],
         mint: &str,
+        prof: &'a [(
+            u64,
+            [u8; 32],
+            citrate_consensus::tok1b_profile::Tok1bEmissionProfile,
+        )],
     ) -> crate::tok1b_pq::CompiledTables<'a> {
         crate::tok1b_pq::CompiledTables {
             hardened,
             recorders: rec,
             membership_mint: Some(a20(mint)),
             system: sys,
+            entry_point: Some(a20(ENTRY_POINT_AT)),
+            emission_profiles: prof,
+        }
+    }
+
+    /// A valid emission profile row for the dry-run genesis naming `vr2`.
+    fn profile_row(vr2: [u8; 20]) -> citrate_consensus::tok1b_profile::Tok1bEmissionProfile {
+        citrate_consensus::tok1b_profile::Tok1bEmissionProfile {
+            emission_pool_holder: EMISSION_POOL_ADDRESS.0,
+            beta_start_secs: 1_900_000_000,
+            mainnet_t0_secs: None,
+            clock_window: 11,
+            validator_registry_v2: vr2,
         }
     }
 
