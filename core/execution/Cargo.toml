@@ -44,7 +44,7 @@ once_cell = "1.19"
 # uses the v10 API. Adapting to v20 is tracked as a dedicated sprint
 # item; pinning back to 10 restores the release build. See BACKLOG
 # #126.
-revm = { version = "=10", default-features = false, features = ["std", "serde"] }
+revm = { version = "=10", default-features = false, features = ["std", "serde", "optional_eip3607"] }
 
 # Tensor operations
 ndarray = "0.15"

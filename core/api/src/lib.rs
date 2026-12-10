@@ -36,6 +36,7 @@ pub mod rpc_client;
 pub mod rpc_limits;
 pub mod rpc_runtime;
 pub mod server;
+pub mod state_override;
 pub mod state_tag;
 pub mod trace_rpc;
 pub mod types;
