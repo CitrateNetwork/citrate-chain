@@ -143,6 +143,13 @@ async fn an_inbound_peer_that_stops_after_noise_message_1_is_dropped_at_the_dead
     assert_not_registered(&pm, "peer stopped after message 1").await;
 }
 
+/// The handshake mode the node under test runs (its genesis decides: classical for this
+/// test genesis, hybrid on a TOK1B one), so the stalled peer speaks the same protocol.
+fn node_mode() -> noise::HandshakeMode {
+    let p = params();
+    noise::HandshakeMode::for_genesis(p.network_id, p.genesis_hash.as_bytes())
+}
+
 /// A peer that completes the Noise handshake and never sends its Hello.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inbound_peer_that_never_sends_hello_is_dropped_at_the_deadline() {
@@ -150,7 +157,7 @@ async fn an_inbound_peer_that_never_sends_hello_is_dropped_at_the_deadline() {
     let started = Instant::now();
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let kp = NoiseKeypair::generate().expect("keypair");
-    let _session = noise::handshake_initiator(&mut stream, &kp)
+    let _session = noise::handshake_initiator_with(&mut stream, &kp, &node_mode())
         .await
         .expect("noise handshake");
 
@@ -175,7 +182,7 @@ async fn an_outbound_peer_that_never_sends_hello_ack_is_dropped_at_the_deadline(
     transport.connect_to(addr).await.expect("dial");
     let (mut stream, _) = listener.accept().await.expect("accept");
     let kp = NoiseKeypair::generate().expect("keypair");
-    let _session = noise::handshake_responder(&mut stream, &kp)
+    let _session = noise::handshake_responder_with(&mut stream, &kp, &node_mode())
         .await
         .expect("noise handshake");
 

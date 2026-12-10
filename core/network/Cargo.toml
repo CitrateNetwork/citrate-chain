@@ -34,6 +34,11 @@ chrono = { workspace = true }
 sha3 = { workspace = true }
 parking_lot = { workspace = true }
 snow = "0.9"
+# TOK1B hybrid P2P handshake: X-Wing (ML-KEM-768 + X25519) from the federation
+# PQ crate, default features only (`kem`; no signatures, no hazmat). Pinned rev,
+# carried by a citrate-federation [[drift]] row (Rule 12); libcrux-ml-kem =0.0.10
+# comes with it (one ML-KEM pin across the federation).
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "a4cb712bd19d0ba700531dda9c7933b539dbee68" }
 hex = "0.4"
 zeroize = "1.7"                 # Zeroize the Noise static private key (CRY-M1)
 
