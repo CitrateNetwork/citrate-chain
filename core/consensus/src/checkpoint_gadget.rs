@@ -730,6 +730,12 @@ pub struct FinalityGadget {
     /// file compiled into this build (node `genesis::genesis_committee_set`).
     genesis_committee: Option<Vec<(PublicKey, u128)>>,
     enabled: bool,
+    /// TOK1B clock-time vote epochs ([`crate::clock_epoch`], chain#548 option B): the
+    /// epoch label bound into every vote is the clock hour of the governing snapshot
+    /// block (the genesis block for the genesis set) instead of the snapshot height.
+    /// Captured from the process store ([`crate::tok1b_hardening::active`]) at
+    /// construction: on only on a TOK1B genesis, off on r1005-r1007 and every devnet.
+    clock_epoch: bool,
     /// Stage 1c safety stop, engaged and cleared ONLY by the node's finality
     /// floor verifier. While engaged, nothing is proposed or signed; signing is
     /// serialized against it through its gate (module docs, lock order).
@@ -767,6 +773,7 @@ impl FinalityGadget {
             committee_source,
             genesis_committee: None,
             enabled,
+            clock_epoch: crate::tok1b_hardening::active(),
             safety_stop: Arc::new(SafetyStop::default()),
             state: Mutex::new(GadgetState::default()),
             retry_attempts: AtomicU64::new(0),
@@ -795,25 +802,53 @@ impl FinalityGadget {
         self.genesis_committee.as_deref()
     }
 
+    /// TOK1B clock epochs: set the label rule explicitly (tests; the node uses the
+    /// process store, see the field docs).
+    pub fn with_clock_epoch(mut self, on: bool) -> Self {
+        self.clock_epoch = on;
+        self
+    }
+
+    /// Whether votes bind the clock-time epoch label ([`crate::clock_epoch`]).
+    pub fn clock_epoch(&self) -> bool {
+        self.clock_epoch
+    }
+
     /// The validator set a checkpoint at `height` draws its committee from, as
-    /// `(epoch, set)`, where the epoch is the snapshot height S(E) bound into
-    /// every vote:
+    /// `(snapshot, label, set)`: `snapshot` identifies the epoch and seeds the
+    /// draw, `label` is the epoch bound into every vote:
     ///
     /// - a registry snapshot governs `height` (the greatest S(E) < height, on
     ///   the selector's schedule): that snapshot's set, never the live tip set,
-    ///   and `None` while it is not on this node (it is behind);
+    ///   and `None` while it is not on this node (it is behind); snapshot = S(E);
     /// - otherwise (heights at or below S(1), or no registry on this chain):
-    ///   the genesis validator set, epoch [`GENESIS_COMMITTEE_EPOCH`]; `None` if
-    ///   the genesis compiles none.
-    async fn committee_input(&self, height: u64) -> Option<(u64, Vec<(PublicKey, u128)>)> {
+    ///   the genesis validator set, snapshot [`GENESIS_COMMITTEE_EPOCH`]; `None`
+    ///   if the genesis compiles none.
+    ///
+    /// The label is the snapshot itself, except on a TOK1B genesis
+    /// ([`Self::clock_epoch`]), where it is the clock epoch of the snapshot block
+    /// S(E) (of the genesis block for the genesis set),
+    /// [`crate::clock_epoch::vote_epoch_label`]. There `None` also when that block's
+    /// timestamp is not known here: no label is ever guessed (fail closed, no vote).
+    async fn committee_input(&self, height: u64) -> Option<(u64, u64, Vec<(PublicKey, u128)>)> {
         if let Some(source) = self.committee_source.as_ref() {
             if source.governing_snapshot(height).is_some() {
-                return source.epoch_committee_set(height).await;
+                let (snapshot, ts, set) = source.epoch_committee_set_timed(height).await?;
+                let label = if self.clock_epoch {
+                    crate::clock_epoch::vote_epoch_label(ts?)
+                } else {
+                    snapshot
+                };
+                return Some((snapshot, label, set));
             }
         }
-        self.genesis_committee
-            .as_ref()
-            .map(|set| (GENESIS_COMMITTEE_EPOCH, set.clone()))
+        let set = self.genesis_committee.as_ref()?;
+        let label = if self.clock_epoch {
+            crate::clock_epoch::vote_epoch_label(self.manager.genesis_timestamp()?)
+        } else {
+            GENESIS_COMMITTEE_EPOCH
+        };
+        Some((GENESIS_COMMITTEE_EPOCH, label, set.clone()))
     }
 
     /// Install a pause point before the signing gate (tests only).
@@ -858,10 +893,13 @@ impl FinalityGadget {
     /// beacon seeded the draw, sibling blocks at one height drew different
     /// committees and two disjoint honest quorums could finalize both (S1).
     /// The height still rotates seats within the epoch. Members carry their
-    /// stake (the quorum counts it, #185), and the committee its epoch (bound
-    /// into every vote). `None` when no validator set governs `height` here.
+    /// stake (the quorum counts it, #185), and the committee its epoch label
+    /// (bound into every vote; the clock epoch on TOK1B, see
+    /// [`Self::committee_input`]). The seed is always the snapshot height, so the
+    /// TOK1B label changes no committee. `None` when no validator set (or, on
+    /// TOK1B, no label) governs `height` here.
     pub async fn committee_for(&self, height: u64) -> Option<Committee> {
-        let (snapshot, set) = self.committee_input(height).await?;
+        let (snapshot, label, set) = self.committee_input(height).await?;
         let seed = committee_epoch_seed(&self.manager.config().genesis_hash, snapshot);
         let members = CommitteeSelector::select_weighted(
             &set,
@@ -873,7 +911,7 @@ impl FinalityGadget {
             None
         } else {
             Some(Committee {
-                epoch: snapshot,
+                epoch: label,
                 members,
             })
         }
@@ -896,10 +934,16 @@ impl FinalityGadget {
     /// this node itself materialized, holding more than two thirds of that
     /// committee's stake. `None`: no committee can be stood in (a governing
     /// snapshot at or below the newest held one that is no longer held, or no
-    /// registry and no genesis set).
+    /// registry and no genesis set). On a TOK1B genesis ([`Self::clock_epoch`]) also
+    /// `None` whenever [`Self::committee_for`] is: the label of an epoch is the clock
+    /// hour of its snapshot block, which a node that has not applied that block does
+    /// not know, and a guessed label could make a certificate look invalid.
     pub async fn committee_beyond_held_epochs(&self, height: u64) -> Option<Committee> {
         if let Some(c) = self.committee_for(height).await {
             return Some(c);
+        }
+        if self.clock_epoch {
+            return None;
         }
         let source = self.committee_source.as_ref()?;
         let snapshot = source.governing_snapshot(height)?;
@@ -1163,7 +1207,7 @@ impl FinalityGadget {
         // Snapshot lookups happen outside the state lock.
         let mut resolved = Vec::new();
         for h in pending_heights {
-            if let Some((_snapshot, set)) = self.committee_input(h).await {
+            if let Some((_snapshot, _label, set)) = self.committee_input(h).await {
                 resolved.push((h, set));
             }
         }
@@ -1274,7 +1318,7 @@ impl FinalityGadget {
         let member = self
             .committee_input(height)
             .await
-            .map(|(_snapshot, set)| set.iter().any(|(pk, _)| *pk == vote.voter));
+            .map(|(_snapshot, _label, set)| set.iter().any(|(pk, _)| *pk == vote.voter));
         if member == Some(false) {
             return InboundOutcome::Rejected(CheckpointError::NotInCommittee(vote.voter));
         }

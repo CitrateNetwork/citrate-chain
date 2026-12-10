@@ -11,7 +11,7 @@ version = 1
 "genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
 "genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
 params = "0x3a765dab8a2356b51f37c352bd1f2a2dfe7933d3f69d37b9e665bc4710751f0a"
-source = "0x711f486a6bcaf7186f676e6df3b545f916e1dfe535ba4cd7cd06f04c58a6ae99"
+source = "0x8ad8334aa9149f4906a024fb347432a0c62181fb75e66cf9efab230f63dbf8b9"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
