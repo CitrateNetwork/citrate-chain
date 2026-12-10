@@ -1981,19 +1981,24 @@ mod pba_r2_admission {
     fn tx_body_violation_names_the_transaction_behind_a_body_rejection() {
         let pba = PbaHardening::at(0);
         let g = block(pba, 0, Hash::default(), vec![]);
-        let clean = signed_native(1, 0, 1_000);
-        let sk = crypto::Ed25519SigningKey::from_bytes(&[2; 32]);
-        let mut oversized = Transaction {
-            nonce: 0,
-            to: Some(PublicKey::new([0xB0; 32])),
-            value: 1,
-            gas_limit: citrate_consensus::acceptance::INCLUDE_GAS_LIMIT + 1,
-            gas_price: 1_000_000_000,
-            chain_id: Some(40204),
-            ..Default::default()
+        // Fresh random keys: the rule under test does not depend on them.
+        let signed = |gas_limit: u64| {
+            let sk = crypto::generate_keypair();
+            let mut tx = Transaction {
+                nonce: 0,
+                to: Some(PublicKey::new([0xB0; 32])),
+                value: 1,
+                gas_limit,
+                gas_price: 1_000_000_000,
+                chain_id: Some(40204),
+                ..Default::default()
+            };
+            crypto::sign_transaction_v2(&mut tx, &sk).unwrap();
+            tx.hash = native_tx_id(&tx);
+            tx
         };
-        crypto::sign_transaction_v2(&mut oversized, &sk).unwrap();
-        oversized.hash = native_tx_id(&oversized);
+        let clean = signed(21_000);
+        let oversized = signed(citrate_consensus::acceptance::INCLUDE_GAS_LIMIT + 1);
 
         let ok = block(pba, 1, g.header.block_hash, vec![clean.clone()]);
         assert!(verify_block_body(pba, &ok).is_ok());
