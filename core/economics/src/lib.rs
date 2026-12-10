@@ -22,6 +22,7 @@ pub mod generated;
 pub mod genesis;
 pub mod governance;
 pub mod institutional;
+pub mod nonce_floor;
 pub mod r1006;
 pub mod r1007;
 pub mod revenue_sharing;
@@ -32,6 +33,15 @@ pub mod tok1b;
 pub mod tok1b_emission;
 /// TOK1B ECON-S1 E1-4: the 60/40 split and beta tier accounting (TOK1B genesis only).
 pub mod tok1b_split;
+/// TOK1B GenesisCheck over every block-0 state write: funded-address classes, code pins, the
+/// GenesisCheck result gate (owner decision 2026-12-08T15:30Z).
+pub mod tok1b_block0;
+pub mod tok1b_inputs;
+/// TOK1B GenesisCheck PQ-HOLDERS and the per-genesis tables (B22).
+pub mod tok1b_pq;
+/// TOK1B GenesisCheck: the builder re-verifies every block-0 validator's ML-DSA-65 proof of
+/// possession from the ceremony book.
+pub mod tok1b_validators;
 pub mod token;
 pub mod unified_economics;
 

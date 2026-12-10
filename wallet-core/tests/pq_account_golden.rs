@@ -351,8 +351,17 @@ fn genesis_holder_shape_is_enforced() {
 /// pairs, 2-of-3, 14-day delay. Every other label stays 3-of-5.
 #[test]
 fn only_the_initial_attestor_label_may_be_one_of_one() {
-    use citrate_wallet_core::pq_account::GENESIS_SINGLE_SIGNER_LABEL;
-    assert_eq!(GENESIS_SINGLE_SIGNER_LABEL, "role:InitialAttestor");
+    use citrate_wallet_core::pq_account::GENESIS_SINGLE_SIGNER_LABELS;
+    // CUTOVER G-16 / citrate-pqc#31: the FL coordinator and committer roles are hot, limited
+    // authority, 1-of-1 like the attestor.
+    assert_eq!(
+        GENESIS_SINGLE_SIGNER_LABELS.to_vec(),
+        vec![
+            "role:InitialAttestor",
+            "role:FLCoordinator",
+            "role:FLCommitter"
+        ]
+    );
     let g = |i: u8| [i; 32];
     let att = AccountConfig {
         signers: vec![g(1)],
@@ -366,6 +375,10 @@ fn only_the_initial_attestor_label_may_be_one_of_one() {
     };
     att.validate_genesis_holder_for("role:InitialAttestor")
         .expect("the attestor: 1 hybrid signer, 2-of-3 hybrid guardians, 14 days");
+    for fl in ["role:FLCoordinator", "role:FLCommitter"] {
+        att.validate_genesis_holder_for(fl)
+            .expect("the FL roles: the same 1-of-1 shape");
+    }
     assert!(
         att.validate_genesis_holder().is_err(),
         "unlabelled: still 3-of-5"
@@ -399,6 +412,12 @@ fn only_the_initial_attestor_label_may_be_one_of_one() {
             .is_err(),
         "exactly 1-of-1"
     );
+    for fl in ["role:FLCoordinator", "role:FLCommitter"] {
+        assert!(
+            five.validate_genesis_holder_for(fl).is_err(),
+            "{fl}: exactly 1-of-1"
+        );
+    }
     let mut two = five.clone();
     two.threshold = 2;
     assert!(
