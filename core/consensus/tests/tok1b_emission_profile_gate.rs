@@ -76,8 +76,19 @@ fn a_profile_is_validated_before_use() {
         beta_start_secs: 1_900_000_000,
         mainnet_t0_secs: None,
         clock_window: 11,
+        validator_registry_v2: [0x5A; 20],
     };
     assert_eq!(ok.validate(), Ok(()));
+    // D1 (owner decision 2026-12-10): the reward policy is the registry's operator owner and is
+    // always on with the profile; a profile without the registry is refused.
+    assert_eq!(
+        Tok1bEmissionProfile {
+            validator_registry_v2: [0; 20],
+            ..ok
+        }
+        .validate(),
+        Err(ProfileError::ZeroValidatorRegistry)
+    );
     assert_eq!(
         Tok1bEmissionProfile {
             emission_pool_holder: [0; 20],
