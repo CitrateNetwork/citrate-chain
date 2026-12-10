@@ -37,6 +37,7 @@ pub mod tok1b_eoa;
 pub mod tok1b_hardening;
 pub mod tok1b_profile;
 pub mod tx_auth;
+pub mod tx_size;
 pub mod types;
 pub mod vrf;
 pub mod vrf_encoding;

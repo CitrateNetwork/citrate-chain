@@ -211,7 +211,7 @@ pub const MAX_GAS_PER_BLOCK: u64 = 30_000_000;
 /// PBA-L1a-017: largest transaction payload (`data`) the mempool admits —
 /// geth's `txMaxSize` (4 x 32 KiB) and the same bound as the sequencer
 /// `TxValidator::max_data_size`.
-pub const MAX_TX_DATA_BYTES: usize = 128 * 1024;
+pub const MAX_TX_DATA_BYTES: usize = citrate_consensus::tx_size::MAX_TX_DATA_BYTES;
 
 /// PBA-L1a-017: ceiling on the summed size of all pooled transactions. The
 /// `total_size` counter was tracked but never enforced.
@@ -978,11 +978,14 @@ impl Mempool {
         tracing::debug!("Validating transaction with hash: {:?}", tx.hash);
 
         // PBA-L1a-017: bound the payload before anything else looks at it.
-        if tx.data.len() > MAX_TX_DATA_BYTES {
+        // B21: the cap is per transaction (citrate_consensus::tx_size): 128 KiB, or the
+        // large cap for 0x0131 / the membership mint on a TOK1B genesis.
+        let data_cap = citrate_consensus::tx_size::data_cap(tx);
+        if tx.data.len() > data_cap {
             return Err(MempoolError::InvalidTransaction(format!(
                 "transaction data is {} bytes; the maximum is {}",
                 tx.data.len(),
-                MAX_TX_DATA_BYTES
+                data_cap
             )));
         }
 
