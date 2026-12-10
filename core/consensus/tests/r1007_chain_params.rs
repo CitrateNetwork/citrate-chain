@@ -9,6 +9,43 @@ use citrate_consensus::ghostdag::MERGE_PARENT_MAX_DEPTH;
 use citrate_consensus::hardening::{R1006_GENESIS, R1007_GENESIS, RELEASE_GENESIS};
 use citrate_consensus::types::GhostDagParams;
 
+/// The TOK1B network cut (lead decision 2026-12-10): the compiled TOK1B genesis carries its own
+/// row, r1007's live values except the legacy validator activation height, which TOK1B does not
+/// enforce (VR2 + K2 binds after go; D1 pays only bound proposers).
+#[test]
+fn the_tok1b_genesis_compiles_r1007s_values_without_the_legacy_validator_gate() {
+    use citrate_consensus::genesis_params::{TOK1B_CHAIN_PARAMS, TOK1B_NO_LEGACY_VALIDATOR_SET};
+    use citrate_consensus::tok1b_cut;
+    assert_eq!(
+        chain_params_for_genesis(tok1b_cut::CHAIN_ID, &tok1b_cut::GENESIS),
+        Some(TOK1B_CHAIN_PARAMS)
+    );
+    assert_eq!(chain_params_for_genesis(1337, &tok1b_cut::GENESIS), None);
+    let (t, r) = (TOK1B_CHAIN_PARAMS, R1007_CHAIN_PARAMS);
+    assert_eq!(t.validator_activation_height, TOK1B_NO_LEGACY_VALIDATOR_SET);
+    assert_eq!(t.validator_activation_height, u64::MAX);
+    assert_eq!(
+        citrate_consensus::genesis_params::GenesisChainParams {
+            validator_activation_height: r.validator_activation_height,
+            ..t
+        },
+        r,
+        "every other value is r1007's live one"
+    );
+    let g = GhostDagParams::default();
+    assert_eq!(t.ghostdag_k, g.k);
+    assert_eq!(t.max_parents, g.max_parents);
+    assert_eq!(t.merge_depth, MERGE_PARENT_MAX_DEPTH);
+    let cp = CheckpointConfig::default();
+    assert_eq!(t.checkpoint_interval, cp.interval);
+    assert_eq!(t.committee_size, cp.committee_size);
+    assert_eq!(t.checkpoint_vote_depth, DEFAULT_VOTE_DEPTH);
+    assert_eq!(t.slot_duration_secs, 1);
+    assert!(t
+        .render()
+        .contains("validator_activation_height=18446744073709551615"));
+}
+
 #[test]
 fn only_the_r1007_genesis_has_compiled_chain_params() {
     assert_eq!(

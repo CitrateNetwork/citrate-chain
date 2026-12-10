@@ -39,7 +39,7 @@ ROOT=$(pwd)
 die() { echo "export-r1: $*" >&2; exit 2; }
 
 MODE=online RPC="" EXPECT_GENESIS="" FIXTURE_IN="" OUT="" LABEL=r1 ALLOW_DIRTY=false
-BOOK=contracts/addresses/40204.json
+BOOK=contracts/addresses/r1007/40204.root.json
 CLAIMS=verification/claims.json
 while [ $# -gt 0 ]; do
   case "$1" in

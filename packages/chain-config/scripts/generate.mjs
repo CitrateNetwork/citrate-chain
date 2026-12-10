@@ -14,7 +14,9 @@ import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const CANONICAL = resolve(here, '../../../contracts/addresses/40204.json')
+// The package stays the r1007 book until its own TOK1B release (vendored-book regeneration, G-9):
+// the TOK1B network cut archived the r1007 root book here and made 40204.json the TOK1B root book.
+const CANONICAL = resolve(here, '../../../contracts/addresses/r1007/40204.root.json')
 const EMBEDDED = resolve(here, '../src/addresses.40204.json')
 
 const check = process.argv.includes('--check')

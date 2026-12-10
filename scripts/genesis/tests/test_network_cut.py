@@ -24,11 +24,21 @@ def a(n):
     return "0x" + f"{n:02x}" * 20
 
 
+def book_doc(contracts, **over):
+    b = {"chainId": 40204, "chainName": "Citrate Network", "deployer": "0x00000000000000000000000000000000000ce2e0",
+         "regenerator": "contracts/script/DeployTok1bGenesis.s.sol", "comment": "TOK1B block-0 book (X22 shape).",
+         "contracts": contracts,
+         "genesis": {"ArachnidDeterministicDeployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C", "keepProfile": "soak"}}
+    b.update(over)
+    return b
+
+
 def write_run(d: Path, **over):
     alloc = json.dumps({"format": "tok1b-genesis-alloc/4", "inputs_status": "final",
                         "genesis_timestamp": 1796932056, "accounts": []}).encode()
     contracts = {"ValidatorRegistryV2": a(1), "MemberSBTv2": a(2), "EntryPoint": a(3), "PQAccountFactory": a(4),
-                 "Treasury": a(5)}
+                 "Treasury": a(5), "PQAccount": a(6), "AttestorRegistry": a(7), "ModelRegistry": a(8),
+                 "Paymaster": a(9)}
     holders = {f"producer:{i}": a(0x10 + i) for i in range(7)}
     holders.update({"role:FLCoordinator": a(0x20), "role:FLCommitter": a(0x21), "role:InitialAttestor": a(0x22)})
     tables = {"format": "tok1b-genesis-tables/1", "chain_id": 40204, "genesis_hash": G,
@@ -51,7 +61,7 @@ def write_run(d: Path, **over):
                                  "immutables": []},
             "Treasury": {"len": 12, "full_keccak": "0x" + "13" * 32, "masked_keccak": "0x" + "14" * 32,
                          "immutables": [["owner", 7]]}}).encode(),
-        "book.json": json.dumps({"chainId": 40204, "contracts": contracts}).encode(),
+        "book.json": json.dumps(book_doc(contracts)).encode(),
         "holders-out.json": json.dumps(holders).encode(),
         "prior-r1007.json": json.dumps({"schema": "tok1b-nonce-floor-snapshot/1", "chain_id": 40204,
                                         "genesis": "0x" + "cf" * 32, "head_height": 5, "head_hash": "0x" + "01" * 32,
@@ -93,7 +103,13 @@ class NetworkCut(unittest.TestCase):
         self.assertIn('include_str!("../assets/tok1b/prior-r1007.json")', econ)
         self.assertNotIn('name: "PQAccount"', econ)
         book = json.loads((self.root / nc.OUT_BOOK).read_text())
+        self.assertEqual(nc.OUT_BOOK, "contracts/addresses/40204.json")
         self.assertEqual(book["genesisHash"], G)
+        # core#1680 TOK1B root book shape: the marker, no aaStack, genesis holds addresses only.
+        self.assertEqual(book["regenerator"], "contracts/script/DeployTok1bGenesis.s.sol")
+        self.assertNotIn("aaStack", book)
+        self.assertEqual(book["keepProfile"], "soak")
+        self.assertNotIn("keepProfile", book["genesis"])
         self.assertEqual(book["accounts"]["role:FLCoordinator"], a(0x20))
         self.assertIn('genesis_profile = "tok1b"', (self.root / nc.OUT_CONFIG).read_text())
         p = self.root / nc.OUT_CONSENSUS
@@ -136,8 +152,26 @@ class NetworkCut(unittest.TestCase):
         self.refused(**{"tok1b-alloc.json": alloc})
 
     def test_refuses_a_book_that_disagrees_with_the_tables(self):
-        self.refused(**{"book.json": json.dumps({"chainId": 40204, "contracts": {
-            "ValidatorRegistryV2": a(9), "MemberSBTv2": a(2), "EntryPoint": a(3), "PQAccountFactory": a(4)}}).encode()})
+        self.refused(**{"book.json": json.dumps(book_doc({
+            "ValidatorRegistryV2": a(0x19), "MemberSBTv2": a(2), "EntryPoint": a(3), "PQAccountFactory": a(4),
+            "PQAccount": a(6), "AttestorRegistry": a(7), "ModelRegistry": a(8), "Paymaster": a(9)})).encode()})
+
+    def test_refuses_a_book_core_would_not_take_as_a_tok1b_root_book(self):
+        base = json.loads(json.dumps({"ValidatorRegistryV2": a(1), "MemberSBTv2": a(2), "EntryPoint": a(3),
+                                      "PQAccountFactory": a(4), "PQAccount": a(6), "AttestorRegistry": a(7),
+                                      "ModelRegistry": a(8), "Paymaster": a(9)}))
+        cases = [
+            book_doc(base, regenerator="scripts/addresses/emit_root_book.py"),
+            book_doc(base, aaStack={"EntryPoint": a(3)}),
+            book_doc({**base, "CitrateMemberSBT": a(0x31)}),
+            book_doc({**base, "CitratePaymaster2": a(0x32)}),
+            book_doc({k: v for k, v in base.items() if k != "AttestorRegistry"}),
+        ]
+        for doc in cases:
+            self.refused(**{"book.json": json.dumps(doc).encode()})
+            for p in self.root.iterdir():
+                import shutil
+                shutil.rmtree(p) if p.is_dir() else p.unlink()
 
     def test_refuses_holders_whose_producers_are_not_the_coinbases(self):
         h = {f"producer:{i}": a(0x30 + i) for i in range(7)}

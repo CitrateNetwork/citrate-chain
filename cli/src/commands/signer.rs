@@ -564,9 +564,13 @@ mod tests {
         SigningKey::from_bytes(&[0x42; 32])
     }
 
+    /// The root book is the TOK1B root book (network cut): the CLI signs for the compiled TOK1B
+    /// genesis and refuses r1007's.
     #[test]
-    fn expects_the_r1007_genesis_from_the_root_book() {
-        assert_eq!(expected_genesis().ok().as_deref(), Some(R1007_GENESIS));
+    fn expects_the_compiled_tok1b_genesis_from_the_root_book() {
+        let tok1b = format!("0x{}", hex::encode(citrate_consensus::tok1b_cut::GENESIS));
+        assert_eq!(expected_genesis().ok().as_deref(), Some(tok1b.as_str()));
+        assert_ne!(tok1b, R1007_GENESIS);
     }
 
     #[test]

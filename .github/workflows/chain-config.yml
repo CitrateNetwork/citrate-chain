@@ -1,7 +1,8 @@
 name: chain-config
 
 # Guards the canonical address distribution: the embedded snapshot in
-# @citratelabs/chain-config must match contracts/addresses/40204.json, and
+# @citratelabs/chain-config must match its canonical book (the r1007 root book, archived at
+# contracts/addresses/r1007/40204.root.json by the TOK1B network cut, until the package's TOK1B release), and
 # the package's own drift-check + tests must pass. This is the citrate-chain
 # side of backlog item CL-C2 — after every re-roll, regenerate or this fails.
 
@@ -10,11 +11,13 @@ on:
     branches: [main]
     paths:
       - 'contracts/addresses/40204.json'
+      - 'contracts/addresses/r1007/40204.root.json'
       - 'packages/chain-config/**'
       - '.github/workflows/chain-config.yml'
   pull_request:
     paths:
       - 'contracts/addresses/40204.json'
+      - 'contracts/addresses/r1007/40204.root.json'
       - 'packages/chain-config/**'
       - '.github/workflows/chain-config.yml'
 

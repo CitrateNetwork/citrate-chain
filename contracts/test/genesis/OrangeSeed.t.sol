@@ -333,7 +333,7 @@ contract OrangeSeedTest is OrangeSeedBase {
         // r1006 ships the seed in block 0, so the live book lists it exactly twice, as the genesis
         // predeploys `genesis.OrangeSeed` (proxy) and `genesis.OrangeSeedV0` (implementation), and
         // the seed range appears nowhere else in the book.
-        string memory raw = vm.readFile("addresses/40204.json");
+        string memory raw = vm.readFile("addresses/r1007/40204.root.json");
         assertEq(vm.parseJsonAddress(raw, ".genesis.OrangeSeed"), proxyAddr, "book genesis.OrangeSeed");
         assertEq(vm.parseJsonAddress(raw, ".genesis.OrangeSeedV0"), implAddr, "book genesis.OrangeSeedV0");
         string memory book = vm.toLowercase(raw);

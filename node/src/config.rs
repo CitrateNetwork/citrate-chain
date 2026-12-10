@@ -1616,5 +1616,16 @@ mod pba_activation_env_tests {
         assert!(cfg.chain.tok1b_rehearsal.is_none());
         assert!(!cfg.mining.enabled);
         assert!(!cfg.network.bootstrap_nodes.is_empty());
+        // The compiled TOK1B chain parameters: the template's [checkpoint] repeats them (the node
+        // refuses a section that differs) and its slot is the compiled slot.
+        let p = citrate_consensus::genesis_params::chain_params_for_genesis(
+            citrate_consensus::tok1b_cut::CHAIN_ID,
+            &citrate_consensus::tok1b_cut::GENESIS,
+        )
+        .expect("the TOK1B genesis compiles its chain parameters");
+        crate::genesis::check_checkpoint_params(Some(&p), &cfg.checkpoint)
+            .expect("the template repeats the compiled checkpoint values");
+        assert_eq!(cfg.chain.block_time, p.slot_duration_secs);
+        assert_eq!(cfg.mining.target_block_time, p.slot_duration_secs);
     }
 }

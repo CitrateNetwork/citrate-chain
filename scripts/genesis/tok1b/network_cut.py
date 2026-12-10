@@ -29,7 +29,9 @@ What it writes (all generated; never edit by hand):
     core/economics/src/tok1b_cut.rs          the block-0 code pins + the embedded block-0 inputs
     core/economics/assets/tok1b/*            the run's files themselves, byte for byte (the record
                                              CI re-checks: `check --final core/economics/assets/tok1b`)
-    contracts/addresses/tok1b/40204.json     the TOK1B genesis book (contracts + holder accounts)
+    contracts/addresses/40204.json           the ROOT book every consumer reads, as the TOK1B root book
+                                             (core#1680 / CUTOVER B-13 shape, see render_book); the r1007
+                                             root book is archived at contracts/addresses/r1007/40204.root.json
     node/config/tok1b.toml                   the soak node config template (profile, hash, boots)
     core/economics/assets/tok1b/CUT_INPUTS.json  the sha256 of every input file and the label
 
@@ -59,7 +61,16 @@ R1007_FLEET = "scripts/ops/r1007/fleet.r1007.json"
 OUT_CONSENSUS = "core/consensus/src/tok1b_cut.rs"
 OUT_ECONOMICS = "core/economics/src/tok1b_cut.rs"
 ASSETS = "core/economics/assets/tok1b"
-OUT_BOOK = "contracts/addresses/tok1b/40204.json"
+OUT_BOOK = "contracts/addresses/40204.json"
+# The marker core (sync-addresses.py, network-profile.py, addresses.rs; core#1680) recognises a TOK1B
+# block-0 root book by: the regenerator DeployTok1bGenesis.s.sol writes into its book.
+TOK1B_REGENERATOR = "contracts/script/DeployTok1bGenesis.s.sol"
+# Names that exist only in the r1007 book; a TOK1B root book naming one is refused (core#1680 R1007_ONLY).
+R1007_ONLY = ("CitrateMemberSBT", "MembershipStakeVault", "ValidatorRegistry", "CitrateWalletFactory",
+              "ContributionAccounting", "CitratePaymaster", "SkillRegistry")
+# What core reads from a TOK1B root book (core#1680 TOK1B_REQUIRED), plus exactly one *Paymaster*.
+CORE_TOK1B_REQUIRED = ("MemberSBTv2", "AttestorRegistry", "ValidatorRegistryV2", "PQAccountFactory", "PQAccount",
+                       "EntryPoint", "ModelRegistry")
 OUT_CONFIG = "node/config/tok1b.toml"
 OUT_MANIFEST = "core/economics/assets/tok1b/CUT_INPUTS.json"
 INPUTS = ("builder-1.txt", "tok1b-alloc.json", "tok1b-genesischeck.result", "pins.json", "book.json",
@@ -192,7 +203,26 @@ class Run:
         b = json.loads(self.raw["book.json"])
         if b.get("chainId") != CHAIN_ID:
             raise CutError("book.json: chainId is not 40204")
+        if b.get("regenerator") != TOK1B_REGENERATOR:
+            raise CutError(f"book.json: regenerator is not {TOK1B_REGENERATOR} (not a DeployTok1bGenesis book)")
+        if "aaStack" in b:
+            raise CutError("book.json: a TOK1B block-0 book has no aaStack section")
+        self.deployer = addr("book.json deployer", b.get("deployer"))
         self.contracts = {k: addr(f"book.json contracts.{k}", v) for k, v in b["contracts"].items()}
+        g = b.get("genesis") or {}
+        self.genesis_addrs = {k: addr(f"book.json genesis.{k}", v) for k, v in g.items() if k != "keepProfile"}
+        self.keep_profile = g.get("keepProfile")
+        if self.keep_profile is not None and not isinstance(self.keep_profile, str):
+            raise CutError("book.json: genesis.keepProfile is not a string")
+        mixed = [n for n in R1007_ONLY if n in self.contracts]
+        if mixed:
+            raise CutError(f"book.json: names r1007-only contracts {mixed}")
+        missing = [n for n in CORE_TOK1B_REQUIRED if n not in self.contracts]
+        if missing:
+            raise CutError(f"book.json: lacks what core reads from a TOK1B root book: {missing}")
+        paymasters = [n for n in self.contracts if "paymaster" in n.lower()]
+        if len(paymasters) != 1:
+            raise CutError(f"book.json: exactly one *Paymaster* contract is required, found {paymasters}")
         for name, want in (("ValidatorRegistryV2", self.vr2), ("MemberSBTv2", self.mint),
                            ("EntryPoint", self.entry_point), ("PQAccountFactory", self.factory)):
             if self.contracts.get(name) != want:
@@ -343,17 +373,35 @@ pub const PRIOR_SNAPSHOTS: &[&str] = &[
 
 
 def render_book(r: Run) -> str:
+    """The ROOT book (contracts/addresses/40204.json) as the TOK1B root book.
+
+    Shape (core#1680 / CUTOVER B-13): `regenerator` = DeployTok1bGenesis.s.sol is the marker;
+    chainId, chainName, deployer, contracts and genesis are required; no aaStack; none of the
+    r1007-only names; exactly one *Paymaster*; every value in contracts and genesis is an address
+    (network-profile.py check_book), so the ceremony book's `genesis.keepProfile` string moves to the
+    top-level `keepProfile`. `genesisHash` is the compiled block 0. `accounts` are the holder
+    PQAccounts created in block 0 (TOK1B_HOLDERS_OUT); like the r1007 root book's `accounts`, no
+    consumer reads them as contracts.
+    """
     book = {
         "chainId": CHAIN_ID,
         "chainName": "Citrate Network",
         "genesisHash": r.genesis,
         "genesisTimestamp": r.timestamp,
+        "deployer": r.deployer,
+        "regenerator": TOK1B_REGENERATOR,
         "generator": "scripts/genesis/tok1b/network_cut.py",
-        "comment": ("The TOK1B genesis book: every contract in block 0 (`contracts`, from the ceremony book) and "
-                    "the holder PQAccounts created in block 0 (`accounts`, from TOK1B_HOLDERS_OUT). " + BANNER),
+        "bookKind": "tok1b",
+        "comment": ("Canonical contract-address table for chain 40204, the TOK1B network (block-0 hash in "
+                    "genesisHash): every contract in block 0 (`contracts`, from the ceremony book "
+                    "DeployTok1bGenesis.s.sol writes) and the holder PQAccounts created in block 0 "
+                    "(`accounts`, from TOK1B_HOLDERS_OUT). Absent contracts are absent, never a zero address. "
+                    "The r1007 root book is archived as contracts/addresses/r1007/40204.root.json. " + BANNER),
         "label": r.label,
         "placeholder": r.placeholder,
         "contracts": dict(sorted(r.contracts.items())),
+        "genesis": dict(sorted(r.genesis_addrs.items())),
+        "keepProfile": r.keep_profile,
         "accounts": dict(sorted(r.holders.items())),
         "emissionPoolHolder": EMISSION_POOL,
         "source": {n: sha256(r.raw[n]) for n in ("book.json", "holders-out.json")},
@@ -367,7 +415,7 @@ def render_config(r: Run) -> str:
 # {BANNER}
 # Run: {r.label}
 # Per host: set [storage] data_dir, the listen addresses, and for a producer [mining] enabled = true
-# with coinbase = that producer's `producer:<N-1>` PQAccount (contracts/addresses/tok1b/40204.json
+# with coinbase = that producer's `producer:<N-1>` PQAccount (contracts/addresses/40204.json
 # `accounts`); the node refuses a codeless coinbase. Never add a [chain.tok1b_rehearsal] section.
 [chain]
 chain_id = {CHAIN_ID}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""emit_root_book.py: the live-network address book, contracts/addresses/40204.json.
+"""emit_root_book.py: the r1007 root address book, archived at contracts/addresses/r1007/40204.root.json.
 
 The live chain is r1007 (block-0 hash in the post-genesis book's `genesisHash`). Its truth is
 two books, and this script folds them into the root book every consumer reads:
@@ -23,7 +23,7 @@ key (it would be dropped silently), a post-genesis name that redefines a genesis
 listed under two names across contracts / aaStack / genesis / precompiles, or a governance /
 top-level pin that is not the same-named (or, for governance, some) `contracts` entry.
 
-  emit_root_book.py            write contracts/addresses/40204.json
+  emit_root_book.py            write contracts/addresses/r1007/40204.root.json
   emit_root_book.py --check    exit 1 if the committed file differs from what this would write
 
 Deterministic: no clock, no network; fixed key order; two-space JSON with a trailing LF.
@@ -40,7 +40,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 GENESIS_BOOK = "contracts/addresses/r1007/40204.json"
 POSTGENESIS_BOOK = "contracts/addresses/r1007/40204.postgenesis.json"
-OUT = "contracts/addresses/40204.json"
+# Archived when the TOK1B network cut made contracts/addresses/40204.json the TOK1B root book
+# (scripts/genesis/tok1b/network_cut.py); this script keeps the r1007 root book reproducible there.
+OUT = "contracts/addresses/r1007/40204.root.json"
 REGENERATOR = "scripts/addresses/emit_root_book.py"
 CHAIN_ID = 40204
 
