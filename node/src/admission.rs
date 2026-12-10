@@ -131,6 +131,32 @@ pub(crate) fn verify_block_body(
     Ok(())
 }
 
+/// The rules of [`verify_block_body`] that one transaction fails on its own:
+/// the TOK1B EOA rule, PBA-L1b-001 authentication, and the class-A list rules
+/// over a list holding only this transaction. A transaction this refuses makes
+/// every block that carries it invalid, wherever it sits in the list. The
+/// producer uses it to name the transaction behind a pre-seal rejection, so it
+/// must apply the same rules, at the same height, as `verify_block_body`.
+pub(crate) fn tx_body_violation(
+    hardening: citrate_consensus::hardening::PbaHardening,
+    height: u64,
+    base_fee: u64,
+    tx: &citrate_consensus::types::Transaction,
+) -> Result<(), String> {
+    if height > 0 {
+        citrate_consensus::tok1b_eoa::check(tx, citrate_consensus::tok1b_eoa::process_policy())
+            .map_err(|e| format!("tx {}: TOK1B bootstrap-only EOA rule: {e}", tx.hash))?;
+    }
+    if !hardening.active_at(height) {
+        return Ok(());
+    }
+    citrate_consensus::tx_auth::authenticate_for_block(tx)
+        .map_err(|e| format!("tx {}: {e} (PBA-L1b-001)", tx.hash))?;
+    citrate_consensus::acceptance::class_a_violation(std::slice::from_ref(tx), base_fee)
+        .map_err(|e| format!("{e} (class A)"))?;
+    Ok(())
+}
+
 /// The TOK1B bootstrap-only EOA rule over a block body (`tok1b_eoa::check` for
 /// every transaction). Genesis (height 0) is built locally and carries none.
 pub(crate) fn eoa_rule_body(
@@ -1950,6 +1976,56 @@ mod pba_r2_admission {
             "{r:?}"
         );
         assert!(!storage.blocks.has_block(&b.header.block_hash).unwrap());
+    }
+
+    /// `tx_body_violation` names exactly the transaction that makes a body
+    /// invalid on its own, under the rules and height `verify_block_body` uses,
+    /// and refuses nothing a clean block carries.
+    #[test]
+    fn tx_body_violation_names_the_transaction_behind_a_body_rejection() {
+        let pba = PbaHardening::at(0);
+        let g = block(pba, 0, Hash::default(), vec![]);
+        // Fresh random keys: the rule under test does not depend on them.
+        let signed = |gas_limit: u64| {
+            let sk = crypto::generate_keypair();
+            let mut tx = Transaction {
+                nonce: 0,
+                to: Some(PublicKey::new([0xB0; 32])),
+                value: 1,
+                gas_limit,
+                gas_price: 1_000_000_000,
+                chain_id: Some(40204),
+                ..Default::default()
+            };
+            crypto::sign_transaction_v2(&mut tx, &sk).unwrap();
+            tx.hash = native_tx_id(&tx);
+            tx
+        };
+        let clean = signed(21_000);
+        let oversized = signed(citrate_consensus::acceptance::INCLUDE_GAS_LIMIT + 1);
+
+        let ok = block(pba, 1, g.header.block_hash, vec![clean.clone()]);
+        assert!(verify_block_body(pba, &ok).is_ok());
+        let bad = block(
+            pba,
+            1,
+            g.header.block_hash,
+            vec![clean.clone(), oversized.clone()],
+        );
+        assert!(verify_block_body(pba, &bad).is_err());
+
+        let base_fee = bad.header.base_fee_per_gas;
+        assert!(tx_body_violation(pba, 1, base_fee, &clean).is_ok());
+        let why = tx_body_violation(pba, 1, base_fee, &oversized).expect_err("named");
+        assert!(why.contains("class A"), "{why}");
+
+        let mut forged = clean.clone();
+        forged.value = 2_000; // contents no longer match the signed id
+        let why = tx_body_violation(pba, 1, base_fee, &forged).expect_err("named");
+        assert!(why.contains("PBA-L1b-001"), "{why}");
+
+        // Below the activation height the PBA rules do not apply.
+        assert!(tx_body_violation(PbaHardening::at(5), 1, base_fee, &oversized).is_ok());
     }
 
     /// Tripwire: the body gate runs before either store is written.
