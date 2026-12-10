@@ -150,11 +150,12 @@ fn push32_immediates(code: &[u8]) -> BTreeMap<usize, Option<u8>> {
     out
 }
 
-/// The address a CREATE from `deployer` at account nonce `nonce` yields:
+/// The address a CREATE from `deployer` at account nonce `count` yields:
 /// `keccak256(rlp([deployer, nonce]))[12..]`, with the nonce as an RLP integer (0 is the empty
 /// string, 1..=0x7f a single byte, larger values a length-prefixed big-endian string).
-pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
-    let be = nonce.to_be_bytes();
+/// (`count` is the EVM account nonce, a transaction counter, not a cryptographic nonce.)
+pub fn create_address(deployer: &[u8; 20], count: u64) -> [u8; 20] {
+    let be = count.to_be_bytes();
     let trimmed: Vec<u8> = be.iter().copied().skip_while(|b| *b == 0).collect();
     let mut nonce_rlp = Vec::with_capacity(9);
     match trimmed.as_slice() {

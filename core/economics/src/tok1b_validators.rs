@@ -121,6 +121,7 @@ fn map_slot(key: &[u8; 32], slot: u64) -> [u8; 32] {
 }
 
 /// The one bind digest D the registry has the Ed25519, P-256 and ML-DSA-65 keys sign.
+/// `bind_count` is the registry's per-token bindNonce counter (0 for a block-0 key set).
 #[allow(clippy::too_many_arguments)]
 pub fn bind_digest(
     institution: bool,
@@ -132,7 +133,7 @@ pub fn bind_digest(
     vrf_x: &[u8; 32],
     vrf_y: &[u8; 32],
     mldsa_pk: &[u8],
-    nonce: u64,
+    bind_count: u64,
 ) -> [u8; 32] {
     let ty = if institution {
         BIND_INSTITUTION_KEYS_TYPE
@@ -156,7 +157,7 @@ pub fn bind_digest(
         *ed_key,
         keccak(&vrf),
         keccak(mldsa_pk),
-        word(nonce),
+        word(bind_count),
     ] {
         enc.extend_from_slice(&w);
     }
