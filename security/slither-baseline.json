@@ -464,6 +464,15 @@
    "src_sha256": "ec6db9e804b3f31af3730857a79ffe361dc858190e1fa688a94170b9d511dffc"
   },
   {
+   "contract": "NonRevocationReproof",
+   "count": 1,
+   "detector": "incorrect-equality",
+   "file": "src/identity/zk/NonRevocationReproof.sol",
+   "function": "attestationStatus(uint256)",
+   "impact": "Medium",
+   "src_sha256": "3f6dd686248396d51a529c0af0e2f1239916fc5ac5a8bc2e4f5d785bd3cf602a"
+  },
+  {
    "contract": "ECDSA",
    "count": 1,
    "detector": "incorrect-exp",
@@ -1301,6 +1310,42 @@
    "function": "_setGuardian(address)",
    "impact": "Medium",
    "src_sha256": "393450a8f9a262b63952ec4e8b2ec1866a78e867bf33b14f2e3553182bd70cd2"
+  },
+  {
+   "contract": "MemberSBTv2",
+   "count": 1,
+   "detector": "unused-return",
+   "file": "src/identity/MemberSBTv2.sol",
+   "function": "_enterLive(uint256,address)",
+   "impact": "Medium",
+   "src_sha256": "d1bdb0d814490ff18f32f2b63cdc1799914c19d30b7197c643127e8544b24a0b"
+  },
+  {
+   "contract": "MemberSBTv2",
+   "count": 1,
+   "detector": "unused-return",
+   "file": "src/identity/MemberSBTv2.sol",
+   "function": "_leaveLive(uint256,address)",
+   "impact": "Medium",
+   "src_sha256": "4efbd8cc951019173824a82407e489981e6ee52d2974e6037af62ba8fca92418"
+  },
+  {
+   "contract": "MemberSBTv2",
+   "count": 1,
+   "detector": "unused-return",
+   "file": "src/identity/MemberSBTv2.sol",
+   "function": "_onAttested(uint256,uint64)",
+   "impact": "Medium",
+   "src_sha256": "1882a88a0797b6af59b72aab02b8f510d0481ab77207bcc9243e44bfd9a69b61"
+  },
+  {
+   "contract": "MemberSBTv2",
+   "count": 2,
+   "detector": "unused-return",
+   "file": "src/identity/MemberSBTv2.sol",
+   "function": "_record(uint256,uint208,uint256)",
+   "impact": "Medium",
+   "src_sha256": "d8bc215c1cf29419dcab85686f0cd6e656b022e983e8708c9d546a8890691977"
   },
   {
    "contract": "ComputePool",

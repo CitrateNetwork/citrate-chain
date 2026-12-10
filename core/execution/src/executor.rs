@@ -3005,15 +3005,29 @@ impl Executor {
     /// a root no cold-sync reproduces (the block-5,406 non-injective wedge). Isolating
     /// simulation removes the shared mutation entirely, so no lock coupling is needed.
     fn isolated_for_simulation(&self) -> Executor {
+        self.isolated_for_simulation_with(self.state_store.clone(), false)
+    }
+
+    /// [`Self::isolated_for_simulation`] over `state_store` in place of the
+    /// node's store (RPC-AA: the overriding RPC simulation passes a
+    /// [`crate::sim_override::SimulationStore`]). The copy is a
+    /// [`StateDB::simulation_clone`]: override code stays private to it.
+    /// `skip_eip3607`: its EVM runs without the EIP-3607 sender check (RPC
+    /// call semantics, as geth's `eth_call`; never for admission).
+    fn isolated_for_simulation_with(
+        &self,
+        state_store: Option<Arc<dyn StateStoreTrait>>,
+        skip_eip3607: bool,
+    ) -> Executor {
         // Copy the current committed state into an isolated db that SHARES the immutable
         // code map (so contract execution finds bytecode). A concurrent producer write
         // can make this copy slightly torn, but it only affects THIS throwaway simulation
         // result — the shared consensus state_db is never mutated, so the committed root
         // is safe.
-        let iso_db = Arc::new(self.state_db.isolated_clone());
+        let iso_db = Arc::new(self.state_db.simulation_clone(skip_eip3607));
         Executor {
             state_db: iso_db,
-            state_store: self.state_store.clone(),
+            state_store,
             gas_schedule: self.gas_schedule.clone(),
             inference_service: self.inference_service.clone(),
             artifact_service: self.artifact_service.clone(),
@@ -3102,26 +3116,97 @@ impl Executor {
         self
     }
 
+    /// Simulate `tx` on an isolated copy of the latest state (nothing is
+    /// committed). Transaction semantics: the EIP-3607 sender-has-code check
+    /// applies, as it does at admission (the mempool's fee-exempt simulation
+    /// calls this) and in blocks. RPC calls use [`Self::simulate_rpc_call`].
     pub async fn simulate_transaction(
         &self,
         block: &Block,
         tx: &Transaction,
     ) -> Result<TransactionReceipt, ExecutionError> {
+        self.simulate_on(
+            self.isolated_for_simulation(),
+            block,
+            tx,
+            &crate::sim_override::StateOverrides::default(),
+        )
+        .await
+    }
+
+    /// RPC-AA: an `eth_call` / `eth_estimateGas` simulation, with geth's
+    /// semantics: the geth-style state `overrides` (third parameter) are
+    /// applied to the simulation's isolated copy only (see
+    /// [`crate::sim_override`]), and the EIP-3607 sender-has-code check does
+    /// not apply (a bundler simulates from the EntryPoint). Admission and
+    /// block execution are unchanged and keep EIP-3607.
+    ///
+    /// The sender is funded with `u128::MAX` as before, unless `overrides`
+    /// sets its balance (then that balance is used). The sender's nonce is the
+    /// transaction's, unless `overrides` sets it (then the transaction runs at
+    /// the overridden nonce).
+    pub async fn simulate_rpc_call(
+        &self,
+        block: &Block,
+        tx: &Transaction,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<TransactionReceipt, ExecutionError> {
+        overrides
+            .validate()
+            .map_err(|e| ExecutionError::Reverted(e.to_string()))?;
+        let store: Option<Arc<dyn StateStoreTrait>> = if overrides.is_empty() {
+            self.state_store.clone()
+        } else {
+            Some(Arc::new(crate::sim_override::SimulationStore::new(
+                self.state_store.clone(),
+                overrides.replaced_storage(),
+            )))
+        };
+        let sim = self.isolated_for_simulation_with(store, true);
+        self.simulate_on(sim, block, tx, overrides).await
+    }
+
+    /// Run `tx` on `sim` (an isolated simulation copy of `self`) after the
+    /// sender funding and `overrides`; nothing reaches `self`.
+    async fn simulate_on(
+        &self,
+        sim: Executor,
+        block: &Block,
+        tx: &Transaction,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<TransactionReceipt, ExecutionError> {
         // SRP-S4: run the WHOLE simulation on an ISOLATED state (never the shared
         // consensus state_db), so the block producer's lock-free root fold can never
         // observe the simulation's temporary balance/nonce overrides. No `exec_lock`
         // needed — there is no shared mutation to serialize.
-        let sim = self.isolated_for_simulation();
-
-        // Override the sender balance/nonce ON THE ISOLATED state only.
         let from = crate::address_utils::normalize_address(&tx.from);
-        sim.state_db
+        // Load the sender and every overridden account into the copy first, so
+        // a field the caller (or the sender funding below) sets does not stand
+        // in for the whole account (its code hash, nonce and balance stay).
+        sim.hydrate_for_simulation(&from);
+        for raw in overrides.accounts.keys() {
+            sim.hydrate_for_simulation(&Address(*raw));
+        }
+        sim.apply_state_overrides(overrides)?;
+
+        // Fund the sender ON THE ISOLATED state only (unless overridden).
+        if !overrides.overrides_balance(&from) {
+            sim.state_db
+                .accounts
+                .set_balance(from, U256::from(u128::MAX));
+        }
+        let mut tx = tx.clone();
+        let sender_nonce_overridden = overrides
             .accounts
-            .set_balance(from, U256::from(u128::MAX));
+            .get(&from.0)
+            .is_some_and(|o| o.nonce.is_some());
         let current_nonce = sim.state_db.accounts.get_nonce(&from);
-        if tx.nonce != current_nonce {
+        if sender_nonce_overridden {
+            tx.nonce = current_nonce;
+        } else if tx.nonce != current_nonce {
             sim.state_db.accounts.set_nonce(from, tx.nonce);
         }
+        let tx = &tx;
 
         // Execute into a pinned (never-committed) journal on the isolated executor.
         let mut context = ExecutionContext::new(block, tx);
@@ -3134,6 +3219,63 @@ impl Executor {
         // The isolated executor + its journal are dropped on return: nothing lands on
         // the shared state, no MVCC version bumps escape.
         result.map(|(receipt, _writes)| receipt)
+    }
+
+    /// RPC-AA: load `address` into this (simulation) executor's working set
+    /// from the store when it is not resident, without marking it dirty (the
+    /// REVM adapter's cold-cache rule, done up front).
+    fn hydrate_for_simulation(&self, address: &Address) {
+        if self.state_db.accounts.exists(address) {
+            return;
+        }
+        if let Some(account) = self.get_account_from_store(address) {
+            self.state_db.accounts.load_account(*address, account);
+        }
+    }
+
+    /// RPC-AA: write `overrides` into this executor's state. Called only on
+    /// the isolated copy [`Self::simulate_rpc_call`] builds;
+    /// refused on any db that is not a simulation copy.
+    fn apply_state_overrides(
+        &self,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<(), ExecutionError> {
+        use crate::sim_override::StorageOverride;
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        if !self.state_db.is_simulation() {
+            return Err(ExecutionError::Reverted(
+                "state overrides apply only to a simulation".into(),
+            ));
+        }
+        for (raw, o) in &overrides.accounts {
+            let address = Address(*raw);
+            if let Some(balance) = o.balance {
+                self.state_db.accounts.set_balance(address, balance);
+            }
+            if let Some(nonce) = o.nonce {
+                self.state_db.accounts.set_nonce(address, nonce);
+            }
+            if let Some(code) = &o.code {
+                self.state_db.set_simulation_code(address, code.clone());
+            }
+            match &o.storage {
+                Some(StorageOverride::Replace(slots)) => {
+                    self.state_db.clear_simulation_storage(&address);
+                    for (k, v) in slots {
+                        self.state_db.set_storage(address, k.to_vec(), v.to_vec());
+                    }
+                }
+                Some(StorageOverride::Diff(slots)) => {
+                    for (k, v) in slots {
+                        self.state_db.set_storage(address, k.to_vec(), v.to_vec());
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// Parse transaction data into type.
