@@ -50,7 +50,12 @@ pub fn unseal(e: &Executor) {
 pub fn bind_operator(e: &Executor, ed_key: [u8; 32], token: u64, owner: [u8; 20]) {
     let t = u64_word(token);
     let holder = l::key_holder_base(&ed_key);
-    put(e, V2, l::word_at(&holder, l::HOLDER_KIND_WORD), u64_word(u64::from(l::KEY_TOKEN)));
+    put(
+        e,
+        V2,
+        l::word_at(&holder, l::HOLDER_KIND_WORD),
+        u64_word(u64::from(l::KEY_TOKEN)),
+    );
     put(e, V2, l::word_at(&holder, l::HOLDER_TOKEN_WORD), t);
     let keys = l::key_set_base(&t);
     put(e, V2, l::word_at(&keys, l::KEYSET_ED_KEY_WORD), ed_key);

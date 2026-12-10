@@ -343,6 +343,8 @@ pub struct Tok1bRule {
     params: EmissionParams,
     schedule: EmissionSchedule,
     pool_holder: [u8; 20],
+    /// D1: the ValidatorRegistryV2 whose operator owners are the payees.
+    validator_registry: [u8; 20],
     window: u32,
     supply_cap: u128,
     pool_allocation: u128,
@@ -392,6 +394,7 @@ impl Tok1bRule {
                 mainnet_t0: profile.mainnet_t0_secs,
             },
             pool_holder: profile.emission_pool_holder,
+            validator_registry: profile.validator_registry_v2,
             window: profile.clock_window,
             supply_cap: g::MAX_SUPPLY_GRAINS,
             pool_allocation,
@@ -443,6 +446,9 @@ impl citrate_execution::tok1b_settlement::Tok1bEmissionRule for Tok1bRule {
     }
     fn pool_allocation(&self) -> u128 {
         self.pool_allocation
+    }
+    fn validator_registry(&self) -> citrate_execution::types::Address {
+        citrate_execution::types::Address(self.validator_registry)
     }
     fn beta_identity_cap(&self) -> u128 {
         // Built from generated constants at rule construction time would be equivalent; a

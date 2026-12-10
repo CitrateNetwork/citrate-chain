@@ -38,7 +38,12 @@ fn bound() -> Store {
     put(&mut s, V2, l::slot_word(l::SBT_SLOT), addr_word(SBT));
     let t = l::slot_word(TOKEN);
     let h = l::key_holder_base(&KEY);
-    put(&mut s, V2, l::word_at(&h, l::HOLDER_KIND_WORD), l::slot_word(1));
+    put(
+        &mut s,
+        V2,
+        l::word_at(&h, l::HOLDER_KIND_WORD),
+        l::slot_word(1),
+    );
     put(&mut s, V2, l::word_at(&h, l::HOLDER_TOKEN_WORD), t);
     let k = l::key_set_base(&t);
     put(&mut s, V2, l::word_at(&k, l::KEYSET_ED_KEY_WORD), KEY);
@@ -90,11 +95,22 @@ fn slot_arithmetic_matches_cast_index() {
     );
     // forge inspect at chain#548 / #566.
     assert_eq!(
-        (l::SBT_SLOT, l::SEALED_SLOT, l::SEALED_OFFSET, l::KEYS_SLOT, l::KEY_HOLDER_SLOT),
+        (
+            l::SBT_SLOT,
+            l::SEALED_SLOT,
+            l::SEALED_OFFSET,
+            l::KEYS_SLOT,
+            l::KEY_HOLDER_SLOT
+        ),
         (0, 3, 20, 13, 18)
     );
     assert_eq!(
-        (l::KEYSET_ED_KEY_WORD, l::KEYSET_LIVE_WORD, l::KEYSET_LIVE_OFFSET, l::SBT_OWNERS_SLOT),
+        (
+            l::KEYSET_ED_KEY_WORD,
+            l::KEYSET_LIVE_WORD,
+            l::KEYSET_LIVE_OFFSET,
+            l::SBT_OWNERS_SLOT
+        ),
         (1, 4, 8, 2)
     );
     let mut top = [0xFFu8; 32];

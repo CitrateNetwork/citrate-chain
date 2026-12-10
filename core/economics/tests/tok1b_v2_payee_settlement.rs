@@ -153,7 +153,13 @@ fn settle(
     txs: Vec<Transaction>,
 ) -> Result<(), ExecutionError> {
     let ts_secs = BETA_START + height * month();
-    let mut sp = block(0x50, height.saturating_sub(1).max(1), ts_secs, coinbase, KEY);
+    let mut sp = block(
+        0x50,
+        height.saturating_sub(1).max(1),
+        ts_secs,
+        coinbase,
+        KEY,
+    );
     sp.transactions = txs;
     let c = block(0x60, height, ts_secs, [0x77; 20], [0x60; 32]);
     let members = [AcceptedBlock {
@@ -189,7 +195,11 @@ fn assert_unpaid(e: &Executor, what: &str) {
         assert_eq!(balance(e, a), 0, "{what}: {a:?} was paid");
         assert_eq!(beta_received(e, a), 0, "{what}: beta counted for {a:?}");
     }
-    assert_eq!(balance(e, POOL), allocation(), "{what}: the pool was debited");
+    assert_eq!(
+        balance(e, POOL),
+        allocation(),
+        "{what}: the pool was debited"
+    );
     assert_eq!(slot_value(e, slot::PAID_OUT), 0, "{what}: paid out");
     assert!(
         slot_value(e, slot::FORFEITED) > 0,
@@ -210,8 +220,16 @@ fn the_operator_owner_is_paid_and_is_the_capped_identity() {
     let paid = balance(&e, OWNER);
     assert!(paid > 0, "the operator owner was paid");
     assert_eq!(slot_value(&e, slot::PAID_OUT), paid);
-    assert_eq!(balance(&e, POOL), allocation() - paid, "debited, never minted");
-    assert_eq!(beta_received(&e, OWNER), paid, "all beta before T0, counted for the owner");
+    assert_eq!(
+        balance(&e, POOL),
+        allocation() - paid,
+        "debited, never minted"
+    );
+    assert_eq!(
+        beta_received(&e, OWNER),
+        paid,
+        "all beta before T0, counted for the owner"
+    );
 }
 
 #[test]
@@ -350,7 +368,10 @@ fn the_payee_is_read_at_the_parent_state_unseal_in_block() {
         .state_db()
         .get_storage(&Address(V2), &ts::v2_layout::slot_word(3))
         .unwrap_or_default();
-    assert!(sealed.iter().all(|b| *b == 0), "the transaction ran and unsealed");
+    assert!(
+        sealed.iter().all(|b| *b == 0),
+        "the transaction ran and unsealed"
+    );
     assert!(balance(&e, OWNER) > 0, "paid: resolved at the parent state");
 }
 
@@ -369,9 +390,16 @@ fn the_payee_is_read_at_the_parent_state_seal_in_block() {
     code.extend_from_slice(&[0x60, 0x03, 0x55, 0x00]);
     let tx = registry_call(code, &e);
     settle(&e, 1, OWNER, vec![tx]).expect("settles");
-    assert_eq!(balance(&e, OWNER), 0, "not paid: the parent registry was unsealed");
+    assert_eq!(
+        balance(&e, OWNER),
+        0,
+        "not paid: the parent registry was unsealed"
+    );
     settle(&e, 2, OWNER, vec![]).expect("settles");
-    assert!(balance(&e, OWNER) > 0, "paid once the parent state is sealed");
+    assert!(
+        balance(&e, OWNER) > 0,
+        "paid once the parent state is sealed"
+    );
 }
 
 /// The policy cannot be left off: a TOK1B profile without a registry is refused (the node
@@ -383,12 +411,8 @@ fn a_profile_without_a_registry_is_refused_and_the_rule_carries_it() {
     assert_eq!(p.validate(), Err(ProfileError::ZeroValidatorRegistry));
     assert!(Tok1bRule::from_profile(&p).is_err());
     let rule = Tok1bRule::from_profile(&profile()).expect("valid");
-    assert_eq!(
-        Tok1bEmissionRule::validator_registry(&rule),
-        Address(V2)
-    );
-    assert!(profile().render().contains(&format!(
-        "validator_registry_v2=0x{}",
-        hex::encode(V2)
-    )));
+    assert_eq!(Tok1bEmissionRule::validator_registry(&rule), Address(V2));
+    assert!(profile()
+        .render()
+        .contains(&format!("validator_registry_v2=0x{}", hex::encode(V2))));
 }
