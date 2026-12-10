@@ -17,6 +17,8 @@ const TOKEN: u64 = 42;
 const OWNER: Address = Address([0xAC; 20]);
 
 type Store = HashMap<(Address, [u8; 32]), Vec<u8>>;
+/// One way to break `bound()`.
+type Mutation = Box<dyn Fn(&mut Store)>;
 
 fn put(s: &mut Store, a: Address, slot: [u8; 32], w: [u8; 32]) {
     s.insert((a, slot), w.to_vec());
@@ -129,7 +131,7 @@ fn every_missing_link_is_a_refusal() {
     let t = l::slot_word(TOKEN);
     let h = l::key_holder_base(&KEY);
     let k = l::key_set_base(&t);
-    let cases: Vec<(&str, Box<dyn Fn(&mut Store)>, PayeeRefusal)> = vec![
+    let cases: Vec<(&str, Mutation, PayeeRefusal)> = vec![
         (
             "unsealed",
             Box::new(|s| put(s, V2, l::slot_word(l::SEALED_SLOT), [0u8; 32])),
