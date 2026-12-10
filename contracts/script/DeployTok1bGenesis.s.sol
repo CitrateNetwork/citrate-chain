@@ -72,15 +72,22 @@ contract DeployTok1bGenesis is ScriptEnv, GenesisBook, GenesisProfile {
         p.floorMax = vm.envUint("TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MAX");
         require(p.floorMin != 0 && p.floorMin <= p.floorMax, "TOK1B_EMISSION_TOPUP_TRIGGER_FLOOR_MIN/MAX: 0 < min <= max");
         // Owner round 8: WorkMarket's genesis bonds (rehearsal values 1,000 / 100 / 10 SALT).
-        p.workMarketDefaultCoordinatorBond = uint128(vm.envUint("WORKMARKET_DEFAULT_COORDINATOR_BOND"));
-        p.workMarketMinCoordinatorBond = uint128(vm.envUint("WORKMARKET_MIN_COORDINATOR_BOND"));
-        p.workMarketMinJoinBond = uint128(vm.envUint("WORKMARKET_MIN_JOIN_BOND"));
+        p.workMarketDefaultCoordinatorBond = _u128("WORKMARKET_DEFAULT_COORDINATOR_BOND");
+        p.workMarketMinCoordinatorBond = _u128("WORKMARKET_MIN_COORDINATOR_BOND");
+        p.workMarketMinJoinBond = _u128("WORKMARKET_MIN_JOIN_BOND");
         p.holders = holdersFrom(vm.readFile(vm.envString("TOK1B_HOLDERS_JSON")));
+    }
+
+    /// A uint128 input, refused (never truncated) above type(uint128).max (REVIEWER-GEN2).
+    function _u128(string memory name) internal view returns (uint128) {
+        uint256 v = vm.envUint(name);
+        require(v <= type(uint128).max, string.concat(name, ": above uint128"));
+        return uint128(v);
     }
 
     /// TOK1B_KEEP_PROFILE: "soak" or "final", no default (lead decision 2026-12-09T09:18Z item 1).
     /// Refused before anything is deployed when this ceremony has no phase for a name on the
-    /// profile's keep list (today: "final", whose six V060 contracts have no phase yet).
+    /// profile's keep list (since owner round 8 every name of both profiles has a phase).
     function keepProfile() public view returns (uint8 profile) {
         profile = Tok1bBlock0Book.profileOf(vm.envString("TOK1B_KEEP_PROFILE"));
         string[] memory want = Tok1bBlock0Book.keepList(profile);

@@ -371,6 +371,10 @@ contract Tok1bGenesisCheck {
         _c(r, wm.governance() == address(tl) && wm.guardian() == guard && wm.slashSink() == b.treasury, "round8.workMarket.roles");
         _c(r, wm.verifierAllowed(b.flRoundVerifier) && wm.verifierAllowed(b.taskVerifier), "round8.workMarket.verifiers");
         _c(r, wm.minCoordinatorBond() != 0 && wm.minJoinBond() != 0 && wm.defaultCoordinatorBond() >= wm.minCoordinatorBond(), "round8.workMarket.bonds");
+        BookInputs memory bi = i.bookInputs;
+        _c(r, wm.defaultCoordinatorBond() == bi.wmDefaultCoordinatorBond, "round8.workMarket.defaultCoordinatorBond==book");
+        _c(r, wm.minCoordinatorBond() == bi.wmMinCoordinatorBond, "round8.workMarket.minCoordinatorBond==book");
+        _c(r, wm.minJoinBond() == bi.wmMinJoinBond, "round8.workMarket.minJoinBond==book");
         _c(r, b.guardianRecoveryV1.code.length != 0
             && address(GuardianRecoveryModuleV2(b.guardianRecoveryV2).v1()) == b.guardianRecoveryV1, "round8.guardianRecoveryV2.v1");
         AgentSBT ag = AgentSBT(b.agentSbt);
@@ -460,6 +464,8 @@ contract Tok1bGenesisCheck {
             "paymaster.deposit"
         );
         _c(r, !pm.paused() && pm.sponsorPkHash() != bytes32(0) && pm.maxCostPerOp() != 0, "paymaster.config");
+        _c(r, pm.sponsorPkHash() == i.bookInputs.paymasterSponsorPkHash, "paymaster.sponsorPkHash==book");
+        _c(r, pm.maxCostPerOp() == i.bookInputs.paymasterMaxCostPerOp, "paymaster.maxCostPerOp==book");
     }
 
     /// REVIEWER-GEN: every power has exactly its intended holder among every known actor of block
@@ -501,10 +507,11 @@ contract Tok1bGenesisCheck {
         _c(r, ValidatorRegistryV2(b.validatorRegistry).tokenCount() == 0, "exclusive.vr2.noValidatorTokens");
     }
 
-    /// Lead decision 2026-12-09T09:18Z item 1: the book names exactly its profile's keep list;
-    /// in a SOAK block 0 each of the six V060 contracts without a ceremony phase is ABSENT: not
-    /// booked, and (with every code account in the book, a committed PQAccount or the Arachnid
-    /// factory) it has no code anywhere in block 0.
+    /// The book names exactly its profile's keep list (lead decision 2026-12-09T09:18Z item 1).
+    /// Since owner round 8 the soak profile equals the final (36 names) and
+    /// Tok1bBlock0Book.soakExcluded() is empty, so the ABSENT loop below checks nothing today; it
+    /// stays so that a non-empty exclusion list is enforced (not booked, and no code anywhere in
+    /// block 0) without a GenesisCheck change.
     function _keep(Result memory r, Input memory i) private view {
         uint8 p = i.keepProfile;
         bool known = p == Tok1bBlock0Book.PROFILE_SOAK || p == Tok1bBlock0Book.PROFILE_FINAL;
