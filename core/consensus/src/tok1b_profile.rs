@@ -123,3 +123,101 @@ pub fn emission_profile_for_genesis(
 pub fn tok1b_emission_active(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     genesis.is_some_and(|g| emission_profile_for_genesis(chain_id, g).is_some())
 }
+
+/// Why a node build's compiled emission-profile row does not match the genesis book (the
+/// network-cut check, lead decision 2026-12-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRowError {
+    /// No row for this (chain id, genesis): the emission rule and the D1 payee policy are off.
+    Missing,
+    /// More than one row for this genesis.
+    Duplicate,
+    /// The row fails its own check.
+    Invalid(ProfileError),
+    /// The row's ValidatorRegistryV2 is not the book's: the D1 payee policy reads another
+    /// contract.
+    RegistryNotBook { row: [u8; 20], book: [u8; 20] },
+    /// The row's emission pool holder is not the book's emission account.
+    PoolNotBook { row: [u8; 20], book: [u8; 20] },
+}
+
+impl std::fmt::Display for ProfileRowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "TOK1B_EMISSION_PROFILES has no row for this genesis"),
+            Self::Duplicate => {
+                write!(
+                    f,
+                    "TOK1B_EMISSION_PROFILES lists this genesis more than once"
+                )
+            }
+            Self::Invalid(e) => write!(f, "TOK1B_EMISSION_PROFILES row: {e}"),
+            Self::RegistryNotBook { row, book } => write!(
+                f,
+                "TOK1B_EMISSION_PROFILES row validator_registry_v2 0x{} is not the book's \
+                 ValidatorRegistryV2 0x{}",
+                hex::encode(row),
+                hex::encode(book)
+            ),
+            Self::PoolNotBook { row, book } => write!(
+                f,
+                "TOK1B_EMISSION_PROFILES row emission_pool_holder 0x{} is not the book's \
+                 emission account 0x{}",
+                hex::encode(row),
+                hex::encode(book)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProfileRowError {}
+
+/// Network-cut check over `rows` (a node build's [`TOK1B_EMISSION_PROFILES`]): exactly one
+/// valid row for (`chain_id`, `genesis`), naming the book's ValidatorRegistryV2 (the D1 payee
+/// policy, owner decision 2026-12-10) and the book's emission account. Returns the row.
+pub fn check_emission_profile_rows(
+    rows: &[(u64, [u8; 32], Tok1bEmissionProfile)],
+    chain_id: u64,
+    genesis: &[u8; 32],
+    book_validator_registry: [u8; 20],
+    book_emission_account: [u8; 20],
+) -> Result<Tok1bEmissionProfile, ProfileRowError> {
+    let mut found = rows
+        .iter()
+        .filter(|(c, g, _)| *c == chain_id && g == genesis)
+        .map(|(_, _, p)| *p);
+    let row = found.next().ok_or(ProfileRowError::Missing)?;
+    if found.next().is_some() {
+        return Err(ProfileRowError::Duplicate);
+    }
+    row.validate().map_err(ProfileRowError::Invalid)?;
+    if row.validator_registry_v2 != book_validator_registry {
+        return Err(ProfileRowError::RegistryNotBook {
+            row: row.validator_registry_v2,
+            book: book_validator_registry,
+        });
+    }
+    if row.emission_pool_holder != book_emission_account {
+        return Err(ProfileRowError::PoolNotBook {
+            row: row.emission_pool_holder,
+            book: book_emission_account,
+        });
+    }
+    Ok(row)
+}
+
+/// [`check_emission_profile_rows`] over this build's compiled [`TOK1B_EMISSION_PROFILES`].
+pub fn check_compiled_emission_profile(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    book_validator_registry: [u8; 20],
+    book_emission_account: [u8; 20],
+) -> Result<Tok1bEmissionProfile, ProfileRowError> {
+    check_emission_profile_rows(
+        TOK1B_EMISSION_PROFILES,
+        chain_id,
+        genesis,
+        book_validator_registry,
+        book_emission_account,
+    )
+}
