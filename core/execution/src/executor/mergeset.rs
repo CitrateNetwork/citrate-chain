@@ -176,6 +176,10 @@ impl Executor {
             }
         }
 
+        // TOK1B launch requirement: record ValidatorRegistryV2's genesis hash in blocks
+        // 1..=256 (a no-op off TOK1B and after the first success).
+        self.record_genesis_hash(header);
+
         self.settle_accepting_block(header, members, &executed, &receipts, emission)
             .await?;
 
@@ -191,6 +195,74 @@ impl Executor {
             receipt_root: receipt_commitment,
             state_root,
         })
+    }
+
+    /// TOK1B launch requirement (lead decision 2026-12-08, REVIEWER-3 on chain#626/#548):
+    /// at the end of every block at heights 1..=`GENESIS_HASH_RECORD_LAST_HEIGHT` (256), after
+    /// its transactions and before settlement, call `recordGenesisHash()` on the
+    /// ValidatorRegistryV2 this genesis lists (`tok1b_hardening::TOK1B_GENESIS_HASH_RECORDERS`),
+    /// from [`GENESIS_RECORD_CALLER`], value 0, gas price 0, under
+    /// [`crate::block_rewards::SYSTEM_CALL_GAS_LIMIT`], with the block's own NUMBER and
+    /// TIMESTAMP and the BLOCKHASH context already set for the block (which answers height 0
+    /// up to height 256). The registry records once (`genesisHash = blockhash(0)`,
+    /// `genesisHashSetAt = block.timestamp`) and refuses every later call; a refusal reverts
+    /// with no state change. Every node runs the same call on the same state, so the outcome
+    /// is deterministic. Off TOK1B (no recorder) nothing happens. A panic in the call is
+    /// contained (the call is dropped), as for the reward system call.
+    ///
+    /// Returns whether the call succeeded (it recorded the hash in this block).
+    pub(crate) fn record_genesis_hash(&self, header: &BlockHeader) -> bool {
+        let Some(registry) = self.genesis_hash_recorder else {
+            return false;
+        };
+        let height = header.height;
+        if height == 0
+            || height > citrate_consensus::tok1b_hardening::GENESIS_HASH_RECORD_LAST_HEIGHT
+        {
+            return false;
+        }
+        // A listed address without code is a wrong table entry: never call it (a call would
+        // touch accounts and report success with nothing recorded).
+        let code = self.resident_account(&Address(registry)).code_hash;
+        if code == Hash::default() || code == empty_code_hash() {
+            warn!(
+                "TOK1B: genesis-hash recorder 0x{} has no code; not called",
+                hex::encode(registry)
+            );
+            return false;
+        }
+        let value_semantics = crate::executor::value_semantics_at(height);
+        let block_ctx = self.get_block_context();
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::revm_adapter::execute_contract_call_with_context(
+                self.state_db.clone(),
+                Address(GENESIS_RECORD_CALLER),
+                Address(registry),
+                RECORD_GENESIS_HASH_SELECTOR.to_vec(),
+                U256::zero(),
+                crate::block_rewards::SYSTEM_CALL_GAS_LIMIT,
+                U256::zero(),
+                self.chain_id,
+                height,
+                header.timestamp,
+                block_ctx,
+                None,
+                None,
+                self.state_store.clone(),
+                value_semantics,
+            )
+        }));
+        match call {
+            Ok(Ok(_)) => {
+                tracing::info!("TOK1B: recorded the genesis hash at height {height}");
+                true
+            }
+            Ok(Err(_)) => false,
+            Err(_) => {
+                warn!("TOK1B: recordGenesisHash system call panicked at height {height}; dropped");
+                false
+            }
+        }
     }
 
     /// The class-B (and leftover stateless) checks made before a tx runs
@@ -525,6 +597,16 @@ impl Executor {
     }
 }
 
+/// `recordGenesisHash()` (ValidatorRegistryV2): `cast sig` == 0x31e0c6e5.
+pub(crate) const RECORD_GENESIS_HASH_SELECTOR: [u8; 4] = [0x31, 0xe0, 0xc6, 0xe5];
+
+/// The caller of the TOK1B genesis-hash system call (EIP-4788 style system address). The
+/// registry's `recordGenesisHash` is permissionless, so the caller carries no authority.
+pub(crate) const GENESIS_RECORD_CALLER: [u8; 20] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xfe,
+];
+
 /// keccak256 of the empty byte string: the code hash some paths store for an
 /// account deployed with empty code. Such an account has no code (EIP-3607).
 pub(super) fn empty_code_hash() -> Hash {
@@ -535,6 +617,131 @@ pub(super) fn empty_code_hash() -> Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in registry: if slot 0 is zero, store BLOCKHASH(0) in slot 0 and TIMESTAMP in
+    /// slot 1; otherwise revert (recordGenesisHash's once-only rule).
+    ///   0x00 PUSH1 0 SLOAD ISZERO PUSH1 0x0b JUMPI PUSH1 0 DUP1 REVERT
+    ///   0x0b JUMPDEST PUSH1 0 BLOCKHASH PUSH1 0 SSTORE TIMESTAMP PUSH1 1 SSTORE STOP
+    const RECORDER_CODE: [u8; 23] = [
+        0x60, 0x00, 0x54, 0x15, 0x60, 0x0b, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00, 0x40,
+        0x60, 0x00, 0x55, 0x42, 0x60, 0x01, 0x55, 0x00,
+    ];
+    const REG: [u8; 20] = [0x5e; 20];
+    const G0: [u8; 32] = [0xA7; 32];
+
+    fn slot(n: u8) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[31] = n;
+        k
+    }
+
+    fn word(e: &Executor, n: u8) -> U256 {
+        e.state_db
+            .get_storage(&Address(REG), &slot(n))
+            .map(|v| U256::from_big_endian(&v))
+            .unwrap_or_default()
+    }
+
+    fn executor(recorder: Option<[u8; 20]>) -> Executor {
+        let e = Executor::new(std::sync::Arc::new(crate::StateDB::new()))
+            .with_genesis_hash_recorder(recorder);
+        e.set_code(&Address(REG), RECORDER_CODE.to_vec());
+        let mut hashes = std::collections::HashMap::new();
+        hashes.insert(0u64, G0);
+        e.set_block_context(crate::revm_adapter::BlockContext {
+            block_hashes: hashes,
+            ..Default::default()
+        });
+        e
+    }
+
+    fn header(height: u64, ts: u64) -> BlockHeader {
+        citrate_consensus::types::BlockBuilder::new()
+            .height(height)
+            .timestamp(ts)
+            .build_unhashed()
+            .header
+    }
+
+    #[test]
+    fn selector_is_record_genesis_hash() {
+        use sha3::{Digest, Keccak256};
+        let h = Keccak256::digest(b"recordGenesisHash()");
+        assert_eq!(h.get(..4), Some(&RECORD_GENESIS_HASH_SELECTOR[..]));
+    }
+
+    /// TOK1B: block 1 records blockhash(0) and its own timestamp; later blocks call again and
+    /// the registry refuses (no state change); the record is the first block's.
+    #[test]
+    fn tok1b_records_the_genesis_hash_in_the_first_block() {
+        let e = executor(Some(REG));
+        assert!(e.record_genesis_hash(&header(1, 1_796_083_201)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+        assert_eq!(word(&e, 1), U256::from(1_796_083_201u64));
+        let root = e.calculate_state_root();
+        assert!(
+            !e.record_genesis_hash(&header(2, 1_796_083_202)),
+            "refused once recorded"
+        );
+        assert_eq!(
+            word(&e, 1),
+            U256::from(1_796_083_201u64),
+            "first record kept"
+        );
+        assert_eq!(
+            e.calculate_state_root(),
+            root,
+            "a refused call changes no state"
+        );
+    }
+
+    /// A listed address without code (a wrong table entry) is never called: nothing is
+    /// touched and nothing is reported as recorded.
+    #[test]
+    fn an_address_without_code_is_not_called() {
+        let e = executor(Some([0x77; 20]));
+        let root = e.calculate_state_root();
+        assert!(!e.record_genesis_hash(&header(1, 10)));
+        assert_eq!(e.calculate_state_root(), root);
+    }
+
+    /// Only heights 1..=256 (BLOCKHASH(0) is readable there); never at genesis or later.
+    #[test]
+    fn the_record_window_is_heights_one_to_256() {
+        let e = executor(Some(REG));
+        assert!(!e.record_genesis_hash(&header(0, 10)));
+        assert!(!e.record_genesis_hash(&header(257, 10)));
+        assert_eq!(word(&e, 0), U256::zero());
+        assert!(e.record_genesis_hash(&header(256, 11)));
+        assert_eq!(word(&e, 0), U256::from_big_endian(&G0));
+    }
+
+    /// Off TOK1B (no recorder) nothing is called, whatever the height.
+    #[test]
+    fn no_recorder_no_call() {
+        let e = executor(None);
+        let root = e.calculate_state_root();
+        for h in [1u64, 2, 256] {
+            assert!(!e.record_genesis_hash(&header(h, 10)));
+        }
+        assert_eq!(word(&e, 0), U256::zero());
+        assert_eq!(e.calculate_state_root(), root, "state untouched");
+    }
+
+    /// Wiring tripwire: execute_mergeset makes the call after the transactions and before
+    /// settlement.
+    #[test]
+    fn execute_mergeset_makes_the_record_call_before_settlement() {
+        let src = include_str!("mergeset.rs");
+        let at = src.find("pub async fn execute_mergeset(").expect("fn");
+        let body = src.get(at..).expect("body");
+        let rec = body
+            .find("self.record_genesis_hash(header);")
+            .expect("record call");
+        let settle = body.find("self.settle_accepting_block(").expect("settle");
+        let loop_end = body.find("occurrences.push(Occurrence {").expect("tx loop");
+        assert!(loop_end < rec && rec < settle);
+    }
 
     #[test]
     fn split_gives_the_remainder_to_the_first_share_and_sums_to_total() {
