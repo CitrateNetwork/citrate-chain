@@ -92,6 +92,9 @@ abstract contract NonRevocationReproof {
     ///         Injective on 48-byte inputs up to keccak256 collisions (fixed-length preimage).
     function identityKey(bytes memory nullifier) public pure returns (bytes32) {
         if (nullifier.length != NULLIFIER_BYTES) revert BadNullifierLength(nullifier.length);
+        // The input is the STARK nullifier (12 KoalaBear limbs, a keyed PRF output the circuit
+        // proves), never an identifier, so its hash is not a hash of personal data (INV-I1).
+        // nosemgrep: tok1b-i3-7-identity-no-hash-of-input -- nullifier, not an identifier
         return keccak256(abi.encodePacked(IDENTITY_TAG, nullifier));
     }
 
