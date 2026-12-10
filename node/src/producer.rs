@@ -10731,6 +10731,73 @@ mod producer_panic_breaker {
         }
     }
 
+    /// Hash byte of the transaction [`rejected_with_tx`] keys on.
+    const PRESEAL_BAD: u8 = 0xA7;
+
+    /// Stand-in for a peer rule that the pool and the producer's own filters
+    /// do not mirror: any candidate carrying the `PRESEAL_BAD` transaction gets
+    /// a header blue score above the band peers accept, so the pre-seal peer
+    /// check refuses it. The rule names no transaction, as a list-level rule
+    /// would not.
+    fn rejected_with_tx(b: &mut Block) {
+        if b.transactions.iter().any(|t| t.hash == h(PRESEAL_BAD)) {
+            b.header.blue_score = b.header.blue_score.saturating_add(5);
+            b.header.blue_work = citrate_consensus::types::blue_work_for_score(b.header.blue_score);
+        }
+    }
+
+    /// PRE-SEAL LIVENESS. A pooled transaction whose candidate block fails the
+    /// pre-seal peer check must not stop the producer. Before the fix the
+    /// failed round was an ordinary error to the breaker, so the same
+    /// transaction was selected again every slot and every slot was skipped
+    /// (a devnet stopped producing at height 89 that way).
+    #[tokio::test]
+    async fn a_transaction_failing_the_preseal_peer_check_is_evicted_and_production_continues() {
+        let bad_from = Address([0xAA; 20]);
+        let good_from = Address([0xB0; 20]);
+        let n = node(&[bad_from, good_from]).await;
+        // One block first, so the next candidates build on a stored parent and
+        // the peer verdict applies.
+        assert!(matches!(n.round().await, RoundOutcome::Produced(_)));
+
+        let bad = n.add(transfer(PRESEAL_BAD, bad_from, RECIPIENT, 5)).await;
+        let good = n.add(transfer(0x10, good_from, RECIPIENT, 7)).await;
+        n.producer.panic_breaker.lock().seal_tamper = Some(rejected_with_tx);
+
+        let mut produced = Vec::new();
+        for _ in 0..12 {
+            if let RoundOutcome::Produced(hash) = n.round().await {
+                produced.push(hash);
+            }
+            if !n.mempool.contains(&bad).await {
+                break;
+            }
+        }
+        assert!(
+            !n.mempool.contains(&bad).await,
+            "the transaction behind every pre-seal rejection must be evicted"
+        );
+        assert!(n.producer.panic_breaker.lock().is_quarantined(&bad));
+        let included: Vec<Hash> = produced
+            .iter()
+            .filter_map(|b| n.storage.blocks.get_block(b).ok().flatten())
+            .flat_map(|b| b.transactions.into_iter().map(|t| t.hash))
+            .collect();
+        assert!(
+            included.contains(&good),
+            "the other pending transaction is mined"
+        );
+        assert!(!included.contains(&bad));
+
+        // Production continues slot after slot once it is gone.
+        for _ in 0..3 {
+            assert!(
+                matches!(n.round().await, RoundOutcome::Produced(_)),
+                "every following slot produces"
+            );
+        }
+    }
+
     async fn aborted_round_leaves_state_untouched(kind: TestFault) {
         let from = Address([0xAA; 20]);
         let n = node(&[from]).await;
