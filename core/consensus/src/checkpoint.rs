@@ -133,9 +133,14 @@ pub fn checkpoint_accepted_root(_block: &crate::types::Block) -> Hash {
 /// What a checkpoint vote certifies besides `(chain_id, genesis, height,
 /// block_hash)` (spec 06 §7, vote message v2).
 ///
-/// * `epoch`: the epoch whose validator snapshot selected the committee,
-///   identified by its snapshot height S(E) (`VrfProposerSelector::
-///   governing_snapshot`), the same input the committee is derived from.
+/// * `epoch`: the epoch whose validator snapshot selected the committee. On
+///   r1005-r1007 and every devnet it is the snapshot height S(E)
+///   (`VrfProposerSelector::governing_snapshot`; 0 for the genesis set). On a
+///   TOK1B genesis it is the clock epoch of that snapshot,
+///   `floor(timestamp of block S(E) / 3600)` (the genesis block for the genesis
+///   set), the unix hour ValidatorRegistryV2 ages evidence by
+///   ([`crate::clock_epoch`]). Either way it is the committee's
+///   [`Committee::epoch`] and one value per height.
 /// * `state_root`: the certified block's committed `state_root`.
 /// * `accepted_root`: its accepted-transactions root
 ///   ([`checkpoint_accepted_root`]).
@@ -179,7 +184,10 @@ pub fn canonical_vote_message(
 /// selection order. The quorum is over the members' stake (#185).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committee {
-    /// The epoch (snapshot height S(E)) whose validator set it was drawn from.
+    /// The epoch label bound into every vote for it ([`VoteBinding::epoch`]): the
+    /// snapshot height S(E) whose validator set it was drawn from, or on a TOK1B
+    /// genesis that snapshot's clock epoch ([`crate::clock_epoch`]). Never the
+    /// committee seed: the draw is seeded by the snapshot height on every chain.
     pub epoch: u64,
     /// `(member, stake)`; no member twice, every stake > 0.
     pub members: Vec<(PublicKey, u128)>,
@@ -1008,6 +1016,14 @@ impl CheckpointManager {
     }
 
     /// Get the checkpoint config.
+    /// This chain's genesis timestamp (the slot origin the DAG store bound from the
+    /// genesis header), `None` until known. The TOK1B vote label of the genesis
+    /// validator set's committees ([`crate::clock_epoch`]). Data source:
+    /// [`DagStore::slot_origin`].
+    pub fn genesis_timestamp(&self) -> Option<u64> {
+        self.dag_store.slot_origin()
+    }
+
     pub fn config(&self) -> &CheckpointConfig {
         &self.config
     }
