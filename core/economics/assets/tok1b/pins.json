@@ -1,0 +1,1169 @@
+{
+  "AgentSBT": {
+    "full_keccak": "0x629350b7d5102fc910ae2456ec8ba70b3b985f1490df8656f0fd826e57d57eae",
+    "immutables": [
+      [
+        "orgContract",
+        1523
+      ],
+      [
+        "memberSbt",
+        2273
+      ],
+      [
+        "memberSbt",
+        2364
+      ],
+      [
+        "orgContract",
+        2694
+      ],
+      [
+        "orgContract",
+        4728
+      ]
+    ],
+    "len": 6049,
+    "masked_keccak": "0x1e5a236c331ba720d01029eeb9f37d57478e6b2eb5a0e8709a0da2e4c34aebec"
+  },
+  "AttestorRegistry": {
+    "full_keccak": "0x679ea748d43d3939383c9304bac9440efe94200dae3fa4a5519003aeba77a89f",
+    "immutables": [
+      [
+        "ceremonyDeployer",
+        1388
+      ],
+      [
+        "ceremonyDeployer",
+        1605
+      ],
+      [
+        "guardian",
+        1975
+      ],
+      [
+        "mintEpochSeconds",
+        2053
+      ],
+      [
+        "ceremonyDeployer",
+        2735
+      ],
+      [
+        "maxMintCap",
+        3950
+      ],
+      [
+        "mintEpochSeconds",
+        5761
+      ],
+      [
+        "ceremonyDeployer",
+        6849
+      ],
+      [
+        "maxGovCapBps",
+        7208
+      ],
+      [
+        "guardian",
+        7275
+      ],
+      [
+        "ceremonyDeployer",
+        7656
+      ],
+      [
+        "ceremonyDeployer",
+        7831
+      ],
+      [
+        "maxMintCap",
+        8210
+      ],
+      [
+        "maxGovCapBps",
+        8295
+      ],
+      [
+        "mintEpochSeconds",
+        8504
+      ],
+      [
+        "maxGovCapBps",
+        10882
+      ],
+      [
+        "maxMintCap",
+        11176
+      ]
+    ],
+    "len": 12491,
+    "masked_keccak": "0xd94e56ea801e117c14ce0603fa9421245f05337157d3b3b65f1860392d8f21fe"
+  },
+  "Burner": {
+    "full_keccak": "0x18864295b0b49ef757c0f85dc391a426a795614a51970caf1b2304128bf00925",
+    "immutables": [],
+    "len": 228,
+    "masked_keccak": "0x18864295b0b49ef757c0f85dc391a426a795614a51970caf1b2304128bf00925"
+  },
+  "CitrateMembershipVerifierV2": {
+    "full_keccak": "0xed78ef7bff60065cf6fc208da39b9c42188aa6dc2600b876ecd76bce35d1d858",
+    "immutables": [
+      [
+        "sbtScope",
+        269
+      ],
+      [
+        "rootGrace",
+        507
+      ],
+      [
+        "rootSource",
+        703
+      ],
+      [
+        "rootGrace",
+        1179
+      ],
+      [
+        "rootSource",
+        1527
+      ],
+      [
+        "sbtScope",
+        2600
+      ]
+    ],
+    "len": 3209,
+    "masked_keccak": "0x5c4a1502244a8da69c26778d27641114eb1eba2d79b911c65927bb4f1464060a"
+  },
+  "DatasetRegistry": {
+    "full_keccak": "0xfa71f7e34bc8b9b508d1465c981d82bfab637844098526d2732d98589523438a",
+    "immutables": [],
+    "len": 4955,
+    "masked_keccak": "0xfa71f7e34bc8b9b508d1465c981d82bfab637844098526d2732d98589523438a"
+  },
+  "EmergencyPause": {
+    "full_keccak": "0xa3d50f0db8c0bafd1b32887a52a1c1afc6ff6b6e2e3dc5af91d563d58708a727",
+    "immutables": [
+      [
+        "emergency",
+        187
+      ],
+      [
+        "sunset",
+        248
+      ],
+      [
+        "emergency",
+        902
+      ],
+      [
+        "sunset",
+        1138
+      ],
+      [
+        "governor",
+        1260
+      ],
+      [
+        "governor",
+        1579
+      ],
+      [
+        "sunset",
+        1644
+      ]
+    ],
+    "len": 1791,
+    "masked_keccak": "0x062bfc1b1643ff6d58cd98614e9b17b4874690e7a4b6c243d3bb0499d010e753"
+  },
+  "EntryPoint": {
+    "full_keccak": "0xefc46145c2606a8c74386f42aac267642b0780da716fd15dafbda57ed2e8f2a0",
+    "immutables": [
+      [
+        "_senderCreator",
+        2536
+      ],
+      [
+        "_senderCreator",
+        9551
+      ]
+    ],
+    "len": 12003,
+    "masked_keccak": "0x7a5fe43e938776be238e834b8a3cdadf0a9d46a09d7eebab5070350bd8b8ab7f"
+  },
+  "FLRoundVerifier": {
+    "full_keccak": "0x6acdc488e141b5ac75e5eef48e87ffe9bbc1023fc5042aea348fff784ebf187e",
+    "immutables": [
+      [
+        "frl",
+        235
+      ],
+      [
+        "frl",
+        384
+      ],
+      [
+        "frl",
+        769
+      ]
+    ],
+    "len": 1935,
+    "masked_keccak": "0x486d6e8edda71007565ea914e7a4966ec125a276044ff2500bbef5d0d2a623ef"
+  },
+  "FederatedRoundLedger": {
+    "full_keccak": "0x542a2cb3ea0febdf15ecd02774af4d7765d7e6c3e9558cb9b00305fb3bc28455",
+    "immutables": [],
+    "len": 8407,
+    "masked_keccak": "0x542a2cb3ea0febdf15ecd02774af4d7765d7e6c3e9558cb9b00305fb3bc28455"
+  },
+  "FeeRouter": {
+    "full_keccak": "0x3508db1a1a9b65d2a388a83cdcaade4668265b0eca8c5d2d0a40a781a345dcf9",
+    "immutables": [
+      [
+        "stakers",
+        257
+      ],
+      [
+        "ceremonyDeployer",
+        348
+      ],
+      [
+        "params",
+        817
+      ],
+      [
+        "feeParamId",
+        888
+      ],
+      [
+        "treasury",
+        1349
+      ],
+      [
+        "stakers",
+        1462
+      ],
+      [
+        "burner",
+        1584
+      ],
+      [
+        "treasury",
+        1812
+      ],
+      [
+        "ceremonyDeployer",
+        1877
+      ],
+      [
+        "burner",
+        2484
+      ],
+      [
+        "ceremonyDeployer",
+        2583
+      ],
+      [
+        "feeParamId",
+        2679
+      ],
+      [
+        "params",
+        2724
+      ]
+    ],
+    "len": 3198,
+    "masked_keccak": "0xc0561177c64351d36c84257ae27bb47f6b9fcb8391796b949c0871d1ecc6971d"
+  },
+  "GovernanceTimelock": {
+    "full_keccak": "0x3c6c872fba523174f3079bcda9bee3956949673e9a21d2bf1b21bcf6bbbdffea",
+    "immutables": [],
+    "len": 5394,
+    "masked_keccak": "0x3c6c872fba523174f3079bcda9bee3956949673e9a21d2bf1b21bcf6bbbdffea"
+  },
+  "GovernedParameters": {
+    "full_keccak": "0x9d7067c60fc80748628945e57568ac8ba585c5179184cdbc6c423f6a5ef97e1c",
+    "immutables": [
+      [
+        "emergency",
+        390
+      ],
+      [
+        "governor",
+        466
+      ],
+      [
+        "emergency",
+        973
+      ],
+      [
+        "governor",
+        1446
+      ],
+      [
+        "governor",
+        2007
+      ]
+    ],
+    "len": 2272,
+    "masked_keccak": "0x0dfd1e5fd40aa85351e09987376cab1863e82efcb86c5d670bd481887a15d99e"
+  },
+  "GuardianCancellerV2": {
+    "full_keccak": "0x0d0b44141448ea0321d695bad52150c6cb183f5277bc27f72c6c567dc03bfb75",
+    "immutables": [
+      [
+        "governanceTimelock",
+        306
+      ],
+      [
+        "governanceTimelock",
+        622
+      ],
+      [
+        "governanceTimelock",
+        696
+      ],
+      [
+        "providerRegistry",
+        938
+      ],
+      [
+        "governanceTimelock",
+        1296
+      ],
+      [
+        "governanceTimelock",
+        2331
+      ],
+      [
+        "providerRegistry",
+        2371
+      ],
+      [
+        "governanceTimelock",
+        2974
+      ]
+    ],
+    "len": 3151,
+    "masked_keccak": "0xaf9bf007dacb64c57944cd5a790da43b3685f88af06642239b189a1686f47e24"
+  },
+  "GuardianRecoveryModule": {
+    "full_keccak": "0xc40577ade448e3ea732fa9ac7675cbf30013d68c2f5ef9139ed96a9319bc953d",
+    "immutables": [],
+    "len": 3510,
+    "masked_keccak": "0xc40577ade448e3ea732fa9ac7675cbf30013d68c2f5ef9139ed96a9319bc953d"
+  },
+  "GuardianRecoveryModuleV2": {
+    "full_keccak": "0xd3955ac83ffbdb7c209c3cb58b5367032fe78614b93b3ebd29c98200f8806394",
+    "immutables": [
+      [
+        "v1",
+        1544
+      ],
+      [
+        "v1",
+        2332
+      ],
+      [
+        "v1",
+        2546
+      ],
+      [
+        "v1",
+        5541
+      ]
+    ],
+    "len": 8101,
+    "masked_keccak": "0x1d4a08a27776b0aea2decd0907bb8246ad510fc78a741cadfcc4bb9b042996f4"
+  },
+  "InferenceRouter": {
+    "full_keccak": "0xc2f594d8b8dc8d2a02d359c2ca31419aa5530c8f6eabb81a856ba1f039a91202",
+    "immutables": [],
+    "len": 9848,
+    "masked_keccak": "0xc2f594d8b8dc8d2a02d359c2ca31419aa5530c8f6eabb81a856ba1f039a91202"
+  },
+  "MemberSBTv2": {
+    "full_keccak": "0x3d7cf00cd62ec6a6a77b28d8d4e4181aab3ecb8835ee1f08094feeaf17f7c579",
+    "immutables": [
+      [
+        "revocationLimit",
+        1418
+      ],
+      [
+        "membershipMode",
+        1711
+      ],
+      [
+        "registry",
+        1796
+      ],
+      [
+        "membershipMode",
+        2496
+      ],
+      [
+        "membershipVerifier",
+        2646
+      ],
+      [
+        "registry",
+        3183
+      ],
+      [
+        "credScope",
+        3654
+      ],
+      [
+        "ceremonyDeployer",
+        3711
+      ],
+      [
+        "registry",
+        3989
+      ],
+      [
+        "membershipMode",
+        4223
+      ],
+      [
+        "credScope",
+        4347
+      ],
+      [
+        "attestationRoots",
+        4396
+      ],
+      [
+        "attestationRoots",
+        4771
+      ],
+      [
+        "slasher",
+        5082
+      ],
+      [
+        "membershipVerifier",
+        5486
+      ],
+      [
+        "registry",
+        6103
+      ],
+      [
+        "membershipMode",
+        6205
+      ],
+      [
+        "slasher",
+        6558
+      ],
+      [
+        "slasher",
+        7110
+      ],
+      [
+        "membershipMode",
+        7571
+      ],
+      [
+        "membershipMode",
+        9107
+      ],
+      [
+        "registry",
+        9258
+      ],
+      [
+        "registry",
+        10427
+      ],
+      [
+        "revocationLimit",
+        12129
+      ],
+      [
+        "credScope",
+        12751
+      ],
+      [
+        "attestationRoots",
+        12804
+      ],
+      [
+        "revocationLimit",
+        13688
+      ],
+      [
+        "revocationLimit",
+        14179
+      ],
+      [
+        "membershipVerifier",
+        14811
+      ],
+      [
+        "credScope",
+        14898
+      ],
+      [
+        "revocationLimit",
+        15102
+      ],
+      [
+        "ceremonyDeployer",
+        15305
+      ],
+      [
+        "revocationLimit",
+        16108
+      ]
+    ],
+    "len": 18488,
+    "masked_keccak": "0xabbf4cdc2b741618a491721a0fee547e8fc5e172533c8ca552708f18712072c4"
+  },
+  "ModelRegistry": {
+    "full_keccak": "0x36948ab23f23780981b5d224aa066f4fe9e84d2dfa68b7769b0dfee70683ae4d",
+    "immutables": [],
+    "len": 11015,
+    "masked_keccak": "0x36948ab23f23780981b5d224aa066f4fe9e84d2dfa68b7769b0dfee70683ae4d"
+  },
+  "NodeGrantPool": {
+    "full_keccak": "0xb7859c45a07a1b1527ef598fabd2c823c05a22f7ebc76c77b13abf4cf1a7ae0b",
+    "immutables": [
+      [
+        "ceremonyDeployer",
+        574
+      ],
+      [
+        "deployedAt",
+        817
+      ],
+      [
+        "treasury",
+        1151
+      ],
+      [
+        "unbondingSeconds",
+        1436
+      ],
+      [
+        "governance",
+        1527
+      ],
+      [
+        "grantGrains",
+        1981
+      ],
+      [
+        "evidenceWindowSeconds",
+        2690
+      ],
+      [
+        "eligibility",
+        2983
+      ],
+      [
+        "grantGrains",
+        3143
+      ],
+      [
+        "registry",
+        3848
+      ],
+      [
+        "treasury",
+        3997
+      ],
+      [
+        "governance",
+        4071
+      ],
+      [
+        "ceremonyDeployer",
+        4443
+      ],
+      [
+        "registry",
+        4689
+      ],
+      [
+        "evidenceWindowSeconds",
+        4833
+      ],
+      [
+        "unbondingSeconds",
+        4921
+      ],
+      [
+        "burner",
+        5093
+      ],
+      [
+        "ceremonyDeployer",
+        5275
+      ],
+      [
+        "registry",
+        5359
+      ],
+      [
+        "burner",
+        5694
+      ],
+      [
+        "eligibility",
+        5941
+      ],
+      [
+        "grantGrains",
+        6037
+      ],
+      [
+        "deployedAt",
+        6171
+      ]
+    ],
+    "len": 6617,
+    "masked_keccak": "0x02ee262bd2d6b9e0f50cb43f0178319bc33f2df705e11a7337d4d94e5673706b"
+  },
+  "OrgBudgets": {
+    "full_keccak": "0x8e48a56a4bc122e320fe5929b780744be7f8f09fb0c09f9109fcf329f30c091b",
+    "immutables": [
+      [
+        "orgs",
+        1335
+      ],
+      [
+        "orgs",
+        1798
+      ],
+      [
+        "orgs",
+        2778
+      ],
+      [
+        "orgs",
+        3813
+      ],
+      [
+        "orgs",
+        4098
+      ]
+    ],
+    "len": 4671,
+    "masked_keccak": "0xdbe4a7614959b7324ec2c00fa754241519938470a7998204801e6b57f5d24369"
+  },
+  "OrganizationSBT": {
+    "full_keccak": "0x5414b70702d68b44fc1e596aa31989e9e6d708fde107bf8fc39e84978c60487a",
+    "immutables": [],
+    "len": 5020,
+    "masked_keccak": "0x5414b70702d68b44fc1e596aa31989e9e6d708fde107bf8fc39e84978c60487a"
+  },
+  "PQAccount": {
+    "full_keccak": "0xb18742903f5429b96a3fe28a16bbb4f796f2926833cfede440445cdf207284de",
+    "immutables": [
+      [
+        "entryPoint",
+        1938
+      ],
+      [
+        "entryPoint",
+        2126
+      ],
+      [
+        "entryPoint",
+        2641
+      ],
+      [
+        "entryPoint",
+        3931
+      ],
+      [
+        "entryPoint",
+        9440
+      ]
+    ],
+    "len": 10935,
+    "masked_keccak": "0xac6cdecf05546042aaa9276a03b40c87007b434e610f759899185c9a1d6ebb4c"
+  },
+  "PQAccountFactory": {
+    "full_keccak": "0xaa9d7e92adb9de4c91151a8349c2afe5de1bdfa51ed120488b229cd1908782f5",
+    "immutables": [
+      [
+        "implementation",
+        90
+      ],
+      [
+        "implementation",
+        260
+      ],
+      [
+        "implementation",
+        894
+      ],
+      [
+        "implementation",
+        1075
+      ]
+    ],
+    "len": 1561,
+    "masked_keccak": "0xf90e49bcd18fd294554d112077e3210ee3b3ccca543dee3c0b87eafb7aec2c39"
+  },
+  "Paymaster": {
+    "full_keccak": "0xfce1ab75231e0a3985f307c2decdb70f88fbd82bfcffe5e8cb7abe922d6fe03b",
+    "immutables": [
+      [
+        "entryPoint",
+        308
+      ],
+      [
+        "entryPoint",
+        475
+      ],
+      [
+        "governance",
+        688
+      ],
+      [
+        "entryPoint",
+        738
+      ],
+      [
+        "governance",
+        914
+      ],
+      [
+        "entryPoint",
+        963
+      ],
+      [
+        "entryPoint",
+        1088
+      ],
+      [
+        "entryPoint",
+        1265
+      ],
+      [
+        "governance",
+        1516
+      ],
+      [
+        "entryPoint",
+        1700
+      ],
+      [
+        "governance",
+        2289
+      ],
+      [
+        "entryPoint",
+        2339
+      ],
+      [
+        "governance",
+        2631
+      ],
+      [
+        "entryPoint",
+        2890
+      ]
+    ],
+    "len": 3851,
+    "masked_keccak": "0x3b7c2e29dc6707b22767d955080f7913708a34cfe2bf8eba162357af481d3fa1"
+  },
+  "PrivilegedSunset": {
+    "full_keccak": "0x193e3c6ce1da5d7da21ffc25e767e04417be7a17d920283326076e7c7baaedd6",
+    "immutables": [
+      [
+        "ceremonyDeployer",
+        211
+      ],
+      [
+        "latestGm",
+        738
+      ],
+      [
+        "latestGm",
+        1015
+      ],
+      [
+        "ceremonyDeployer",
+        1328
+      ],
+      [
+        "ceremonyDeployer",
+        1561
+      ],
+      [
+        "latestGm",
+        1715
+      ]
+    ],
+    "len": 1751,
+    "masked_keccak": "0x2cb0e89d8e81dc0f7c95903c77c81ee802f790faaef5affe682a295a609d820e"
+  },
+  "ProviderRegistry": {
+    "full_keccak": "0x6a17a25116ad629f2b9b6d4cacbaf3968cd7ab032080ac25b8069a5a9740dc6c",
+    "immutables": [
+      [
+        "vetoWindow",
+        1012
+      ],
+      [
+        "vetoWindow",
+        3205
+      ],
+      [
+        "vetoWindow",
+        3833
+      ]
+    ],
+    "len": 4879,
+    "masked_keccak": "0x6c3475d7a62d9a663a7353b5e86c5f57f9c1bb3eac9604f6cc469565ffe8067d"
+  },
+  "SbtGovernor": {
+    "full_keccak": "0x7e3cdc91c572d04bb31aa7e093f069ce7e80cbc672555dd796044458759e4868",
+    "immutables": [
+      [
+        "revealPeriod",
+        1073
+      ],
+      [
+        "timelockDelay",
+        1140
+      ],
+      [
+        "electorate",
+        1320
+      ],
+      [
+        "votingPeriod",
+        1679
+      ],
+      [
+        "revealPeriod",
+        1782
+      ],
+      [
+        "electorate",
+        2750
+      ],
+      [
+        "timelockDelay",
+        3215
+      ],
+      [
+        "electorate",
+        3371
+      ],
+      [
+        "quorumBps",
+        4257
+      ],
+      [
+        "electorate",
+        5101
+      ],
+      [
+        "electorate",
+        5757
+      ],
+      [
+        "electorate",
+        6129
+      ],
+      [
+        "guardian",
+        6227
+      ],
+      [
+        "guardian",
+        6322
+      ],
+      [
+        "sunset",
+        6398
+      ],
+      [
+        "electorate",
+        6968
+      ],
+      [
+        "executionWindow",
+        7260
+      ],
+      [
+        "votingPeriod",
+        7432
+      ],
+      [
+        "sunset",
+        7486
+      ],
+      [
+        "quorumBps",
+        7871
+      ],
+      [
+        "executionWindow",
+        8015
+      ],
+      [
+        "electorate",
+        8213
+      ],
+      [
+        "electorate",
+        10027
+      ],
+      [
+        "electorate",
+        10428
+      ]
+    ],
+    "len": 10803,
+    "masked_keccak": "0xd94170e7c09f5c8f339024a42e9ff6110bed8dbf01bc57b9984e9c0abae7cf69"
+  },
+  "SenderCreator": {
+    "full_keccak": "0x3836b6c4e20a5f6b4eb522dcf78c1d056f55fdd670d42450d53434570be4a813",
+    "immutables": [],
+    "len": 279,
+    "masked_keccak": "0x3836b6c4e20a5f6b4eb522dcf78c1d056f55fdd670d42450d53434570be4a813"
+  },
+  "StakingTiers": {
+    "full_keccak": "0xa54fa3d1cec5f0b2e40dad73a04a88d76ed1c0292ffc54891791254515d3f1f4",
+    "immutables": [
+      [
+        "rewardPeriodSeconds",
+        360
+      ],
+      [
+        "rewardPeriodSeconds",
+        1367
+      ]
+    ],
+    "len": 2805,
+    "masked_keccak": "0xbe4c3b7b16e4cd5b1f6eb6f1bef2e3ee90d721dfc126737aa4da4c16d1a7fb0d"
+  },
+  "TaskVerifier": {
+    "full_keccak": "0xbd95a21e956141013be75b529420157799416010fba67a43a7d2b0bc10937f92",
+    "immutables": [
+      [
+        "reviewWindow",
+        812
+      ],
+      [
+        "reviewWindow",
+        1180
+      ],
+      [
+        "reviewWindow",
+        2125
+      ]
+    ],
+    "len": 2371,
+    "masked_keccak": "0x3146b59206e5ea5339fe83005388bf10c5cb68f7a471650c77dba0e4a56b79ba"
+  },
+  "TeamVesting": {
+    "full_keccak": "0x70e5a7d57a471660b73b6b12177908ff8bda82ab55f5da5fdc524ce9991da988",
+    "immutables": [
+      [
+        "_start",
+        389
+      ],
+      [
+        "_cliff",
+        1123
+      ],
+      [
+        "_duration",
+        1190
+      ],
+      [
+        "_duration",
+        1606
+      ],
+      [
+        "_start",
+        1648
+      ],
+      [
+        "_cliff",
+        1696
+      ],
+      [
+        "_start",
+        1894
+      ],
+      [
+        "_duration",
+        1996
+      ]
+    ],
+    "len": 2059,
+    "masked_keccak": "0xa860dc32ca11227c4fb3f749572bd2d700a66aede978ca1ddb8968d2f3f6b234"
+  },
+  "Treasury": {
+    "full_keccak": "0x3df193b00dce12919c1b72f84e1e5c831bc4463349a994f3c260354781bf9b5a",
+    "immutables": [
+      [
+        "governance",
+        372
+      ],
+      [
+        "ceremonyDeployer",
+        1874
+      ],
+      [
+        "controller",
+        2134
+      ],
+      [
+        "deployedAt",
+        2212
+      ],
+      [
+        "controller",
+        2418
+      ],
+      [
+        "delay",
+        2638
+      ],
+      [
+        "delay",
+        3439
+      ],
+      [
+        "governance",
+        3533
+      ],
+      [
+        "guardian",
+        3601
+      ],
+      [
+        "governance",
+        3685
+      ],
+      [
+        "guardian",
+        3849
+      ],
+      [
+        "sunset",
+        3924
+      ],
+      [
+        "ceremonyDeployer",
+        4035
+      ],
+      [
+        "ceremonyDeployer",
+        4200
+      ],
+      [
+        "sunset",
+        4299
+      ],
+      [
+        "deployedAt",
+        4392
+      ]
+    ],
+    "len": 4648,
+    "masked_keccak": "0x42bfd8854b31616d15d97287fa2d56b0c61c29d6735d7921077d77338b3b3fca"
+  },
+  "UsageReceipts": {
+    "full_keccak": "0xd2853f86b6d882c13738b0a6a9018b5e81a6383f900153e1344e6e9c7c46b37b",
+    "immutables": [
+      [
+        "maxBackfillDays",
+        520
+      ],
+      [
+        "maxBackfillDays",
+        1166
+      ]
+    ],
+    "len": 1696,
+    "masked_keccak": "0xb7fa0e7a8c7a815bcfa906e9d05045df0cb379947725849ae8baa4b9db2dafed"
+  },
+  "ValidatorRegistryV2": {
+    "full_keccak": "0x80671411fc15b1e88d968486244f0d17d1ac4638c59dcb486152d1aac5898c50",
+    "immutables": [
+      [
+        "attestors",
+        1950
+      ],
+      [
+        "attestors",
+        9458
+      ],
+      [
+        "ceremonyDeployer",
+        10421
+      ],
+      [
+        "ceremonyDeployer",
+        11481
+      ],
+      [
+        "attestors",
+        17575
+      ],
+      [
+        "ceremonyDeployer",
+        20640
+      ]
+    ],
+    "len": 21766,
+    "masked_keccak": "0x4d95b08eaecebb23b472aaee1f185feb5e8faaac17245deffb5c6ec49eeea73c"
+  },
+  "WorkAttestations": {
+    "full_keccak": "0x10c37d9c17f06af7034f03a265198f77cad8fb34ac8018e2d8b09361c701266d",
+    "immutables": [
+      [
+        "agents",
+        235
+      ],
+      [
+        "agents",
+        1873
+      ]
+    ],
+    "len": 2730,
+    "masked_keccak": "0xd426520e7b767a14a40a6694748b5249275707f99498bf6012cd79c33122a7c7"
+  },
+  "WorkMarket": {
+    "full_keccak": "0xa314592c0565a60ca564ec029fc0a57b3b5c34162ec5363a14b39e0336343b1e",
+    "immutables": [
+      [
+        "defaultCoordinatorBond",
+        2144
+      ],
+      [
+        "slashSink",
+        4995
+      ],
+      [
+        "defaultCoordinatorBond",
+        8278
+      ],
+      [
+        "slashSink",
+        20072
+      ],
+      [
+        "slashSink",
+        20403
+      ]
+    ],
+    "len": 24253,
+    "masked_keccak": "0x004a35b957933bcecca75d030428647f2fed358b57ef5065fe17e0a1b51b9453"
+  }
+}

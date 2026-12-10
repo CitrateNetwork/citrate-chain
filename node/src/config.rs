@@ -1599,4 +1599,22 @@ mod pba_activation_env_tests {
             Ok(Some(10))
         );
     }
+
+    /// The network cut's soak node template (scripts/genesis/tok1b/network_cut.py) is a
+    /// complete config: it parses, names the compiled TOK1B genesis and profile on 40204, and
+    /// carries no rehearsal section.
+    #[test]
+    fn the_tok1b_network_cut_template_parses_and_names_the_compiled_genesis() {
+        let cfg: NodeConfig =
+            toml::from_str(include_str!("../config/tok1b.toml")).expect("tok1b.toml parses");
+        assert_eq!(cfg.chain.chain_id, citrate_consensus::tok1b_cut::CHAIN_ID);
+        assert_eq!(cfg.chain.genesis_profile.as_deref(), Some("tok1b"));
+        assert_eq!(
+            cfg.chain.genesis_hash.as_deref(),
+            Some(format!("0x{}", hex::encode(citrate_consensus::tok1b_cut::GENESIS)).as_str())
+        );
+        assert!(cfg.chain.tok1b_rehearsal.is_none());
+        assert!(!cfg.mining.enabled);
+        assert!(!cfg.network.bootstrap_nodes.is_empty());
+    }
 }

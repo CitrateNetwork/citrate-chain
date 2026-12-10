@@ -358,6 +358,56 @@ pub fn block0(cfg: &EconomicsGenesisConfig, timestamp: u64) -> Result<Block> {
 /// The rehearsal TOK1B block 0 this process built and registered (node start-up only).
 static BUILT: OnceLock<BuiltTok1bGenesis> = OnceLock::new();
 
+/// The network cut's compiled TOK1B block 0 (`citrate_consensus::tok1b_cut`), built once per
+/// process from the embedded block-0 inputs (`citrate_economics::tok1b_cut`) through the ONE
+/// builder (`tok1b::compiled_genesis_config`) and seeded exactly as a node stores block 0. The
+/// result must have the compiled hash: a build whose embedded inputs do not hash to
+/// `tok1b_cut::GENESIS` is refused (the cut wrote inconsistent values).
+static COMPILED: OnceLock<std::result::Result<BuiltTok1bGenesis, String>> = OnceLock::new();
+
+/// [`COMPILED`]: the compiled TOK1B genesis, or why it does not build.
+pub fn compiled() -> Result<&'static BuiltTok1bGenesis> {
+    COMPILED
+        .get_or_init(|| build_compiled().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow!("the compiled TOK1B genesis (network cut): {e}"))
+}
+
+/// Build the compiled TOK1B block 0 (see [`compiled`]).
+pub fn build_compiled() -> Result<BuiltTok1bGenesis> {
+    let alloc = citrate_economics::tok1b_cut::ALLOC_JSON;
+    let config = tok1b::compiled_genesis_config()
+        .map_err(|e| anyhow!("TOK1B builder refused the compiled allocation: {e}"))?;
+    let genesis_timestamp =
+        tok1b::genesis_timestamp(alloc).map_err(|e| anyhow!("TOK1B genesis timestamp: {e}"))?;
+    if genesis_timestamp != citrate_consensus::tok1b_cut::GENESIS_TIMESTAMP {
+        bail!(
+            "the compiled allocation's genesis timestamp {genesis_timestamp} is not the cut's {}",
+            citrate_consensus::tok1b_cut::GENESIS_TIMESTAMP
+        );
+    }
+    let block = block0(&config, genesis_timestamp)?;
+    let genesis_hash = *block.header.block_hash.as_bytes();
+    if genesis_hash != citrate_consensus::tok1b_cut::GENESIS {
+        bail!(
+            "the compiled block-0 inputs build 0x{}, not the cut's TOK1B genesis 0x{}",
+            hex::encode(genesis_hash),
+            hex::encode(citrate_consensus::tok1b_cut::GENESIS)
+        );
+    }
+    let tables = tok1b::genesis_tables(alloc, genesis_hash)
+        .map_err(|e| anyhow!("TOK1B genesis tables: {e}"))?;
+    Ok(BuiltTok1bGenesis {
+        timestamp: genesis_timestamp,
+        genesis_hash,
+        state_root: *block.state_root.as_bytes(),
+        config,
+        tables,
+        ceremony_equivalent_hash: genesis_hash,
+        book_pq_accounts: book_pq_accounts(alloc)?,
+    })
+}
+
 /// The registered rehearsal block 0 for `chain_id`, if this process built one.
 pub fn built_for(chain_id: u64) -> Option<&'static BuiltTok1bGenesis> {
     BUILT.get().filter(|b| b.config.chain_id == chain_id)
@@ -878,5 +928,71 @@ mod tests {
         assert!(tok1b_coinbase_guard(true, true, None, code).is_err());
         assert!(tok1b_coinbase_guard(true, false, cb, [0u8; 32]).is_ok());
         assert!(tok1b_coinbase_guard(false, true, cb, [0u8; 32]).is_ok());
+    }
+
+    /// The network cut (go-day runbook D1 go/no-go): the compiled block-0 inputs build the
+    /// compiled hash, and every compiled TOK1B table carries exactly that genesis's rows
+    /// (`tok1b_pq::check_compiled_tables` against the builder's own tables: hardening, the
+    /// ValidatorRegistryV2 recorder, the MemberSBTv2 mint, the EntryPoint, the bootstrap-EOA
+    /// system table and the D1 emission profile).
+    #[test]
+    fn the_compiled_tables_carry_the_compiled_genesis() {
+        use citrate_consensus::{
+            tok1b_cut as cut, tok1b_eoa, tok1b_hardening, tok1b_profile, tx_size,
+        };
+        let built = compiled().expect("the compiled TOK1B genesis builds");
+        assert_eq!(built.genesis_hash, cut::GENESIS);
+        let exempt = [cut::EMISSION_POOL_HOLDER];
+        let system: Vec<citrate_economics::tok1b_pq::SystemRow<'_>> =
+            tok1b_eoa::TOK1B_SYSTEM_TABLES
+                .iter()
+                .map(|(c, g, t)| (*c, *g, t.pq_account_factory, t.entry_point, &exempt[..]))
+                .collect();
+        citrate_economics::tok1b_pq::check_compiled_tables(
+            &built.tables,
+            &citrate_economics::tok1b_pq::CompiledTables {
+                hardened: tok1b_hardening::TOK1B_HARDENED_GENESES,
+                recorders: tok1b_hardening::TOK1B_GENESIS_HASH_RECORDERS,
+                membership_mint: tx_size::TOK1B_MEMBERSHIP_MINT,
+                system: &system,
+                entry_point: tx_size::TOK1B_ENTRY_POINT,
+                emission_profiles: tok1b_profile::TOK1B_EMISSION_PROFILES,
+            },
+        )
+        .expect("the compiled tables are the compiled genesis's rows");
+        assert_eq!(built.tables.exempt_holders, exempt.to_vec());
+        // The emission profile's clock window is the generated one the rule requires.
+        assert_eq!(
+            u128::from(tok1b_profile::TOK1B_EMISSION_CLOCK_WINDOW),
+            citrate_economics::generated::EMISSION_CLOCK_MEDIAN_WINDOW
+        );
+        // Every producer coinbase of the cut is the book's producer:<i> PQAccount.
+        for (i, cb) in cut::PRODUCER_COINBASES.iter().enumerate() {
+            assert_eq!(
+                producer_coinbase(&built.book_pq_accounts, &format!("producer:{i}")).expect("book"),
+                *cb
+            );
+        }
+        // The compiled genesis is a release genesis with the TOK1B activations.
+        assert!(citrate_consensus::hardening::RELEASE_GENESIS
+            .iter()
+            .any(|(c, g)| *c == cut::CHAIN_ID && *g == cut::GENESIS));
+        assert_eq!(
+            citrate_consensus::hardening::rules_for_genesis(cut::CHAIN_ID, &cut::GENESIS),
+            Some(citrate_consensus::hardening::TOK1B_ACTIVATIONS)
+        );
+    }
+
+    /// EXPECTED RED while the cut is pre-staged (B-2): the values are a REHEARSAL run's until
+    /// `scripts/genesis/tok1b/network_cut.py apply --final <final run>` writes the go-day ones.
+    /// A placeholder cut can therefore never pass CI or merge.
+    #[test]
+    fn the_network_cut_carries_final_values() {
+        assert!(
+            !citrate_consensus::tok1b_cut::PLACEHOLDER,
+            "the network cut still carries placeholder values ({}): run \
+             scripts/genesis/tok1b/network_cut.py apply --final <the final gf.sh run>",
+            citrate_consensus::tok1b_cut::CUT_LABEL
+        );
     }
 }

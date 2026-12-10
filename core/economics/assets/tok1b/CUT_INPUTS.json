@@ -1,0 +1,38 @@
+{
+  "schema": "tok1b-network-cut-inputs/1",
+  "label": "REHEARSAL chaincut-r1 2026-12-10: gf.sh rehearsal on build host 1 (real sitting outputs, dry-run timestamp, r1007 BLOCK-0 prior); placeholder until the go-day final run",
+  "placeholder": true,
+  "genesis": "0xb59a75101bb403f4bebe905e9ad06ee2c636bf0ddb47d63ce9303b23220c0141",
+  "genesis_timestamp": 1796900137,
+  "state_root": "0xc7416ed319f051f159d3b4fb5279c08f240e777e0898310dde43e8fc1ff15c9d",
+  "genesischeck": {
+    "alloc_sha256": "7e3a29fd0c68f3a7e023e9e71aea6c6f76bd6ed5d194d2b626f186f74badc5fa",
+    "book_sha256": "0e1b570cfbe0b10a56083e47a5794655292a7d209dc3e1ade1a39d93facb7582",
+    "script_commit": "186507cc2ad4085d2833fe6bf93d0d6f9990db2c",
+    "checks": "237"
+  },
+  "inputs": {
+    "builder-1.txt": "ddbe56aac5b95d066862a6b13699c5d5904633e36bbbf8999a9b658b647a7ff4",
+    "tok1b-alloc.json": "7e3a29fd0c68f3a7e023e9e71aea6c6f76bd6ed5d194d2b626f186f74badc5fa",
+    "tok1b-genesischeck.result": "68db5b3bbbba9dadca8bef421b4fa0369c18e193f2a31ecd7b805e4a62dcd847",
+    "pins.json": "6f19c0a70b3f423c7728e40dd35519b51146c3a95d3d7c709f7a98afe565db16",
+    "book.json": "533f66c462e970c80217553f82441785bd0498b23bc8406baf59579b7067793e",
+    "holders-out.json": "eec635dc79dfd2e4c38b039d760260df5d63cc5c4cf39a8b05bf2e2fe85b0dfe"
+  },
+  "priors": [
+    {
+      "file": "prior-r1007.json",
+      "genesis": "0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631",
+      "head_height": 0,
+      "accounts": 91,
+      "sha256": "b01da0acb04df2c106e153abf921dbf6fd36dc6f4306b755062d8b1efa54f55e"
+    }
+  ],
+  "bootnodes": [
+    "noise_f356d3ebb07371eaad371b3960272f9d58fc457cde409c34549ef03776b78141@boot1.citrate.ai:30303",
+    "noise_4ed281386422f6a65b92d8760d24baa82bb1b476e9dd3e21d5a070d026802c07@boot2.citrate.ai:30303",
+    "noise_2b4924671e0babc9f52eb1695c72141a9c639e17ad95a2a2d2a715eae34a420e@boot3.citrate.ai:30303",
+    "noise_6ee549718d522c9ccc122585dfedef72aea8df24f4a2bb0264e7658a91118b4a@rpc.citrate.ai:30303"
+  ],
+  "bootnodes_source": "scripts/ops/r1007/fleet.r1007.json (boot1-3 + rpc; Noise keys survive a reroll)"
+}

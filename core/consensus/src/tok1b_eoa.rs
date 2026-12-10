@@ -52,9 +52,16 @@ pub struct SystemTable {
     pub entry_point: [u8; 20],
 }
 
-/// System tables of the TOK1B geneses, as (chain id, block-0 hash, table). Empty until GEN-S1
-/// adds the TOK1B genesis (owner merge), in the same change as its `TOK1B_HARDENED_GENESES` row.
-pub const TOK1B_SYSTEM_TABLES: &[(u64, [u8; 32], SystemTable)] = &[];
+/// System tables of the TOK1B geneses, as (chain id, block-0 hash, table): the network cut's
+/// row ([`crate::tok1b_cut`]), with its `TOK1B_HARDENED_GENESES` row.
+pub const TOK1B_SYSTEM_TABLES: &[(u64, [u8; 32], SystemTable)] = &[(
+    crate::tok1b_cut::CHAIN_ID,
+    crate::tok1b_cut::GENESIS,
+    SystemTable {
+        pq_account_factory: crate::tok1b_cut::PQ_ACCOUNT_FACTORY,
+        entry_point: crate::tok1b_cut::ENTRY_POINT,
+    },
+)];
 
 /// E-5: the most gas the direct EOA->factory calls of one block may declare, a quarter of the
 /// block's own list budget (`INCLUDE_GAS_LIMIT`; lead decision O-E1/O-E3, 2026-12-08).

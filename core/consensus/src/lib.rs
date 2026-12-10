@@ -33,6 +33,8 @@ pub mod ordering;
 pub mod pq_consensus;
 pub mod slots;
 pub mod tip_selection;
+#[rustfmt::skip]
+pub mod tok1b_cut;
 pub mod tok1b_eoa;
 pub mod tok1b_hardening;
 pub mod tok1b_profile;

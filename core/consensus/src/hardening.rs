@@ -186,6 +186,8 @@ pub const RELEASE_GENESIS: &[(u64, [u8; 32])] = &[
     (40204, R1006_GENESIS),
     // r1007 (profile `r1007`: the r1006 ceremony state, its own note, MPT root from 0)
     (40204, R1007_GENESIS),
+    // TOK1B (profile `tok1b`: the network cut's genesis, crate::tok1b_cut)
+    (crate::tok1b_cut::CHAIN_ID, crate::tok1b_cut::GENESIS),
     // mainnet
     (
         40204,
@@ -329,6 +331,11 @@ pub const TOK1B_ACTIVATIONS: GenesisActivations = GenesisActivations {
 pub const GENESIS_ACTIVATIONS: &[(u64, [u8; 32], GenesisActivations)] = &[
     (40204, R1006_GENESIS, R1006_ACTIVATIONS),
     (40204, R1007_GENESIS, R1007_ACTIVATIONS),
+    (
+        crate::tok1b_cut::CHAIN_ID,
+        crate::tok1b_cut::GENESIS,
+        TOK1B_ACTIVATIONS,
+    ),
 ];
 
 /// The genesis-keyed rules for a node on `chain_id` whose loaded block 0 is `genesis`:

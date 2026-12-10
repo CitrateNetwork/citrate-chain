@@ -1,0 +1,464 @@
+{
+  "schema": "tok1b-nonce-floor-snapshot/1",
+  "chain_id": 40204,
+  "genesis": "0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631",
+  "head_height": 0,
+  "head_hash": "0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631",
+  "accounts": [
+    {
+      "address": "0x000000000000000000000000000000c17a7e1007",
+      "nonce": 1,
+      "has_code": false
+    },
+    {
+      "address": "0x000000000000000000000000000000c17a7e5ee0",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x000000000000000000000000000000c17a7e5eed",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x01d34046343a171ec7cd4db8978adbab095ef955",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x02912ede26224b5ab217f30a2b66e285d914f03d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x038bc87f5c0a0204127e47f4f6cc5348094dd467",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x0a909769160c1945401b8f37a9310d37dbb6a891",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x0c5167e9b1db3423ad2c068edc51da84db03dc44",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x0f421a99a0b8f6138dea12f45a523cb896d09fc7",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x10d71954e0daefca9d0ab777fb610e0510bf46c9",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x1231b7629d7febd3bf24b0ce8788b944b10242c5",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x1573ba41ee63e7472cf5e21a2fbe7c05b2d3d9e9",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x165b811cdf1edd330d3ed77b87da38e9e0c9bd0f",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x1f1883c468a145d3dd8771a72182e74aa4c70200",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x23ae921cc49ed1dd3435696a274608605335b2dd",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x25fc02fbfad9589d0dde84f858d0962bfa0253c5",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x2a60d582019e002dce914c8a24f28435605a47be",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x2d742b98d867fc7363f530dd6d756622e4eb768d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x2fec2ac1dde3a1a749c84d487738904cd2ed50c2",
+      "nonce": 2,
+      "has_code": true
+    },
+    {
+      "address": "0x30e1dcca7a222fdaeef2e1410d2d49ee8fb9ab44",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x37a9dec7ea9b7e7ef6fd9d094540d22933ddd8d0",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x3975c796e3ca6825de3c8ac7dae0820a1c0b2c5c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x41f68b9e710585b064459a0ec706148fbf503659",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x4270895ff826b1093976f892fba8ae02fb8fdf5d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x46a3a5be60d919f30de3cb3d545709c557e9ef02",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x4c367f7742059b5bf39f6fbe5837ce6164afd33f",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x4e59b44847b379578588920ca78fbf26c0b4956c",
+      "nonce": 75,
+      "has_code": true
+    },
+    {
+      "address": "0x539315c9f43580d67e572b9ec305f5aa167f52c1",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x58ac5816c42a3d293552fe368c4db53b89edb02c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x5980214bea79d4174df69d604f913bd469adca4c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x5a1e2d73f8154a01a78b56e551c977cb8327ff56",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x6015f82f95762e3a31205a4f6c391410652301f9",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x618164fecfe4468dc4162e9f7c61f1e3995c46b9",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x61f9fb46631c14728de21e683db69ba6f771f385",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x621395beb46a6f59c0e3a94ba5248db94af1896f",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x6262bd2954396a6e59b0151717fa8b51358dfab4",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x62e9aabec26288e60db2503f518eacf9cdcc8890",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x63dd6c064db0c54513b6711887a2c9284b755348",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x696e330dfca80a870dbcaf4d0b08155d0b828e2c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x6ee3b59099c9c812cdf1c9e7e6ff166b2558434c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x736034d7a01f1e9c1812c6404564e64cf22decbc",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x74eb3393d3be1b732adf5002334383dbfbe28f8d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x78fc4dee8c40be8786c6b4e98482fdaa60435542",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x7add85321992306e106a82345bc7867a5c557747",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x7e7a5a040efc5d7f1900ecc25e0e7f775b417345",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x7fbe2cb7c983d7b732fb2b8cb91fbbb2ee841787",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x82775eadc5803861f99d90b43dc6ebc0390edaff",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x866b40857af3105043c1c932f8728a3058173839",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x88128d3f666f46f8d6aa5aa2e72c07379d2c560e",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x883165132776171fbcfde2d3c789ef5bdb0d060d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x960bc81a48f29cf1912ac29b2b15203ebd35dda6",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x96b82a070ca2615eef29d8c67b86c21fd0ba474b",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0x97d5391a647429233e202f99231743c53a648f3c",
+      "nonce": 2,
+      "has_code": true
+    },
+    {
+      "address": "0x9fb93ee5607accb7ac3cff7987f2ed9528caacce",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0x9fea5d6bcfa82fa5879a7061381b40647aa67938",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xa087094ffaaf774c22d594520b39e3b1a66e32f2",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xa29d2ad464c579de580ce72951f1d01f48d49879",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xa6b7a6c1e6a7388a29352bd12a26cbc25c63c4da",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xaa918302b94a4b0e75e01e019cc6b819b4f7c906",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xab87534ef027b52bb6233e889f758767127bf47a",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xaf68e45518c01b9484321f471b153d321197b238",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0xafa0a4a75b4e135930eff30c856612904bf3eafd",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xb2c19472903ab7d9298ac1dabdfd37b2e3b25158",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xb562faf611c903de86976f519401c967b8f8f97b",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xb66f957cb1263bd505c0715f372244b17903e7ed",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xb7ea46dc2ecaed8595149b415f25e5b7d806278a",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xba5c9c886d65a969d02e40d7fbbade316ad81e66",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xba9aa1ca90de62d0857839420491899abb2826d4",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xbaa6cc72886a5958e3902470fca17d471e563449",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xbb7316ece2325e76cc66a61a01a1f307e67fd89c",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0xbc3f09bd846bdb04f70b7b905fc5d34801b1f14a",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xbd7996c4fde4116cbeaf0c796378f45828b135b2",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xbedad7a474785ecb27fc0aa02ca583bdb3761a49",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xc2b78104907f722dabac4c69f826a522b2754de4",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xc3b66ef29726dfd3bb27e7c841efa664634a5027",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xc596caab803219f0f5b7e8639c0cfd3b3248b268",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xc6ed3ed2a3a302f1ed2249fb43e94808c9fbaf1d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xcc98a91155e170bdc4d92b2d425dd13b44cdb4cf",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xce5e13bf7c9d7320b4cafd0ef326febfba95dd52",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xce8dc4f9bd74729f275a84184cf245f5aad7cbf1",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xd2d35421379ae5b461e216bfcdd1b7e6a64bbc40",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xd504c9ac2a36b6ac13150d14315e27977971c145",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xda30a0408b1690afa739fb63901a6608547f4da6",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xe1fa687d4684fdebb06f513ce2f5674812668cd2",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0xe2b56b2bfcaeb3c8d14400184eab01bbc980cc05",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xe92a75519e9915e57d88e4e207e4ebcb3664cf23",
+      "nonce": 92,
+      "has_code": false
+    },
+    {
+      "address": "0xf3591f9ec1738508f648dfc252d4a3493a1dfd6c",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xf511327ef586908bc34990621e3624d5de4131cd",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xf84cb95142c876d44df1ea0c817838b440a4256d",
+      "nonce": 1,
+      "has_code": true
+    },
+    {
+      "address": "0xfc0305a20a46c791ea40e72bbf80582fdd5fe0ab",
+      "nonce": 0,
+      "has_code": false
+    },
+    {
+      "address": "0xff400ad31c9f203d4a0a0d744833a135ac951268",
+      "nonce": 1,
+      "has_code": true
+    }
+  ]
+}

@@ -36,6 +36,8 @@ pub mod tok1b_split;
 /// TOK1B GenesisCheck over every block-0 state write: funded-address classes, code pins, the
 /// GenesisCheck result gate (owner decision 2026-12-08T15:30Z).
 pub mod tok1b_block0;
+#[rustfmt::skip]
+pub mod tok1b_cut;
 pub mod tok1b_inputs;
 /// TOK1B GenesisCheck PQ-HOLDERS and the per-genesis tables (B22).
 pub mod tok1b_pq;

@@ -63,14 +63,13 @@ pub const STARK_VERIFY: [u8; 20] = [
 
 /// The TOK1B membership mint contract (MemberSBTv2 of the TOK1B block 0). Compiled per
 /// genesis like [`crate::tok1b_hardening::TOK1B_HARDENED_GENESES`] and set at the genesis
-/// cut from the final ceremony book; `None` until then (only direct 0x0131 calls may be
-/// large in the meantime). Never guessed.
-pub const TOK1B_MEMBERSHIP_MINT: Option<[u8; 20]> = None;
+/// cut from the final ceremony book ([`crate::tok1b_cut::MEMBERSHIP_MINT`]). Never guessed.
+pub const TOK1B_MEMBERSHIP_MINT: Option<[u8; 20]> = Some(crate::tok1b_cut::MEMBERSHIP_MINT);
 
 /// The TOK1B ERC-4337 v0.7 EntryPoint (block 0). Compiled per genesis and set at the genesis
-/// cut from the final ceremony book, like [`TOK1B_MEMBERSHIP_MINT`]; `None` until then (no
-/// EntryPoint transaction may be large in the meantime). Never guessed.
-pub const TOK1B_ENTRY_POINT: Option<[u8; 20]> = None;
+/// cut from the final ceremony book, like [`TOK1B_MEMBERSHIP_MINT`]
+/// ([`crate::tok1b_cut::ENTRY_POINT`]). Never guessed.
+pub const TOK1B_ENTRY_POINT: Option<[u8; 20]> = Some(crate::tok1b_cut::ENTRY_POINT);
 
 /// Bounds on the parts of a wrapped mint other than the mint itself (owner round 8 item 5):
 /// the account-creating initCode (factory address + `createAccount` data, about 0.7 KB),

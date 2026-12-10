@@ -77,7 +77,9 @@ NODE_GLOB = re.compile(r"node/src/finality_[^/]*\.rs")
 # crate dirs. contracts/addresses/r1007/40204.json: the r1007 book the TOK1B builder (chain#561,
 # tok1b::legacy_membership_stake_addresses) reads, so a change to it is a consensus change.
 # Optional (like rust-toolchain): in the set whenever the tree has it.
-INCLUDED_DATA = ["contracts/addresses/r1007/40204.json"]
+# consensus/tok1b-code-account-transfers.result: the PASS the compiled TOK1B genesis (network cut,
+# tok1b::compiled_genesis_config) hands the builder's transfer gate.
+INCLUDED_DATA = ["contracts/addresses/r1007/40204.json", "consensus/tok1b-code-account-transfers.result"]
 FIXED_FILES = ["Cargo.toml", "rust-toolchain.toml", SELF, COMPONENT_TEST, WORKFLOW]
 OPTIONAL_FILES = ["rust-toolchain"] + INCLUDED_DATA
 PREFIXES = ["scripts/genesis/"]

@@ -22,9 +22,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Geneses (chain id, block-0 hash) that run the TOK1B execution rule.
-/// Empty until GEN-S1 adds the TOK1B genesis.
-pub const TOK1B_EXEC_GENESES: &[(u64, [u8; 32])] = &[];
+/// Geneses (chain id, block-0 hash) that run the TOK1B execution rule: the network cut's
+/// genesis (`citrate_consensus::tok1b_cut`).
+pub const TOK1B_EXEC_GENESES: &[(u64, [u8; 32])] = &[(
+    citrate_consensus::tok1b_cut::CHAIN_ID,
+    citrate_consensus::tok1b_cut::GENESIS,
+)];
 
 static CODE_ACCOUNT_TRANSFERS: AtomicBool = AtomicBool::new(false);
 
