@@ -214,6 +214,7 @@ pub fn pq_precompiles_active() -> bool {
 ///   empty account whose call silently "succeeded" with empty output);
 /// * the Citrate verifiers 0x0108 (Halo2-KZG inference proofs) and 0x0130 (Nova/HyperKZG CommD
 ///   fold).
+///
 /// On a TOK1B genesis ([`pq_precompiles_active`]) the REVM bridge registers each as a reserved,
 /// always-failing address (replacing REVM's own 0x06-0x08) whatever the build features, and the
 /// Rust executor refuses them, so no TOK1B node accepts a pairing or KZG proof and two builds

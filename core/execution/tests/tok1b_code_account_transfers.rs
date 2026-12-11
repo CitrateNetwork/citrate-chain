@@ -355,14 +355,20 @@ async fn precompiles_with_empty_calldata_match_revm() {
     // the retired BN254 group and KZG is a failure, and 0x0a is a registered (always-failing)
     // address, never a silent success on an empty account. Other standard precompiles still
     // answer as above.
+    let off: Vec<_> = [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09]
+        .into_iter()
+        .map(|a| revm_reference(short(a)))
+        .collect();
     citrate_consensus::tok1b_hardening::publish_for_tests(true);
     for a in [0x06u16, 0x07, 0x08, 0x0a] {
         assert!(revm_adapter::is_revm_precompile_at(&short(a), HEIGHT), "0x{a:02x}");
         assert!(revm_reference(short(a)).is_none(), "0x{a:02x} fails on TOK1B");
     }
-    for a in [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09] {
-        assert!(revm_reference(short(a)).is_some(), "0x{a:02x} answers on TOK1B");
-    }
+    let on: Vec<_> = [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09]
+        .into_iter()
+        .map(|a| revm_reference(short(a)))
+        .collect();
+    assert_eq!(on, off, "the other standard precompiles answer the same on TOK1B");
     citrate_consensus::tok1b_hardening::publish_for_tests(false);
 }
 
