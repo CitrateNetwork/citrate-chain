@@ -17,9 +17,11 @@ Run: python3 -m unittest discover -s scripts/ops/tests -p 'test_*.py' -v
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -56,7 +58,11 @@ def load_gen():
 
 
 def baseline_unit() -> str:
-    r = subprocess.run(["bash", str(BASELINE), "print-unit"], capture_output=True, text=True, timeout=60)
+    # print-unit only prints, but the script provisions hosts: run it with HOME in a
+    # throwaway directory all the same (installer-test-sandbox tripwire).
+    with tempfile.TemporaryDirectory() as home:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home}
+        r = subprocess.run(["bash", str(BASELINE), "print-unit"], capture_output=True, text=True, timeout=60, env=env)
     if r.returncode != 0:
         raise AssertionError(f"print-unit failed: {r.stderr}")
     return r.stdout
