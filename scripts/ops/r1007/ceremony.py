@@ -342,7 +342,11 @@ def render_host(fleet: Fleet, h: dict, net: str, src: dict, ids: dict, stk: dict
     # The node stops cleanly on SIGINT (tokio ctrl_c) and did not exit on SIGTERM on the
     # 2026-11-09 rehearsal, so systemd's default stop would wait out its timeout and kill.
     unit = G.render_unit(real(etc), real(data), real(binp))
-    unit = unit.replace("RestartSec=5s\n", "RestartSec=5s\nKillSignal=SIGINT\nTimeoutStopSec=90s\n", 1)
+    # Anchored on the RestartSec line whatever its value; refuse rather than render a unit
+    # without SIGINT if the template ever loses that line.
+    unit, n = re.subn(r"^(RestartSec=[^\n]*\n)", r"\1KillSignal=SIGINT\nTimeoutStopSec=90s\n", unit, count=1, flags=re.M)
+    if n != 1:
+        raise Fail(f"{h['name']}: the node unit has no RestartSec line to anchor KillSignal=SIGINT on")
     files["citrate-node.service"] = unit
     files["launch.json"] = json.dumps({"binary": binp, "config": f"{etc}/node.toml", "env_file": f"{etc}/citrate-node.env", "data_dir": data}, indent=2) + "\n"
     return files

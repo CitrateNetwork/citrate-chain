@@ -160,6 +160,11 @@ def render_unit(out_dir: str, data_dir: str, binary: str) -> str:
 Description=Citrate node (producer)
 After=network-online.target
 Wants=network-online.target
+# B20 restart bound: at most 5 starts in an hour. A node that keeps failing is
+# left failed for an operator, not restarted forever: its head goes stale, the
+# head-age alerts fire, and `systemctl reset-failed citrate-node` re-arms it.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -167,16 +172,26 @@ User=citrate
 Group=citrate
 EnvironmentFile={out_dir}/citrate-node.env
 ExecStart={binary} --config {out_dir}/node.toml
-Restart=always
-RestartSec=5s
+# B20 (owner 2026-12-11): hard-limit restart, staggered. Restart only after a
+# failure (an OOM kill, a crash, a non-zero exit), never after a clean stop.
+# Every start first waits a per-host slot of 0-59 s (from the machine id, %m)
+# plus 0-14 s of random jitter, on top of RestartSec, so producers that fail
+# together come back one at a time instead of in lockstep and the committee
+# keeps its quorum. The wait applies to manual and watchdog restarts too.
+ExecStartPre=/bin/sh -c 'exec sleep $$(( $$(printf %%s %m | cksum | cut -d " " -f 1) %% 60 + $$(od -An -N1 -tu1 /dev/urandom) %% 15 ))'
+Restart=on-failure
+RestartSec=20s
+TimeoutStartSec=120s
 LimitNOFILE=65536
 # Memory backstop sized for an 8 GB host: ONE hard limit and no throttle. At
-# MemoryMax the kernel first drops the node's page cache, then OOM-kills it, and
-# Restart=always brings it back after RestartSec. There is deliberately no
-# MemoryHigh below MemoryMax: a node that grows past MemoryHigh is held in the
-# reclaim throttle (memory.pressure near 100%) without ever reaching MemoryMax,
-# so it is never killed and never restarted: a livelock, not a recovery. No
-# swap for the node either: swapping a growing node is the same slow livelock.
+# MemoryMax the kernel first drops the node's page cache, then OOM-kills it;
+# OOMPolicy=stop fails the unit and Restart=on-failure brings it back (bounded
+# by StartLimitBurst above). There is deliberately no MemoryHigh below
+# MemoryMax: a node that grows past MemoryHigh is held in the reclaim throttle
+# (memory.pressure near 100%) without ever reaching MemoryMax, so it is never
+# killed and never restarted: a livelock, not a recovery (the 52-hour
+# all-producer stall). No swap for the node either: swapping a growing node is
+# the same slow livelock.
 MemoryHigh=infinity
 MemoryMax=6656M
 MemorySwapMax=0
