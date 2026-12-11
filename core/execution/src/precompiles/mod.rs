@@ -207,16 +207,32 @@ pub fn pq_precompiles_active() -> bool {
     citrate_consensus::tok1b_hardening::active()
 }
 
-/// B21 (ADR_BN254_DEPRECATION G4/G5, owner-approved 2026-12-07): the pairing-curve proof
-/// verifiers retired on a TOK1B genesis, from block 0: 0x0108 (Halo2-KZG inference proofs) and
-/// 0x0130 (Nova/HyperKZG CommD fold). On a TOK1B genesis ([`pq_precompiles_active`]) the REVM
-/// bridge registers them as reserved, always-failing addresses whatever the build features
-/// (`halo2-verifier`, `commd-fold-verify`), so no TOK1B node can accept a pairing proof and two
-/// builds cannot disagree about them. Every other genesis (r1007 replay included) is unchanged.
-/// 0x0131 (STARK verify) replaces both.
-pub const TOK1B_RETIRED_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+/// B21 (ADR_BN254_DEPRECATION G4/G5, owner-approved 2026-12-07; extended by owner decision
+/// 2026-12-11): the pairing-curve precompiles retired on a TOK1B genesis, from block 0:
+/// * the standard BN254 group 0x06 ecAdd, 0x07 ecMul, 0x08 ecPairing (EIP-196/197), and the
+///   KZG point evaluation 0x0a (EIP-4844; not compiled in this build, so before this it was an
+///   empty account whose call silently "succeeded" with empty output);
+/// * the Citrate verifiers 0x0108 (Halo2-KZG inference proofs) and 0x0130 (Nova/HyperKZG CommD
+///   fold).
+/// On a TOK1B genesis ([`pq_precompiles_active`]) the REVM bridge registers each as a reserved,
+/// always-failing address (replacing REVM's own 0x06-0x08) whatever the build features, and the
+/// Rust executor refuses them, so no TOK1B node accepts a pairing or KZG proof and two builds
+/// cannot disagree. No TOK1B block-0 code calls 0x06-0x08 (the builder refuses it,
+/// `tok1b::calls_bn254_precompile`). Every other genesis (r1007 replay included) is unchanged.
+/// 0x0131 (STARK verify) replaces the proof verifiers.
+pub const TOK1B_RETIRED_PRECOMPILE_ADDRESSES: [[u8; 20]; 6] = [
+    standard::ECADD.0,                         // 0x06
+    standard::ECMUL.0,                         // 0x07
+    standard::ECPAIRING.0,                     // 0x08
+    KZG_POINT_EVALUATION,                      // 0x0a
     verify::addresses::INFERENCE_PROOF_VERIFY, // 0x0108
     commd_fold_verify::FOLD_COMMD_VERIFY,      // 0x0130
+];
+
+/// The EIP-4844 KZG point-evaluation precompile address (0x0a). Not served by this build
+/// (revm-precompile is built without a KZG backend); listed so a TOK1B genesis refuses it.
+pub const KZG_POINT_EVALUATION: [u8; 20] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a,
 ];
 
 /// Whether `address` is retired on this node's genesis ([`TOK1B_RETIRED_PRECOMPILE_ADDRESSES`]
@@ -228,7 +244,7 @@ pub fn retired_on_this_genesis(address: &[u8; 20]) -> bool {
 /// The error a retired precompile returns (the call fails the frame, like a reserved address).
 fn retired_error(address: &[u8; 20]) -> anyhow::Error {
     anyhow::anyhow!(
-        "0x{}: pairing-curve verifier retired on the TOK1B genesis (B21)",
+        "0x{}: pairing-curve precompile retired on the TOK1B genesis (B21)",
         hex::encode(&address[18..])
     )
 }
@@ -363,6 +379,12 @@ impl PrecompileExecutor {
         gas_limit: u64,
     ) -> Result<PrecompileResult> {
         let addr_bytes = address.as_bytes();
+
+        // B21: on a TOK1B genesis the retired pairing-curve precompiles (standard BN254, KZG,
+        // 0x0108, 0x0130) refuse every call, as the REVM bridge does.
+        if retired_on_this_genesis(addr_bytes) {
+            return Err(retired_error(addr_bytes));
+        }
 
         // x402 payment precompiles (0x0200–0x0209; canonical byte 18 = 2)
         if addr_bytes[..18].iter().all(|&b| b == 0) && addr_bytes[18] == 2 && addr_bytes[19] <= 9 {

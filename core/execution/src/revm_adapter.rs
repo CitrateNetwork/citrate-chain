@@ -758,7 +758,7 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
         precompiles.extend(
             crate::precompiles::PURE_PRECOMPILE_ADDRESSES
                 .iter()
-                // B21 G4/G5: on a TOK1B genesis 0x0108 and 0x0130 are reserved (below).
+                // B21: on a TOK1B genesis the retired set is reserved (below).
                 .filter(|raw| {
                     !(pq && crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(raw))
                 })
@@ -812,7 +812,8 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
             );
         }
         if pq {
-            // B21 G4/G5: the retired pairing verifiers fail every call on a TOK1B genesis,
+            // B21 G4/G5: the retired pairing-curve precompiles (standard BN254 0x06-0x08, KZG 0x0a,
+            // 0x0108, 0x0130) fail every call on a TOK1B genesis, replacing REVM's own entries,
             // registered whatever `hardened` says (the TOK1B genesis hardens from block 0).
             precompiles.extend(
                 crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES
