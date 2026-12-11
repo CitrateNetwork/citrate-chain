@@ -531,7 +531,7 @@
     "masked_keccak": "0x36948ab23f23780981b5d224aa066f4fe9e84d2dfa68b7769b0dfee70683ae4d"
   },
   "NodeGrantPool": {
-    "full_keccak": "0xb7859c45a07a1b1527ef598fabd2c823c05a22f7ebc76c77b13abf4cf1a7ae0b",
+    "full_keccak": "0x31156898f9ff3be501bad68d5636ce9b276f90a826c7e7f30c8b1abc0d46ca4f",
     "immutables": [
       [
         "ceremonyDeployer",
@@ -1008,7 +1008,7 @@
     "masked_keccak": "0xa860dc32ca11227c4fb3f749572bd2d700a66aede978ca1ddb8968d2f3f6b234"
   },
   "Treasury": {
-    "full_keccak": "0x3df193b00dce12919c1b72f84e1e5c831bc4463349a994f3c260354781bf9b5a",
+    "full_keccak": "0x3886af18cf863d277c62b6372d44c0ce36da0986468d0b4ba233dd8d399119b1",
     "immutables": [
       [
         "governance",
