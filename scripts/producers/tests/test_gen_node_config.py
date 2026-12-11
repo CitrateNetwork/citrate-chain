@@ -114,7 +114,8 @@ class TestRender(unittest.TestCase):
         self.assertIn(f"EnvironmentFile={self.out}/citrate-node.env", unit)
         self.assertIn(f"--config {self.out}/node.toml", unit)
         self.assertIn("ReadWritePaths=/var/lib/citrate/data", unit)
-        self.assertIn("Restart=always", unit)
+        self.assertIn("Restart=on-failure\n", unit)
+        self.assertNotIn("Restart=always", unit)
 
     def test_unit_caps_node_memory_for_an_8gb_host(self):
         self.gen()
@@ -124,7 +125,8 @@ class TestRender(unittest.TestCase):
             "MemoryMax=6656M",
             "MemorySwapMax=0",
             "OOMPolicy=stop",
-            "Restart=always",
+            "Restart=on-failure",
+            "StartLimitBurst=5",
             "Environment=MALLOC_ARENA_MAX=2",
         ):
             self.assertIn(line + "\n", unit)

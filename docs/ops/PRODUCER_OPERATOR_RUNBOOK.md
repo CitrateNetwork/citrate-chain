@@ -230,7 +230,7 @@ This writes three files to `/etc/citrate`:
 
 - `node.toml`: the profile's chain id, bootnodes and checkpoint parameters; RPC on loopback; mining **off**; coinbase set to your staker address.
 - `citrate-node.env`: the network's consensus environment (`CITRATE_VALIDATOR_REGISTRY`, `CITRATE_VALIDATOR_ACTIVATION_HEIGHT`, `CITRATE_BLOCK_V2`, `CITRATE_DAG_PRUNE_RETAIN`). Every node on a network must carry identical values, or nodes reach different verdicts on the same block. Never edit it by hand. Regenerate it from the profile.
-- `citrate-node.service`: runs `/usr/local/bin/citrate-node` as `citrate` with systemd sandboxing and `Restart=always`.
+- `citrate-node.service`: runs `/usr/local/bin/citrate-node` as `citrate` with systemd sandboxing. Memory and restart policy (B20, owner 2026-12-11): one hard limit `MemoryMax=6656M` with no `MemoryHigh` throttle and no swap; `Restart=on-failure` after `RestartSec=20s`; at most 5 starts an hour (`StartLimitBurst`), after which the unit stays failed for an operator (`systemctl reset-failed citrate-node`); and every start first waits a per-host slot (0-59 s from the machine id) plus 0-14 s of random jitter, so producers never restart in lockstep. Restart producers by hand one at a time.
 
 On this first start the node mints `proposer.key` and `noise.key` in the data dir. **Back both up now** (§7): encrypted, offline, two copies.
 

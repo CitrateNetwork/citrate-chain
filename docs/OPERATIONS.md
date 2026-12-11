@@ -30,6 +30,8 @@ Three permanent guards:
 | `producer_steady_state` test | `core/sequencer/tests/producer_steady_state.rs` | any change re-materialises cumulative blue ancestry on the eager-load path (CI) |
 | `ProducerMemoryHigh` alert | `node/monitoring/alerts/citrate-alerts.yml` | `process_resident_memory_bytes{job="citrate-node"} > 3e9` sustained 2 min |
 | RSS gauge sampler | `node/src/main.rs` (15s cadence) | n/a — feeds the alert |
+| B20 memory and head-age alerts | `node/monitoring/alerts/citrate-alerts.yml` group `citrate-producer-b20` | RSS over 85% (10 min) or 95% (2 min) of the unit's `MemoryMax=6656M`; RSS series missing; a producer's applied tip unchanged for 5 min; every producer's tip unchanged; a producer 120 heights behind the fleet |
+| B20 unit policy | `scripts/ops/producer_baseline.sh`, `scripts/producers/gen_node_config.py`; test `scripts/ops/tests/test_b20_unit_policy.py` | hard limit, no throttle, `Restart=on-failure` bounded by `StartLimitBurst`, per-host staggered start |
 
 ### Thresholds
 
