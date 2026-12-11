@@ -427,3 +427,36 @@ pub fn mldsa65_verify_digest(pk: &[u8], ctx: &[u8], digest: &[u8], sig: &[u8]) -
     )
     .is_ok()
 }
+
+/// Longest message [`mldsa65_verify`] accepts (a JWS signing input is a few KiB).
+#[cfg(feature = "wasm")]
+pub const MLDSA65_VERIFY_MAX_MESSAGE: usize = 64 * 1024;
+
+/// Pure ML-DSA-65 verify (FIPS 204 Algorithm 3, `ML-DSA.Verify`) with the EMPTY context over a
+/// message of any length up to [`MLDSA65_VERIFY_MAX_MESSAGE`]. This is the primitive the wallet
+/// extension uses for the identity token's detached ML-DSA-65 half (citrate-identity#80,
+/// `citrate_pq_sig` over the JWS signing input; citrate-wallet-extension#22). It is NOT the PQ
+/// account check: account signatures carry a `citrate-pq-account/v1/*` context and are verified
+/// with [`mldsa65_verify_digest`]. Wrong lengths, an oversized message or a bad signature are
+/// `false`; it never throws.
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn mldsa65_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+    let (Ok(pk), Ok(sig)) = (
+        <[u8; MLDSA65_PK_LEN]>::try_from(pk),
+        <[u8; MLDSA65_SIG_LEN]>::try_from(sig),
+    ) else {
+        return false;
+    };
+    if msg.len() > MLDSA65_VERIFY_MAX_MESSAGE {
+        return false;
+    }
+    verify(
+        &MLDSA65VerificationKey::new(pk),
+        msg,
+        b"",
+        &MLDSA65Signature::new(sig),
+    )
+    .is_ok()
+}
