@@ -216,12 +216,12 @@ class UnitTemplateTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    def test_unit_runs_as_citrate_and_always_restarts(self) -> None:
+    def test_unit_runs_as_citrate_and_restarts_on_failure(self) -> None:
         t = self.template()
         for line in (
             "User=citrate",
             "Group=citrate",
-            "Restart=always",
+            "Restart=on-failure",
             "LimitNOFILE=65536",
             "ExecStart=/usr/local/bin/citrate-node --config /etc/citrate/node.toml",
             "EnvironmentFile=/etc/citrate/citrate-node.env",
@@ -236,7 +236,8 @@ class UnitTemplateTest(unittest.TestCase):
             "MemoryMax=6656M",
             "MemorySwapMax=0",
             "OOMPolicy=stop",
-            "Restart=always",
+            "Restart=on-failure",
+            "StartLimitBurst=5",
             "Environment=MALLOC_ARENA_MAX=2",
         ):
             self.assertIn(line + "\n", t)

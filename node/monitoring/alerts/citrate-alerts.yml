@@ -109,3 +109,86 @@ groups:
         annotations:
           summary: "BFT checkpoints stalled on {{ $labels.instance }}"
           description: "No new checkpoint finalized in 5 minutes on {{ $labels.instance }}."
+
+  # B20 (owner 2026-12-11: hard-limit restart). The producer unit
+  # (scripts/ops/producer_baseline.sh, scripts/producers/gen_node_config.py) has ONE
+  # hard limit, MemoryMax=6656M, no MemoryHigh throttle, and a bounded, staggered
+  # Restart=on-failure. These rules page before that limit is reached and when a
+  # head stops moving. scripts/ops/tests/test_b20_unit_policy.py keeps the cap below
+  # equal to the units' MemoryMax. A rule here is not evidence that production
+  # scrapes it, evaluates it or routes it to a person: that is a separate Ops read-back.
+  - name: citrate-producer-b20
+    rules:
+      # RSS past 85% of MemoryMax (6656 MiB) for 10 minutes: the node is on its way
+      # to an OOM kill and restart. Plan a one-at-a-time restart, capture smaps first.
+      - alert: ProducerMemoryNearCap
+        expr: process_resident_memory_bytes{job="citrate-node"} > 0.85 * 6656 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "citrate-node RSS near its 6656 MiB hard limit on {{ $labels.instance }}"
+          description: "RSS is {{ $value | humanize1024 }}B, over 85% of MemoryMax. At the limit the kernel OOM-kills the node and systemd restarts it (B20). Restart producers one at a time; never two at once."
+
+      # RSS past 95% of MemoryMax for 2 minutes: the OOM kill is imminent.
+      - alert: ProducerMemoryAtCap
+        expr: process_resident_memory_bytes{job="citrate-node"} > 0.95 * 6656 * 1024 * 1024
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "citrate-node RSS at its 6656 MiB hard limit on {{ $labels.instance }}"
+          description: "RSS is {{ $value | humanize1024 }}B, over 95% of MemoryMax. Check that no other producer is restarting before this one is killed."
+
+      # Producers report a head but fewer of them report RSS: the memory rules above
+      # cannot fire for the missing ones. Absence of the metric fails the B20 gate.
+      - alert: ProducerMemoryMetricMissing
+        expr: count(citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"}) > (count(process_resident_memory_bytes{job="citrate-node"}) or vector(0))
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Producers without an RSS series"
+          description: "{{ $value }} producers report a head height; fewer report process_resident_memory_bytes. Scrape the node's RSS gauge on every producer."
+
+      # One producer's applied tip has not moved for 3 minutes (blocks are ~1 s), held
+      # for 2 more: a stale head, for example a node stuck in a memory throttle.
+      - alert: ProducerHeadStale
+        expr: changes(citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"}[3m]) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Stale head on {{ $labels.instance }}"
+          description: "The applied tip has not advanced in at least 5 minutes. Read journalctl -u citrate-node and the cgroup memory.pressure before any restart."
+
+      # No producer's applied tip moved: the whole fleet is stalled (the 52-hour
+      # all-producer stall shape). Page at once.
+      - alert: FleetHeadStale
+        expr: max by (job) (changes(citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"}[3m])) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Every producer's head is stale"
+          description: "No producer's applied tip advanced in 4 minutes. Finality is at risk. Follow the B20 runbook; restart one producer at a time."
+
+      # A producer more than 120 heights behind the fleet's highest tip for 5 minutes.
+      - alert: ProducerHeadBehindFleet
+        expr: max by (job) (citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"}) - on (job) group_right citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"} > 120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is {{ $value }} heights behind the fleet"
+          description: "The producer's applied tip trails the highest producer tip by more than 120 for 5 minutes."
+
+      # No producer head series at all: the head-age rules above cannot fire.
+      - alert: ProducerHeadMetricAbsent
+        expr: absent(citrate_producer_catchup_heights{job="citrate-node",kind="applied_tip"})
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No producer reports a head height"
+          description: "citrate_producer_catchup_heights{kind=\"applied_tip\"} is absent for job citrate-node. The head-age alerts are blind."
