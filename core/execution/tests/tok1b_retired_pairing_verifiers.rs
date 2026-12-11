@@ -89,11 +89,69 @@ fn call_succeeds(target: [u8; 20], calldata: Vec<u8>, block_number: u64) -> bool
 }
 
 #[test]
-fn the_retired_set_is_0x0108_and_0x0130() {
+fn the_retired_set_is_bn254_kzg_and_the_pairing_verifiers() {
+    // Owner decision 2026-12-11: the standard BN254 precompiles (0x06 add, 0x07 mul,
+    // 0x08 pairing) and the KZG point evaluation 0x0a join 0x0108 / 0x0130.
     assert_eq!(
         TOK1B_RETIRED_PRECOMPILE_ADDRESSES,
-        [short(0x0108), short(0x0130)]
+        [
+            short(0x0006),
+            short(0x0007),
+            short(0x0008),
+            short(0x000a),
+            short(0x0108),
+            short(0x0130)
+        ]
     );
+}
+
+/// Valid inputs that the standard precompiles accept off TOK1B: the BN254 point at infinity
+/// (add, mul), zero pairs (pairing returns true), and 192 bytes for KZG.
+fn valid_input(a: u8) -> Vec<u8> {
+    match a {
+        0x06 => vec![0u8; 128],
+        0x07 => vec![0u8; 96],
+        0x08 => Vec::new(),
+        _ => vec![0u8; 192],
+    }
+}
+
+#[test]
+fn standard_bn254_and_kzg_fail_every_call_from_block_zero_on_tok1b() {
+    activate();
+    for a in [0x06u8, 0x07, 0x08, 0x0a] {
+        let addr = short(u16::from(a));
+        assert!(retired_on_this_genesis(&addr), "0x{a:02x} retired");
+        for h in [0u64, 1, PBA_ACTIVATION, 10_000] {
+            assert!(
+                is_revm_precompile_at(&Address(addr), h),
+                "0x{a:02x} is a (reserved) precompile at {h}: a call fails, never a silent \
+                 success on an empty account"
+            );
+            assert!(
+                !call_succeeds(addr, valid_input(a), h),
+                "0x{a:02x} must fail at height {h}"
+            );
+        }
+        let mut ex = PrecompileExecutor::new();
+        let e = ex
+            .execute(&Address(addr), &valid_input(a), 10_000_000)
+            .expect_err("retired")
+            .to_string();
+        assert!(e.contains("retired on the TOK1B genesis"), "0x{a:02x}: {e}");
+    }
+}
+
+#[test]
+fn the_other_standard_precompiles_stay_live_on_tok1b() {
+    activate();
+    // ecrecover, sha256, ripemd160, identity, modexp, blake2f.
+    for a in [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09] {
+        assert!(!retired_on_this_genesis(&short(a)), "0x{a:02x}");
+        assert!(is_revm_precompile_at(&Address(short(a)), PBA_ACTIVATION));
+    }
+    // identity echoes its input.
+    assert!(call_succeeds(short(0x04), vec![7u8; 32], PBA_ACTIVATION));
 }
 
 #[test]

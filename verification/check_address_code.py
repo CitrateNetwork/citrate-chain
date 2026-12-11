@@ -32,7 +32,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BOOK = ROOT / "contracts" / "addresses" / "40204.json"
+# The book the committed snapshot was probed for. The TOK1B network cut made 40204.json the TOK1B
+# root book; until the soak network is probed (go-day runbook J6: `--probe --book
+# contracts/addresses/40204.json`, then claims.json deployed_contracts and this default move
+# together), the snapshot and claims describe r1007, whose root book is archived here.
+BOOK = ROOT / "contracts" / "addresses" / "r1007" / "40204.root.json"
 CLAIMS = ROOT / "verification" / "claims.json"
 SNAPSHOT = ROOT / "verification" / "address-code.snapshot.json"
 

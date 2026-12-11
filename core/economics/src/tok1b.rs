@@ -975,6 +975,70 @@ pub fn build_genesis_from_env(
     )
 }
 
+/// The code-account value-transfer suite's PASS, the input the compiled genesis gives the
+/// builder's transfer gate: the network cut's byte-for-byte copy of
+/// `consensus/tok1b-code-account-transfers.result` in the crate's assets (the consensus source
+/// set; `network_cut.py check` and CI refuse a copy that differs from the committed result).
+pub const CODE_ACCOUNT_TRANSFERS_RESULT: &str =
+    include_str!("../assets/tok1b/code-account-transfers.result");
+
+/// The ceremony inputs the network cut's allocation was built with, read back from its block 0:
+/// the top-up trigger floor bounds are public GovernedParameters state once the ceremony is
+/// over ([`crate::tok1b_block0::floor_bounds_in_block0`]), and the backstop is the owner's
+/// fixed value. Refuses an allocation whose book holds no readable bounds.
+pub fn compiled_ceremony_inputs(
+    alloc_json: &str,
+) -> Result<crate::tok1b_inputs::CeremonyInputs, GenesisError> {
+    use crate::tok1b_inputs as ti;
+    let cfg = config_from_alloc(alloc_json)?;
+    let book: BTreeMap<String, String> = serde_json::from_str::<serde_json::Value>(alloc_json)
+        .ok()
+        .and_then(|v| v.get("contracts").cloned())
+        .and_then(|c| serde_json::from_value(c).ok())
+        .unwrap_or_default();
+    let (low, high) = crate::tok1b_block0::floor_bounds_in_block0(&book, &cfg.accounts)
+        .ok_or_else(|| invalid("the compiled allocation holds no top-up trigger floor bounds"))?;
+    let backstop = ti::OWNER_MAINNET_BACKSTOP_TIMESTAMP.to_string();
+    let (low, high) = (low.to_string(), high.to_string());
+    ti::CeremonyInputs::read(&|k| {
+        if k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MIN.env {
+            Some(low.clone())
+        } else if k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MAX.env {
+            Some(high.clone())
+        } else if k == ti::GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env {
+            Some(backstop.clone())
+        } else {
+            None
+        }
+    })
+}
+
+/// The network cut's TOK1B genesis configuration: the embedded block-0 inputs
+/// ([`crate::tok1b_cut`]: the allocation, its GenesisCheck PASS and every earlier-genesis
+/// nonce-floor snapshot) through the ONE builder in Ceremony mode, with the code-account
+/// transfers PASS and the ceremony inputs read back from block 0 ([`compiled_ceremony_inputs`]).
+/// The node pins the block-0 hash it seeds from this against
+/// `citrate_consensus::tok1b_cut::GENESIS` and refuses a mismatch.
+pub fn compiled_genesis_config() -> Result<GenesisConfig, GenesisError> {
+    let alloc = crate::tok1b_cut::ALLOC_JSON;
+    let prior = crate::tok1b_cut::PRIOR_SNAPSHOTS
+        .iter()
+        .map(|s| {
+            serde_json::from_str::<crate::nonce_floor::PriorChainSnapshot>(s)
+                .map_err(|e| invalid(format!("compiled prior snapshot: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = compiled_ceremony_inputs(alloc)?;
+    build_genesis(
+        alloc,
+        &prior,
+        &inputs,
+        BuildMode::Ceremony,
+        Some(CODE_ACCOUNT_TRANSFERS_RESULT),
+        Some(crate::tok1b_cut::GENESIS_CHECK_RESULT),
+    )
+}
+
 /// Block 0's timestamp from the allocation's book (`genesis_timestamp`), for the node path
 /// (GENESIS-NODE T-1). The allocation is checked in full first.
 pub fn genesis_timestamp(alloc_json: &str) -> Result<u64, GenesisError> {

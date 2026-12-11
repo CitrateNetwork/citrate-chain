@@ -65,6 +65,9 @@ static GATE: Mutex<()> = Mutex::const_new(());
 /// as asked.
 async fn gate(tok1b: bool) -> MutexGuard<'static, ()> {
     let g = GATE.lock().await;
+    // The TOK1B genesis flag (precompile set, EOA rule) stays off except inside the two
+    // precompile tests, which set it for their REVM-only TOK1B checks and clear it again.
+    citrate_consensus::tok1b_hardening::publish_for_tests(false);
     set_pba_hardening_height(Some(0));
     set_supply_hardening_height(Some(0));
     set_agent_precompiles_height(Some(0));
@@ -348,6 +351,25 @@ async fn precompiles_with_empty_calldata_match_revm() {
         checked += 1;
     }
     assert!(checked >= 9 + 16, "every standard and Citrate precompile checked");
+    // On a TOK1B genesis (the TOK1B flag on, owner decision 2026-12-11) REVM's own answer for
+    // the retired BN254 group and KZG is a failure, and 0x0a is a registered (always-failing)
+    // address, never a silent success on an empty account. Other standard precompiles still
+    // answer as above.
+    let off: Vec<_> = [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09]
+        .into_iter()
+        .map(|a| revm_reference(short(a)))
+        .collect();
+    citrate_consensus::tok1b_hardening::publish_for_tests(true);
+    for a in [0x06u16, 0x07, 0x08, 0x0a] {
+        assert!(revm_adapter::is_revm_precompile_at(&short(a), HEIGHT), "0x{a:02x}");
+        assert!(revm_reference(short(a)).is_none(), "0x{a:02x} fails on TOK1B");
+    }
+    let on: Vec<_> = [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x09]
+        .into_iter()
+        .map(|a| revm_reference(short(a)))
+        .collect();
+    assert_eq!(on, off, "the other standard precompiles answer the same on TOK1B");
+    citrate_consensus::tok1b_hardening::publish_for_tests(false);
 }
 
 /// (d) the identity precompile 0x04 and the BN254 group 0x06..0x08 by name, since
@@ -377,6 +399,18 @@ async fn identity_and_bn254_run_with_empty_calldata() {
     one[31] = 1;
     assert_eq!(r.output, one);
     assert_eq!(r.gas_used, CALL_BASE + 21_000 + 45_000);
+    // On a TOK1B genesis the same calls fail (owner decision 2026-12-11: 0x06-0x08 and 0x0a
+    // retired), while identity is unchanged.
+    citrate_consensus::tok1b_hardening::publish_for_tests(true);
+    for a in [0x06u16, 0x07, 0x08, 0x0a] {
+        assert!(revm_reference(short(a)).is_none(), "0x{a:02x} fails on TOK1B");
+    }
+    assert_eq!(
+        revm_reference(short(0x04)).map(|(out, gas)| (out.is_empty(), gas)),
+        Some((true, 21_000 + 15)),
+        "identity unchanged on TOK1B"
+    );
+    citrate_consensus::tok1b_hardening::publish_for_tests(false);
 }
 
 /// (e) an account without code is still the plain transfer, 21,000 gas.

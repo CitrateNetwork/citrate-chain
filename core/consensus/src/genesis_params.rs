@@ -1,4 +1,4 @@
-//! Compiled chain parameters of a release genesis (r1007, S3-6).
+//! Compiled chain parameters of a release genesis (r1007, S3-6; the TOK1B network cut).
 //!
 //! The r1007 genesis fixes the block-0 constants of the planset's consensus spec
 //! (06 §1.2) and the node-level windows the ADR ties to them (CV-7a: undo window =
@@ -107,8 +107,34 @@ pub const R1007_CHAIN_PARAMS: GenesisChainParams = GenesisChainParams {
 /// Chain parameters compiled into this release, keyed by (chain id, block-0 hash). The
 /// ONLY place a genesis gets them: r1005's and r1006's geneses have no entry and keep
 /// their per-node values exactly as before.
-pub const GENESIS_CHAIN_PARAMS: &[(u64, [u8; 32], GenesisChainParams)] =
-    &[(40204, R1007_GENESIS, R1007_CHAIN_PARAMS)];
+pub const GENESIS_CHAIN_PARAMS: &[(u64, [u8; 32], GenesisChainParams)] = &[
+    (40204, R1007_GENESIS, R1007_CHAIN_PARAMS),
+    (
+        crate::tok1b_cut::CHAIN_ID,
+        crate::tok1b_cut::GENESIS,
+        TOK1B_CHAIN_PARAMS,
+    ),
+];
+
+/// The legacy stake-gated producer set (VALIDATOR-S1, the r1006/r1007 ValidatorRegistry) is never
+/// enforced on the TOK1B genesis: its block 0 has no such registry. TOK1B producers are the
+/// ValidatorRegistryV2 operators whose K2 ML-DSA keys are bound AFTER go (owner decision 12-08
+/// item 4), and the D1 settlement pays a proposer only once its key is bound (an unbound
+/// proposer's share stays in the emission pool), so no height can switch a v1 gate on without
+/// halting a chain whose producers bind over the first days. `u64::MAX` is the executor's own
+/// "not configured" value (`Executor::validator_activation_height`).
+pub const TOK1B_NO_LEGACY_VALIDATOR_SET: u64 = u64::MAX;
+
+/// The TOK1B genesis's block-0 parameters (network cut, lead decision 2026-12-10: no
+/// consensus-relevant value may depend on per-node config). Every value is r1007's live one (the
+/// constants this build runs with: 1 s slots, the 10,000-block retention, K 18, the 50-block
+/// checkpoint interval with a 100 committee and depth 3, the 30M/60M gas limits), except the
+/// legacy validator activation height, which TOK1B does not have
+/// ([`TOK1B_NO_LEGACY_VALIDATOR_SET`]).
+pub const TOK1B_CHAIN_PARAMS: GenesisChainParams = GenesisChainParams {
+    validator_activation_height: TOK1B_NO_LEGACY_VALIDATOR_SET,
+    ..R1007_CHAIN_PARAMS
+};
 
 /// The compiled chain parameters for a node on `chain_id` whose block 0 is `genesis`,
 /// or `None` (any other genesis, or this genesis under another chain id).

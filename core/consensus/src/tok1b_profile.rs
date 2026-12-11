@@ -102,9 +102,26 @@ impl Tok1bEmissionProfile {
     }
 }
 
-/// TOK1B emission profiles compiled into this release, keyed by (chain id, block-0 hash).
-/// Empty until GEN-S1 adds the TOK1B genesis (owner merge).
-pub const TOK1B_EMISSION_PROFILES: &[(u64, [u8; 32], Tok1bEmissionProfile)] = &[];
+/// TOK1B emission profiles compiled into this release, keyed by (chain id, block-0 hash): the
+/// network cut's genesis ([`crate::tok1b_cut`]). Beta start = the genesis timestamp; mainnet T0
+/// unset (a later release sets it at mainnet activation); the clock window is
+/// [`TOK1B_EMISSION_CLOCK_WINDOW`]; the D1 payee registry is the block-0 ValidatorRegistryV2.
+pub const TOK1B_EMISSION_PROFILES: &[(u64, [u8; 32], Tok1bEmissionProfile)] = &[(
+    crate::tok1b_cut::CHAIN_ID,
+    crate::tok1b_cut::GENESIS,
+    Tok1bEmissionProfile {
+        emission_pool_holder: crate::tok1b_cut::EMISSION_POOL_HOLDER,
+        beta_start_secs: crate::tok1b_cut::GENESIS_TIMESTAMP,
+        mainnet_t0_secs: None,
+        clock_window: TOK1B_EMISSION_CLOCK_WINDOW,
+        validator_registry_v2: crate::tok1b_cut::VALIDATOR_REGISTRY_V2,
+    },
+)];
+
+/// The emission clock median window of the compiled profile: salt-economics.toml
+/// `clock_median_window` (citrate-economics `generated::EMISSION_CLOCK_MEDIAN_WINDOW`, which
+/// `tok1b_emission` requires at rule resolution and a cut test compares).
+pub const TOK1B_EMISSION_CLOCK_WINDOW: u32 = 11;
 
 /// The TOK1B emission profile for a node on `chain_id` whose block 0 is `genesis`, or `None`
 /// (every other genesis, including r1005..r1007: the legacy reward rule applies).

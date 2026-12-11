@@ -52,6 +52,13 @@ jobs:
         # post-join verifier, and the runbook's node install block run against good and
         # bad release fixtures). Fake RPC on 127.0.0.1 and a fake host root; no network.
         run: python3 -m unittest discover -s scripts/producers/tests -p 'test_*.py' -v
+      - name: TOK1B network cut generator (unit tests, temp dirs only)
+        # B-2: scripts/genesis/tok1b/network_cut.py writes every compiled TOK1B value from the
+        # final genesis run; its cross-checks and apply/check round trip run on synthetic runs.
+        run: python3 -m unittest discover -s scripts/genesis/tests -p 'test_network_cut.py' -v
+      - name: TOK1B network cut equals its recorded inputs
+        # The committed cut files are exactly what the recorded run writes (no hand edit).
+        run: python3 scripts/genesis/tok1b/network_cut.py check --final core/economics/assets/tok1b
       - name: Height watchdog pause/resume (hermetic shell test)
         run: bash scripts/ops/tests/test_height_watchdog.sh
       - name: Live getCode sweep (read-only RPC, scheduled only)

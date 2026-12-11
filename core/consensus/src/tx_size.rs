@@ -63,14 +63,27 @@ pub const STARK_VERIFY: [u8; 20] = [
 
 /// The TOK1B membership mint contract (MemberSBTv2 of the TOK1B block 0). Compiled per
 /// genesis like [`crate::tok1b_hardening::TOK1B_HARDENED_GENESES`] and set at the genesis
-/// cut from the final ceremony book; `None` until then (only direct 0x0131 calls may be
-/// large in the meantime). Never guessed.
-pub const TOK1B_MEMBERSHIP_MINT: Option<[u8; 20]> = None;
+/// cut from the final ceremony book ([`crate::tok1b_cut::MEMBERSHIP_MINT`]). Never guessed.
+pub const TOK1B_MEMBERSHIP_MINT: Option<[u8; 20]> = Some(crate::tok1b_cut::MEMBERSHIP_MINT);
 
 /// The TOK1B ERC-4337 v0.7 EntryPoint (block 0). Compiled per genesis and set at the genesis
-/// cut from the final ceremony book, like [`TOK1B_MEMBERSHIP_MINT`]; `None` until then (no
-/// EntryPoint transaction may be large in the meantime). Never guessed.
-pub const TOK1B_ENTRY_POINT: Option<[u8; 20]> = None;
+/// cut from the final ceremony book, like [`TOK1B_MEMBERSHIP_MINT`]
+/// ([`crate::tok1b_cut::ENTRY_POINT`]). Never guessed.
+pub const TOK1B_ENTRY_POINT: Option<[u8; 20]> = Some(crate::tok1b_cut::ENTRY_POINT);
+
+/// The membership mint this process applies the size rule to: a registered rehearsal's own
+/// (only a rehearsal process registers one, with its opt-in), else the network cut's compiled
+/// [`TOK1B_MEMBERSHIP_MINT`]. The rehearsal comes first: since the cut the compiled value is
+/// always set, and a rehearsal devnet's block 0 has its own mint.
+pub fn active_membership_mint() -> Option<[u8; 20]> {
+    crate::tok1b_hardening::rehearsal_membership_mint().or(TOK1B_MEMBERSHIP_MINT)
+}
+
+/// The EntryPoint this process applies the wrapped-mint rule to, resolved as
+/// [`active_membership_mint`].
+pub fn active_entry_point() -> Option<[u8; 20]> {
+    crate::tok1b_hardening::rehearsal_entry_point().or(TOK1B_ENTRY_POINT)
+}
 
 /// Bounds on the parts of a wrapped mint other than the mint itself (owner round 8 item 5):
 /// the account-creating initCode (factory address + `createAccount` data, about 0.7 KB),
@@ -197,11 +210,7 @@ pub fn evm_to(tx: &Transaction) -> Option<[u8; 20]> {
 
 /// Whether `tx` calls a large-input target, given the genesis' mint contract.
 pub fn is_large_target_with(tx: &Transaction, mint: Option<[u8; 20]>) -> bool {
-    is_large_target_full(
-        tx,
-        mint,
-        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
-    )
+    is_large_target_full(tx, mint, active_entry_point())
 }
 
 /// [`is_large_target_with`] with the EntryPoint given explicitly: 0x0131, the mint contract,
@@ -223,12 +232,7 @@ pub fn is_large_target_full(
 
 /// Data cap for `tx` given whether the TOK1B rules are active and the mint contract.
 pub fn data_cap_with(tx: &Transaction, tok1b: bool, mint: Option<[u8; 20]>) -> usize {
-    data_cap_full(
-        tx,
-        tok1b,
-        mint,
-        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
-    )
+    data_cap_full(tx, tok1b, mint, active_entry_point())
 }
 
 /// [`data_cap_with`] with the EntryPoint given explicitly.
@@ -250,7 +254,7 @@ pub fn data_cap(tx: &Transaction) -> usize {
     data_cap_with(
         tx,
         crate::tok1b_hardening::active(),
-        TOK1B_MEMBERSHIP_MINT.or_else(crate::tok1b_hardening::rehearsal_membership_mint),
+        active_membership_mint(),
     )
 }
 
@@ -358,11 +362,7 @@ pub fn check_compiled_entry_point(code_len_at: impl Fn(&[u8; 20]) -> usize) -> R
 /// The TOK1B size rules over a block's transactions: each within its data cap, all
 /// together within [`MAX_BLOCK_TX_BYTES`]. `Err` names the first violation.
 pub fn block_size_violation(txs: &[Transaction], mint: Option<[u8; 20]>) -> Result<(), String> {
-    block_size_violation_full(
-        txs,
-        mint,
-        TOK1B_ENTRY_POINT.or_else(crate::tok1b_hardening::rehearsal_entry_point),
-    )
+    block_size_violation_full(txs, mint, active_entry_point())
 }
 
 /// [`block_size_violation`] with the EntryPoint given explicitly.
@@ -630,9 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn mint_constant_is_unset_until_the_cut() {
+    fn mint_constant_is_the_network_cut_value() {
         // Set at the TOK1B genesis cut from the final book (never guessed).
-        assert_eq!(TOK1B_MEMBERSHIP_MINT, None);
+        assert_eq!(
+            TOK1B_MEMBERSHIP_MINT,
+            Some(crate::tok1b_cut::MEMBERSHIP_MINT)
+        );
     }
 }
 
@@ -1060,8 +1063,8 @@ mod wrapped_mint_tests {
     }
 
     #[test]
-    fn entry_point_constant_is_unset_until_the_cut() {
-        assert_eq!(TOK1B_ENTRY_POINT, None);
+    fn entry_point_constant_is_the_network_cut_value() {
+        assert_eq!(TOK1B_ENTRY_POINT, Some(crate::tok1b_cut::ENTRY_POINT));
         let e = check_entry_point_in_genesis(None, |_| 1).unwrap_err();
         assert!(e.contains("unset"), "{e}");
         assert!(check_entry_point_in_genesis(Some(EP), |_| 0)

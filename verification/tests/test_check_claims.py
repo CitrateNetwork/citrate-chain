@@ -89,7 +89,7 @@ class Tree:
     def __init__(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.write("contracts/addresses/40204.json", "{}")
+        self.write("contracts/addresses/r1007/40204.root.json", "{}")
 
     def close(self) -> None:
         self._tmp.cleanup()

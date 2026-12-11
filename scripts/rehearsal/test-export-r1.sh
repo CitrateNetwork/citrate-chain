@@ -32,20 +32,20 @@ check "offline: git sha is HEAD"            '[ "$(jq -r .source.git_sha "$M")" =
 check "offline: chain id 40204"             '[ "$(jq .chain.chain_id "$M")" = 40204 ]'
 check "offline: no height claimed"          '[ "$(jq .chain.rpc_block_height "$M")" = null ] && [ "$(jq .chain.genesis_hash "$M")" = null ]'
 check "offline: labelled not a rehearsal export" '[ "$(jq .rehearsal_export "$M")" = false ] && jq -r .note "$M" | grep -q "OFFLINE DRY RUN"'
-check "offline: book copied byte-for-byte"  'cmp -s "$tmp/off/addresses-40204.json" contracts/addresses/40204.json'
+check "offline: book copied byte-for-byte"  'cmp -s "$tmp/off/addresses-40204.json" contracts/addresses/r1007/40204.root.json'
 check "offline: claims copied byte-for-byte" 'cmp -s "$tmp/off/claims.json" verification/claims.json'
 check "offline: inputs clean"               '[ "$(jq ".source.inputs_differ_from_head | length" "$M")" = 0 ]'
 check "offline: no staging dir left"        '[ -z "$(ls -A "$tmp" | grep "^\.export-r1")" ]'
 
 # ── 2. refusals ──
 refuses "non-empty output dir" "is not empty" --offline --out "$tmp/off"
-jq '.chainId = 1' contracts/addresses/40204.json > "$tmp/book-chain.json"
+jq '.chainId = 1' contracts/addresses/r1007/40204.root.json > "$tmp/book-chain.json"
 refuses "book vs claims chain id" "chain id mismatch" --offline --allow-dirty --book "$tmp/book-chain.json" --out "$tmp/r1"
-jq 'del(.contracts.ValidatorRegistry)' contracts/addresses/40204.json > "$tmp/book-novr.json"
+jq 'del(.contracts.ValidatorRegistry)' contracts/addresses/r1007/40204.root.json > "$tmp/book-novr.json"
 refuses "missing fixture contract" "no usable address for ValidatorRegistry" --offline --allow-dirty --book "$tmp/book-novr.json" --out "$tmp/r2"
-jq '.contracts.SkillRegistry = "0x1234"' contracts/addresses/40204.json > "$tmp/book-bad.json"
+jq '.contracts.SkillRegistry = "0x1234"' contracts/addresses/r1007/40204.root.json > "$tmp/book-bad.json"
 refuses "malformed address" "malformed address" --offline --allow-dirty --book "$tmp/book-bad.json" --out "$tmp/r3"
-cp contracts/addresses/40204.json "$tmp/book-copy.json"
+cp contracts/addresses/r1007/40204.root.json "$tmp/book-copy.json"
 refuses "untracked book without --allow-dirty" "inputs differ from HEAD" --offline --book "$tmp/book-copy.json" --out "$tmp/r4"
 refuses "online needs --expect-genesis" "expect-genesis" --rpc http://127.0.0.1:9 --out "$tmp/r5"
 check "refusals leave no bundle" '[ ! -e "$tmp/r1" ] && [ ! -e "$tmp/r2" ] && [ ! -e "$tmp/r3" ] && [ ! -e "$tmp/r4" ] && [ ! -e "$tmp/r5" ]'
@@ -56,7 +56,7 @@ check "allow-dirty: recorded in the manifest" '[ "$(jq ".source.inputs_differ_fr
 
 # ── 3. online against the stub ──
 # The stub serves the book's block 0 (check_address_code.py refuses an RPC on another network).
-G0=$(jq -r '.genesisHash // empty' contracts/addresses/40204.json)
+G0=$(jq -r '.genesisHash // empty' contracts/addresses/r1007/40204.root.json)
 [ -n "$G0" ] || G0=0x$(printf '0%.0s' $(seq 64))
 stub() {  # port chain-id-hex
   STUB_GENESIS_HASH=${STUB_GENESIS_HASH:-$G0} STUB_CHAIN_ID=$2 python3 -I scripts/ui-truth/stub_rpc.py "$1" 500200 0 & STUB=$!
@@ -90,13 +90,13 @@ govs=$(python3 -I - <<'PY'
 import json, sys
 sys.path.insert(0, "verification")
 import check_address_code as c
-book = json.load(open("contracts/addresses/40204.json"))
+book = json.load(open("contracts/addresses/r1007/40204.root.json"))
 print(" ".join(sorted(n for n, _ in c.book_entries(book) if n.startswith("governance."))))
 PY
 )
 check "address-code entries include governance" '[ "$govs" = "governance.GOVERNANCE governance.GUARDIAN" ]'
-GOV=$(jq -r .governance.GOVERNANCE contracts/addresses/40204.json)
-GRD=$(jq -r .governance.GUARDIAN contracts/addresses/40204.json)
+GOV=$(jq -r .governance.GOVERNANCE contracts/addresses/r1007/40204.root.json)
+GRD=$(jq -r .governance.GUARDIAN contracts/addresses/r1007/40204.root.json)
 STUB_CODELESS=${GRD,,} stub 18623 0x9d0c
 refuses "governance address without code" "address-code check failed" --rpc http://127.0.0.1:18623 --expect-genesis "$G0" --out "$tmp/r8"
 kill "$STUB"; wait "$STUB" 2>/dev/null || true

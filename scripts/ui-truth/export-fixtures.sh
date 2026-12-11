@@ -18,7 +18,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 RPC="${1:-https://rpc.citrate.ai}"
-BOOK="${UI_TRUTH_BOOK:-contracts/addresses/40204.json}"
+BOOK="${UI_TRUTH_BOOK:-contracts/addresses/r1007/40204.root.json}"
 OUT="${2:-docs/ui-truth/fixtures/40204-$(date -u +%Y-%m-%d).json}"
 EPOCH=1000              # ValidatorRegistry.EPOCH()
 PRODUCER_WINDOW=1000    # contract §2: distinct proposers over the last 1,000 blocks

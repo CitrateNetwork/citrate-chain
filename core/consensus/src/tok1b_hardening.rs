@@ -39,9 +39,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-/// The geneses on which the TOK1B hardening applies, as (chain id, block-0 hash).
-/// Empty until GEN-S1 adds the TOK1B genesis (owner merge).
-pub const TOK1B_HARDENED_GENESES: &[(u64, [u8; 32])] = &[];
+/// The geneses on which the TOK1B hardening applies, as (chain id, block-0 hash): the network
+/// cut's TOK1B genesis ([`crate::tok1b_cut`]).
+pub const TOK1B_HARDENED_GENESES: &[(u64, [u8; 32])] =
+    &[(crate::tok1b_cut::CHAIN_ID, crate::tok1b_cut::GENESIS)];
 
 /// TOK1B launch requirement (lead decision 2026-12-08, REVIEWER-3 on chain#626/#548): the
 /// ValidatorRegistryV2 genesis hash is recorded in the first blocks, while `blockhash(0)` is
@@ -49,9 +50,13 @@ pub const TOK1B_HARDENED_GENESES: &[(u64, [u8; 32])] = &[];
 /// id, block-0 hash, registry address). Every node then makes the `recordGenesisHash()`
 /// system call at the end of each block at heights 1..=[`GENESIS_HASH_RECORD_LAST_HEIGHT`]
 /// (citrate-execution `Executor::record_genesis_hash`); the registry refuses every call after
-/// the first, so it records once. Empty until GEN-S1 fixes the block-0 addresses (owner
-/// merge, with [`TOK1B_HARDENED_GENESES`]).
-pub const TOK1B_GENESIS_HASH_RECORDERS: &[(u64, [u8; 32], [u8; 20])] = &[];
+/// the first, so it records once. The network cut's row ([`crate::tok1b_cut`]), with
+/// [`TOK1B_HARDENED_GENESES`].
+pub const TOK1B_GENESIS_HASH_RECORDERS: &[(u64, [u8; 32], [u8; 20])] = &[(
+    crate::tok1b_cut::CHAIN_ID,
+    crate::tok1b_cut::GENESIS,
+    crate::tok1b_cut::VALIDATOR_REGISTRY_V2,
+)];
 
 /// The last height at which the record call is made: BLOCKHASH answers for the 256 most
 /// recent blocks only, so block 0's hash is readable up to height 256.
@@ -296,9 +301,11 @@ mod tests {
     #[test]
     fn no_release_genesis_is_hardened() {
         for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
-            assert!(
-                !is_tok1b_genesis(*chain_id, Some(genesis)),
-                "release genesis 0x{} must keep its rules",
+            assert_eq!(
+                is_tok1b_genesis(*chain_id, Some(genesis)),
+                *genesis == crate::tok1b_cut::GENESIS,
+                "release genesis 0x{} must keep its rules (only the network cut's TOK1B genesis \
+                 is hardened)",
                 hex::encode(genesis)
             );
         }
@@ -312,9 +319,11 @@ mod tests {
     #[test]
     fn no_release_genesis_records_a_genesis_hash() {
         for (chain_id, genesis) in crate::hardening::RELEASE_GENESIS {
+            let want = (*genesis == crate::tok1b_cut::GENESIS)
+                .then_some(crate::tok1b_cut::VALIDATOR_REGISTRY_V2);
             assert_eq!(
                 recorder_in(TOK1B_GENESIS_HASH_RECORDERS, *chain_id, Some(genesis)),
-                None
+                want
             );
         }
         // The two tables list the same geneses (ToB sharp-edges review): a recorder for a

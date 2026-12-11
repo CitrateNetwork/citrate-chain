@@ -112,9 +112,9 @@ pub struct ContractPin<'a> {
 
 /// The compiled pins of every block-0 book contract except `PQAccount` and `PQAccountFactory`
 /// ([`crate::tok1b_pq::PINS`]). Recorded by the GENESIS-BUILDER dry run from the ceremony
-/// compile (`DeployTok1bGenesis`, foundry.toml default profile) and landed by a reviewed PR;
-/// empty until then, so every book contract is refused (fail closed).
-pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = &[];
+/// compile (`DeployTok1bGenesis`, foundry.toml default profile); the network cut writes them
+/// ([`crate::tok1b_cut::BLOCK0_CONTRACT_PINS`], scripts/genesis/tok1b/network_cut.py).
+pub const BLOCK0_CONTRACT_PINS: &[ContractPin<'static>] = crate::tok1b_cut::BLOCK0_CONTRACT_PINS;
 
 /// The length of one immutable reference in solc runtime code (a PUSH32 immediate).
 pub const IMMUTABLE_WORD: usize = 32;
@@ -666,6 +666,37 @@ pub fn check_floor_bounds(
         }
     }
     Ok(())
+}
+
+/// The top-up trigger floor bounds a block 0 holds: `(min, max)` from the booked
+/// GovernedParameters' `_params[GOVERNED_PARAMS_FLOOR_ID]` (the words [`check_floor_bounds`]
+/// compares). `None` when the book has no GovernedParameters or a word is not a u128. Only the
+/// compiled network-cut genesis reads them back (`tok1b::compiled_genesis_config`): after the
+/// ceremony they are public block-0 state.
+pub fn floor_bounds_in_block0(
+    book: &BTreeMap<String, String>,
+    accounts: &[GenesisAccount],
+) -> Option<(u128, u128)> {
+    let at = book.get(BOOK_GOVERNED_PARAMETERS).and_then(|a| addr20(a))?;
+    let account = accounts.iter().find(|a| a.address.0 == at)?;
+    let base = primitive_types::U256::from_big_endian(&floor_param_base(&GOVERNED_PARAMS_FLOOR_ID));
+    let word = |k: u64| -> Option<u128> {
+        let mut slot = [0u8; 32];
+        base.overflowing_add(primitive_types::U256::from(k))
+            .0
+            .to_big_endian(&mut slot);
+        let w = account
+            .storage
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, v)| *v)?;
+        let (high, low) = w.split_at(16);
+        if high.iter().any(|b| *b != 0) {
+            return None;
+        }
+        <[u8; 16]>::try_from(low).ok().map(u128::from_be_bytes)
+    };
+    Some((word(1)?, word(2)?))
 }
 
 /// The GenesisCheck result file at the citrate-chain root (written by the ceremony book's

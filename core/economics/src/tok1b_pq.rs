@@ -90,17 +90,12 @@ pub struct PqPins {
 /// v0.7 EntryPoint), from the ceremony compile (`DeployTok1bGenesis`, foundry.toml default
 /// profile). Recorded by the GENESIS-BUILDER dry run; `tests/fixtures/tok1b/pq_account_runtime.hex`
 /// is the same bytes and the unit tests hash it.
-pub const PQ_ACCOUNT_IMPLEMENTATION_RUNTIME: CodePin = CodePin {
-    len: 0,
-    keccak: [0u8; 32],
-};
+pub const PQ_ACCOUNT_IMPLEMENTATION_RUNTIME: CodePin =
+    crate::tok1b_cut::PQ_ACCOUNT_IMPLEMENTATION_RUNTIME;
 
 /// `PQAccountFactory` runtime code as deployed in the TOK1B block 0 (immutable
 /// `implementation` = the block-0 `PQAccount`). Same provenance as the implementation pin.
-pub const PQ_ACCOUNT_FACTORY_RUNTIME: CodePin = CodePin {
-    len: 0,
-    keccak: [0u8; 32],
-};
+pub const PQ_ACCOUNT_FACTORY_RUNTIME: CodePin = crate::tok1b_cut::PQ_ACCOUNT_FACTORY_RUNTIME;
 
 /// The compiled pins.
 pub const PINS: PqPins = PqPins {

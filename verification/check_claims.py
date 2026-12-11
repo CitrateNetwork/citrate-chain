@@ -326,7 +326,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             errs.append("claims.json confirmation_latency publishes a deterministic finality time while finality is not running")
 
     snap_path = root / "verification/address-code.snapshot.json"
-    book = json.loads((root / "contracts/addresses/40204.json").read_text())
+    # The codeless snapshot is the r1007 getCode sweep: its names resolve in the r1007 root book.
+    book = json.loads((root / "contracts/addresses/r1007/40204.root.json").read_text())
     codeless_addrs: dict[str, str] = {}
     if snap_path.exists():
         snap = json.loads(snap_path.read_text())

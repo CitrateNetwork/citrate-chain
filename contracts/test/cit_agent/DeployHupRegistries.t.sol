@@ -42,7 +42,7 @@ contract DeployHupRegistriesTest is Test {
     /// The live (40204) config: the member SBT is the book's pin.
     function _liveCfg(address admin) internal view returns (DeployHupRegistries.Config memory c) {
         c = _cfg(admin);
-        c.bookPath = "addresses/40204.json";
+        c.bookPath = "addresses/r1007/40204.root.json";
         c.memberSBT = vm.parseJsonAddress(vm.readFile(c.bookPath), ".contracts.CitrateMemberSBT");
     }
 
@@ -190,7 +190,7 @@ contract DeployHupRegistriesTest is Test {
     /// Plants code at the book's ceremony-owned addresses (the check is "has code"; the test
     /// EVM is empty, so the real book's addresses double as fixtures).
     function _plantCeremonySet() internal {
-        string memory json = vm.readFile("addresses/40204.json");
+        string memory json = vm.readFile("addresses/r1007/40204.root.json");
         string[6] memory names = script.ceremonyOwnedNames();
         for (uint256 i = 0; i < names.length; i++) {
             vm.etch(vm.parseJsonAddress(json, string.concat(".contracts.", names[i])), hex"00");

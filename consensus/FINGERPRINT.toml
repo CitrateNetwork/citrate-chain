@@ -10,8 +10,9 @@ version = 1
 "genesis.r1007" = "0x95481b0d9206e80377c2b4e664347723d900277ea40f8ce8834b6df2c2e38212"
 "genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
 "genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
-params = "0x3a765dab8a2356b51f37c352bd1f2a2dfe7933d3f69d37b9e665bc4710751f0a"
-source = "0x2f4f36c45ce21143e51980219183810751d1e5b82d627f58c07288b92da80edb"
+"genesis.tok1b" = "0x494fbe8b9220be52e819e7564b043c9e206f35a095863226b385f3d56df492c6"
+params = "0x4af542caebcb4ba6e02aefbf6311f9c803938930d5373c361c41121512bb805d"
+source = "0xc4b797479b71a5138a6351d1cecc148d0ed4d4d8f995df86218e1d3f043fa6f3"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -49,10 +50,23 @@ vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164
 "genesis.testnet_beta" = [
   "retired=true",
 ]
+"genesis.tok1b" = [
+  "block_hash=0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e",
+  "state_root=0xee5ee42fbc55e8ddb0ee7c4ce7f162a17c1faa6f9d2718390388ee6ba17d9e92",
+  "timestamp=1797007337",
+  "chain_id=40204",
+  "accounts=140",
+  "alloc_sha3=0x7873133bcd5438f8a3cc5f895c4b9589371d10cd490a0debe5dcda6ff3f5340f",
+  "mining_pool_max=0",
+  "total_preallocation=Some(1000000000000000000000000000)",
+  "release_genesis_pinned=true",
+]
 params = [
   "chain_params.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=1000",
+  "chain_params.40204.0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=18446744073709551615",
   "activations.40204.0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:unset",
   "activations.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0",
+  "activations.40204.0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0",
   "activations.wired=pba_hardening|exact_create_code|vrf_canonical_encoding|storage_root_hardening|supply_hardening|mpt_state_root",
   "pinned_activations=[(40204, Some(0))]",
   "agent_precompiles_pins=[(40204, Some(0))]",
@@ -61,6 +75,7 @@ params = [
   "release_genesis.40204=0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4",
   "release_genesis.40204=0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631",
   "release_genesis.40204=0xba93d716ab8b005f1d7e61d369a65fc1d6a358d6a479e11b640815c74388ab01",
+  "release_genesis.40204=0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e",
   "canonical_checkpoint.0x1dcfc4909dd9fdcb0f03c823d627e4b2032cc86bef5fc4561030d6c64b9775f1.365784=0x63dcd4a8c7cd701080e242e5949402da93143bfd0659b3012e57998da4aa2c56",
   "canonical_checkpoint.0x1dcfc4909dd9fdcb0f03c823d627e4b2032cc86bef5fc4561030d6c64b9775f1.365785=0x51482ff9724a2f0cbf4fe678f3ce556f6222334d5b2a3f5eba8a2b52af0cf3d2",
   "checkpoint.interval=50",
@@ -104,7 +119,7 @@ params = [
 ]
 source = [
   "crates=citrate-commd,citrate-commd-fold,citrate-commd-verify,citrate-consensus,citrate-economics,citrate-execution,citrate-network,citrate-security,citrate-sequencer,citrate-signing,citrate-stark,citrate-storage,citrate-wallet-core,p3-air,p3-challenger,p3-commit,p3-dft,p3-field,p3-fri,p3-keccak,p3-koala-bear,p3-matrix,p3-maybe-rayon,p3-mds,p3-merkle-tree,p3-monty-31,p3-poseidon1,p3-poseidon2,p3-poseidon2-air,p3-security,p3-symmetric,p3-uni-stark,p3-util",
-  "files=665",
+  "files=679",
   "lock=0xa6a8f4a7a833d17fd00b431c5f5cfa6e38d7e7aff37d927f23367ef03de386a4",
   "toolchain=1.96.0",
 ]
