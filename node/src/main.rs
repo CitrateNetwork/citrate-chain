@@ -96,6 +96,7 @@ mod network_inference;
 mod panic_hook;
 mod persistent_dag;
 mod pq_keygen;
+mod prior_snapshot;
 mod producer;
 mod registration_proof;
 mod registry_sync;
@@ -468,6 +469,27 @@ enum GenesisCommands {
         /// note) or `ceremony` (final).
         #[arg(long, value_enum)]
         mode: GenesisBuildMode,
+    },
+    /// B-3: write the nonce-floor snapshot (`tok1b-nonce-floor-snapshot/1`, the PRIOR file of
+    /// `genesis hash --prior` and gf.sh) of an earlier 40204 genesis from a STOPPED node's data
+    /// directory (opened read-only; run it on a copy), plus the senders of that node's D3b
+    /// mempool dump(s). Deterministic; prints the file's sha256. Refuses a data dir whose
+    /// block 0 is not `--expect-genesis` and an existing `--out`.
+    PriorSnapshot {
+        /// The stopped node's data directory (its `[storage] data_dir`).
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// The block-0 hash this data dir must hold (r1007:
+        /// 0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631).
+        #[arg(long)]
+        expect_genesis: String,
+        /// A D3b mempool dump: saved `citrate_getMempoolSnapshot` result page(s) covering the
+        /// whole pool (repeat per node).
+        #[arg(long)]
+        pending: Vec<PathBuf>,
+        /// The snapshot file to create (never overwritten).
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -885,6 +907,37 @@ async fn node_main() -> Result<()> {
             };
             let built = tok1b_genesis::build(&src, mode)?;
             print!("{}", tok1b_genesis::hash_report(&built));
+            return Ok(());
+        }
+        Some(Commands::Genesis {
+            command:
+                GenesisCommands::PriorSnapshot {
+                    data_dir,
+                    expect_genesis,
+                    pending,
+                    out,
+                },
+        }) => {
+            let expect = prior_snapshot::parse_hash(&expect_genesis)?;
+            let docs = pending
+                .iter()
+                .map(|p| {
+                    std::fs::read_to_string(p)
+                        .map_err(|e| anyhow::anyhow!("mempool dump {}: {e}", p.display()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            {
+                let encryption = at_rest_encryption_from_env()?;
+                let report = prior_snapshot::take(&data_dir, encryption.as_ref(), &expect, &docs)?;
+                prior_snapshot::write_new(&out, &report.json)?;
+            }
+            // Only the output path and the sha256 of the file's bytes as written (re-read from
+            // disk). The counts are in the file itself (see the go-day runbook B4 jq line).
+            println!("PRIOR_SNAPSHOT_FILE={}", out.display());
+            println!(
+                "PRIOR_SNAPSHOT_SHA256={}",
+                prior_snapshot::file_sha256(&out)?
+            );
             return Ok(());
         }
         Some(Commands::ClearDisqualified) => {
