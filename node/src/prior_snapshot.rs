@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 /// What [`take`] read, plus the rendered file and its sha256.
 #[derive(Debug, Clone)]
-// The command writes `json` and prints its summary from the written file (`summary_of_file`), so
+// The command writes `json` and prints the sha256 of the file read back (`file_sha256`), so
 // the counts here are read by the tests only.
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct SnapshotReport {
@@ -298,30 +298,11 @@ fn parse_address(value: &str) -> Result<[u8; 20]> {
         .map_err(|_| anyhow!("sender {value:?}: expected 20 bytes"))
 }
 
-/// The `KEY=value` lines the command prints (stdout), for the LOG and the go-day check, made
-/// from the WRITTEN FILE's bytes only (`file` = what `out` holds) plus the number of pooled
-/// senders read from the mempool dumps: hashes and counts, and nothing that came from the data
-/// directory through the storage key reaches stdout. Refuses bytes that are not a snapshot.
-pub fn summary_of_file(file: &str, out: &Path, pending_senders: usize) -> Result<String> {
-    let s: PriorChainSnapshot =
-        serde_json::from_str(file).with_context(|| format!("{}: not a snapshot", out.display()))?;
-    let contracts = s.accounts.iter().filter(|a| a.has_code).count();
-    Ok(format!(
-        "PRIOR_SNAPSHOT_SHA256={}\nPRIOR_SNAPSHOT_FILE={}\nSCHEMA={}\nCHAIN_ID={}\nGENESIS={}\n\
-         HEAD_HEIGHT={}\nHEAD_HASH={}\nACCOUNTS={}\nCODELESS={}\nCONTRACTS={}\n\
-         PENDING_SENDERS={}\n",
-        hex::encode(Sha256::digest(file.as_bytes())),
-        out.display(),
-        s.schema,
-        s.chain_id,
-        s.genesis,
-        s.head_height,
-        s.head_hash,
-        s.accounts.len(),
-        s.accounts.len().saturating_sub(contracts),
-        contracts,
-        pending_senders,
-    ))
+/// The sha256 (lowercase hex) of the bytes at `path`, read back from disk: what the command
+/// prints for the snapshot it wrote.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("{}: cannot read", path.display()))?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
 /// Write `json` to `out`, refusing an existing file (a snapshot is evidence; never replaced).
@@ -630,18 +611,13 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_is_made_from_the_written_file_and_names_its_sha256_and_counts() {
+    fn the_printed_sha256_is_the_written_files() {
         let (dir, genesis) = synthetic(2, true);
         let r = take(dir.path(), None, &genesis, &[]).expect("snapshot");
         let out = dir.path().join("prior-r1007.json");
         write_new(&out, &r.json).expect("write");
-        let written = std::fs::read_to_string(&out).expect("read back");
-        let lines = summary_of_file(&written, &out, 0).expect("summary");
-        assert!(lines.starts_with(&format!("PRIOR_SNAPSHOT_SHA256={}\n", r.sha256)));
-        assert!(lines.contains("ACCOUNTS=4\nCODELESS=3\nCONTRACTS=1\n"));
-        assert!(lines.contains("HEAD_HEIGHT=2\n"));
-        assert!(lines.ends_with("PENDING_SENDERS=0\n"));
-        assert!(summary_of_file("{}", &out, 0).is_err());
+        assert_eq!(file_sha256(&out).expect("sha"), r.sha256);
+        assert!(file_sha256(&dir.path().join("absent.json")).is_err());
     }
 
     #[test]

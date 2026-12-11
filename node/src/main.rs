@@ -926,18 +926,17 @@ async fn node_main() -> Result<()> {
                         .map_err(|e| anyhow::anyhow!("mempool dump {}: {e}", p.display()))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let pending_senders = prior_snapshot::pending_senders(&docs)?.len();
             {
                 let encryption = at_rest_encryption_from_env()?;
                 let report = prior_snapshot::take(&data_dir, encryption.as_ref(), &expect, &docs)?;
                 prior_snapshot::write_new(&out, &report.json)?;
             }
-            // The printed summary is made from the file as written (hashes and counts only).
-            let written = std::fs::read_to_string(&out)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
-            print!(
-                "{}",
-                prior_snapshot::summary_of_file(&written, &out, pending_senders)?
+            // Only the output path and the sha256 of the file's bytes as written (re-read from
+            // disk). The counts are in the file itself (see the go-day runbook B4 jq line).
+            println!("PRIOR_SNAPSHOT_FILE={}", out.display());
+            println!(
+                "PRIOR_SNAPSHOT_SHA256={}",
+                prior_snapshot::file_sha256(&out)?
             );
             return Ok(());
         }
