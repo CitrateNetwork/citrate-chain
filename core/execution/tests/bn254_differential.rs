@@ -32,6 +32,12 @@
 //
 // The live path is also checked against the EIP semantics on (a) and (b).
 //
+// Scope (owner decision 2026-12-11): this differential is the NON-TOK1B path (r1007 replay,
+// devnets). On a TOK1B genesis 0x06 / 0x07 / 0x08 (and 0x0a) are retired, reserved
+// always-failing addresses from block 0 (`precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES`;
+// tests/tok1b_retired_pairing_verifiers.rs), so no TOK1B node runs either implementation;
+// `the_differential_runs_off_tok1b` pins that this binary never takes the TOK1B path.
+//
 // Result file: `consensus/bn254-differential.result` at the workspace root.
 // `BN254_DIFF_WRITE=1 BN254_DIFF_COMMIT=<sha>` writes it from a run;
 // `result_file_is_current` fails when the tested sources changed since.
@@ -1554,4 +1560,17 @@ fn arkworks_bn254_path_is_not_called_from_node_code() {
         "the arkworks BN254 path is now reachable from node code; C2-7 needs a new consensus review:\n{}",
         violations.join("\n")
     );
+}
+
+/// Owner decision 2026-12-11: BN254 is retired on a TOK1B genesis, so this differential is the
+/// non-TOK1B path. The TOK1B flag is process-wide and never published in this binary, and no
+/// BN254 address counts as retired here (the TOK1B side is tok1b_retired_pairing_verifiers.rs).
+#[test]
+fn the_differential_runs_off_tok1b() {
+    assert!(!citrate_consensus::tok1b_hardening::active());
+    for op in [Op::Add, Op::Mul, Op::Pair] {
+        assert!(!citrate_execution::precompiles::retired_on_this_genesis(
+            &op.address().0
+        ));
+    }
 }
