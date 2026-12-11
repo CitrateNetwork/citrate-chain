@@ -65,6 +65,7 @@ OUT_ECONOMICS = "core/economics/src/tok1b_cut.rs"
 ASSETS = "core/economics/assets/tok1b"
 OUT_BOOK = "contracts/addresses/40204.json"
 FINAL_LABEL_PREFIX = "FINAL "
+TRANSFERS_RESULT = "consensus/tok1b-code-account-transfers.result"
 # Root-book fields consumers read (check_address_code.py rpcUrl; explorer links; core#1680's TOK1B
 # book carries rpcUrl/explorerUrl too). Same hosts as r1007: the soak takes them over at the cut
 # (runbook E5 confirms rpc.citrate.ai answers chain 40204 with the new block 0).
@@ -529,6 +530,10 @@ def outputs(r: Run) -> dict:
     }
     for name, raw in {**r.raw, **r.prior_raw, **r.extra}.items():
         out[f"{ASSETS}/{name}"] = raw
+    # The code-account transfers PASS the compiled genesis embeds (include_str! from the crate's
+    # assets: the consensus source set). Copied from the committed consensus result, so `check`
+    # fails when TOK1B_CAT_WRITE rewrites the result and the copy is stale.
+    out[f"{ASSETS}/code-account-transfers.result"] = (ROOT / TRANSFERS_RESULT).read_bytes()
     return out
 
 

@@ -975,10 +975,12 @@ pub fn build_genesis_from_env(
     )
 }
 
-/// The code-account value-transfer suite's PASS as committed (`consensus/`), the input the
-/// compiled genesis gives the builder's transfer gate.
+/// The code-account value-transfer suite's PASS, the input the compiled genesis gives the
+/// builder's transfer gate: the network cut's byte-for-byte copy of
+/// `consensus/tok1b-code-account-transfers.result` in the crate's assets (the consensus source
+/// set; `network_cut.py check` and CI refuse a copy that differs from the committed result).
 pub const CODE_ACCOUNT_TRANSFERS_RESULT: &str =
-    include_str!("../../../consensus/tok1b-code-account-transfers.result");
+    include_str!("../assets/tok1b/code-account-transfers.result");
 
 /// The ceremony inputs the network cut's allocation was built with, read back from its block 0:
 /// the top-up trigger floor bounds are public GovernedParameters state once the ceremony is

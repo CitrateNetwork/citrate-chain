@@ -1,0 +1,12 @@
+# TOK1B code-account transfer result. Written by
+# core/execution/tests/tok1b_code_account_transfers.rs with TOK1B_CAT_WRITE=1 after
+# a green run; checked on every run by result_file_is_current. The genesis builder
+# requires schema=1, failures=0 and result=PASS before wiring a block-0 contract
+# that receives SALT (it is written only after a green run, so failures is 0).
+# Do not edit by hand.
+schema=1
+sources_sha256=804ed13ee68f0c69b0fe600ff0fa9a7c2ed53238d4e06ecc2c75d8cb118b72c0
+cases=13
+case_names=receive_reverts,receive_records,fallback_only,no_receive_or_fallback,precompiles_vs_revm,identity_bn254_by_name,plain_account,simulation,empty_receive,event_only_receive,sender_gated_receive,eip7702_delegated_eoa,legacy_pinned
+failures=0
+result=PASS

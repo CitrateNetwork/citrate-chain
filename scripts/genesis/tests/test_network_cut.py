@@ -85,6 +85,8 @@ class NetworkCut(unittest.TestCase):
         self.root.mkdir()
         self.old_root = nc.ROOT
         nc.ROOT = self.root
+        (self.root / "consensus").mkdir()
+        (self.root / nc.TRANSFERS_RESULT).write_text("schema=1\nfailures=0\nresult=PASS\n")
 
     def tearDown(self):
         nc.ROOT = self.old_root
@@ -151,10 +153,17 @@ class NetworkCut(unittest.TestCase):
         for label in (b"final 2026-12-16\n", b"2026-12-16 FINAL\n", b"rehearsal 3\n", b"go day\n", b"FINALE\n"):
             for p in list(self.root.iterdir()):
                 import shutil
-                shutil.rmtree(p) if p.is_dir() else p.unlink()
+                if p.name != "consensus":
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
             for p in self.run_dir.iterdir():
                 p.unlink()
             self.assertTrue(self.placeholder_after_apply(LABEL=label), label)
+
+    def test_a_stale_transfers_copy_is_flagged(self):
+        write_run(self.run_dir)
+        nc.main(["apply", "--final", str(self.run_dir)])
+        (self.root / nc.TRANSFERS_RESULT).write_text("schema=1\nfailures=0\nresult=PASS\nsources_sha256=new\n")
+        self.assertEqual(nc.main(["check", "--final", str(self.run_dir)]), 1)
 
     def test_a_stale_prior_asset_is_removed_and_check_flags_it(self):
         write_run(self.run_dir)
@@ -167,7 +176,7 @@ class NetworkCut(unittest.TestCase):
     def refused(self, **over):
         write_run(self.run_dir, **over)
         self.assertEqual(nc.main(["apply", "--final", str(self.run_dir)]), 1)
-        self.assertEqual(list(self.root.iterdir()), [], "nothing written on a refusal")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["consensus"], "nothing written on a refusal")
 
     def test_refuses_a_pass_for_other_allocation_bytes(self):
         self.refused(**{"tok1b-genesischeck.result": b"alloc_sha256=00\nfailures=0\nresult=PASS\n"})
@@ -197,7 +206,8 @@ class NetworkCut(unittest.TestCase):
             self.refused(**{"book.json": json.dumps(doc).encode()})
             for p in self.root.iterdir():
                 import shutil
-                shutil.rmtree(p) if p.is_dir() else p.unlink()
+                if p.name != "consensus":
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
 
     def test_refuses_holders_whose_producers_are_not_the_coinbases(self):
         h = {f"producer:{i}": a(0x30 + i) for i in range(7)}
