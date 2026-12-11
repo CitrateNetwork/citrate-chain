@@ -274,8 +274,13 @@ fn make_transactions(count: usize) -> Vec<Transaction> {
 #[test]
 fn economic_simulation_10k_blocks_supply_conservation() {
     // --- Setup genesis supply ---
+    // The r1005 (testnet_beta) distribution, scaled to the TOK1B 1B cap by the supply
+    // scale (1T / 1B = 1000; SALT SUPPLY SCALE rule), so it fits the compiled cap.
     let genesis = GenesisConfig::testnet_beta();
-    let genesis_supply = genesis.total_preallocation().expect("no overflow");
+    let scale = citrate_economics::genesis::R1T_SUPPLY_SALT / citrate_economics::TOTAL_SUPPLY;
+    assert_eq!(scale, 1000);
+    let genesis_supply = genesis.total_preallocation().expect("no overflow") / U256::from(scale);
+    assert!(!genesis_supply.is_zero());
 
     // --- Create token with genesis pre-allocations ---
     let token_config = TokenConfig::default();

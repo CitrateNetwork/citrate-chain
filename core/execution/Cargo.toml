@@ -21,6 +21,8 @@ anyhow = { workspace = true }
 # Additional
 futures = "0.3"
 citrate-consensus = { path = "../consensus" }
+# B21: hash-based STARK verifier for precompile 0x0131 (vendored Plonky3; no curves).
+citrate-stark = { path = "../../crates/citrate-stark" }
 
 # Execution specific
 primitive-types = { version = "0.12", features = ["serde"] }
@@ -42,7 +44,7 @@ once_cell = "1.19"
 # uses the v10 API. Adapting to v20 is tracked as a dedicated sprint
 # item; pinning back to 10 restores the release build. See BACKLOG
 # #126.
-revm = { version = "=10", default-features = false, features = ["std", "serde"] }
+revm = { version = "=10", default-features = false, features = ["std", "serde", "optional_eip3607"] }
 
 # Tensor operations
 ndarray = "0.15"

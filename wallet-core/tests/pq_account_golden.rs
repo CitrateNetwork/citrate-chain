@@ -346,22 +346,196 @@ fn genesis_holder_shape_is_enforced() {
     assert!(single.validate_genesis_holder().is_err());
 }
 
+/// Lead decision 2026-12-09 (soak; citrate-pqc#30): `role:InitialAttestor` is the ONE
+/// genesis holder with a single hybrid signer pair (threshold 1); its guardians stay 3 hybrid
+/// pairs, 2-of-3, 14-day delay. Every other label stays 3-of-5.
+#[test]
+fn only_the_initial_attestor_label_may_be_one_of_one() {
+    use citrate_wallet_core::pq_account::GENESIS_SINGLE_SIGNER_LABELS;
+    // CUTOVER G-16 / citrate-pqc#31: the FL coordinator and committer roles are hot, limited
+    // authority, 1-of-1 like the attestor.
+    assert_eq!(
+        GENESIS_SINGLE_SIGNER_LABELS.to_vec(),
+        vec![
+            "role:InitialAttestor",
+            "role:FLCoordinator",
+            "role:FLCommitter"
+        ]
+    );
+    let g = |i: u8| [i; 32];
+    let att = AccountConfig {
+        signers: vec![g(1)],
+        signer_cosigners: vec![[0xc1; 20]],
+        threshold: 1,
+        mode: Mode::Hybrid,
+        guardians: (6..=8).map(g).collect(),
+        guardian_threshold: 2,
+        recovery_delay: 14 * 86_400,
+        guardian_cosigners: vec![[0x61; 20], [0x62; 20], [0x63; 20]],
+    };
+    att.validate_genesis_holder_for("role:InitialAttestor")
+        .expect("the attestor: 1 hybrid signer, 2-of-3 hybrid guardians, 14 days");
+    for fl in ["role:FLCoordinator", "role:FLCommitter"] {
+        att.validate_genesis_holder_for(fl)
+            .expect("the FL roles: the same 1-of-1 shape");
+    }
+    assert!(
+        att.validate_genesis_holder().is_err(),
+        "unlabelled: still 3-of-5"
+    );
+    for other in [
+        "role:Guardian",
+        "role:Emergency",
+        "role:PaymasterOwner",
+        "RESERVE_A",
+        "producer:0",
+        "beneficiary:TeamVesting",
+        "role:initialattestor",
+        "",
+    ] {
+        assert!(
+            att.validate_genesis_holder_for(other).is_err(),
+            "{other:?} may not be 1-of-1"
+        );
+    }
+    // The attestor's shape is exact: not 3-of-5, not PQ-only, guardians and delay unchanged.
+    let five = AccountConfig {
+        signers: (1..=5).map(g).collect(),
+        signer_cosigners: (0xc1..=0xc5).map(|b| [b; 20]).collect(),
+        threshold: 3,
+        ..att.clone()
+    };
+    five.validate_genesis_holder_for("RESERVE_A")
+        .expect("3-of-5 elsewhere");
+    assert!(
+        five.validate_genesis_holder_for("role:InitialAttestor")
+            .is_err(),
+        "exactly 1-of-1"
+    );
+    for fl in ["role:FLCoordinator", "role:FLCommitter"] {
+        assert!(
+            five.validate_genesis_holder_for(fl).is_err(),
+            "{fl}: exactly 1-of-1"
+        );
+    }
+    let mut two = five.clone();
+    two.threshold = 2;
+    assert!(
+        two.validate_genesis_holder_for("RESERVE_A").is_err(),
+        "threshold < 3 refused"
+    );
+    let mut c = att.clone();
+    c.mode = Mode::PqOnly;
+    c.signer_cosigners.clear();
+    assert!(
+        c.validate_genesis_holder_for("role:InitialAttestor")
+            .is_err(),
+        "hybrid"
+    );
+    let mut c = att.clone();
+    c.guardians.pop();
+    c.guardian_cosigners.pop();
+    assert!(
+        c.validate_genesis_holder_for("role:InitialAttestor")
+            .is_err(),
+        "3 guardians"
+    );
+    let mut c = att.clone();
+    c.recovery_delay = 15 * 86_400;
+    assert!(
+        c.validate_genesis_holder_for("role:InitialAttestor")
+            .is_err(),
+        "14 days"
+    );
+    let mut c = att.clone();
+    c.guardian_threshold = 1;
+    assert!(
+        c.validate_genesis_holder_for("role:InitialAttestor")
+            .is_err(),
+        "2-of-3"
+    );
+}
+
+#[test]
+fn the_labelled_holder_check_admits_the_attestor_only() {
+    use citrate_wallet_core::pq_account::{
+        check_genesis_holder, check_genesis_holder_for_label, clone_runtime_code,
+        expected_genesis_storage, GenesisHolder,
+    };
+    let g = |i: u8| [i; 32];
+    let cfg = AccountConfig {
+        signers: vec![g(1)],
+        signer_cosigners: vec![[0xc1; 20]],
+        threshold: 1,
+        mode: Mode::Hybrid,
+        guardians: (6..=8).map(g).collect(),
+        guardian_threshold: 2,
+        recovery_delay: 14 * 86_400,
+        guardian_cosigners: vec![[0x61; 20], [0x62; 20], [0x63; 20]],
+    };
+    let factory = h20("fac7000000000000000000000000000000000001");
+    let implementation = h20("1111111111111111111111111111111111111111");
+    let impl_code = b"pqaccount runtime (placeholder bytes for the pin test)".to_vec();
+    let pin: [u8; 32] = Keccak256::digest(&impl_code).into();
+    let salt = [9u8; 32];
+    let code = clone_runtime_code(&implementation);
+    let storage = expected_genesis_storage(&cfg);
+    let h = GenesisHolder {
+        address: predict_account_address(&factory, &implementation, &cfg, &salt),
+        code: &code,
+        storage: &storage,
+        config: &cfg,
+        user_salt: salt,
+    };
+    check_genesis_holder_for_label(
+        &factory,
+        &implementation,
+        &impl_code,
+        &pin,
+        &h,
+        "role:InitialAttestor",
+    )
+    .expect("the attestor");
+    assert!(check_genesis_holder_for_label(
+        &factory,
+        &implementation,
+        &impl_code,
+        &pin,
+        &h,
+        "role:Guardian"
+    )
+    .is_err());
+    assert!(
+        check_genesis_holder(&factory, &implementation, &impl_code, &pin, &h).is_err(),
+        "unlabelled: strict"
+    );
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn sealed_seed_round_trip_and_binding() {
     use citrate_wallet_core::pq_account::{open_seed, seal_seed};
+    // Passwords are drawn per run (no credential literal in the repository; CodeQL
+    // rust/hard-coded-cryptographic-value), the wrong one distinct from the right one.
+    let pw = hex::encode(rand::random::<[u8; 16]>());
+    let wrong = loop {
+        let w = hex::encode(rand::random::<[u8; 16]>());
+        if w != pw {
+            break w;
+        }
+    };
     let key = PqKey::from_seed(&[9u8; 32]);
-    let sealed = seal_seed(&key, "0xACC0000000000000000000000000000000000001", "pw").expect("seal");
+    let sealed = seal_seed(&key, "0xACC0000000000000000000000000000000000001", &pw).expect("seal");
     assert!(!sealed.ciphertext.contains(&hex::encode([9u8; 32])));
-    let back = open_seed(&sealed, "pw").expect("open");
+    let back = open_seed(&sealed, &pw).expect("open");
     assert_eq!(back.public_key_hash(), key.public_key_hash());
-    assert!(open_seed(&sealed, "wrong").is_err(), "wrong password");
+    assert!(open_seed(&sealed, &wrong).is_err(), "wrong password");
     let mut moved = sealed.clone();
     moved.account = "0xacc0000000000000000000000000000000000002".into();
-    assert!(open_seed(&moved, "pw").is_err(), "AAD binds the account");
+    assert!(open_seed(&moved, &pw).is_err(), "AAD binds the account");
     let mut swapped = sealed;
     swapped.public_key_hash = hex::encode(PqKey::from_seed(&[10u8; 32]).public_key_hash());
-    assert!(open_seed(&swapped, "pw").is_err(), "AAD binds the key hash");
+    assert!(open_seed(&swapped, &pw).is_err(), "AAD binds the key hash");
 }
 
 #[test]

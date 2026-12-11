@@ -39,6 +39,10 @@ pub enum MempoolError {
     #[error("Mempool is full")]
     Full,
 
+    /// TOK1B zero-fee class: a rate limit or a revert backoff refused it.
+    #[error("TOK1B fee-exempt guard: {0}")]
+    FeeExemptGuard(crate::fee_exempt_guard::GuardRefusal),
+
     #[error("Transaction already exists: {0}")]
     DuplicateTransaction(Hash),
 
@@ -207,7 +211,7 @@ pub const MAX_GAS_PER_BLOCK: u64 = 30_000_000;
 /// PBA-L1a-017: largest transaction payload (`data`) the mempool admits —
 /// geth's `txMaxSize` (4 x 32 KiB) and the same bound as the sequencer
 /// `TxValidator::max_data_size`.
-pub const MAX_TX_DATA_BYTES: usize = 128 * 1024;
+pub const MAX_TX_DATA_BYTES: usize = citrate_consensus::tx_size::MAX_TX_DATA_BYTES;
 
 /// PBA-L1a-017: ceiling on the summed size of all pooled transactions. The
 /// `total_size` counter was tracked but never enforced.
@@ -415,6 +419,19 @@ pub struct Mempool {
     /// Set once the pooled transactions that the block rule refuses have been
     /// evicted after the tip reached `H - 1` (see `sweep_if_v1_window_closed`).
     native_sig_swept: Arc<std::sync::atomic::AtomicBool>,
+
+    /// TOK1B bootstrap-only EOA rule (`citrate_consensus::tok1b_eoa`), captured
+    /// from the genesis at construction; the block-import rule applies the same
+    /// predicate, so a producer never selects what import would refuse.
+    eoa_policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+
+    /// TOK1B zero-fee class (owner R6.8, ADR 5.3): per-source / per-sender rate limits with
+    /// revert backoff, and the outer-call simulator (none = no zero-fee admission).
+    fee_exempt_guard: Arc<crate::fee_exempt_guard::FeeExemptGuard>,
+    fee_exempt_simulator: Option<crate::fee_exempt_guard::FeeExemptSimulator>,
+    /// Global cap on simulations running at once (a permit is held for the whole
+    /// simulation; a time bound cannot interrupt a running EVM call).
+    fee_exempt_sims: Arc<tokio::sync::Semaphore>,
 }
 
 /// PBA-L1a-004: most senders held in the temporary ban list.
@@ -446,7 +463,88 @@ impl Mempool {
             banned: Arc::new(RwLock::new(HashMap::new())),
             native_sig: None,
             native_sig_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            eoa_policy: citrate_consensus::tok1b_eoa::process_policy(),
+            fee_exempt_guard: Arc::new(crate::fee_exempt_guard::FeeExemptGuard::new(
+                crate::fee_exempt_guard::GuardConfig::default(),
+            )),
+            fee_exempt_simulator: None,
+            fee_exempt_sims: Arc::new(tokio::sync::Semaphore::new(
+                crate::fee_exempt_guard::GuardConfig::default()
+                    .max_concurrent_simulations
+                    .max(1),
+            )),
         }
+    }
+
+    /// TOK1B zero-fee class: the simulator that runs a transaction's outer call against the
+    /// latest state (the node wires the executor's isolated `simulate_transaction`). Without
+    /// one, a TOK1B pool admits no zero-fee transaction.
+    pub fn with_fee_exempt_simulator(
+        mut self,
+        simulator: crate::fee_exempt_guard::FeeExemptSimulator,
+    ) -> Self {
+        self.fee_exempt_simulator = Some(simulator);
+        self
+    }
+
+    /// TOK1B zero-fee class: replace the default rate limits and backoff.
+    pub fn with_fee_exempt_guard(mut self, cfg: crate::fee_exempt_guard::GuardConfig) -> Self {
+        self.fee_exempt_sims = Arc::new(tokio::sync::Semaphore::new(
+            cfg.max_concurrent_simulations.max(1),
+        ));
+        self.fee_exempt_guard = Arc::new(crate::fee_exempt_guard::FeeExemptGuard::new(cfg));
+        self
+    }
+
+    /// TOK1B zero-fee class admission (owner R6.8, ADR 5.3): the per-source and per-sender
+    /// rate limits and backoff, then the outer-call simulation; a simulated revert is dropped
+    /// and counts toward the sender's (and an RPC client's) backoff ratio. A no-op on every
+    /// other genesis.
+    async fn fee_exempt_admission(
+        &self,
+        tx: &Transaction,
+        source: &crate::fee_exempt_guard::TxSource,
+    ) -> Result<(), MempoolError> {
+        use crate::fee_exempt_guard::SimVerdict;
+        if !citrate_consensus::tok1b_eoa::fee_exempt(self.eoa_policy) {
+            return Ok(());
+        }
+        let Some(sim) = self.fee_exempt_simulator.clone() else {
+            return Err(MempoolError::InvalidTransaction(
+                "TOK1B fee-exempt guard: no simulator wired, zero-fee transactions are not admitted"
+                    .into(),
+            ));
+        };
+        // Held for the whole simulation; refused (not queued) when every slot is busy. Taken
+        // before the rate limits, so a busy refusal spends none of the caller's tokens.
+        let Ok(_permit) = self.fee_exempt_sims.clone().try_acquire_owned() else {
+            return Err(MempoolError::FeeExemptGuard(
+                crate::fee_exempt_guard::GuardRefusal::SimulationsBusy,
+            ));
+        };
+        self.fee_exempt_guard
+            .admit(source, &tx.from, std::time::Instant::now())
+            .map_err(MempoolError::FeeExemptGuard)?;
+        match sim(tx.clone()).await {
+            SimVerdict::Succeeds => Ok(()),
+            SimVerdict::Reverts(why) => {
+                self.fee_exempt_guard
+                    .record_revert(source, &tx.from, std::time::Instant::now());
+                Err(MempoolError::InvalidTransaction(format!(
+                    "TOK1B fee-exempt guard: the call reverts in simulation ({why})"
+                )))
+            }
+        }
+    }
+
+    /// Test-only: run the pool under a given EOA policy.
+    #[cfg(test)]
+    pub(crate) fn with_eoa_policy(
+        mut self,
+        policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    ) -> Self {
+        self.eoa_policy = policy;
+        self
     }
 
     /// PBA-L1a-004: refuse `sender` for `duration` and drop its pooled
@@ -612,11 +710,24 @@ impl Mempool {
             .saturating_add(tx.value)
     }
 
-    /// Add a transaction to the mempool
+    /// Add a transaction to the mempool (local or RPC ingress).
     pub async fn add_transaction(
+        &self,
+        tx: Transaction,
+        class: TxClass,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_from(tx, class, crate::fee_exempt_guard::TxSource::Local)
+            .await
+    }
+
+    /// Add a transaction that entered through `source` (a P2P peer, or local/RPC). On a TOK1B
+    /// genesis the zero-fee class is rate-limited per source and per sender and simulated
+    /// before admission (`fee_exempt_guard`).
+    pub async fn add_transaction_from(
         &self,
         mut tx: Transaction,
         mut class: TxClass,
+        source: crate::fee_exempt_guard::TxSource,
     ) -> Result<(), MempoolError> {
         self.sweep_if_v1_window_closed().await;
 
@@ -665,6 +776,9 @@ impl Mempool {
         if self.evicted.read().await.contains(&tx_hash) {
             return Err(MempoolError::DuplicateTransaction(tx_hash));
         }
+
+        // TOK1B zero-fee class: rate limits first (cheap), then the simulation.
+        self.fee_exempt_admission(&tx, &source).await?;
 
         // Check sender limit
         let sender_txs = self.by_sender.read().await;
@@ -864,13 +978,21 @@ impl Mempool {
         tracing::debug!("Validating transaction with hash: {:?}", tx.hash);
 
         // PBA-L1a-017: bound the payload before anything else looks at it.
-        if tx.data.len() > MAX_TX_DATA_BYTES {
+        // B21: the cap is per transaction (citrate_consensus::tx_size): 128 KiB, or the
+        // large cap for 0x0131 / the membership mint on a TOK1B genesis.
+        let data_cap = citrate_consensus::tx_size::data_cap(tx);
+        if tx.data.len() > data_cap {
             return Err(MempoolError::InvalidTransaction(format!(
                 "transaction data is {} bytes; the maximum is {}",
                 tx.data.len(),
-                MAX_TX_DATA_BYTES
+                data_cap
             )));
         }
+
+        // TOK1B bootstrap-only EOA rule: the same predicate as block import.
+        citrate_consensus::tok1b_eoa::check(tx, self.eoa_policy).map_err(|e| {
+            MempoolError::InvalidTransaction(format!("TOK1B bootstrap-only EOA rule: {e}"))
+        })?;
 
         // PBA-L1a-004: admit only what the executor's own parser accepts. A
         // payload it rejects fails before a receipt exists (no fee is charged),
@@ -980,8 +1102,12 @@ impl Mempool {
             }
         }
 
-        // Check gas price
-        if tx.gas_price < self.config.min_gas_price {
+        // Check gas price. Waived on a TOK1B genesis: there every transaction
+        // is fee-exempt and `tok1b_eoa::check` above refused any non-zero fee
+        // (E-4).
+        if !citrate_consensus::tok1b_eoa::fee_exempt(self.eoa_policy)
+            && tx.gas_price < self.config.min_gas_price
+        {
             tracing::warn!(
                 "Transaction gas price too low: {} < {}",
                 tx.gas_price,
@@ -1787,11 +1913,422 @@ mod tests {
         }
     }
 
+    /// A simulator under which every call succeeds (the admission tests of the
+    /// TOK1B rule are about the rule, not the simulation).
+    fn ok_sim() -> crate::fee_exempt_guard::FeeExemptSimulator {
+        Arc::new(|_tx: Transaction| {
+            Box::pin(async { crate::fee_exempt_guard::SimVerdict::Succeeds })
+        })
+    }
+
     fn pba_pool() -> Mempool {
         Mempool::new(MempoolConfig {
             require_valid_signature: false,
             ..Default::default()
         })
+    }
+
+    /// TOK1B bootstrap-only EOA rule at admission: only value-free calls to
+    /// the factory or the EntryPoint enter the pool; other geneses unchanged.
+    #[tokio::test]
+    async fn tok1b_eoa_rule_is_applied_at_admission() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let to = |addr: [u8; 20]| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Some(PublicKey::new(k))
+        };
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(ok_sim());
+        // Each sender is fresh and the pool has no state reader, so any
+        // first nonce is admissible: draw it at run time (no fixed value).
+        // E-4: every TOK1B transaction carries a zero fee (the fixture's
+        // price is cleared so each refusal below is for its own reason).
+        let nonce = || u64::from(rand::random::<u16>());
+        // E-5: a direct factory call must be the sender's first transaction, so its nonce is
+        // a fresh account's state nonce, read at run time (no fixed value).
+        let first_nonce = || {
+            citrate_execution::StateDB::new().accounts.get_nonce(
+                &citrate_execution::address_utils::normalize_address(&PublicKey::new([0x5e; 32])),
+            )
+        };
+        let pba_native_tx = |seed: u8, nonce: u64, len: usize| {
+            let mut t = pba_native_tx(seed, nonce, len);
+            t.gas_price = 0;
+            t
+        };
+
+        // E-5: a direct factory call is the sender's first transaction.
+        let mut ok = pba_native_tx(0x41, first_nonce(), 0);
+        ok.to = to(factory);
+        pool.add_transaction(ok, TxClass::Standard)
+            .await
+            .expect("a value-free call to the factory is admitted");
+        let mut ok2 = pba_native_tx(0x42, nonce(), 0);
+        ok2.to = to(entry);
+        pool.add_transaction(ok2, TxClass::Standard)
+            .await
+            .expect("a value-free call to the EntryPoint is admitted");
+
+        for (seed, target, value) in [
+            (0x43u8, to([0x22; 20]), 0u128),
+            (0x44, None, 0),
+            (0x45, to(factory), 1),
+            (0x46, to(entry), 10),
+        ] {
+            let n = if target == to(factory) {
+                first_nonce()
+            } else {
+                nonce()
+            };
+            let mut bad = pba_native_tx(seed, n, 0);
+            bad.to = target;
+            bad.value = value;
+            let err = pool
+                .add_transaction(bad, TxClass::Standard)
+                .await
+                .expect_err("refused under the TOK1B EOA rule");
+            assert!(
+                matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("bootstrap-only EOA")),
+                "{err:?}"
+            );
+        }
+
+        // A TOK1B genesis without a system table admits nothing.
+        let closed = pba_pool().with_eoa_policy(EoaPolicy::Tok1b(None));
+        let mut t = pba_native_tx(0x47, first_nonce(), 0);
+        t.to = to(factory);
+        assert!(closed.add_transaction(t, TxClass::Standard).await.is_err());
+
+        // Every other genesis: unchanged (the default pool has the rule off).
+        pba_pool()
+            .add_transaction(self::pba_native_tx(0x48, nonce(), 0), TxClass::Standard)
+            .await
+            .expect("the default pool admits a plain transfer");
+    }
+
+    /// TOK1B E-4 at admission: a zero-fee transaction is admitted although it
+    /// is under min_gas_price (the class is fee-exempt), and any non-zero fee
+    /// field is refused. E-5: a direct factory call above nonce 0 is refused.
+    /// Every other genesis still enforces min_gas_price.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_class_and_first_factory_call_at_admission() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let to = |addr: [u8; 20]| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Some(PublicKey::new(k))
+        };
+        let free = |seed: u8, nonce: u64, target: [u8; 20]| {
+            let mut t = pba_native_tx(seed, nonce, 0);
+            t.gas_price = 0;
+            t.to = to(target);
+            t
+        };
+        // E-5: a direct factory call is the sender's first transaction: a fresh account's
+        // state nonce, read at run time. Other calls take any nonce, drawn at run time.
+        let first_nonce = || {
+            citrate_execution::StateDB::new().accounts.get_nonce(
+                &citrate_execution::address_utils::normalize_address(&PublicKey::new([0x5e; 32])),
+            )
+        };
+        let any = || u64::from(rand::random::<u16>());
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(ok_sim());
+        assert!(pool.config.min_gas_price > 0);
+        pool.add_transaction(free(0x51, first_nonce(), factory), TxClass::Standard)
+            .await
+            .expect("zero-fee factory call at nonce 0 is admitted under min_gas_price");
+        let bundler_nonce = 1 + u64::from(rand::random::<u16>());
+        pool.add_transaction(free(0x52, bundler_nonce, entry), TxClass::Standard)
+            .await
+            .expect("zero-fee EntryPoint call at any nonce is admitted");
+
+        let mut priced = free(0x53, any(), entry);
+        priced.gas_price = 1;
+        let mut capped = free(0x54, any(), entry);
+        capped.eth_tx_type = 2;
+        capped.max_fee_per_gas = Some(1);
+        let mut tipped = free(0x55, any(), entry);
+        tipped.eth_tx_type = 2;
+        tipped.max_priority_fee_per_gas = Some(1);
+        let late_factory = free(0x56, 1 + u64::from(rand::random::<u16>()), factory);
+        for (bad, why) in [
+            (priced, "fee"),
+            (capped, "fee"),
+            (tipped, "fee"),
+            (late_factory, "first transaction"),
+        ] {
+            let err = pool
+                .add_transaction(bad, TxClass::Standard)
+                .await
+                .expect_err("refused under E-4/E-5");
+            assert!(
+                matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("bootstrap-only EOA") && m.contains(why)),
+                "{why}: {err:?}"
+            );
+        }
+
+        // Every other genesis: a zero price is below min_gas_price.
+        let err = pba_pool()
+            .add_transaction(free(0x57, any(), entry), TxClass::Standard)
+            .await
+            .expect_err("min_gas_price still applies off TOK1B");
+        assert!(
+            matches!(err, MempoolError::GasPriceTooLow { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The fee-exempt spam guard (owner R6.8, ADR 5.3) at admission on TOK1B:
+    /// a zero-fee call that the simulator says reverts is dropped (a relaying
+    /// peer is not backed off for it); one that succeeds is admitted; no simulator
+    /// means no zero-fee admission (fail closed); every other genesis never
+    /// simulates.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_calls_are_simulated_and_reverts_dropped() {
+        use crate::fee_exempt_guard::{SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator = {
+            let calls = calls.clone();
+            Arc::new(move |tx: Transaction| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if tx.data.first() == Some(&0xBA) {
+                        SimVerdict::Reverts("AA23 reverted".into())
+                    } else {
+                        SimVerdict::Succeeds
+                    }
+                })
+            })
+        };
+        // Each sender is fresh and the pool has no state reader: any nonce, drawn at run
+        // time (no fixed value).
+        let any = || u64::from(rand::random::<u16>());
+        let call = |seed: u8, nonce: u64, first: u8| {
+            let mut t = pba_native_tx(seed, nonce, 4);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t.data[0] = first;
+            t
+        };
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(sim.clone());
+        let src = TxSource::Peer {
+            id: "peer-a".into(),
+            ip: Some([192, 0, 2, 1].into()),
+        };
+        pool.add_transaction_from(call(0x61, any(), 0x01), TxClass::Standard, src.clone())
+            .await
+            .expect("a call that simulates cleanly is admitted");
+        let err = pool
+            .add_transaction_from(call(0x62, any(), 0xBA), TxClass::Standard, src.clone())
+            .await
+            .expect_err("a reverting call is dropped");
+        assert!(
+            matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("simulation") && m.contains("AA23")),
+            "{err:?}"
+        );
+        // A relaying peer is never backed off for a revert (the call may have passed
+        // simulation on the peer's state; REVIEWER-W2 on #636): its next clean call gets in.
+        pool.add_transaction_from(call(0x63, any(), 0x01), TxClass::Standard, src)
+            .await
+            .expect("peer-a is not backed off");
+        // Another peer is unaffected.
+        pool.add_transaction_from(
+            call(0x64, any(), 0x01),
+            TxClass::Standard,
+            TxSource::Peer {
+                id: "peer-b".into(),
+                ip: Some([198, 51, 100, 1].into()),
+            },
+        )
+        .await
+        .expect("peer-b is admitted");
+
+        // TOK1B without a simulator: no zero-fee admission (fail closed).
+        let closed = pba_pool().with_eoa_policy(policy);
+        let err = closed
+            .add_transaction(call(0x65, any(), 0x01), TxClass::Standard)
+            .await
+            .expect_err("no simulator, no admission");
+        assert!(
+            matches!(&err, MempoolError::InvalidTransaction(m) if m.contains("simulator")),
+            "{err:?}"
+        );
+
+        // Every other genesis: the simulator is never called.
+        let before = calls.load(Ordering::SeqCst);
+        let off = pba_pool().with_fee_exempt_simulator(sim);
+        let _ = off
+            .add_transaction(pba_native_tx(0x66, any(), 0), TxClass::Standard)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    /// The per-peer rate limit of the zero-fee class at admission: a peer
+    /// past its burst is refused while another peer still gets in.
+    #[tokio::test]
+    async fn tok1b_fee_exempt_class_is_rate_limited_per_peer() {
+        use crate::fee_exempt_guard::{GuardConfig, SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator =
+            Arc::new(|_tx: Transaction| Box::pin(async { SimVerdict::Succeeds }));
+        let pool = pba_pool()
+            .with_eoa_policy(policy)
+            .with_fee_exempt_simulator(sim)
+            .with_fee_exempt_guard(GuardConfig {
+                source_burst: 3,
+                ..GuardConfig::default()
+            });
+        // Fresh senders, no state reader: any nonce, drawn at run time.
+        let nonce = u64::from(rand::random::<u16>());
+        let call = |seed: u8| {
+            let mut t = pba_native_tx(seed, nonce, 0);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        let spam = TxSource::Peer {
+            id: "spammer".into(),
+            ip: Some([192, 0, 2, 1].into()),
+        };
+        for seed in 0x70..0x73 {
+            pool.add_transaction_from(call(seed), TxClass::Standard, spam.clone())
+                .await
+                .expect("within the burst");
+        }
+        let err = pool
+            .add_transaction_from(call(0x73), TxClass::Standard, spam)
+            .await
+            .expect_err("over the burst");
+        assert!(matches!(&err, MempoolError::FeeExemptGuard(_)), "{err:?}");
+        pool.add_transaction_from(
+            call(0x74),
+            TxClass::Standard,
+            TxSource::Peer {
+                id: "honest".into(),
+                ip: Some([198, 51, 100, 1].into()),
+            },
+        )
+        .await
+        .expect("an honest peer still gets in");
+    }
+
+    /// REVIEWER-H on #636: simulations run under a global concurrency cap and
+    /// a submission past it is refused (a timeout cannot stop a running EVM
+    /// call); an RPC submission whose client cannot be identified is refused.
+    #[tokio::test]
+    async fn tok1b_simulations_are_capped_and_unknown_rpc_clients_refused() {
+        use crate::fee_exempt_guard::{GuardConfig, GuardRefusal, SimVerdict, TxSource};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        let entry = [0xe4; 20];
+        let policy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: [0xfa; 20],
+            entry_point: entry,
+        }));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sim: crate::fee_exempt_guard::FeeExemptSimulator = {
+            let (entered, release) = (entered.clone(), release.clone());
+            Arc::new(move |_tx: Transaction| {
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    SimVerdict::Succeeds
+                })
+            })
+        };
+        let pool = Arc::new(
+            pba_pool()
+                .with_eoa_policy(policy)
+                .with_fee_exempt_simulator(sim)
+                .with_fee_exempt_guard(GuardConfig {
+                    max_concurrent_simulations: 1,
+                    ..GuardConfig::default()
+                }),
+        );
+        // Fresh senders, no state reader: any nonce, drawn at run time.
+        let nonce = u64::from(rand::random::<u16>());
+        let call = |seed: u8| {
+            let mut t = pba_native_tx(seed, nonce, 0);
+            t.gas_price = 0;
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&entry);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        let rpc = |last: u8| TxSource::Rpc(Some([198, 51, 100, last].into()));
+        let first = {
+            let pool = pool.clone();
+            let tx = call(0x80);
+            tokio::spawn(async move {
+                pool.add_transaction_from(tx, TxClass::Standard, rpc(1))
+                    .await
+            })
+        };
+        entered.notified().await;
+        let err = pool
+            .add_transaction_from(call(0x81), TxClass::Standard, rpc(2))
+            .await
+            .expect_err("the only simulation slot is taken");
+        assert!(
+            matches!(
+                err,
+                MempoolError::FeeExemptGuard(GuardRefusal::SimulationsBusy)
+            ),
+            "{err:?}"
+        );
+        release.notify_one();
+        first
+            .await
+            .expect("join")
+            .expect("the first call is admitted");
+
+        // An RPC client that cannot be identified: refused, never simulated.
+        let err = pool
+            .add_transaction_from(call(0x82), TxClass::Standard, TxSource::Rpc(None))
+            .await
+            .expect_err("unknown client");
+        assert!(
+            matches!(
+                err,
+                MempoolError::FeeExemptGuard(GuardRefusal::UnknownClient)
+            ),
+            "{err:?}"
+        );
     }
 
     /// PBA-L1a-017: a payload larger than any block could carry must not be

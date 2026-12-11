@@ -37,7 +37,9 @@ impl Default for GenesisConfig {
     /// this config.
     fn default() -> Self {
         Self {
-            chain_id: 40204,
+            // A devnet (crosswalk X19): the TOK1B chain id builds only the TOK1B genesis.
+            // Callers set the node's own chain id (`GenesisConfig { chain_id, ..Default }`).
+            chain_id: crate::config::DEV_CHAIN_ID,
             timestamp: CANONICAL_GENESIS_TIMESTAMP,
             initial_accounts: vec![
                 // Dev account with initial balance (ed25519)
@@ -77,6 +79,15 @@ impl Default for GenesisConfig {
     }
 }
 
+/// The genesis profiles this build compiles. The TOK1B profile
+/// (`citrate_economics::tok1b::PROFILE`) joins with GEN-S1 N1-3/N1-4, and only after the
+/// pool-debit emission (crosswalk X17; see the `tok1b_is_compiled_only_after_emission_debits
+/// _the_pool` test).
+/// The 1T-era profiles (testnet_beta, r1006, r1007) and the legacy `mainnet` layout are
+/// refused by this build (`citrate_economics::genesis::profile_refusal`); `default` and
+/// `team_testnet` build on a devnet chain id only.
+pub const COMPILED_GENESIS_PROFILES: &[&str] = &["default", "team_testnet"];
+
 /// The genesis profile whose block 0 holds the ceremony's contracts (r1006).
 pub const R1006_PROFILE: &str = "r1006";
 
@@ -89,12 +100,45 @@ pub const R1006_PROFILE: &str = "r1006";
 /// The r1007 genesis lane (S3-6) adds its profile here with the ceremony's
 /// block-0 hash, next to its `GENESIS_ACTIVATIONS` entry (`mpt_state_root:
 /// Some(0)`), so the r1007 block 0 is built and re-built under the MPT rule.
+///
+/// `tok1b` (N1-4): the rehearsal block 0 this process built and registered
+/// (`crate::tok1b_genesis::prepare_rehearsal`), if any; the network cut compiles the TOK1B
+/// hash here. With neither, `None`, and the profile is refused at build time (X17).
 pub fn compiled_genesis_for_profile(profile: Option<&str>) -> Option<[u8; 32]> {
     match profile {
         Some(R1006_PROFILE) => Some(citrate_consensus::hardening::R1006_GENESIS),
         Some(R1007_PROFILE) => Some(citrate_consensus::hardening::R1007_GENESIS),
+        Some(p) if p == citrate_economics::tok1b::PROFILE => {
+            citrate_consensus::tok1b_hardening::registered_rehearsal().map(|r| r.genesis_hash)
+        }
         _ => None,
     }
+}
+
+/// N1-4: a node configured for the `tok1b` profile runs only on a TOK1B block 0 (a compiled
+/// TOK1B genesis, or the rehearsal this process built and registered), per `is_tok1b`
+/// (`citrate_consensus::tok1b_hardening::is_tok1b_genesis`). Any other block 0 under that
+/// profile (a data directory from another chain, a rehearsal started without its opt-in) is
+/// refused before a component is built: it would run the TOK1B profile without the TOK1B rules.
+pub fn tok1b_boot_guard(
+    chain_id: u64,
+    profile: Option<&str>,
+    running_genesis: Option<&[u8; 32]>,
+    is_tok1b: impl Fn(u64, Option<&[u8; 32]>) -> bool,
+) -> anyhow::Result<()> {
+    if profile != Some(citrate_economics::tok1b::PROFILE) || is_tok1b(chain_id, running_genesis) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "[chain] genesis_profile = \"{}\" but the loaded block 0 ({}) on chain {chain_id} is not \
+         a TOK1B genesis of this build: none is compiled before the network cut (X17), and a \
+         rehearsal needs its [chain.tok1b_rehearsal] section and {}=1 to rebuild and register it",
+        citrate_economics::tok1b::PROFILE,
+        running_genesis
+            .map(|g| format!("0x{}", hex::encode(g)))
+            .unwrap_or_else(|| "none".into()),
+        citrate_consensus::tok1b_hardening::REHEARSAL_OPT_IN_ENV
+    )
 }
 
 /// The r1007 genesis profile (ADR-2026-11-03 CV-2, S3-6): the r1006 ceremony state with
@@ -402,12 +446,15 @@ pub async fn initialize_genesis_state(
 
 /// Initialize genesis state with an explicit genesis profile selector.
 ///
-/// The `genesis_profile` chooses which economics genesis configuration to use:
-/// - `Some("team_testnet")` — team testnet with 10 pre-funded validators
-/// - `Some("testnet_beta")` — public testnet beta
-/// - `Some("mainnet")` — mainnet genesis
-/// - `Some("default")` — devnet accounts
-/// - `None` — infer from chain_id (backward compatible)
+/// The `genesis_profile` chooses which economics genesis configuration to use
+/// ([`COMPILED_GENESIS_PROFILES`]), on a devnet chain id only:
+/// - `Some("team_testnet")`: team testnet with 10 pre-funded validators
+/// - `Some("default")` or `None`: devnet accounts
+///
+/// Refused before any block 0 is built (`citrate_economics::genesis::profile_refusal`,
+/// crosswalk X4/X19): every profile, and no profile, on the TOK1B chain id until the TOK1B
+/// profile is compiled (N1-3/N1-4, after X17); the 1T-era profiles (testnet_beta, r1006,
+/// r1007) and the legacy `mainnet` layout on every chain id.
 ///
 /// Any other name is refused. A profile this build does not compile (a typo, or a
 /// network whose genesis is not in this release) must never fall back to the chain-id
@@ -418,10 +465,40 @@ pub async fn initialize_genesis_state_with_profile(
     config: &GenesisConfig,
     genesis_profile: Option<&str>,
 ) -> anyhow::Result<Hash> {
+    // A profile this build refuses (crosswalk X4) is refused before any block 0 is built.
+    if let Some(why) = citrate_economics::genesis::profile_refusal(config.chain_id, genesis_profile)
+    {
+        anyhow::bail!(
+            "[chain] genesis_profile = {genesis_profile:?} is refused by this build: {why}"
+        );
+    }
+
+    // N1-4: the `tok1b` profile builds only the rehearsal block 0 this process built from the
+    // ceremony outputs and registered (`crate::tok1b_genesis::prepare_rehearsal`). With none
+    // (every production build until the network cut) it is refused: crosswalk X17.
+    let tok1b_built = if genesis_profile == Some(citrate_economics::tok1b::PROFILE) {
+        match crate::tok1b_genesis::built_for(config.chain_id) {
+            Some(b) => Some(b),
+            None => anyhow::bail!(
+                "[chain] genesis_profile = \"{}\" is not compiled into this build (crosswalk \
+                 X17: the network cut compiles the TOK1B genesis, its tables and boot nodes \
+                 after the pool-debit emission). A local rehearsal builds it from the ceremony \
+                 allocation with [chain.tok1b_rehearsal] and {}=1.",
+                citrate_economics::tok1b::PROFILE,
+                citrate_consensus::tok1b_hardening::REHEARSAL_OPT_IN_ENV
+            ),
+        }
+    } else {
+        None
+    };
+
     // Create genesis block. r1007 is stamped at ceremony time
-    // (`citrate_economics::r1007::GENESIS_TIMESTAMP`), not at the canonical timestamp.
+    // (`citrate_economics::r1007::GENESIS_TIMESTAMP`), not at the canonical timestamp; a TOK1B
+    // block 0 at the ceremony's genesis timestamp.
     let mut genesis = if genesis_profile == Some(R1007_PROFILE) {
         shared_genesis::create_canonical_genesis_block(citrate_economics::r1007::GENESIS_TIMESTAMP)
+    } else if let Some(b) = tok1b_built {
+        shared_genesis::create_canonical_genesis_block(b.timestamp)
     } else {
         create_genesis_block(config)
     };
@@ -443,6 +520,7 @@ pub async fn initialize_genesis_state_with_profile(
         Some("mainnet") => {
             tracing::info!("Using mainnet genesis profile");
             EconomicsGenesisConfig::mainnet()
+                .map_err(|e| anyhow::anyhow!("invalid mainnet genesis: {e}"))?
         }
         Some(R1006_PROFILE) => {
             tracing::info!("Using r1006 genesis profile (genesis from ceremony state)");
@@ -456,21 +534,23 @@ pub async fn initialize_genesis_state_with_profile(
             EconomicsGenesisConfig::r1007()
                 .map_err(|e| anyhow::anyhow!("invalid r1007 genesis: {e}"))?
         }
+        Some(_) if tok1b_built.is_some() => {
+            tracing::info!("Using the TOK1B REHEARSAL genesis built from the ceremony allocation");
+            tok1b_built
+                .map(|b| b.config.clone())
+                .ok_or_else(|| anyhow::anyhow!("TOK1B rehearsal block 0 vanished"))?
+        }
         Some(other) => {
             anyhow::bail!(
                 "[chain] genesis_profile = {other:?} is not compiled into this build (known: \
-                 default, testnet_beta, team_testnet, mainnet, r1006, r1007); refusing to build a \
-                 genesis instead of falling back to the chain-id default"
+                 {}); refusing to build a genesis instead of falling back to the chain-id \
+                 default",
+                COMPILED_GENESIS_PROFILES.join(", ")
             );
         }
-        None => {
-            // Backward compatible: infer from chain_id
-            if config.chain_id == 40204 {
-                EconomicsGenesisConfig::testnet_beta()
-            } else {
-                EconomicsGenesisConfig::default()
-            }
-        }
+        // No profile: the devnet default. On the TOK1B chain id `profile_refusal` has
+        // already refused it (the chain-id default was testnet_beta there).
+        None => EconomicsGenesisConfig::default(),
     };
 
     // Use the SHARED genesis initialization function.
@@ -496,6 +576,17 @@ pub async fn initialize_genesis_state_with_profile(
 
     // Calculate block hash
     genesis.header.block_hash = calculate_block_hash(&genesis);
+    // The stored block 0 is exactly the one the builder's hash names (and that the TOK1B
+    // tables were registered for).
+    if let Some(b) = tok1b_built {
+        if *genesis.header.block_hash.as_bytes() != b.genesis_hash {
+            anyhow::bail!(
+                "TOK1B block 0 built here (0x{}) is not the registered rehearsal genesis (0x{})",
+                hex::encode(genesis.header.block_hash.as_bytes()),
+                hex::encode(b.genesis_hash)
+            );
+        }
+    }
 
     // Store genesis block in persistent storage
     storage.blocks.put_block(&genesis)?;
@@ -660,26 +751,30 @@ mod tests {
     /// genesis hash (K6, the UI truth contract, the handshake), and r1005's compiled
     /// checkpoints are keyed by r1005's genesis, so they must not reach r1006.
     #[tokio::test]
-    async fn r1006_profile_has_its_own_genesis_and_no_r1005_checkpoints() {
-        use citrate_consensus::hardening::{canonical_checkpoints, RELEASE_GENESIS};
-        let r1005 = RELEASE_GENESIS[0].1;
-        let g = build_profile(40204, Some("r1006"))
+    async fn the_1t_era_profiles_are_refused_under_the_tok1b_cap() {
+        // TOK1B E0-5 / crosswalk X4: testnet_beta (r1005), r1006 and r1007 allocate 1T SALT;
+        // this build carries the 1B cap and refuses them by name (and the chain-id
+        // fallback on 40204, which was testnet_beta), before any block 0 is built.
+        for p in [
+            Some("testnet_beta"),
+            Some(R1006_PROFILE),
+            Some(R1007_PROFILE),
+            None,
+        ] {
+            let e = match build_with_profile(40204, p).await {
+                Ok(h) => panic!(
+                    "genesis_profile {p:?} built block 0 {} instead of being refused",
+                    hex::encode(h.as_bytes())
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(e.contains("refused by this build"), "{p:?}: {e}");
+            assert!(e.contains("TOK1B"), "{p:?}: {e}");
+        }
+        // Off 40204 the chain-id fallback is the devnet default, which still builds.
+        build_with_profile(1337, None)
             .await
-            .expect("the r1006 genesis builds (rehearsal mode)");
-        assert_ne!(
-            g,
-            r1005,
-            "the r1006 profile reproduced r1005's block 0 {}",
-            hex::encode(r1005)
-        );
-        assert!(
-            canonical_checkpoints(&g).is_empty(),
-            "r1005's checkpoints apply to r1006's genesis"
-        );
-        assert!(
-            !canonical_checkpoints(&r1005).is_empty(),
-            "negative control"
-        );
+            .expect("the devnet default builds");
     }
 
     /// A profile this build does not compile (for example `r1006` before its genesis
@@ -699,20 +794,182 @@ mod tests {
         }
     }
 
-    /// Negative control: the known profiles, and no profile at all, still build.
+    /// Crosswalk X4/X19 (lead decision 2026-11-30, chain#541 TOK-REV-5 finding 1): on the
+    /// TOK1B chain id this build builds the `tok1b` profile and nothing else, so one release
+    /// has exactly one buildable 40204 block 0. `tok1b` is not compiled before N1-3/N1-4
+    /// (X17), so today nothing builds on 40204. The legacy `mainnet` layout is refused on
+    /// every chain id.
     #[tokio::test]
-    async fn known_genesis_profiles_still_build() {
+    async fn only_the_tok1b_profile_may_build_on_the_tok1b_chain_id() {
+        let tok1b = citrate_economics::tok1b::PROFILE;
         for p in [
             None,
             Some("default"),
-            Some("testnet_beta"),
             Some("team_testnet"),
             Some("mainnet"),
+            Some(tok1b),
         ] {
-            build_with_profile(40204, p)
-                .await
-                .expect("known profile builds");
+            let e = match build_with_profile(40204, p).await {
+                Ok(h) => panic!(
+                    "genesis_profile {p:?} built a 40204 block 0 {} that is not the TOK1B one",
+                    hex::encode(h.as_bytes())
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(e.contains("genesis_profile"), "{p:?}: {e}");
         }
+        let e = build_with_profile(crate::config::DEV_CHAIN_ID, Some("mainnet"))
+            .await
+            .expect_err("the legacy mainnet layout is refused on every chain id");
+        assert!(format!("{e:#}").contains("refused by this build"), "{e:#}");
+        assert!(!COMPILED_GENESIS_PROFILES.contains(&"mainnet"));
+        assert!(!COMPILED_GENESIS_PROFILES.contains(&tok1b));
+    }
+
+    /// N1-4 (GENESIS-NODE) keeps X17: with no rehearsal registered (a production build, and
+    /// this test binary), the `tok1b` profile builds no block 0 on any chain id and the refusal
+    /// names the gate, so an operator sees why.
+    #[tokio::test]
+    async fn the_tok1b_profile_without_a_rehearsal_is_refused_under_x17() {
+        let tok1b = citrate_economics::tok1b::PROFILE;
+        for chain in [40204, crate::config::DEV_CHAIN_ID] {
+            let e = build_with_profile(chain, Some(tok1b))
+                .await
+                .expect_err("tok1b is not compiled before the network cut (X17)");
+            let e = format!("{e:#}");
+            assert!(e.contains("X17"), "{chain}: {e}");
+        }
+        assert_eq!(compiled_genesis_for_profile(Some(tok1b)), None);
+    }
+
+    /// N1-4 (GENESIS-NODE): a node configured for the `tok1b` profile runs only on a TOK1B
+    /// block 0 (compiled, or the rehearsal this process built and registered); any other
+    /// block 0 under that profile is refused before a component is built. Other profiles are
+    /// not this guard's concern.
+    #[test]
+    fn tok1b_boot_guard_cases() {
+        let tok1b = Some(citrate_economics::tok1b::PROFILE);
+        let mine = [0x5a; 32];
+        let is_tok1b = |c: u64, g: Option<&[u8; 32]>| c == 40204 && g == Some(&mine);
+        assert!(tok1b_boot_guard(40204, tok1b, Some(&mine), is_tok1b).is_ok());
+        for run in [
+            Some(&citrate_consensus::hardening::R1007_GENESIS),
+            Some(&[0x5b; 32]),
+            None,
+        ] {
+            let e = tok1b_boot_guard(40204, tok1b, run, is_tok1b)
+                .expect_err("tok1b profile on a non-TOK1B block 0")
+                .to_string();
+            assert!(e.contains("not a TOK1B genesis"), "{e}");
+        }
+        assert!(tok1b_boot_guard(1337, tok1b, Some(&mine), is_tok1b).is_err());
+        assert!(tok1b_boot_guard(1337, Some("default"), Some(&[0x5b; 32]), is_tok1b).is_ok());
+        assert!(tok1b_boot_guard(40204, None, None, is_tok1b).is_ok());
+    }
+
+    /// Negative control: the dev profiles, and no profile at all, still build on a devnet
+    /// chain id (X19).
+    #[tokio::test]
+    async fn known_genesis_profiles_still_build() {
+        for p in [None, Some("default"), Some("team_testnet")] {
+            build_with_profile(crate::config::DEV_CHAIN_ID, p)
+                .await
+                .expect("dev profile builds on the devnet chain id");
+        }
+    }
+
+    /// The node's default genesis config (what tests and `init` start from) is a devnet
+    /// one, never the TOK1B chain id (X19).
+    #[test]
+    fn the_default_genesis_config_is_a_devnet_one() {
+        assert_eq!(
+            GenesisConfig::default().chain_id,
+            crate::config::DEV_CHAIN_ID
+        );
+        assert_eq!(
+            crate::config::DEV_CHAIN_ID,
+            citrate_economics::genesis::DEVNET_CHAIN_ID
+        );
+    }
+
+    /// Crosswalk X17 merge order (chain#541 review note; first lead 06:05Z): the TOK1B
+    /// block 0 already holds the whole 1e27-grain cap, so a node that MINTS emission would
+    /// exceed MAX_SUPPLY at its first reward. The `tok1b` profile may be compiled only once
+    /// emission debits the EMISSION_POOL account (TOK-EMIT chain#535 plus the E1 wiring).
+    /// Probe: one accepting block's settlement through the node's ONE emission rule
+    /// (`canonical_emission`, shared by the producer and every applier) on a state where
+    /// the EMISSION_POOL account holds its bucket; if the total of the touched accounts
+    /// grows, emission mints. The E1 wiring changes what this probe sees (or the probe must
+    /// move with it to the live path, under the TOK1B genesis): it fails closed.
+    #[tokio::test]
+    async fn tok1b_is_compiled_only_after_emission_debits_the_pool() {
+        let mints = emission_mints_on_a_settled_block().await;
+        if COMPILED_GENESIS_PROFILES.contains(&citrate_economics::tok1b::PROFILE) {
+            assert!(
+                !mints,
+                "the tok1b profile is compiled while emission still mints (X17): block 0 \
+                 holds the 1e27 cap, so the first reward would exceed MAX_SUPPLY"
+            );
+        } else {
+            // Negative control while tok1b is not compiled: today's emission mints, so the
+            // probe is live. When the pool-debit wiring lands this flips: N1-3 then compiles
+            // tok1b and drops this branch.
+            assert!(
+                mints,
+                "the probe no longer sees a minting emission (X17: see above)"
+            );
+        }
+    }
+
+    /// Whether settling one accepting block with a blue member creates SALT (see
+    /// [`tok1b_is_compiled_only_after_emission_debits_the_pool`]).
+    async fn emission_mints_on_a_settled_block() -> bool {
+        use citrate_consensus::acceptance::InclusionColor;
+        use citrate_consensus::types::BlockBuilder;
+        use citrate_execution::acceptance::AcceptedBlock;
+        use citrate_execution::types::Address;
+        use citrate_execution::StateDB;
+        use primitive_types::U256;
+        let ex = Executor::with_chain_id(Arc::new(StateDB::new()), crate::config::DEV_CHAIN_ID);
+        let pool = citrate_economics::tok1b::EMISSION_POOL_ADDRESS;
+        let pool_grains =
+            citrate_economics::tok1b::bucket_grains(citrate_economics::tok1b::EMISSION_BUCKET)
+                .expect("the EMISSION_POOL bucket");
+        ex.set_balance(&Address(pool.0), U256::from(pool_grains));
+        let coinbase = [0x77u8; 20];
+        let blue = BlockBuilder::new()
+            .height(1)
+            .coinbase(coinbase)
+            .proposer(PublicKey::new([0x55; 32]))
+            .build_unhashed();
+        let header = BlockBuilder::new().height(2).build_unhashed().header;
+        let calc = citrate_economics::RewardCalculator::new(
+            crate::canonical_apply::canonical_reward_config(),
+        );
+        let emission = |h: u64,
+                        t: &[citrate_consensus::types::Transaction],
+                        r: &[citrate_execution::types::TransactionReceipt]| {
+            crate::canonical_apply::canonical_emission(&calc, h, t, r)
+        };
+        let treasury = crate::canonical_apply::canonical_reward_config().treasury_address;
+        let touched = |ex: &Executor| {
+            [Address(pool.0), Address(coinbase), treasury]
+                .iter()
+                .fold(U256::zero(), |acc, a| acc + ex.get_balance(a))
+        };
+        let before = touched(&ex);
+        ex.execute_mergeset(
+            &header,
+            &[AcceptedBlock {
+                block: &blue,
+                color: InclusionColor::Blue,
+            }],
+            &emission,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("settles");
+        touched(&ex) > before
     }
 
     #[test]
@@ -888,15 +1145,13 @@ mod tests {
             Some(0)
         );
         let rt = tokio::runtime::Runtime::new().expect("rt");
-        let g = rt
+        // TOK1B E0-5: with the rule published, the r1007 build is still refused by the
+        // 1B cap; R1007_GENESIS stays pinned as a prior genesis only.
+        let e = rt
             .block_on(build_profile(40204, Some(R1007_PROFILE)))
-            .expect("the r1007 genesis builds from the fresh-keys alloc");
-        assert_eq!(
-            g,
-            citrate_consensus::hardening::R1007_GENESIS,
-            "the node built 0x{} for profile r1007",
-            hex::encode(g)
-        );
+            .expect_err("r1007 is refused under the TOK1B cap")
+            .to_string();
+        assert!(e.contains("refused by this build"), "{e}");
         // A configured per-node height that disagrees with the compiled one is refused.
         assert!(
             crate::publish_mpt_rule_for_genesis_build(40204, Some(R1007_PROFILE), Some(5)).is_err()
@@ -923,84 +1178,24 @@ mod tests {
             .block_on(build_profile(40204, Some(R1007_PROFILE)))
             .expect_err("refused")
             .to_string();
-        assert!(e.contains("D-K3") || e.contains("MPT state root"), "{e}");
+        assert!(e.contains("refused by this build"), "{e}");
     }
 
-    /// S3-6 genesis tripwire (fed#465 §7.1): `ValidatorRegistry.activeSet()`
-    /// read against the r1007 block-0 state equals the compiled epoch-0
-    /// committee (`genesis_committee_set`, from the validators file), key for
-    /// key and stake for stake. The registry state delta and the list are built
-    /// from one file today; this fails if a future alloc (D-K3 fresh keys)
-    /// changes one without the other. Runs on the r1007 layout the build has
-    /// (the r1006-keys candidate) under the MPT rule, in a child process.
+    /// S3-6 genesis tripwire (fed#465 §7.1), retired with r1007: the r1007 block-0 state
+    /// can no longer be built under the TOK1B cap, so its `activeSet()` cannot be read.
+    /// The TOK1B block-0 committee check moves to ValidatorRegistryV2 with GEN-S1 N1-3.
+    /// What stays checkable: the compiled r1007 epoch-0 committee is still the seven
+    /// producers of the validators file, and the r1007 profile is refused.
     #[test]
     fn r1007_block0_active_set_is_the_genesis_committee() {
-        r1007_child("genesis::tests::r1007_child_block0_active_set");
-    }
-
-    #[test]
-    fn r1007_child_block0_active_set() {
-        if std::env::var(R1007_CHILD_ENV).is_err() {
-            return;
-        }
-        use citrate_consensus::types::{BlockBuilder, Signature, Transaction};
-        use citrate_execution::StateDB;
-        citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
-        let cfg = EconomicsGenesisConfig::r1007().expect("the r1007 genesis");
-        let ex = Arc::new(Executor::with_chain_id(Arc::new(StateDB::new()), 40204));
-        citrate_economics::genesis::initialize_shared_genesis_state(&ex, &cfg)
-            .expect("r1007 block-0 state");
-        let (registry, _) = citrate_economics::r1007::validator_set_binding()
-            .expect("binding")
-            .expect("the r1007 genesis registers a final producer set");
-        let mut to = [0u8; 32];
-        to[..20].copy_from_slice(&registry);
-        let mut from = [0u8; 32];
-        from[19] = 1;
-        let mut tx = Transaction {
-            hash: Hash::default(),
-            nonce: 0,
-            from: PublicKey::new(from),
-            to: Some(PublicKey::new(to)),
-            value: 0,
-            gas_limit: 50_000_000,
-            gas_price: 1,
-            data: crate::registry_sync::active_set_selector().to_vec(),
-            signature: Signature::new([0u8; 64]),
-            tx_type: None,
-            ..Default::default()
-        };
-        tx.determine_type();
-        let blk = BlockBuilder::new()
-            .base_fee_per_gas(1_000_000_000)
-            .height(0)
-            .build_unhashed();
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        let receipt = rt
-            .block_on(ex.simulate_transaction(&blk, &tx))
-            .expect("activeSet() at block 0");
-        assert!(
-            receipt.status,
-            "activeSet() reverted: {:?}",
-            receipt.revert_reason
-        );
-        let mut on_chain: Vec<(PublicKey, u128)> =
-            crate::registry_sync::decode_active_set(&receipt.output)
-                .expect("decode activeSet")
-                .into_iter()
-                .map(|(k, st)| (PublicKey::new(k), st))
-                .collect();
-        let mut compiled =
-            genesis_committee_set(Some(&citrate_consensus::hardening::R1007_GENESIS))
-                .expect("validators file")
-                .expect("the r1007 epoch-0 committee");
-        on_chain.sort_by_key(|(k, st)| (k.0, *st));
-        compiled.sort_by_key(|(k, st)| (k.0, *st));
+        assert!(matches!(
+            EconomicsGenesisConfig::r1007(),
+            Err(citrate_economics::genesis::GenesisError::Retired(_))
+        ));
+        let compiled = genesis_committee_set(Some(&citrate_consensus::hardening::R1007_GENESIS))
+            .expect("validators file")
+            .expect("the r1007 epoch-0 committee");
         assert_eq!(compiled.len(), 7, "the seven producers");
-        assert_eq!(
-            on_chain, compiled,
-            "block 0's activeSet() must equal the compiled epoch-0 committee"
-        );
     }
 
     /// The node builds the r1007 block 0 at the r1007 genesis timestamp (the ceremony
@@ -1011,7 +1206,8 @@ mod tests {
         let build = src
             .find("pub async fn initialize_genesis_state_with_profile(")
             .expect("the profile build");
-        let body = &src[build..build + 1_200];
+        let rest = &src[build..];
+        let body = &rest[..rest.find("\n}\n").expect("the function ends")];
         assert!(
             body.contains("citrate_economics::r1007::GENESIS_TIMESTAMP"),
             "the r1007 profile must use r1007::GENESIS_TIMESTAMP for block 0"

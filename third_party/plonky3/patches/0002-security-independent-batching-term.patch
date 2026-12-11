@@ -1,0 +1,204 @@
+--- a/security/src/stark.rs
++++ b/security/src/stark.rs
+@@ -28,6 +28,44 @@
+ use crate::shape::{InstanceShape, StarkAirParams};
+ use crate::{air, deep};
+ 
++/// How the polynomial commitment scheme draws the coefficients of the random linear
++/// combination that batches its opened codewords into one low-degree-test instance.
++///
++/// CITRATE PATCH 0002 (with PATCH 0001 in `p3-fri`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BatchCoefficients {
++    /// Powers of one challenge, `sum_i alpha^i f_i` (upstream `p3-fri`). The combination is a
++    /// point on a degree-`(k - 1)` parameterized curve, so the proximity-gap error carries one
++    /// factor of `k - 1` ([BCI+20] Theorem 1.5 for curves).
++    Powers,
++    /// One independent uniform coefficient per codeword after the first,
++    /// `f_0 + sum_{i>=1} c_i f_i` (Citrate's patched `p3-fri`). The combination is a uniform
++    /// point of the affine space `f_0 + span(f_1, .., f_{k-1})`, and correlated agreement over
++    /// affine spaces holds with the error of a single line ([BCI+20] Theorem 1.6), so the error
++    /// carries no factor of the batch size: it is the `k = 2` (line) value of the same bound.
++    Independent,
++}
++
++impl BatchCoefficients {
++    /// The batch size the proximity-gap formula is evaluated at.
++    ///
++    /// The formulas charge one factor of `num_functions - 1`; independent coefficients are
++    /// charged as a line (`num_functions = 2`, factor one) whenever anything is batched.
++    #[must_use]
++    pub const fn effective_num_functions(self, num_functions: usize) -> usize {
++        match self {
++            Self::Powers => num_functions,
++            Self::Independent => {
++                if num_functions < 2 {
++                    num_functions
++                } else {
++                    2
++                }
++            }
++        }
++    }
++}
++
+ /// Bits attained in a single proximity regime, given the LDT-only error,
+ /// the regime's list size, and any extra protocol-specific error terms.
+ ///
+@@ -126,11 +164,12 @@
+     log_blowup: usize,
+     ldr_m: Option<usize>,
+     pow_bits: usize,
++    batching: BatchCoefficients,
+ ) -> Option<SecurityTerm> {
+-    let num_functions = shape.num_batched_functions;
+-    if num_functions < 2 {
++    if shape.num_batched_functions < 2 {
+         return None;
+     }
++    let num_functions = batching.effective_num_functions(shape.num_batched_functions);
+     let bits = match (assumption, ldr_m) {
+         (SecurityAssumption::JohnsonBound, Some(m)) => SecurityAssumption::prox_gaps_error_jb_at_m(
+             shape.log_trace_length,
+@@ -172,6 +211,7 @@
+     shape: &InstanceShape,
+     log_blowup: usize,
+     pow_bits: usize,
++    batching: BatchCoefficients,
+ ) -> Option<SecurityTerm> {
+     batching_term(
+         SecurityAssumption::UniqueDecoding,
+@@ -179,6 +219,7 @@
+         log_blowup,
+         None,
+         pow_bits,
++        batching,
+     )
+ }
+ 
+@@ -243,6 +284,26 @@
+     extras: &[SecurityTerm],
+     grinding: &GrindingSites,
+ ) -> SecurityReport {
++    proven_security_report_with_batching(
++        ldt,
++        air,
++        shape,
++        extras,
++        grinding,
++        BatchCoefficients::Powers,
++    )
++}
++
++/// [`proven_security_report`] for a commitment scheme whose opening batch draws its
++/// coefficients as `batching` says (CITRATE PATCH 0002).
++pub fn proven_security_report_with_batching<L: LowDegreeTest>(
++    ldt: &L,
++    air: &StarkAirParams,
++    shape: &InstanceShape,
++    extras: &[SecurityTerm],
++    grinding: &GrindingSites,
++    batching: BatchCoefficients,
++) -> SecurityReport {
+     let log_blowup = ldt.log_blowup();
+ 
+     let udr_ldt = ldt.proven_error_udr(air, shape);
+@@ -258,6 +319,7 @@
+             log_blowup,
+             None,
+             grinding.batch_combination,
++            batching,
+         ),
+         extras,
+         grinding,
+@@ -283,6 +345,7 @@
+                     log_blowup,
+                     Some(m),
+                     grinding.batch_combination,
++                    batching,
+                 ),
+                 extras,
+                 grinding,
+@@ -333,7 +396,12 @@
+         grinding.out_of_domain,
+     );
+     let ldt_terms = ldt.conjectured_terms(shape);
+-    let batch = conjectured_batching_term(shape, ldt.log_blowup(), grinding.batch_combination);
++    let batch = conjectured_batching_term(
++        shape,
++        ldt.log_blowup(),
++        grinding.batch_combination,
++        BatchCoefficients::Powers,
++    );
+     let mut all: Vec<ErrorBits> = Vec::with_capacity(3 + ldt_terms.len() + extras.len());
+     all.push(ali);
+     all.push(deep);
+@@ -403,6 +471,26 @@
+     extras: &[SecurityTerm],
+     grinding: &GrindingSites,
+ ) -> RegimeReport {
++    conjectured_security_report_with_batching(
++        ldt,
++        air,
++        shape,
++        extras,
++        grinding,
++        BatchCoefficients::Powers,
++    )
++}
++
++/// [`conjectured_security_report`] for a commitment scheme whose opening batch draws its
++/// coefficients as `batching` says (CITRATE PATCH 0002).
++pub fn conjectured_security_report_with_batching<L: LowDegreeTest>(
++    ldt: &L,
++    air: &StarkAirParams,
++    shape: &InstanceShape,
++    extras: &[SecurityTerm],
++    grinding: &GrindingSites,
++    batching: BatchCoefficients,
++) -> RegimeReport {
+     let list_size = list_size_conjectured();
+     let ali = air::composition_error(air.num_constraints, list_size, shape.modulus_bits);
+     let deep = boost(
+@@ -411,7 +499,12 @@
+     );
+ 
+     let ldt_terms = ldt.conjectured_terms(shape);
+-    let batch = conjectured_batching_term(shape, ldt.log_blowup(), grinding.batch_combination);
++    let batch = conjectured_batching_term(
++        shape,
++        ldt.log_blowup(),
++        grinding.batch_combination,
++        batching,
++    );
+     let mut terms = Vec::with_capacity(4 + ldt_terms.len() + extras.len());
+     terms.push(SecurityTerm::new(ALI_LABEL, ali));
+     terms.push(SecurityTerm::new(DEEP_LABEL, deep));
+@@ -442,7 +535,12 @@
+         deep::deep_ali_error(air, shape, list_size),
+         grinding.out_of_domain,
+     );
+-    let batch = conjectured_batching_term(shape, ldt.log_blowup(), grinding.batch_combination);
++    let batch = conjectured_batching_term(
++        shape,
++        ldt.log_blowup(),
++        grinding.batch_combination,
++        BatchCoefficients::Powers,
++    );
+     let mut all = Vec::with_capacity(4 + extras.len());
+     all.push(ali);
+     all.push(deep);
+@@ -489,7 +587,12 @@
+         shape,
+         list_size_conjectured(),
+         SecurityTerm::new(LDT_QUERY_LABEL, ldt_error),
+-        conjectured_batching_term(shape, ldt.log_blowup(), grinding.batch_combination),
++        conjectured_batching_term(
++            shape,
++            ldt.log_blowup(),
++            grinding.batch_combination,
++            BatchCoefficients::Powers,
++        ),
+         extras,
+         grinding,
+     ))

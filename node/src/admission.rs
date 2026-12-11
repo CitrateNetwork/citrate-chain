@@ -85,6 +85,11 @@ pub(crate) fn verify_block_body(
     block: &Block,
 ) -> Result<(), String> {
     let height = block.header.height;
+    // TOK1B bootstrap-only EOA rule: a block carrying a transaction the rule
+    // refuses is invalid (never stored, never skipped at execution). Runs
+    // before, and independent of, the PBA activation gate, so a node's PBA
+    // configuration cannot change which TOK1B blocks it accepts.
+    eoa_rule_body(block, citrate_consensus::tok1b_eoa::process_policy())?;
     if !hardening.active_at(height) {
         return Ok(());
     }
@@ -119,6 +124,56 @@ pub(crate) fn verify_block_body(
         block.header.base_fee_per_gas,
     )
     .map_err(|e| format!("body: {e} (class A)"))?;
+    // B21: on a TOK1B genesis the whole block fits one block message, so a block valid
+    // here always propagates (`citrate_consensus::tx_size::MAX_BLOCK_WIRE_BYTES`).
+    citrate_consensus::acceptance::block_wire_violation(block)
+        .map_err(|e| format!("body: {e} (block size)"))?;
+    Ok(())
+}
+
+/// The rules of [`verify_block_body`] that one transaction fails on its own:
+/// the TOK1B EOA rule, PBA-L1b-001 authentication, and the class-A list rules
+/// over a list holding only this transaction. A transaction this refuses makes
+/// every block that carries it invalid, wherever it sits in the list. The
+/// producer uses it to name the transaction behind a pre-seal rejection, so it
+/// must apply the same rules, at the same height, as `verify_block_body`.
+pub(crate) fn tx_body_violation(
+    hardening: citrate_consensus::hardening::PbaHardening,
+    height: u64,
+    base_fee: u64,
+    tx: &citrate_consensus::types::Transaction,
+) -> Result<(), String> {
+    if height > 0 {
+        citrate_consensus::tok1b_eoa::check(tx, citrate_consensus::tok1b_eoa::process_policy())
+            .map_err(|e| format!("tx {}: TOK1B bootstrap-only EOA rule: {e}", tx.hash))?;
+    }
+    if !hardening.active_at(height) {
+        return Ok(());
+    }
+    citrate_consensus::tx_auth::authenticate_for_block(tx)
+        .map_err(|e| format!("tx {}: {e} (PBA-L1b-001)", tx.hash))?;
+    citrate_consensus::acceptance::class_a_violation(std::slice::from_ref(tx), base_fee)
+        .map_err(|e| format!("{e} (class A)"))?;
+    Ok(())
+}
+
+/// The TOK1B bootstrap-only EOA rule over a block body (`tok1b_eoa::check` for
+/// every transaction). Genesis (height 0) is built locally and carries none.
+pub(crate) fn eoa_rule_body(
+    block: &Block,
+    policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> Result<(), String> {
+    if block.header.height == 0 {
+        return Ok(());
+    }
+    for (i, tx) in block.transactions.iter().enumerate() {
+        citrate_consensus::tok1b_eoa::check(tx, policy).map_err(|e| {
+            format!(
+                "body: tx #{i} ({}): TOK1B bootstrap-only EOA rule: {e}",
+                tx.hash
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -951,6 +1006,86 @@ mod tests {
 
     /// A v2 block with an explicit blue score (and the canonical derived work),
     /// so it satisfies `validate_block_consistency`'s score/work band.
+    /// TOK1B bootstrap-only EOA rule at block-body admission: a block that
+    /// carries a refused transaction is invalid (not skipped later), whatever
+    /// the PBA activation; every other genesis is unchanged.
+    #[test]
+    fn tok1b_eoa_rule_refuses_the_block_body() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use citrate_consensus::types::{PublicKey, Transaction};
+        let factory = [0xfa; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: [0xe4; 20],
+        }));
+        let tx_to = |addr: [u8; 20], value: u128| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Transaction {
+                to: Some(PublicKey::new(k)),
+                value,
+                ..Default::default()
+            }
+        };
+        let mut block = mk(5, Hash::default(), 5, [5; 32]);
+        block.transactions = vec![tx_to(factory, 0)];
+        assert_eq!(eoa_rule_body(&block, on), Ok(()));
+        block.transactions.push(tx_to([0x22; 20], 0));
+        let err = eoa_rule_body(&block, on).expect_err("a disallowed target refuses the block");
+        assert!(
+            err.contains("tx #1") && err.contains("bootstrap-only EOA"),
+            "{err}"
+        );
+        assert_eq!(eoa_rule_body(&block, EoaPolicy::Off), Ok(()));
+        block.transactions = vec![tx_to(factory, 3)];
+        assert!(
+            eoa_rule_body(&block, on).is_err(),
+            "value refuses the block"
+        );
+        assert!(
+            eoa_rule_body(&block, EoaPolicy::Tok1b(None)).is_err(),
+            "no system table: no transaction"
+        );
+        // Genesis carries no transactions from the network and is exempt.
+        let mut genesis = mk(0, Hash::default(), 0, [0; 32]);
+        genesis.transactions = vec![tx_to([0x22; 20], 9)];
+        assert_eq!(eoa_rule_body(&genesis, on), Ok(()));
+    }
+
+    /// TOK1B E-4/E-5 at block-body admission: a block carrying a paying EOA
+    /// transaction, or a direct factory call above nonce 0, is invalid.
+    #[test]
+    fn tok1b_eoa_fee_and_first_factory_call_refuse_the_block_body() {
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use citrate_consensus::types::{PublicKey, Transaction};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let tx_to = |addr: [u8; 20], nonce: u64, price: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            Transaction {
+                to: Some(PublicKey::new(k)),
+                nonce,
+                gas_price: price,
+                ..Default::default()
+            }
+        };
+        let mut block = mk(5, Hash::default(), 5, [5; 32]);
+        block.transactions = vec![tx_to(factory, 0, 0), tx_to(entry, 9, 0)];
+        assert_eq!(eoa_rule_body(&block, on), Ok(()));
+        block.transactions = vec![tx_to(entry, 9, 1)];
+        let err = eoa_rule_body(&block, on).expect_err("a paying EOA tx refuses the block");
+        assert!(err.contains("fee"), "{err}");
+        block.transactions = vec![tx_to(factory, 1, 0)];
+        let err = eoa_rule_body(&block, on).expect_err("a late factory call refuses the block");
+        assert!(err.contains("first transaction"), "{err}");
+        assert_eq!(eoa_rule_body(&block, EoaPolicy::Off), Ok(()));
+    }
+
     fn mk(height: u64, parent: Hash, blue_score: u64, vrf: [u8; 32]) -> Block {
         let mut b = BlockBuilder::new()
             .version(2)
@@ -1841,6 +1976,56 @@ mod pba_r2_admission {
             "{r:?}"
         );
         assert!(!storage.blocks.has_block(&b.header.block_hash).unwrap());
+    }
+
+    /// `tx_body_violation` names exactly the transaction that makes a body
+    /// invalid on its own, under the rules and height `verify_block_body` uses,
+    /// and refuses nothing a clean block carries.
+    #[test]
+    fn tx_body_violation_names_the_transaction_behind_a_body_rejection() {
+        let pba = PbaHardening::at(0);
+        let g = block(pba, 0, Hash::default(), vec![]);
+        // Fresh random keys: the rule under test does not depend on them.
+        let signed = |gas_limit: u64| {
+            let sk = crypto::generate_keypair();
+            let mut tx = Transaction {
+                nonce: 0,
+                to: Some(PublicKey::new([0xB0; 32])),
+                value: 1,
+                gas_limit,
+                gas_price: 1_000_000_000,
+                chain_id: Some(40204),
+                ..Default::default()
+            };
+            crypto::sign_transaction_v2(&mut tx, &sk).unwrap();
+            tx.hash = native_tx_id(&tx);
+            tx
+        };
+        let clean = signed(21_000);
+        let oversized = signed(citrate_consensus::acceptance::INCLUDE_GAS_LIMIT + 1);
+
+        let ok = block(pba, 1, g.header.block_hash, vec![clean.clone()]);
+        assert!(verify_block_body(pba, &ok).is_ok());
+        let bad = block(
+            pba,
+            1,
+            g.header.block_hash,
+            vec![clean.clone(), oversized.clone()],
+        );
+        assert!(verify_block_body(pba, &bad).is_err());
+
+        let base_fee = bad.header.base_fee_per_gas;
+        assert!(tx_body_violation(pba, 1, base_fee, &clean).is_ok());
+        let why = tx_body_violation(pba, 1, base_fee, &oversized).expect_err("named");
+        assert!(why.contains("class A"), "{why}");
+
+        let mut forged = clean.clone();
+        forged.value = 2_000; // contents no longer match the signed id
+        let why = tx_body_violation(pba, 1, base_fee, &forged).expect_err("named");
+        assert!(why.contains("PBA-L1b-001"), "{why}");
+
+        // Below the activation height the PBA rules do not apply.
+        assert!(tx_body_violation(PbaHardening::at(5), 1, base_fee, &oversized).is_ok());
     }
 
     /// Tripwire: the body gate runs before either store is written.

@@ -259,8 +259,8 @@ impl TransactionGossip {
             return false;
         }
 
-        const MAX_TX_DATA_SIZE: usize = 128 * 1024;
-        if tx.data.len() > MAX_TX_DATA_SIZE {
+        // B21: per-transaction cap shared with the mempool and consensus.
+        if tx.data.len() > citrate_consensus::tx_size::data_cap(tx) {
             return false;
         }
 

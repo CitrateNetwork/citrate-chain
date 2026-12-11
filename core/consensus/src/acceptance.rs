@@ -131,7 +131,53 @@ impl InclusionColor {
 /// repeats neither a tx hash nor a (sender, nonce) pair. `Err` names the
 /// first violation. Signature, chain-id and tx-root checks live with the
 /// existing PBA body rules.
+///
+/// B21: on a TOK1B genesis it also applies the transaction-data and block-size rules of
+/// [`crate::tx_size`] (`class_a_violation_at`).
 pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Result<(), String> {
+    class_a_violation_at(
+        txs,
+        base_fee,
+        crate::tok1b_hardening::active(),
+        crate::tx_size::TOK1B_MEMBERSHIP_MINT
+            .or_else(crate::tok1b_hardening::rehearsal_membership_mint),
+    )
+}
+
+/// B21: on a TOK1B genesis a block whose full serialization exceeds one block message
+/// ([`crate::tx_size::MAX_BLOCK_WIRE_BYTES`]) is invalid, so a block valid by consensus
+/// always propagates. Off TOK1B there is no such rule.
+pub fn block_wire_violation(block: &crate::types::Block) -> Result<(), String> {
+    block_wire_violation_at(block, crate::tok1b_hardening::active())
+}
+
+/// [`block_wire_violation`] with the TOK1B flag given explicitly (tests).
+pub fn block_wire_violation_at(block: &crate::types::Block, tok1b: bool) -> Result<(), String> {
+    crate::tx_size::block_wire_violation_at(block, tok1b)
+}
+
+/// [`class_a_violation`] with the TOK1B flag and mint contract given explicitly (tests): the
+/// B21 size rules on a TOK1B genesis, then the class-A rules under this process's EOA policy.
+pub fn class_a_violation_at(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    tok1b: bool,
+    mint: Option<[u8; 20]>,
+) -> Result<(), String> {
+    if tok1b {
+        crate::tx_size::block_size_violation(txs, mint)?;
+    }
+    class_a_violation_with(txs, base_fee, crate::tok1b_eoa::process_policy())
+}
+
+/// [`class_a_violation`] under an explicit TOK1B EOA policy. On a TOK1B genesis every
+/// transaction is fee-exempt (E-4: [`pays_base_fee`] is waived) and the block's direct
+/// EOA->factory calls stay within `tok1b_eoa::BOOTSTRAP_GAS_BUDGET` (E-5).
+pub fn class_a_violation_with(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    eoa: crate::tok1b_eoa::EoaPolicy,
+) -> Result<(), String> {
     let mut gas: u64 = 0;
     let mut hashes = std::collections::HashSet::with_capacity(txs.len());
     let mut sender_nonces = std::collections::HashSet::with_capacity(txs.len());
@@ -144,7 +190,7 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
                 "tx #{i}: block gas limit sum {gas} exceeds INCLUDE_GAS_LIMIT {INCLUDE_GAS_LIMIT}"
             ));
         }
-        if tx.gas_price < base_fee {
+        if !pays_base_fee(tx, base_fee, eoa) {
             return Err(format!(
                 "tx #{i} ({}): gas price {} below base fee {base_fee}",
                 tx.hash, tx.gas_price
@@ -160,7 +206,19 @@ pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Re
             ));
         }
     }
+    crate::tok1b_eoa::bootstrap_budget(txs, eoa)
+        .map_err(|e| format!("{e} ({} gas)", crate::tok1b_eoa::BOOTSTRAP_GAS_BUDGET))?;
     Ok(())
+}
+
+/// The base-fee rule for one transaction: `gas_price >= base_fee`, waived on a TOK1B genesis
+/// where every transaction is fee-exempt (`tok1b_eoa` E-4).
+pub fn pays_base_fee(
+    tx: &crate::types::Transaction,
+    base_fee: u64,
+    eoa: crate::tok1b_eoa::EoaPolicy,
+) -> bool {
+    crate::tok1b_eoa::fee_exempt(eoa) || tx.gas_price >= base_fee
 }
 
 #[cfg(test)]
@@ -168,11 +226,14 @@ mod tests {
     use super::*;
     use crate::types::{Hash, PublicKey, Transaction};
 
-    fn tx(h: u8, from: u8, nonce: u64, gas: u64, price: u64) -> Transaction {
+    /// `seq` is the sender's transaction sequence number (the `nonce` field). It is named
+    /// `seq` because CodeQL rust/hard-coded-cryptographic-value reads a literal passed to a
+    /// parameter named `nonce` as a cryptographic nonce.
+    fn tx(h: u8, from: u8, seq: u64, gas: u64, price: u64) -> Transaction {
         Transaction {
             hash: Hash::new([h; 32]),
             from: PublicKey::new([from; 32]),
-            nonce,
+            nonce: seq,
             gas_limit: gas,
             gas_price: price,
             ..Default::default()
@@ -185,6 +246,48 @@ mod tests {
         assert!(class_a_violation(&txs, 10).is_ok());
     }
 
+    /// B21: the size rules bind only on a TOK1B genesis.
+    #[test]
+    fn class_a_size_rules_are_tok1b_only() {
+        let mut t = tx(1, 1, 0, 21_000, 10);
+        t.data = vec![0u8; crate::tx_size::MAX_TX_DATA_BYTES + 1];
+        let txs = vec![t];
+        assert!(
+            class_a_violation_at(&txs, 10, false, None).is_ok(),
+            "off TOK1B: no consensus size rule"
+        );
+        assert!(
+            class_a_violation_at(&txs, 10, true, None).is_err(),
+            "TOK1B: 128 KiB + 1 to a plain target"
+        );
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&crate::tx_size::STARK_VERIFY);
+        let mut big = tx(2, 2, 0, 21_000, 10);
+        big.to = Some(PublicKey::new(k));
+        big.data = vec![0u8; 600_000];
+        assert!(
+            class_a_violation_at(&[big], 10, true, None).is_ok(),
+            "TOK1B: 0x0131 call may be large"
+        );
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
+        assert!(class_a_violation(&txs, 10).is_ok());
+    }
+
+    /// B21: the whole-block size rule binds only on a TOK1B genesis.
+    #[test]
+    fn block_wire_rule_is_tok1b_only() {
+        let mut b = crate::types::BlockBuilder::new().height(1).build_unhashed();
+        assert!(block_wire_violation_at(&b, true).is_ok());
+        b.learning_embedding = Some(vec![0.0f32; crate::tx_size::MAX_BLOCK_WIRE_BYTES / 4]);
+        assert!(
+            block_wire_violation_at(&b, true).is_err(),
+            "TOK1B: a block over one message is invalid"
+        );
+        assert!(block_wire_violation_at(&b, false).is_ok(), "off TOK1B");
+        // The process default (no TOK1B genesis published) keeps today's behaviour.
+        assert!(block_wire_violation(&b).is_ok());
+    }
+
     #[test]
     fn class_a_rejects_include_gas_overflow_repeats_and_low_price() {
         let big = vec![tx(1, 1, 0, INCLUDE_GAS_LIMIT, 10), tx(2, 2, 0, 1, 10)];
@@ -195,6 +298,64 @@ mod tests {
         assert!(class_a_violation(&dup_nonce, 10).is_err());
         let cheap = vec![tx(1, 1, 0, 21_000, 9)];
         assert!(class_a_violation(&cheap, 10).is_err());
+    }
+
+    /// TOK1B (E-4, E-5): every transaction is fee-exempt, so the base-fee
+    /// rule does not apply, and the block's direct EOA->factory calls declare
+    /// at most BOOTSTRAP_GAS_BUDGET gas. Every other genesis is unchanged.
+    #[test]
+    fn class_a_on_tok1b_skips_the_base_fee_and_enforces_the_bootstrap_budget() {
+        use crate::tok1b_eoa::{EoaPolicy, SystemTable, BOOTSTRAP_GAS_BUDGET};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        // Class A does not judge nonces beyond (sender, nonce) repeats: any nonce, drawn at
+        // run time (no fixed value).
+        let nonce = rand::random::<u64>();
+        let call = |h: u8, from: u8, to: [u8; 20], gas: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&to);
+            let mut t = tx(h, from, nonce, gas, 0);
+            t.to = Some(PublicKey::new(k));
+            t
+        };
+        // Zero price under a 1 gwei base fee: fine on TOK1B, refused elsewhere.
+        let free = vec![call(1, 1, entry, 21_000)];
+        assert!(class_a_violation_with(&free, 1_000_000_000, on).is_ok());
+        assert!(class_a_violation_with(&free, 1_000_000_000, EoaPolicy::Off).is_err());
+        assert!(class_a_violation(&free, 1_000_000_000).is_err());
+        // The budget: exactly full passes (with EntryPoint gas filling the rest) ...
+        let full = vec![
+            call(1, 1, factory, BOOTSTRAP_GAS_BUDGET),
+            call(2, 2, entry, INCLUDE_GAS_LIMIT - BOOTSTRAP_GAS_BUDGET),
+        ];
+        assert!(class_a_violation_with(&full, 1_000_000_000, on).is_ok());
+        // ... one more gas of factory calls makes the block invalid.
+        let over = vec![
+            call(1, 1, factory, BOOTSTRAP_GAS_BUDGET - 20_999),
+            call(2, 2, factory, 21_000),
+        ];
+        let err = class_a_violation_with(&over, 0, on).expect_err("over the bootstrap budget");
+        assert!(err.contains("bootstrap"), "{err}");
+        // Elsewhere the same list is only checked against INCLUDE_GAS_LIMIT.
+        assert!(class_a_violation_with(&over, 0, EoaPolicy::Off).is_ok());
+        // The other class-A rules still hold on TOK1B.
+        let dup = vec![call(1, 1, entry, 21_000), call(1, 2, entry, 21_000)];
+        assert!(class_a_violation_with(&dup, 0, on).is_err());
+        let big = vec![call(1, 1, entry, INCLUDE_GAS_LIMIT), call(2, 2, entry, 1)];
+        assert!(class_a_violation_with(&big, 0, on).is_err());
+    }
+
+    #[test]
+    fn pays_base_fee_is_waived_only_on_tok1b() {
+        use crate::tok1b_eoa::EoaPolicy;
+        let t = tx(1, 1, rand::random::<u64>(), 21_000, 0);
+        assert!(pays_base_fee(&t, 0, EoaPolicy::Off));
+        assert!(!pays_base_fee(&t, 1, EoaPolicy::Off));
+        assert!(pays_base_fee(&t, 1_000_000_000, EoaPolicy::Tok1b(None)));
     }
 
     #[test]

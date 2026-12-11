@@ -1444,7 +1444,11 @@ pub fn register_eth_methods_with_options(
         tracing::info!("Transaction hash: 0x{}", hex::encode(tx_hash.as_bytes()));
 
         // Submit to mempool using block_on to execute async function
-        match block_on(mempool.add_transaction(tx, TxClass::Standard)) {
+        match block_on(mempool.add_transaction_from(
+            tx,
+            TxClass::Standard,
+            crate::rpc_client::source(),
+        )) {
             Ok(_) => {
                 tracing::info!(
                     "✓ Transaction {} successfully added to mempool",
@@ -1487,6 +1491,10 @@ pub fn register_eth_methods_with_options(
         if params.is_empty() {
             return Err(jsonrpc_core::Error::invalid_params("Missing call object"));
         }
+
+        // RPC-AA: the third parameter (geth state overrides), applied to the
+        // simulation's isolated copy only. Parsed and bounded before any work.
+        let overrides = crate::state_override::parse_state_overrides(params.get(2))?;
 
         // finality Stage 0 state-read tag: this simulation runs against the
         // latest committed state, so refuse a `finalized`/`safe` tag when the
@@ -1539,18 +1547,27 @@ pub fn register_eth_methods_with_options(
             _ => return Err(jsonrpc_core::Error::invalid_params("Invalid call object")),
         };
 
-        // to (required)
-        let to_str = match obj.get("to").and_then(|v| v.as_str()) {
-            Some(s) => s.trim().trim_start_matches("0x"),
-            None => return Err(jsonrpc_core::Error::invalid_params("Missing 'to' address")),
+        // to (optional, as in geth: absent = simulate a contract creation with
+        // `data` as init code; deployless scripts read their result from the
+        // creation's revert data, RPC-AA)
+        let to_pk = match obj.get("to") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let to_str = match v.as_str() {
+                    Some(s) => s.trim().trim_start_matches("0x"),
+                    None => {
+                        return Err(jsonrpc_core::Error::invalid_params("Invalid 'to' address"))
+                    }
+                };
+                let to_bytes = match hex::decode(to_str) {
+                    Ok(b) if b.len() == 20 => b,
+                    _ => return Err(jsonrpc_core::Error::invalid_params("Invalid 'to' address")),
+                };
+                let mut to_pk_bytes = [0u8; 32];
+                to_pk_bytes[..20].copy_from_slice(&to_bytes);
+                Some(citrate_consensus::types::PublicKey::new(to_pk_bytes))
+            }
         };
-        let to_bytes = match hex::decode(to_str) {
-            Ok(b) if b.len() == 20 => b,
-            _ => return Err(jsonrpc_core::Error::invalid_params("Invalid 'to' address")),
-        };
-        let mut to_pk_bytes = [0u8; 32];
-        to_pk_bytes[..20].copy_from_slice(&to_bytes);
-        let to_pk = Some(citrate_consensus::types::PublicKey::new(to_pk_bytes));
 
         // from (optional)
         let from_pk = if let Some(from_s) = obj.get("from").and_then(|v| v.as_str()) {
@@ -1581,6 +1598,11 @@ pub fn register_eth_methods_with_options(
         } else {
             Vec::new()
         };
+        if to_pk.is_none() && data.is_empty() {
+            return Err(jsonrpc_core::Error::invalid_params(
+                "Missing 'to' address (and no init code to simulate a creation)",
+            ));
+        }
 
         // value (optional)
         let value_u128: u128 = if let Some(vs) = obj.get("value").and_then(|v| v.as_str()) {
@@ -1680,7 +1702,7 @@ pub fn register_eth_methods_with_options(
         // the gas cap, so a single request cannot occupy an RPC worker forever.
         let res = match block_on(tokio::time::timeout(
             RPC_CALL_TIMEOUT,
-            exec.simulate_transaction(&blk, &tx),
+            exec.simulate_rpc_call(&blk, &tx, &overrides),
         )) {
             Ok(r) => r,
             Err(_) => {
@@ -1707,13 +1729,7 @@ pub fn register_eth_methods_with_options(
                 // jsonrpc_core::Error code -32000 ("execution
                 // reverted") with the reason in the message.
                 if !receipt.status {
-                    let mut err =
-                        jsonrpc_core::Error::new(jsonrpc_core::ErrorCode::ServerError(-32000));
-                    err.message = match receipt.revert_reason.as_deref() {
-                        Some(r) => format!("execution reverted: {r}"),
-                        None => "execution reverted (no reason)".to_string(),
-                    };
-                    return Err(err);
+                    return Err(execution_reverted(receipt.revert_reason.as_deref()));
                 }
                 Ok(Value::String(format!("0x{}", hex::encode(receipt.output))))
             }
@@ -1749,6 +1765,10 @@ pub fn register_eth_methods_with_options(
             // No call object - return default gas for simple transfer
             return Ok(Value::String("0x5208".to_string())); // 21000 gas
         }
+
+        // RPC-AA: the third parameter (geth state overrides), applied to the
+        // simulation's isolated copy only. Parsed and bounded before any work.
+        let overrides = crate::state_override::parse_state_overrides(params.get(2))?;
 
         // finality Stage 0 state-read tag: the estimate dry-runs against the
         // latest committed state, so refuse a `finalized`/`safe` tag when the
@@ -1859,8 +1879,9 @@ pub fn register_eth_methods_with_options(
         // CHAIN-B-D002: bound EVM work by rejecting an over-cap gas limit.
         enforce_rpc_gas_cap(gas_limit)?;
 
-        // Check if this is a simple transfer (no data, has to address)
-        if data.is_empty() && to_pk.is_some() {
+        // Check if this is a simple transfer (no data, has to address). With
+        // overrides the target may have been given code, so it is simulated.
+        if data.is_empty() && to_pk.is_some() && overrides.is_empty() {
             // Simple value transfer - return 21000 gas
             return Ok(Value::String("0x5208".to_string()));
         }
@@ -1929,7 +1950,7 @@ pub fn register_eth_methods_with_options(
         // the gas cap, so a single request cannot occupy an RPC worker forever.
         let res = match block_on(tokio::time::timeout(
             RPC_CALL_TIMEOUT,
-            exec.simulate_transaction(&blk, &tx),
+            exec.simulate_rpc_call(&blk, &tx, &overrides),
         )) {
             Ok(r) => r,
             Err(_) => {
@@ -1957,13 +1978,7 @@ pub fn register_eth_methods_with_options(
                 // JSON-RPC "execution reverted" error instead of a gas number.
                 // Only a SUCCESSFUL simulation yields an estimate.
                 if !receipt.status {
-                    let mut err =
-                        jsonrpc_core::Error::new(jsonrpc_core::ErrorCode::ServerError(-32000));
-                    err.message = match receipt.revert_reason.as_deref() {
-                        Some(r) => format!("execution reverted: {r}"),
-                        None => "execution reverted (no reason)".to_string(),
-                    };
-                    return Err(err);
+                    return Err(execution_reverted(receipt.revert_reason.as_deref()));
                 }
                 // PIL-47b: `simulate_transaction` returns the *net*
                 // gas_used after EIP-2200 SSTORE refunds. The REAL tx
@@ -3516,6 +3531,40 @@ pub fn register_eth_methods_with_options(
 /// Positional JSON-RPC argument `i`, or `null` when absent, so a short params
 /// array flows into each method's existing "invalid params" path instead of
 /// panicking the handler.
+/// RPC-AA: the JSON-RPC error of a reverted `eth_call` / `eth_estimateGas`
+/// simulation: code -32000, "execution reverted: <reason>", and, like geth,
+/// `data` = the revert bytes when the revert carried any. ERC-4337 bundlers
+/// decode every simulation failure (FailedOp, AA codes) and deployless
+/// scripts from `data`; without it they cannot report or read anything.
+fn execution_reverted(reason: Option<&str>) -> jsonrpc_core::Error {
+    let mut err = jsonrpc_core::Error::new(jsonrpc_core::ErrorCode::ServerError(-32000));
+    err.message = match reason {
+        Some(r) => format!("execution reverted: {r}"),
+        None => "execution reverted (no reason)".to_string(),
+    };
+    err.data = reason.and_then(revert_data_hex).map(Value::String);
+    err
+}
+
+/// The revert bytes the executor records in a revert reason
+/// (`revm_adapter`: "Contract call reverted: 0x<bytes> (gas used: N)" and
+/// "Contract creation reverted: 0x<bytes> ..."), as `0x`-hex. `None` when the
+/// revert carried no bytes (or the failure was not a revert).
+fn revert_data_hex(reason: &str) -> Option<String> {
+    const CALL: &str = "Contract call reverted: 0x";
+    const CREATE: &str = "Contract creation reverted: 0x";
+    let start = reason
+        .rfind(CALL)
+        .map(|i| i.saturating_add(CALL.len()))
+        .or_else(|| reason.rfind(CREATE).map(|i| i.saturating_add(CREATE.len())))?;
+    let rest = reason.get(start..)?;
+    let hex_len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if hex_len == 0 || hex_len % 2 != 0 {
+        return None;
+    }
+    Some(format!("0x{}", rest.get(..hex_len)?))
+}
+
 pub(crate) fn arg(params: &[Value], i: usize) -> &Value {
     static NULL: Value = Value::Null;
     params.get(i).unwrap_or(&NULL)
@@ -4201,6 +4250,38 @@ mod tests {
                 input
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod revert_data_tests {
+    use super::{execution_reverted, revert_data_hex};
+
+    #[test]
+    fn revert_bytes_are_taken_from_the_executor_reason() {
+        assert_eq!(
+            revert_data_hex("Execution reverted: Contract call reverted: 0xdeadbeef (gas used: 7)"),
+            Some("0xdeadbeef".to_string())
+        );
+        assert_eq!(
+            revert_data_hex("Contract creation reverted: 0xcafebabe (gas used: 9)"),
+            Some("0xcafebabe".to_string())
+        );
+        assert_eq!(
+            revert_data_hex("Contract call reverted: Unknown reason (gas used: 1)"),
+            None
+        );
+        assert_eq!(
+            revert_data_hex("Contract call halted: OutOfGas (gas used: 1)"),
+            None
+        );
+        assert_eq!(
+            revert_data_hex("Contract call reverted: 0xabc (gas used: 1)"),
+            None
+        );
+        let e = execution_reverted(Some("Contract call reverted: 0x08c379a0 (gas used: 1)"));
+        assert_eq!(e.data, Some(serde_json::Value::String("0x08c379a0".into())));
+        assert!(execution_reverted(None).data.is_none());
     }
 }
 

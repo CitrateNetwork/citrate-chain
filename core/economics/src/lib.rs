@@ -22,11 +22,26 @@ pub mod generated;
 pub mod genesis;
 pub mod governance;
 pub mod institutional;
+pub mod nonce_floor;
 pub mod r1006;
 pub mod r1007;
 pub mod revenue_sharing;
 pub mod rewards;
 pub mod slashing;
+pub mod tok1b;
+/// TOK1B ECON-S1 E1-1: the one time-based emission rule (TOK1B genesis only).
+pub mod tok1b_emission;
+/// TOK1B ECON-S1 E1-4: the 60/40 split and beta tier accounting (TOK1B genesis only).
+pub mod tok1b_split;
+/// TOK1B GenesisCheck over every block-0 state write: funded-address classes, code pins, the
+/// GenesisCheck result gate (owner decision 2026-12-08T15:30Z).
+pub mod tok1b_block0;
+pub mod tok1b_inputs;
+/// TOK1B GenesisCheck PQ-HOLDERS and the per-genesis tables (B22).
+pub mod tok1b_pq;
+/// TOK1B GenesisCheck: the builder re-verifies every block-0 validator's ML-DSA-65 proof of
+/// possession from the ceremony book.
+pub mod tok1b_validators;
 pub mod token;
 pub mod unified_economics;
 
@@ -72,11 +87,14 @@ pub const TOKEN_SYMBOL: &str = "SALT";
 /// Native token name
 pub const TOKEN_NAME: &str = "Citrate";
 
-/// Total supply cap: 1 trillion SALT (reroll 2026-09: scaled 1000× from the
-/// former 1B cap, with the testnet_beta genesis distribution scaled in step).
-/// This is the single source of truth — `TokenConfig::default` and
-/// `GenesisConfig::validate` derive the wei cap from it.
-pub const TOTAL_SUPPLY: u128 = 1_000_000_000_000;
+/// Total supply cap: 1 billion SALT, the TOK1B genesis (supply.max_supply_salt in
+/// economics/salt-economics.toml, generated as [`generated::SUPPLY_MAX_SUPPLY_SALT`]; the
+/// const assertion below fails the build on any drift). `TokenConfig::default` and
+/// `GenesisConfig::validate` derive the wei cap from it. The 1T SALT profiles of the
+/// r1005..r1007 testnets are refused by a build with this cap
+/// ([`genesis::retired_profile`]).
+pub const TOTAL_SUPPLY: u128 = 1_000_000_000;
+const _: () = assert!(TOTAL_SUPPLY == generated::SUPPLY_MAX_SUPPLY_SALT);
 
 /// 10^DECIMALS: wei per SALT.
 #[cfg_attr(

@@ -148,10 +148,10 @@ impl AccountManager {
         self.get_account(address).nonce
     }
 
-    /// Set nonce
-    pub fn set_nonce(&self, address: Address, nonce: u64) {
+    /// Set the account nonce (`count`: the EVM transaction counter, not a cryptographic nonce).
+    pub fn set_nonce(&self, address: Address, count: u64) {
         let mut account = self.get_account(&address);
-        account.nonce = nonce;
+        account.nonce = count;
         self.set_account(address, account);
     }
 

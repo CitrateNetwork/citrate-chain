@@ -13,6 +13,7 @@ pub mod lora;
 pub mod memory_anchor;
 pub mod mldsa65;
 pub mod q16;
+pub mod stark_verify;
 pub mod tensor_format;
 pub mod verify;
 pub mod x402;
@@ -111,6 +112,9 @@ pub fn execute_pure_at(
     if !addr_bytes[..18].iter().all(|&b| b == 0) {
         return Err(anyhow::anyhow!("Not a Citrate pure precompile address"));
     }
+    if retired_on_this_genesis(addr_bytes) {
+        return Err(retired_error(addr_bytes));
+    }
     let family = addr_bytes[18];
     let selector = addr_bytes[19];
 
@@ -191,8 +195,9 @@ pub const AGENT_FORK_PRECOMPILE_ADDRESSES: [[u8; 20]; 4] = [
 /// before (an empty account, or a reserved always-failing address once
 /// `pba_hardening_height` is active). Every address here MUST route in
 /// [`execute_pq`] and lie inside the reserved ranges (`pq_table_routes`).
-pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 1] = [
-    mldsa65::MLDSA65_VERIFY, // 0x0123
+pub const PQ_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+    mldsa65::MLDSA65_VERIFY,    // 0x0123
+    stark_verify::STARK_VERIFY, // 0x0131 (B21: hash-based STARK verify, same gate)
 ];
 
 /// Whether the post-quantum precompiles are live on this node: exactly the
@@ -202,11 +207,39 @@ pub fn pq_precompiles_active() -> bool {
     citrate_consensus::tok1b_hardening::active()
 }
 
+/// B21 (ADR_BN254_DEPRECATION G4/G5, owner-approved 2026-12-07): the pairing-curve proof
+/// verifiers retired on a TOK1B genesis, from block 0: 0x0108 (Halo2-KZG inference proofs) and
+/// 0x0130 (Nova/HyperKZG CommD fold). On a TOK1B genesis ([`pq_precompiles_active`]) the REVM
+/// bridge registers them as reserved, always-failing addresses whatever the build features
+/// (`halo2-verifier`, `commd-fold-verify`), so no TOK1B node can accept a pairing proof and two
+/// builds cannot disagree about them. Every other genesis (r1007 replay included) is unchanged.
+/// 0x0131 (STARK verify) replaces both.
+pub const TOK1B_RETIRED_PRECOMPILE_ADDRESSES: [[u8; 20]; 2] = [
+    verify::addresses::INFERENCE_PROOF_VERIFY, // 0x0108
+    commd_fold_verify::FOLD_COMMD_VERIFY,      // 0x0130
+];
+
+/// Whether `address` is retired on this node's genesis ([`TOK1B_RETIRED_PRECOMPILE_ADDRESSES`]
+/// on a TOK1B genesis).
+pub fn retired_on_this_genesis(address: &[u8; 20]) -> bool {
+    pq_precompiles_active() && TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(address)
+}
+
+/// The error a retired precompile returns (the call fails the frame, like a reserved address).
+fn retired_error(address: &[u8; 20]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "0x{}: pairing-curve verifier retired on the TOK1B genesis (B21)",
+        hex::encode(&address[18..])
+    )
+}
+
 /// Route a post-quantum precompile address. Pure and stateless; the REVM
 /// bridge calls it only when [`pq_precompiles_active`].
 pub fn execute_pq(address: &Address, input: &[u8], gas_limit: u64) -> Result<PrecompileResult> {
     if *address.as_bytes() == mldsa65::MLDSA65_VERIFY {
         mldsa65::execute(input, gas_limit)
+    } else if *address.as_bytes() == stark_verify::STARK_VERIFY {
+        stark_verify::execute(input, gas_limit)
     } else {
         Err(anyhow::anyhow!("Not a post-quantum precompile address"))
     }
@@ -358,6 +391,13 @@ impl PrecompileExecutor {
             ));
         }
 
+        // B21: 0x0131 STARK verify, live only on a TOK1B genesis (same gate as the
+        // REVM bridge, `PQ_PRECOMPILE_ADDRESSES`). Other 0x013x selectors are not
+        // routed by this executor.
+        if *address.as_bytes() == stark_verify::STARK_VERIFY && pq_precompiles_active() {
+            return stark_verify::execute(input, gas_limit);
+        }
+
         // Learning precompiles (0x0110–0x011F; canonical byte 18 = 1,
         // selector 0x10–0x1F) — RM-FL-1+
         // 0x0110 — Belnap aggregation (RM-FL-1)
@@ -392,6 +432,9 @@ impl PrecompileExecutor {
             // continue to route to the existing `inference` precompile
             // that requires the runtime.
             let selector = addr_bytes[19];
+            if retired_on_this_genesis(addr_bytes) {
+                return Err(retired_error(addr_bytes));
+            }
             if (0x07..=0x09).contains(&selector) {
                 return verify::execute(address, input, gas_limit);
             }
@@ -2028,6 +2071,25 @@ mod tests {
         assert!(e
             .to_string()
             .contains("Unknown crypto precompile selector 0x23"));
+    }
+
+    /// B21: off a TOK1B genesis the Rust-side executor does not route 0x0131 and the
+    /// pure bridge does not carry it; the predicate itself is total.
+    #[test]
+    fn executor_refuses_stark_verify_off_tok1b() {
+        let mut executor = PrecompileExecutor::new();
+        let a = Address(stark_verify::STARK_VERIFY);
+        assert!(executor.execute(&a, &[0u8; 8], 10_000_000).is_err());
+        assert!(execute_pure(&a, &[0u8; 8], 10_000_000).is_err());
+        assert!(!PURE_PRECOMPILE_ADDRESSES.contains(&stark_verify::STARK_VERIFY));
+        assert!(!stark_verify::verify(&[]));
+        assert!(!stark_verify::verify(&[0u8; 4096]));
+        assert_eq!(
+            stark_verify::gas_for_len(0),
+            stark_verify::STARK_VERIFY_BASE_GAS
+        );
+        assert_eq!(stark_verify::gas_for_len(1000), 351_000);
+        assert_eq!(stark_verify::gas_for_len(usize::MAX), u64::MAX);
     }
 
     /// The inference family needs the hosted runtime and must NOT be

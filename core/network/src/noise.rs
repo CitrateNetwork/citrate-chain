@@ -1,18 +1,125 @@
 // citrate/core/network/src/noise.rs
 //
-// Noise_XX_25519_ChaChaPoly_SHA256 handshake for authenticated peer transport.
+// Noise handshakes for authenticated peer transport.
+//
+// Classical (every genesis except TOK1B): Noise_XX_25519_ChaChaPoly_SHA256.
 // After the 3-message handshake, all subsequent traffic is encrypted with
 // ChaCha20-Poly1305 using session keys derived from X25519 ECDH.
+//
+// Hybrid (a TOK1B genesis, `citrate_consensus::tok1b_hardening::active()`):
+// Noise_XXpsk3_25519_ChaChaPoly_SHA256 whose pre-shared key is an X-Wing
+// (ML-KEM-768 + X25519, citrate-pqc `kem`) shared secret established inside
+// the handshake itself:
+//
+//   prologue  "citrate-p2p-hybrid/v1" || network id (u32 LE) || genesis hash
+//   -> e                 payload "CPQ1" || initiator's ephemeral X-Wing key (1216 B)
+//                        (in a psk pattern `e` is mixed into the key, so this
+//                        payload carries an AEAD tag; its key is derived from
+//                        public values only, so the payload is public)
+//   <- e, ee, s, es      payload X-Wing ciphertext to that key (1120 B, encrypted)
+//      both sides: psk = X-Wing shared secret
+//   -> s, se, psk        payload empty
+//
+// The transport keys come out of a chaining key that absorbed every X25519 DH
+// output AND the X-Wing secret, so a recorded session stays confidential while
+// either ML-KEM-768 or X25519 holds. The X-Wing key pair is fresh per
+// connection (forward secret). A classical-only peer cannot complete the hybrid
+// handshake in either direction, and there is no switch that turns it off on a
+// TOK1B genesis.
 
 use crate::NetworkError;
+use citrate_pqc::kem;
 use parking_lot::Mutex;
-use snow::{Builder, TransportState};
+use snow::{Builder, HandshakeState, TransportState};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 use zeroize::Zeroizing;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+/// The hybrid pattern: XX with the pre-shared key mixed in at the end of message 3.
+const HYBRID_NOISE_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
+/// Where the X-Wing secret goes in the hybrid pattern (the `psk3` modifier).
+const HYBRID_PSK_LOCATION: usize = 3;
+/// Domain tag at the start of the hybrid prologue.
+pub const HYBRID_PROLOGUE_TAG: &[u8] = b"citrate-p2p-hybrid/v1";
+/// Length of the hybrid prologue: tag || network id (u32) || genesis hash.
+const HYBRID_PROLOGUE_LEN: usize = HYBRID_PROLOGUE_TAG.len() + 4 + 32;
+/// Tag at the start of the hybrid message-1 payload.
+pub const HYBRID_M1_TAG: &[u8; 4] = b"CPQ1";
+/// Exact length of the hybrid message-1 payload: tag || X-Wing public key.
+pub const HYBRID_M1_PAYLOAD_LEN: usize = HYBRID_M1_TAG.len() + kem::PUBLIC_KEY_LEN;
+/// Exact length of the hybrid message-2 payload: the X-Wing ciphertext.
+pub const HYBRID_M2_PAYLOAD_LEN: usize = kem::CIPHERTEXT_LEN;
+
+/// Which handshake a transport runs. Chosen once per transport from the
+/// genesis ([`HandshakeMode::for_genesis`]); a node never picks it by flag.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HandshakeMode {
+    /// `Noise_XX_25519_ChaChaPoly_SHA256` (every genesis except TOK1B).
+    Classical,
+    /// `Noise_XXpsk3_25519_ChaChaPoly_SHA256` with an X-Wing PSK, bound to the
+    /// network by its prologue (TOK1B). Built only by [`HandshakeMode::hybrid`].
+    Hybrid(HybridPrologue),
+}
+
+/// The hybrid prologue: `"citrate-p2p-hybrid/v1" || network id (u32 LE) ||
+/// genesis hash`. Private, so a hybrid mode always binds a network.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HybridPrologue(Vec<u8>);
+
+impl HybridPrologue {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HandshakeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Classical => f.write_str("Classical"),
+            Self::Hybrid(_) => f.write_str("Hybrid(X-Wing psk3)"),
+        }
+    }
+}
+
+impl HandshakeMode {
+    /// The hybrid mode for the network `(network_id, genesis_hash)`.
+    pub fn hybrid(network_id: u32, genesis_hash: &[u8; 32]) -> Self {
+        let mut prologue = Vec::with_capacity(HYBRID_PROLOGUE_LEN);
+        prologue.extend_from_slice(HYBRID_PROLOGUE_TAG);
+        prologue.extend_from_slice(&network_id.to_le_bytes());
+        prologue.extend_from_slice(genesis_hash);
+        Self::Hybrid(HybridPrologue(prologue))
+    }
+
+    /// The mode the genesis requires: hybrid on a TOK1B genesis, classical
+    /// everywhere else. Hybrid when EITHER the process flag
+    /// (`tok1b_hardening::active()`, published at start-up before the
+    /// transport is built) OR the compiled table says this (network, genesis)
+    /// is TOK1B, so a disagreement can only make the transport stricter.
+    pub fn for_genesis(network_id: u32, genesis_hash: &[u8; 32]) -> Self {
+        let tok1b = citrate_consensus::tok1b_hardening::active()
+            || citrate_consensus::tok1b_hardening::is_tok1b_genesis(
+                u64::from(network_id),
+                Some(genesis_hash),
+            );
+        Self::select(tok1b, network_id, genesis_hash)
+    }
+
+    /// [`Self::for_genesis`] with the TOK1B flag given by the caller.
+    pub fn select(tok1b: bool, network_id: u32, genesis_hash: &[u8; 32]) -> Self {
+        if tok1b {
+            Self::hybrid(network_id, genesis_hash)
+        } else {
+            Self::Classical
+        }
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        matches!(self, Self::Hybrid(_))
+    }
+}
 const MAX_NOISE_MSG_LEN: usize = 65535;
 /// ChaCha20-Poly1305 authentication tag Noise appends to every message.
 const NOISE_TAG_LEN: usize = 16;
@@ -98,6 +205,11 @@ impl NoiseKeypair {
 pub struct NoiseSession {
     transport: Arc<Mutex<TransportState>>,
     remote_static: Vec<u8>,
+    /// The final Noise handshake hash `h` (channel binding for signatures that
+    /// must be tied to this session).
+    handshake_hash: Vec<u8>,
+    /// Whether the session keys absorbed the X-Wing secret.
+    hybrid: bool,
 }
 
 impl NoiseSession {
@@ -128,6 +240,18 @@ impl NoiseSession {
         &self.remote_static
     }
 
+    /// The Noise handshake hash of this session (32 bytes, SHA-256). Both
+    /// ends hold the same value; it commits to the whole transcript, the
+    /// prologue and, in hybrid mode, the X-Wing key and ciphertext.
+    pub fn handshake_hash(&self) -> &[u8] {
+        &self.handshake_hash
+    }
+
+    /// Whether this session ran the hybrid (X-Wing psk3) handshake.
+    pub fn is_hybrid(&self) -> bool {
+        self.hybrid
+    }
+
     /// Derive the expected PeerId from the remote peer's Noise static key.
     ///
     /// WP-H.1: Used after Noise handshake to verify the claimed peer_id in
@@ -138,114 +262,243 @@ impl NoiseSession {
     }
 }
 
-/// Perform Noise_XX handshake as **initiator** (outbound connection).
+/// Perform the classical Noise_XX handshake as **initiator** (outbound connection).
+/// Test-only: transports call [`handshake_initiator_with`] with their mode, so
+/// nothing outside this crate can pick the classical handshake by name.
 ///
 /// Message flow:
 ///   → e          (initiator sends ephemeral key)
 ///   ← e, ee, s, es  (responder replies with ephemeral + static)
 ///   → s, se      (initiator reveals static key)
-pub async fn handshake_initiator<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+#[cfg(test)]
+pub(crate) async fn handshake_initiator<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     keypair: &NoiseKeypair,
 ) -> Result<NoiseSession, NetworkError> {
-    let mut hs = Builder::new(
-        NOISE_PATTERN
+    handshake_initiator_with(stream, keypair, &HandshakeMode::Classical).await
+}
+
+/// Perform the classical Noise_XX handshake as **responder** (inbound connection).
+/// Test-only, as [`handshake_initiator`].
+#[cfg(test)]
+pub(crate) async fn handshake_responder<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    keypair: &NoiseKeypair,
+) -> Result<NoiseSession, NetworkError> {
+    handshake_responder_with(stream, keypair, &HandshakeMode::Classical).await
+}
+
+fn transport_err(what: &str, e: impl std::fmt::Display) -> NetworkError {
+    NetworkError::TransportError(format!("{what}: {e}"))
+}
+
+fn build_handshake(
+    keypair: &NoiseKeypair,
+    mode: &HandshakeMode,
+    initiator: bool,
+) -> Result<HandshakeState, NetworkError> {
+    let (pattern, prologue): (&str, &[u8]) = match mode {
+        HandshakeMode::Classical => (NOISE_PATTERN, &[]),
+        HandshakeMode::Hybrid(prologue) => (HYBRID_NOISE_PATTERN, prologue.as_bytes()),
+    };
+    let builder = Builder::new(
+        pattern
             .parse()
-            .map_err(|e| NetworkError::TransportError(format!("noise pattern: {}", e)))?,
+            .map_err(|e| transport_err("noise pattern", e))?,
     )
-    .local_private_key(&keypair.private)
-    .build_initiator()
-    .map_err(|e| NetworkError::TransportError(format!("noise init: {}", e)))?;
+    .local_private_key(&keypair.private);
+    // An empty prologue is the classical handshake exactly as before.
+    let builder = if prologue.is_empty() {
+        builder
+    } else {
+        builder.prologue(prologue)
+    };
+    if initiator {
+        builder.build_initiator()
+    } else {
+        builder.build_responder()
+    }
+    .map_err(|e| transport_err("noise init", e))
+}
 
-    let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
-
-    // → e
-    let len = hs
-        .write_message(&[], &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg1: {}", e)))?;
-    send_frame(stream, buf.get(..len).unwrap_or_default()).await?;
-
-    // ← e, ee, s, es
-    let msg2 = recv_frame(stream).await?;
-    hs.read_message(&msg2, &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg2: {}", e)))?;
-
-    // → s, se
-    let len = hs
-        .write_message(&[], &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg3: {}", e)))?;
-    send_frame(stream, buf.get(..len).unwrap_or_default()).await?;
-
+fn into_session(hs: HandshakeState, hybrid: bool) -> Result<NoiseSession, NetworkError> {
     let remote_static = hs
         .get_remote_static()
         .ok_or_else(|| NetworkError::TransportError("no remote static key".into()))?
         .to_vec();
-
+    let handshake_hash = hs.get_handshake_hash().to_vec();
     let transport = hs
         .into_transport_mode()
-        .map_err(|e| NetworkError::TransportError(format!("noise transport: {}", e)))?;
-
-    debug!(
-        "Noise initiator handshake complete (remote={})",
-        hex::encode(remote_static.get(..8).unwrap_or(&remote_static))
-    );
-
+        .map_err(|e| transport_err("noise transport", e))?;
     Ok(NoiseSession {
         transport: Arc::new(Mutex::new(transport)),
         remote_static,
+        handshake_hash,
+        hybrid,
     })
 }
 
-/// Perform Noise_XX handshake as **responder** (inbound connection).
-pub async fn handshake_responder<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+/// Parse the hybrid message-1 payload: exactly `"CPQ1" || X-Wing public key`.
+/// Anything else (a classical initiator sends no payload) is refused.
+pub fn parse_hybrid_m1_payload(payload: &[u8]) -> Result<kem::HybridPublicKey, NetworkError> {
+    if payload.len() != HYBRID_M1_PAYLOAD_LEN {
+        return Err(NetworkError::ProtocolError(format!(
+            "hybrid handshake required: message 1 carries {} payload bytes, expected {} \
+             (classical-only peers are refused on this network)",
+            payload.len(),
+            HYBRID_M1_PAYLOAD_LEN
+        )));
+    }
+    let (tag, key) = payload.split_at(HYBRID_M1_TAG.len());
+    if tag != HYBRID_M1_TAG {
+        return Err(NetworkError::ProtocolError(
+            "hybrid handshake required: message 1 tag is not CPQ1".into(),
+        ));
+    }
+    kem::HybridPublicKey::from_bytes(key).map_err(|e| transport_err("hybrid message 1 key", e))
+}
+
+/// Parse the hybrid message-2 payload: exactly one X-Wing ciphertext.
+pub fn parse_hybrid_m2_payload(payload: &[u8]) -> Result<kem::KemCiphertext, NetworkError> {
+    if payload.len() != HYBRID_M2_PAYLOAD_LEN {
+        return Err(NetworkError::ProtocolError(format!(
+            "hybrid handshake: message 2 carries {} payload bytes, expected {}",
+            payload.len(),
+            HYBRID_M2_PAYLOAD_LEN
+        )));
+    }
+    kem::KemCiphertext::from_bytes(payload).map_err(|e| transport_err("hybrid message 2", e))
+}
+
+/// Perform the Noise handshake selected by `mode` as **initiator**.
+pub async fn handshake_initiator_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     keypair: &NoiseKeypair,
+    mode: &HandshakeMode,
 ) -> Result<NoiseSession, NetworkError> {
-    let mut hs = Builder::new(
-        NOISE_PATTERN
-            .parse()
-            .map_err(|e| NetworkError::TransportError(format!("noise pattern: {}", e)))?,
-    )
-    .local_private_key(&keypair.private)
-    .build_responder()
-    .map_err(|e| NetworkError::TransportError(format!("noise init: {}", e)))?;
+    let hybrid = mode.is_hybrid();
+    let mut hs = build_handshake(keypair, mode, true)?;
+    let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG_LEN]);
 
-    let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+    // Hybrid: a fresh X-Wing key pair for this connection only. The secret key
+    // is ZeroizeOnDrop and is dropped when this function returns.
+    let kem_pair = if hybrid {
+        Some(
+            kem::try_generate(&mut rand::rngs::OsRng)
+                .map_err(|e| transport_err("hybrid kem keygen", e))?,
+        )
+    } else {
+        None
+    };
+    let m1_payload = match &kem_pair {
+        Some((_, pk)) => {
+            let mut p = Vec::with_capacity(HYBRID_M1_PAYLOAD_LEN);
+            p.extend_from_slice(HYBRID_M1_TAG);
+            p.extend_from_slice(pk.as_bytes());
+            p
+        }
+        None => Vec::new(),
+    };
 
-    // ← e
-    let msg1 = recv_frame(stream).await?;
-    hs.read_message(&msg1, &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg1: {}", e)))?;
-
-    // → e, ee, s, es
+    // → e  (hybrid: payload "CPQ1" || X-Wing public key)
     let len = hs
-        .write_message(&[], &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg2: {}", e)))?;
+        .write_message(&m1_payload, &mut buf)
+        .map_err(|e| transport_err("noise msg1", e))?;
     send_frame(stream, buf.get(..len).unwrap_or_default()).await?;
 
-    // ← s, se
-    let msg3 = recv_frame(stream).await?;
-    hs.read_message(&msg3, &mut buf)
-        .map_err(|e| NetworkError::TransportError(format!("noise msg3: {}", e)))?;
+    // ← e, ee, s, es  (hybrid: payload X-Wing ciphertext)
+    let msg2 = recv_frame(stream).await?;
+    let n = hs
+        .read_message(&msg2, &mut buf)
+        .map_err(|e| transport_err("noise msg2", e))?;
+    let m2_payload = buf.get(..n).unwrap_or_default();
+    // Classical: unchanged (the message-2 payload is ignored, as before).
+    // Hybrid: the X-Wing secret key is consumed here and wiped (ZeroizeOnDrop)
+    // at the end of this block, before message 3 is sent.
+    if let Some((sk, _pk)) = kem_pair {
+        let ct = parse_hybrid_m2_payload(m2_payload)?;
+        let ss = kem::decapsulate(&sk, &ct).map_err(|e| transport_err("hybrid kem", e))?;
+        hs.set_psk(HYBRID_PSK_LOCATION, ss.as_bytes())
+            .map_err(|e| transport_err("hybrid psk", e))?;
+    }
 
-    let remote_static = hs
-        .get_remote_static()
-        .ok_or_else(|| NetworkError::TransportError("no remote static key".into()))?
-        .to_vec();
+    // → s, se (, psk)
+    let len = hs
+        .write_message(&[], &mut buf)
+        .map_err(|e| transport_err("noise msg3", e))?;
+    send_frame(stream, buf.get(..len).unwrap_or_default()).await?;
 
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| NetworkError::TransportError(format!("noise transport: {}", e)))?;
-
+    let session = into_session(hs, hybrid)?;
     debug!(
-        "Noise responder handshake complete (remote={})",
-        hex::encode(remote_static.get(..8).unwrap_or(&remote_static))
+        "Noise initiator handshake complete (mode={:?}, remote={})",
+        mode,
+        hex::encode(
+            session
+                .remote_static
+                .get(..8)
+                .unwrap_or(&session.remote_static)
+        )
     );
+    Ok(session)
+}
 
-    Ok(NoiseSession {
-        transport: Arc::new(Mutex::new(transport)),
-        remote_static,
-    })
+/// Perform the Noise handshake selected by `mode` as **responder**.
+pub async fn handshake_responder_with<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    keypair: &NoiseKeypair,
+    mode: &HandshakeMode,
+) -> Result<NoiseSession, NetworkError> {
+    let hybrid = mode.is_hybrid();
+    let mut hs = build_handshake(keypair, mode, false)?;
+    let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG_LEN]);
+
+    // ← e  (hybrid: payload "CPQ1" || X-Wing public key, required)
+    let msg1 = recv_frame(stream).await?;
+    let n = hs
+        .read_message(&msg1, &mut buf)
+        .map_err(|e| transport_err("noise msg1", e))?;
+    let m1_payload = buf.get(..n).unwrap_or_default();
+    let m2_payload = if hybrid {
+        let pk = parse_hybrid_m1_payload(m1_payload)?;
+        let (ct, ss) = kem::encapsulate(&pk, &mut rand::rngs::OsRng)
+            .map_err(|e| transport_err("hybrid kem", e))?;
+        hs.set_psk(HYBRID_PSK_LOCATION, ss.as_bytes())
+            .map_err(|e| transport_err("hybrid psk", e))?;
+        ct.as_bytes().to_vec()
+    } else {
+        // Classical: unchanged (the message-1 payload is ignored, as before).
+        Vec::new()
+    };
+
+    // → e, ee, s, es  (hybrid: payload X-Wing ciphertext)
+    let len = hs
+        .write_message(&m2_payload, &mut buf)
+        .map_err(|e| transport_err("noise msg2", e))?;
+    send_frame(stream, buf.get(..len).unwrap_or_default()).await?;
+
+    // ← s, se (, psk)
+    let msg3 = recv_frame(stream).await?;
+    let n = hs
+        .read_message(&msg3, &mut buf)
+        .map_err(|e| transport_err("noise msg3", e))?;
+    if hybrid && n != 0 {
+        return Err(NetworkError::ProtocolError(
+            "hybrid handshake: unexpected message 3 payload".into(),
+        ));
+    }
+
+    let session = into_session(hs, hybrid)?;
+    debug!(
+        "Noise responder handshake complete (mode={:?}, remote={})",
+        mode,
+        hex::encode(
+            session
+                .remote_static
+                .get(..8)
+                .unwrap_or(&session.remote_static)
+        )
+    );
+    Ok(session)
 }
 
 // ---------------------------------------------------------------------------
@@ -416,5 +669,299 @@ mod tests {
             *byte ^= 0xff;
         }
         assert!(server_session.decrypt(&tampered).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Hybrid (TOK1B) handshake: Noise_XXpsk3 with an X-Wing PSK.
+    // -----------------------------------------------------------------------
+
+    const NET: u32 = 40204;
+    const GENESIS: [u8; 32] = [0x42; 32];
+
+    fn copy_kp(kp: &NoiseKeypair) -> NoiseKeypair {
+        NoiseKeypair::from_bytes(&kp.to_bytes()).expect("roundtrip keypair bytes")
+    }
+
+    type HsResult = Result<NoiseSession, NetworkError>;
+
+    /// Run initiator (`mode_i`) against responder (`mode_r`) over a duplex pair.
+    async fn run_modes(mode_i: HandshakeMode, mode_r: HandshakeMode) -> (HsResult, HsResult) {
+        let ikp = NoiseKeypair::generate().expect("keygen");
+        let rkp = NoiseKeypair::generate().expect("keygen");
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let r = handshake_responder_with(&mut b, &rkp, &mode_r).await;
+            drop(b);
+            r
+        });
+        let client = handshake_initiator_with(&mut a, &ikp, &mode_i).await;
+        drop(a);
+        let server = server.await.expect("server task");
+        (client, server)
+    }
+
+    #[test]
+    fn mode_select_is_hybrid_only_on_tok1b() {
+        assert_eq!(
+            HandshakeMode::select(false, NET, &GENESIS),
+            HandshakeMode::Classical
+        );
+        let HandshakeMode::Hybrid(prologue) = HandshakeMode::select(true, NET, &GENESIS) else {
+            panic!("TOK1B must select the hybrid handshake");
+        };
+        let prologue = prologue.as_bytes().to_vec();
+        let mut expected = HYBRID_PROLOGUE_TAG.to_vec();
+        expected.extend_from_slice(&NET.to_le_bytes());
+        expected.extend_from_slice(&GENESIS);
+        assert_eq!(prologue, expected);
+        // The process default (no TOK1B genesis published) is classical.
+        assert!(!citrate_consensus::tok1b_hardening::active());
+        assert_eq!(
+            HandshakeMode::for_genesis(NET, &GENESIS),
+            HandshakeMode::Classical
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_handshake_completes_and_both_ends_agree() {
+        let m = HandshakeMode::hybrid(NET, &GENESIS);
+        let (c, s) = run_modes(m.clone(), m).await;
+        let c = c.expect("hybrid initiator");
+        let s = s.expect("hybrid responder");
+        assert!(c.is_hybrid() && s.is_hybrid());
+        assert_eq!(c.handshake_hash(), s.handshake_hash());
+        assert_eq!(c.handshake_hash().len(), 32);
+        let ct = c.encrypt(b"pq hello").expect("encrypt");
+        assert_eq!(s.decrypt(&ct).expect("decrypt"), b"pq hello");
+        let ct = s.encrypt(b"pq reply").expect("encrypt");
+        assert_eq!(c.decrypt(&ct).expect("decrypt"), b"pq reply");
+    }
+
+    #[tokio::test]
+    async fn classical_handshake_still_completes_and_is_not_hybrid() {
+        let (c, s) = run_modes(HandshakeMode::Classical, HandshakeMode::Classical).await;
+        let (c, s) = (c.expect("initiator"), s.expect("responder"));
+        assert!(!c.is_hybrid() && !s.is_hybrid());
+        assert_eq!(c.handshake_hash(), s.handshake_hash());
+    }
+
+    #[tokio::test]
+    async fn hybrid_responder_refuses_a_classical_initiator() {
+        let (c, s) = run_modes(
+            HandshakeMode::Classical,
+            HandshakeMode::hybrid(NET, &GENESIS),
+        )
+        .await;
+        // A classical message 1 has no AEAD tag where the psk pattern expects
+        // one (or, with a payload, no CPQ1 key): refused before any reply.
+        assert!(s.is_err(), "hybrid responder must refuse a classical peer");
+        assert!(c.is_err(), "the classical initiator must not get a session");
+    }
+
+    #[tokio::test]
+    async fn hybrid_initiator_refuses_a_classical_responder() {
+        let (c, s) = run_modes(
+            HandshakeMode::hybrid(NET, &GENESIS),
+            HandshakeMode::Classical,
+        )
+        .await;
+        assert!(
+            c.is_err(),
+            "hybrid initiator must not accept a classical responder"
+        );
+        assert!(s.is_err(), "the classical responder must not get a session");
+    }
+
+    #[tokio::test]
+    async fn hybrid_peers_on_another_genesis_or_network_cannot_connect() {
+        let (c, s) = run_modes(
+            HandshakeMode::hybrid(NET, &GENESIS),
+            HandshakeMode::hybrid(NET, &[0x43; 32]),
+        )
+        .await;
+        assert!(c.is_err() && s.is_err(), "prologue binds the genesis");
+        let (c, s) = run_modes(
+            HandshakeMode::hybrid(NET, &GENESIS),
+            HandshakeMode::hybrid(NET + 1, &GENESIS),
+        )
+        .await;
+        assert!(c.is_err() && s.is_err(), "prologue binds the network id");
+    }
+
+    /// The X-Wing secret is load-bearing: a responder that runs the hybrid
+    /// pattern correctly but mixes a different PSK cannot read message 3,
+    /// so no session exists whose keys skip the post-quantum secret.
+    #[tokio::test]
+    async fn transport_keys_absorb_the_kem_secret() {
+        let mode = HandshakeMode::hybrid(NET, &GENESIS);
+        let ikp = NoiseKeypair::generate().expect("keygen");
+        let rkp = NoiseKeypair::generate().expect("keygen");
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        let mode_r = mode.clone();
+        let server = tokio::spawn(async move {
+            let mut hs = build_handshake(&rkp, &mode_r, false).expect("build");
+            let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+            let m1 = recv_frame(&mut b).await.expect("m1");
+            let n = hs.read_message(&m1, &mut buf).expect("read m1");
+            let pk = parse_hybrid_m1_payload(buf.get(..n).expect("m1 payload")).expect("pk");
+            let (ct, _honest_ss) =
+                kem::encapsulate(&pk, &mut rand::rngs::OsRng).expect("encapsulate");
+            // Wrong PSK: everything else about the transcript is honest.
+            hs.set_psk(HYBRID_PSK_LOCATION, &[0u8; 32]).expect("psk");
+            let len = hs.write_message(ct.as_bytes(), &mut buf).expect("m2");
+            send_frame(&mut b, buf.get(..len).expect("m2 bytes"))
+                .await
+                .expect("send m2");
+            let m3 = recv_frame(&mut b).await.expect("m3");
+            hs.read_message(&m3, &mut buf).is_ok()
+        });
+        let client = handshake_initiator_with(&mut a, &ikp, &mode).await;
+        assert!(client.is_ok(), "initiator finishes message 3 on its side");
+        assert!(
+            !server.await.expect("server task"),
+            "message 3 must not decrypt under a PSK other than the X-Wing secret"
+        );
+    }
+
+    /// Relay the three handshake frames between the two ends, letting
+    /// `tamper(index, frame)` change any of them; returns the frame lengths.
+    async fn run_relayed(tamper: fn(usize, &mut Vec<u8>)) -> (HsResult, HsResult, Vec<usize>) {
+        let mode = HandshakeMode::hybrid(NET, &GENESIS);
+        let ikp = NoiseKeypair::generate().expect("keygen");
+        let rkp = NoiseKeypair::generate().expect("keygen");
+        let (mut ia, mut ib) = tokio::io::duplex(1 << 16);
+        let (mut ra, mut rb) = tokio::io::duplex(1 << 16);
+        let mode_r = mode.clone();
+        let server = tokio::spawn(async move {
+            let r = handshake_responder_with(&mut rb, &rkp, &mode_r).await;
+            drop(rb);
+            r
+        });
+        let relay = tokio::spawn(async move {
+            let mut lens = Vec::new();
+            for i in 0..3usize {
+                let (from, to) = if i == 1 {
+                    (&mut ra, &mut ib)
+                } else {
+                    (&mut ib, &mut ra)
+                };
+                let Ok(mut f) = recv_frame(from).await else {
+                    break;
+                };
+                lens.push(f.len());
+                tamper(i, &mut f);
+                if send_frame(to, &f).await.is_err() {
+                    break;
+                }
+            }
+            lens
+        });
+        let client = handshake_initiator_with(&mut ia, &copy_kp(&ikp), &mode).await;
+        drop(ia);
+        let server = server.await.expect("server task");
+        let lens = relay.await.expect("relay task");
+        (client, server, lens)
+    }
+
+    #[tokio::test]
+    async fn hybrid_message_sizes_are_as_specified() {
+        let (c, s, lens) = run_relayed(|_, _| {}).await;
+        assert!(c.is_ok() && s.is_ok());
+        // m1 = e (32) + ("CPQ1" + X-Wing pk) + tag (16, psk mode keys on e);
+        // m2 = e (32) + s (32 + 16) + ct + tag (16); m3 = s (32 + 16) + tag (16).
+        assert_eq!(
+            lens,
+            vec![
+                32 + HYBRID_M1_PAYLOAD_LEN + 16,
+                32 + 48 + HYBRID_M2_PAYLOAD_LEN + 16,
+                64
+            ]
+        );
+        assert_eq!(lens, vec![1268, 1216, 64]);
+    }
+
+    #[tokio::test]
+    async fn tampering_with_any_hybrid_handshake_message_fails() {
+        // m1 X25519 part of the X-Wing key (still a valid key; changes h and ss).
+        let cases: [fn(usize, &mut Vec<u8>); 5] = [
+            |i, f| {
+                if i == 0 {
+                    if let Some(b) = f.last_mut() {
+                        *b ^= 1;
+                    }
+                }
+            },
+            // m1 tag
+            |i, f| {
+                if i == 0 {
+                    if let Some(b) = f.get_mut(32) {
+                        *b ^= 1;
+                    }
+                }
+            },
+            // m1 ML-KEM part (fails the FIPS 203 key check or changes h)
+            |i, f| {
+                if i == 0 {
+                    if let Some(b) = f.get_mut(40) {
+                        *b ^= 0x80;
+                    }
+                }
+            },
+            // m2 encrypted ciphertext
+            |i, f| {
+                if i == 1 {
+                    if let Some(b) = f.get_mut(200) {
+                        *b ^= 1;
+                    }
+                }
+            },
+            // m3
+            |i, f| {
+                if i == 2 {
+                    if let Some(b) = f.first_mut() {
+                        *b ^= 1;
+                    }
+                }
+            },
+        ];
+        for (k, tamper) in cases.into_iter().enumerate() {
+            let (c, s, _) = run_relayed(tamper).await;
+            assert!(
+                !(c.is_ok() && s.is_ok()),
+                "tamper case {k}: both ends reported a session"
+            );
+            assert!(s.is_err(), "tamper case {k}: responder accepted");
+        }
+    }
+
+    #[test]
+    fn hybrid_payload_parsers_refuse_malformed_input() {
+        let (_sk, pk) = kem::try_generate(&mut rand::rngs::OsRng).expect("kem keygen");
+        let mut good = HYBRID_M1_TAG.to_vec();
+        good.extend_from_slice(pk.as_bytes());
+        assert!(parse_hybrid_m1_payload(&good).is_ok());
+        assert!(
+            parse_hybrid_m1_payload(&[]).is_err(),
+            "classical (empty) payload"
+        );
+        assert!(parse_hybrid_m1_payload(good.get(..good.len() - 1).expect("short")).is_err());
+        let mut long = good.clone();
+        long.push(0);
+        assert!(parse_hybrid_m1_payload(&long).is_err());
+        let mut bad_tag = good.clone();
+        if let Some(b) = bad_tag.first_mut() {
+            *b = b'X';
+        }
+        assert!(parse_hybrid_m1_payload(&bad_tag).is_err());
+        // An ML-KEM key whose coefficients are not reduced mod q fails the
+        // FIPS 203 7.2 check.
+        let mut unreduced = HYBRID_M1_TAG.to_vec();
+        unreduced.extend_from_slice(&[0xff; kem::PUBLIC_KEY_LEN]);
+        assert!(parse_hybrid_m1_payload(&unreduced).is_err());
+
+        assert!(parse_hybrid_m2_payload(&[0u8; HYBRID_M2_PAYLOAD_LEN]).is_ok());
+        assert!(parse_hybrid_m2_payload(&[]).is_err());
+        assert!(parse_hybrid_m2_payload(&[0u8; HYBRID_M2_PAYLOAD_LEN - 1]).is_err());
+        assert!(parse_hybrid_m2_payload(&[0u8; HYBRID_M2_PAYLOAD_LEN + 1]).is_err());
     }
 }

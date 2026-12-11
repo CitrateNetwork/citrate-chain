@@ -50,7 +50,15 @@ const PROFILES: &[&str] = &[
     "mainnet",
     "r1006",
     "r1007",
+    "tok1b",
 ];
+
+/// Profiles in [`PROFILES`] the node has not compiled YET: rendered (as `genesis.<profile>`) only
+/// once the node compiles them, never as `retired=true` before. `tok1b` is compiled by the TOK1B
+/// network cut (the embedded block-0 inputs under `core/economics/assets/tok1b/`, go-day runbook
+/// D1); until then this test renders exactly what it rendered before (no tok1b line), so this
+/// tooling change lands alone and the cut changes only consensus sources and the declaration.
+const NOT_YET_COMPILED: &[&str] = &["tok1b"];
 
 const NODE_GENESIS_SRC: &str = include_str!("../../../node/src/genesis.rs");
 
@@ -89,8 +97,100 @@ fn config_for(profile: &str) -> GenesisConfig {
         "mainnet" => GenesisConfig::mainnet().into_config(profile),
         "r1006" => GenesisConfig::r1006().into_config(profile),
         "r1007" => GenesisConfig::r1007().into_config(profile),
+        "tok1b" => tok1b_compiled_config(),
         other => panic!("profile {other} has no config here; add it to config_for"),
     }
+}
+
+/// The TOK1B network cut's block-0 inputs, read at run time from the crate's
+/// `assets/tok1b/` (the run record the cut commits) and the code-account transfers PASS at
+/// `consensus/`. Only read once the node compiles `tok1b`.
+fn tok1b_asset(name: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// The compiled TOK1B genesis config, rebuilt here independently of the node's code path from
+/// the committed block-0 inputs through the ONE builder (`tok1b::build_genesis`, Ceremony mode):
+/// the allocation, its GenesisCheck PASS, every prior nonce-floor snapshot, the code-account
+/// transfers PASS, and the ceremony inputs read back from block 0 (the top-up trigger floor
+/// bounds are public GovernedParameters storage after the ceremony; the backstop is the owner's
+/// constant).
+fn tok1b_compiled_config() -> GenesisConfig {
+    use citrate_economics::tok1b_block0::{
+        floor_param_base, BOOK_GOVERNED_PARAMETERS, GOVERNED_PARAMS_FLOOR_ID,
+    };
+    use citrate_economics::{nonce_floor::PriorChainSnapshot, tok1b, tok1b_inputs as ti};
+    let alloc = tok1b_asset("assets/tok1b/tok1b-alloc.json");
+    let pass = tok1b_asset("assets/tok1b/tok1b-genesischeck.result");
+    let transfers = tok1b_asset("../../consensus/tok1b-code-account-transfers.result");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tok1b");
+    let mut priors: Vec<_> = std::fs::read_dir(&dir)
+        .expect("assets/tok1b")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("prior-") && n.ends_with(".json"))
+        })
+        .collect();
+    priors.sort();
+    let prior: Vec<PriorChainSnapshot> = priors
+        .iter()
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(p).expect("prior")).expect("prior"))
+        .collect();
+    assert!(!prior.is_empty(), "the cut embeds at least one prior snapshot");
+    let cfg = tok1b::config_from_alloc(&alloc).expect("the compiled allocation");
+    let v: serde_json::Value = serde_json::from_str(&alloc).expect("alloc json");
+    let gp = v["contracts"][BOOK_GOVERNED_PARAMETERS]
+        .as_str()
+        .expect("the book names GovernedParameters");
+    let gp: [u8; 20] = hex::decode(gp.trim_start_matches("0x"))
+        .expect("hex")
+        .try_into()
+        .expect("20 bytes");
+    let account = cfg
+        .accounts
+        .iter()
+        .find(|a| a.address.0 == gp)
+        .expect("GovernedParameters in block 0");
+    let base = primitive_types::U256::from_big_endian(&floor_param_base(&GOVERNED_PARAMS_FLOOR_ID));
+    let word = |k: u64| -> String {
+        let mut slot = [0u8; 32];
+        base.overflowing_add(primitive_types::U256::from(k))
+            .0
+            .to_big_endian(&mut slot);
+        let w = account
+            .storage
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, v)| *v)
+            .expect("floor bound word");
+        primitive_types::U256::from_big_endian(&w).to_string()
+    };
+    let (low, high) = (word(1), word(2));
+    let backstop = ti::OWNER_MAINNET_BACKSTOP_TIMESTAMP.to_string();
+    let inputs = ti::CeremonyInputs::read(&|k| {
+        if k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MIN.env {
+            Some(low.clone())
+        } else if k == ti::EMISSION_TOPUP_TRIGGER_FLOOR_MAX.env {
+            Some(high.clone())
+        } else if k == ti::GENESIS_MAINNET_BACKSTOP_TIMESTAMP.env {
+            Some(backstop.clone())
+        } else {
+            None
+        }
+    })
+    .expect("ceremony inputs read back from block 0");
+    tok1b::build_genesis(
+        &alloc,
+        &prior,
+        &inputs,
+        tok1b::BuildMode::Ceremony,
+        Some(&transfers),
+        Some(&pass),
+    )
+    .expect("the builder accepts the compiled TOK1B inputs")
 }
 
 /// Block 0 of `profile` as the node builds it: r1007 is stamped at its ceremony timestamp
@@ -98,10 +198,14 @@ fn config_for(profile: &str) -> GenesisConfig {
 /// the canonical genesis timestamp.
 fn genesis_lines(profile: &str) -> Vec<String> {
     let cfg = config_for(profile);
-    let timestamp = if profile == "r1007" {
-        citrate_economics::r1007::GENESIS_TIMESTAMP
-    } else {
-        CANONICAL_GENESIS_TIMESTAMP
+    let timestamp = match profile {
+        "r1007" => citrate_economics::r1007::GENESIS_TIMESTAMP,
+        // The TOK1B block 0 is stamped with the allocation book's genesis timestamp.
+        "tok1b" => citrate_economics::tok1b::genesis_timestamp(&tok1b_asset(
+            "assets/tok1b/tok1b-alloc.json",
+        ))
+        .expect("the compiled TOK1B genesis timestamp"),
+        _ => CANONICAL_GENESIS_TIMESTAMP,
     };
     let ex = Arc::new(Executor::with_chain_id(
         Arc::new(StateDB::new()),
@@ -528,6 +632,11 @@ fn profile_list_matches_the_node() {
              (and declare the new genesis in consensus/FINGERPRINT.toml)"
         );
     }
+    // A profile not compiled yet is not rendered at all (no retired line); compiled, it is
+    // rendered like every other.
+    for p in NOT_YET_COMPILED {
+        assert!(PROFILES.contains(p), "{p} must be in PROFILES too");
+    }
     // The compiled profiles keep the historical order, so the rendered components do too.
     let ordered: Vec<String> = PROFILES
         .iter()
@@ -550,18 +659,24 @@ fn consensus_fingerprint_components() {
     let lines_for = |p: &str| {
         if is_compiled(p, &compiled) {
             genesis_lines(p)
+        } else if NOT_YET_COMPILED.contains(&p) {
+            Vec::new()
         } else {
             retired_lines()
         }
     };
-    for p in PROFILES.iter().filter(|p| **p != "r1007") {
+    // r1007 and the TOK1B genesis root block 0 under the MPT rule (from 0); the others do not.
+    let mpt = |p: &str| p == "r1007" || p == "tok1b";
+    for p in PROFILES.iter().filter(|p| !mpt(p)) {
         for l in lines_for(p) {
             let _ = writeln!(out, "genesis.{p}|{l}");
         }
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(Some(0));
-    for l in lines_for("r1007") {
-        let _ = writeln!(out, "genesis.r1007|{l}");
+    for p in PROFILES.iter().filter(|p| mpt(p)) {
+        for l in lines_for(p) {
+            let _ = writeln!(out, "genesis.{p}|{l}");
+        }
     }
     citrate_execution::mpt_state_root::set_mpt_state_root_height(None);
     for l in params_lines() {

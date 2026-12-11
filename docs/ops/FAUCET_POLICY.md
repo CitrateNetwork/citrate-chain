@@ -73,7 +73,8 @@ is silently replaced by a default.
 | `FAUCET_MEMBER_SBT` | `CitrateMemberSBT` address on this chain | off | The address from the frozen address book (`contracts/addresses/40204.json`, key `CitrateMemberSBT`). It changes when the genesis contract set is deployed, so set it again after that deploy. |
 | `FAUCET_COOLDOWN_FILE` | Path of the persisted windows (written mode 0600) | in memory | A path on the faucet host outside any build directory |
 | `FAUCET_REQUIRE_GATES` | `true`/`1` makes the three settings above mandatory | off | `true` |
-| `FAUCET_TRUSTED_PROXIES` | Reverse proxies whose `X-Forwarded-For` is trusted | none | The proxy in front of the faucet, if any (see 4.4) |
+| `FAUCET_TRUSTED_PROXIES` | Reverse proxies (IP addresses) whose forwarding header is trusted; a malformed entry stops startup | none | The proxy in front of the faucet, if any (see 4.4) |
+| `FAUCET_CLIENT_IP_HEADER` | The one header the trusted proxy sets: `x-forwarded-for` (appended; read right to left, skipping trusted hops) or `x-real-ip` (overwritten) | `x-forwarded-for` | Match the proxy config (see 4.4) |
 | `FAUCET_TURNSTILE_SECRET`, `FAUCET_TURNSTILE_SITE_KEY` | CAPTCHA | off | OPEN-6 |
 
 The per-drip amount is compiled in (`DRIP_AMOUNT`, 10 SALT). Changing it is a code change, not a
@@ -211,6 +212,17 @@ If a reverse proxy on the same host forwards to the faucet and `FAUCET_TRUSTED_P
 set, the faucet sees every caller as the proxy's address, so all callers share one per-IP window.
 Check with `grep -c '^FAUCET_TRUSTED_PROXIES=' /etc/citrate-faucet.env` and the proxy config. If the proxy is on
 loopback, set `FAUCET_TRUSTED_PROXIES=127.0.0.1` with the same block as 4.3 (umask 077, `mktemp`, filter, append, atomic `mv`).
+
+Then match `FAUCET_CLIENT_IP_HEADER` to what the proxy writes. The faucet reads exactly one header:
+
+- nginx `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy `reverse_proxy` and
+  most load balancers append the caller's address: keep the default `x-forwarded-for`. The faucet
+  takes the rightmost entry that is not a trusted proxy, so entries a caller sends itself are never used.
+- A proxy that sets only `proxy_set_header X-Real-IP $remote_addr;` (and passes `X-Forwarded-For`
+  through untouched): set `FAUCET_CLIENT_IP_HEADER=x-real-ip`.
+
+Verify after the restart: two requests with different self-sent `X-Forwarded-For` values from one
+machine must get the same per-IP answer from `/eligibility`.
 
 ### 4.5 Restart and verify
 

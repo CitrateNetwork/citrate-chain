@@ -1282,9 +1282,11 @@ impl RpcServer {
             }
 
             let hash = tx.hash;
-            match block_on(
-                mempool.add_transaction(tx.clone(), citrate_sequencer::mempool::TxClass::Standard),
-            ) {
+            match block_on(mempool.add_transaction_from(
+                tx.clone(),
+                citrate_sequencer::mempool::TxClass::Standard,
+                crate::rpc_client::source(),
+            )) {
                 Ok(_) => {
                     // Best-effort broadcast to peers
                     let _ = block_on(
@@ -2884,12 +2886,29 @@ impl RpcServer {
             // PBA-L1a-009/-016: wrap the method table in the request-shape
             // middleware (batch cap, per-element bucket charge, heavy-method
             // cost). It shares the HTTP limiter's per-client buckets.
+            // TOK1B zero-fee class: each request carries its client (the rightmost
+            // untrusted X-Forwarded-For entry behind the configured trusted proxies,
+            // else none) as metadata, published to the existing methods for the
+            // duration of their own call (`crate::rpc_client`).
+            let trusted: std::collections::HashSet<std::net::IpAddr> =
+                rate_limit_config.trusted_proxies.iter().cloned().collect();
             let limiter = RateLimiter::new(rate_limit_config);
-            let mut limited = jsonrpc_core::MetaIoHandler::with_middleware(
-                crate::rpc_limits::RpcLimits::new(Some(limiter.handle())),
-            );
-            limited.extend_with(io);
-            let mut builder = ServerBuilder::new(limited).request_middleware(limiter);
+            let mut limited =
+                jsonrpc_core::MetaIoHandler::<crate::rpc_client::RpcMeta, _>::with_middleware(
+                    crate::rpc_limits::RpcLimits::new(Some(limiter.handle())),
+                );
+            crate::rpc_client::extend_with_client_metadata(&mut limited, io);
+            let mut builder = ServerBuilder::with_meta_extractor(
+                limited,
+                move |req: &jsonrpc_http_server::hyper::Request<
+                    jsonrpc_http_server::hyper::Body,
+                >| {
+                    crate::rpc_client::RpcMeta {
+                        client: crate::rpc_client::client_ip(req.headers(), &trusted),
+                    }
+                },
+            )
+            .request_middleware(limiter);
             // PBA-L1a-023: Host allowlist (DNS-rebinding defence).
             if let Some(hosts) = host_allowlist {
                 info!("RPC Host allowlist: {:?}", hosts);

@@ -758,6 +758,10 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
         precompiles.extend(
             crate::precompiles::PURE_PRECOMPILE_ADDRESSES
                 .iter()
+                // B21 G4/G5: on a TOK1B genesis 0x0108 and 0x0130 are reserved (below).
+                .filter(|raw| {
+                    !(pq && crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES.contains(raw))
+                })
                 .map(|raw| {
                     (
                         RevmAddress::from_slice(raw),
@@ -808,6 +812,20 @@ pub fn register_citrate_precompiles<EXT, DB: Database>(
             );
         }
         if pq {
+            // B21 G4/G5: the retired pairing verifiers fail every call on a TOK1B genesis,
+            // registered whatever `hardened` says (the TOK1B genesis hardens from block 0).
+            precompiles.extend(
+                crate::precompiles::TOK1B_RETIRED_PRECOMPILE_ADDRESSES
+                    .iter()
+                    .map(|raw| {
+                        (
+                            RevmAddress::from_slice(raw),
+                            ContextPrecompile::Ordinary(Precompile::Stateful(Arc::new(
+                                CitrateReservedPrecompile,
+                            ))),
+                        )
+                    }),
+            );
             precompiles.extend(
                 crate::precompiles::PQ_PRECOMPILE_ADDRESSES
                     .iter()
@@ -943,6 +961,9 @@ pub fn execute_contract_create_traced(
     debug!("  Init code size: {} bytes", init_code.len());
     debug!("  Gas limit: {}", gas_limit);
 
+    // RPC-AA: an RPC call simulation copy runs without the EIP-3607 check.
+    let rpc_simulation = state_db.skips_eip3607();
+
     // Create database adapter with block hashes + optional write/journal capture
     let mut db = StateDBAdapter::new(state_db.clone())
         .with_block_hashes(block_ctx.block_hashes)
@@ -972,6 +993,12 @@ pub fn execute_contract_create_traced(
             $builder
                 .modify_cfg_env(|cfg| {
                     cfg.chain_id = chain_id;
+                    // RPC-AA: geth skips EIP-3607 for calls; so does an RPC
+                    // call simulation here (a bundler simulates from the
+                    // EntryPoint, a contract). `false` on every db that
+                    // executes blocks or admits transactions
+                    // (`StateDB::skips_eip3607`).
+                    cfg.disable_eip3607 = rpc_simulation;
                 })
                 // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
                 // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-
@@ -1229,6 +1256,9 @@ pub fn execute_contract_call_traced(
     debug!("  Contract: {}", contract);
     debug!("  Calldata size: {} bytes", calldata.len());
 
+    // RPC-AA: an RPC call simulation copy runs without the EIP-3607 check.
+    let rpc_simulation = state_db.skips_eip3607();
+
     // Create database adapter with block hashes + optional write/journal capture
     let mut db = StateDBAdapter::new(state_db)
         .with_block_hashes(block_ctx.block_hashes)
@@ -1261,6 +1291,12 @@ pub fn execute_contract_call_traced(
             $builder
                 .modify_cfg_env(|cfg| {
                     cfg.chain_id = chain_id;
+                    // RPC-AA: geth skips EIP-3607 for calls; so does an RPC
+                    // call simulation here (a bundler simulates from the
+                    // EntryPoint, a contract). `false` on every db that
+                    // executes blocks or admits transactions
+                    // (`StateDB::skips_eip3607`).
+                    cfg.disable_eip3607 = rpc_simulation;
                 })
                 // DPF-VM-1 — CANCUN enables MCOPY (EIP-5656) which Solidity
                 // 0.8.25+ emits for dynamic-bytes ABI return encoding. Pre-

@@ -106,6 +106,35 @@ fn parse_optional_cid(data: &[u8], offset: &mut usize) -> Result<Option<String>,
 }
 
 /// Gas fee in wei. INVARIANT: u64 × u64 < 2^128, so this never saturates in U256.
+/// The TOK1B EOA policy the executor applies (E-6): the process-wide policy; in unit tests a
+/// thread-local override set by [`with_eoa_policy`].
+fn eoa_policy() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+    #[cfg(test)]
+    if let Some(p) = EOA_POLICY_OVERRIDE.with(|c| c.get()) {
+        return p;
+    }
+    citrate_consensus::tok1b_eoa::process_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EOA_POLICY_OVERRIDE: std::cell::Cell<Option<citrate_consensus::tok1b_eoa::EoaPolicy>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: run `fut` with the executor's EOA policy set to `policy` on this thread (the
+/// `#[tokio::test]` runtime is single-threaded, so the whole future sees it).
+#[cfg(test)]
+pub(crate) async fn with_eoa_policy<F: std::future::Future>(
+    policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+    fut: F,
+) -> F::Output {
+    EOA_POLICY_OVERRIDE.with(|c| c.set(Some(policy)));
+    let out = fut.await;
+    EOA_POLICY_OVERRIDE.with(|c| c.set(None));
+    out
+}
+
 fn gas_fee(gas: u64, gas_price: u64) -> U256 {
     U256::from(gas).saturating_mul(U256::from(gas_price))
 }
@@ -275,6 +304,11 @@ pub struct Executor {
     /// [`Executor::with_call_tracer`]), so the consensus executor always takes
     /// the untraced REVM path.
     call_tracer: Option<crate::trace::CallTraceHandle>,
+    /// TOK1B launch requirement: the ValidatorRegistryV2 whose `recordGenesisHash()` every
+    /// node calls at the end of blocks 1..=256 ([`Self::record_genesis_hash`]). Captured from
+    /// the process store (`citrate_consensus::tok1b_hardening::genesis_hash_recorder`) at
+    /// construction; `None` off TOK1B (r1005-r1007, devnets), where nothing changes.
+    genesis_hash_recorder: Option<[u8; 20]>,
 }
 
 /// Height at which contract-initiated native value transfers start working.
@@ -1033,7 +1067,15 @@ impl Executor {
                 citrate_consensus::hardening::pba_hardening_height().unwrap_or(u64::MAX),
             ),
             call_tracer: None,
+            genesis_hash_recorder: citrate_consensus::tok1b_hardening::genesis_hash_recorder(),
         }
+    }
+
+    /// TOK1B: set the genesis-hash recorder explicitly (tests; the node uses the process
+    /// store, see the field docs).
+    pub fn with_genesis_hash_recorder(mut self, registry: Option<[u8; 20]>) -> Self {
+        self.genesis_hash_recorder = registry;
+        self
     }
 
     /// Get the configured chain ID
@@ -1181,6 +1223,7 @@ impl Executor {
                 citrate_consensus::hardening::pba_hardening_height().unwrap_or(u64::MAX),
             ),
             call_tracer: None,
+            genesis_hash_recorder: citrate_consensus::tok1b_hardening::genesis_hash_recorder(),
         }
     }
 
@@ -1474,6 +1517,40 @@ impl Executor {
     /// miss so a following write updates the committed account rather than an
     /// empty one. Only the apply, produce and settle paths call it, which own
     /// the working set while they run.
+    /// TOK1B E-6: whether `addr` may hold SALT after the current step. Always on other
+    /// geneses; on TOK1B only an exempt holder or an account with code (the pending code
+    /// `pending_code` when the step wrote one, else the resident code).
+    pub(crate) fn tok1b_may_hold(&self, addr: &Address, pending_code: Option<&[u8]>) -> bool {
+        use citrate_consensus::tok1b_eoa::{exempt_holder, holder_rule_active};
+        if !holder_rule_active(eoa_policy()) || exempt_holder(&addr.0) {
+            return true;
+        }
+        match pending_code {
+            Some(code) => !code.is_empty(),
+            None => {
+                let h = self.resident_account(addr).code_hash;
+                h != Hash::default() && h != mergeset::empty_code_hash()
+            }
+        }
+    }
+
+    /// TOK1B E-6: the lowest address whose balance this transaction raised (pending write
+    /// above the resident pre-transaction balance) that may not hold SALT, if any. `None`
+    /// on every other genesis.
+    fn tok1b_codeless_gain(&self, journal: &crate::mvcc::ScratchJournal) -> Option<Address> {
+        if !citrate_consensus::tok1b_eoa::holder_rule_active(eoa_policy()) {
+            return None;
+        }
+        journal
+            .iter_writes()
+            .filter_map(|(addr, w)| w.new_balance.map(|b| (addr, b, w.new_code.as_deref())))
+            .filter(|(addr, b, code)| {
+                *b > self.resident_account(addr).balance && !self.tok1b_may_hold(addr, *code)
+            })
+            .map(|(addr, _, _)| *addr)
+            .min_by_key(|a| a.0)
+    }
+
     pub(crate) fn resident_account(&self, address: &Address) -> crate::types::AccountState {
         if !self.state_db.accounts.exists(address) {
             if let Some(account) = self.get_account_from_store(address) {
@@ -1521,9 +1598,9 @@ impl Executor {
         self.defer_persist.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Set account nonce
-    pub fn set_nonce(&self, address: &Address, nonce: u64) {
-        self.state_db.accounts.set_nonce(*address, nonce);
+    /// Set the account nonce (`count`: the EVM transaction counter, not a cryptographic nonce).
+    pub fn set_nonce(&self, address: &Address, count: u64) {
+        self.state_db.accounts.set_nonce(*address, count);
 
         // Persist eagerly unless deferring (see set_balance — review finding E).
         if !self.defer_persist() {
@@ -2271,9 +2348,26 @@ impl Executor {
         // previous height with it.
         self.state_db.set_root_height(height);
 
-        // (1) basic block reward — identical to the pre-§R' credit loop.
+        // Crosswalk X17: a basic credit is a mint; a TOK1B genesis holds the whole cap in
+        // block 0, so no non-zero basic credit is ever applied there.
+        if citrate_consensus::tok1b_hardening::active()
+            && basic_credits.iter().any(|(_, a)| !a.is_zero())
+        {
+            return Err(ExecutionError::RewardSettlement(format!(
+                "TOK1B genesis: refusing a basic block-reward mint at height {height} (X17)"
+            )));
+        }
+
+        // (1) basic block reward — identical to the pre-§R' credit loop, except
+        // that on TOK1B a recipient without code earns nothing (E-6: it burns).
         for (addr, amount) in basic_credits {
-            if *amount > U256::zero() {
+            if *amount > U256::zero() && !self.tok1b_may_hold(addr, None) {
+                warn!(
+                    "block {height}: reward recipient 0x{} holds no code on TOK1B; \
+                     the reward burns (E-6)",
+                    hex::encode(addr.0)
+                );
+            } else if *amount > U256::zero() {
                 // SRP-S4 WP-1.2 diagnostic (env-gated): log what the reward RMW reads
                 // and whether the account was RESIDENT or a store read-through, so the
                 // producer's and a cold-sync's logs can be diffed at the wedge height.
@@ -2733,6 +2827,16 @@ impl Executor {
             }
         };
 
+        // TOK1B E-6: a transaction that leaves SALT at a codeless, non-exempt
+        // address reverts (its writes are discarded below like any failure).
+        let result = match result {
+            Ok(()) => match self.tok1b_codeless_gain(&context.journal.lock()) {
+                Some(addr) => Err(ExecutionError::Tok1bCodelessHolder(hex::encode(addr.0))),
+                None => Ok(()),
+            },
+            failed => failed,
+        };
+
         // DPF-VM-1 WP-8 — capture the human-readable failure reason
         // before `result` is moved into the match below. Surfaced
         // via `receipt.revert_reason` so eth_call / eth_estimateGas
@@ -2915,15 +3019,29 @@ impl Executor {
     /// a root no cold-sync reproduces (the block-5,406 non-injective wedge). Isolating
     /// simulation removes the shared mutation entirely, so no lock coupling is needed.
     fn isolated_for_simulation(&self) -> Executor {
+        self.isolated_for_simulation_with(self.state_store.clone(), false)
+    }
+
+    /// [`Self::isolated_for_simulation`] over `state_store` in place of the
+    /// node's store (RPC-AA: the overriding RPC simulation passes a
+    /// [`crate::sim_override::SimulationStore`]). The copy is a
+    /// [`StateDB::simulation_clone`]: override code stays private to it.
+    /// `skip_eip3607`: its EVM runs without the EIP-3607 sender check (RPC
+    /// call semantics, as geth's `eth_call`; never for admission).
+    fn isolated_for_simulation_with(
+        &self,
+        state_store: Option<Arc<dyn StateStoreTrait>>,
+        skip_eip3607: bool,
+    ) -> Executor {
         // Copy the current committed state into an isolated db that SHARES the immutable
         // code map (so contract execution finds bytecode). A concurrent producer write
         // can make this copy slightly torn, but it only affects THIS throwaway simulation
         // result — the shared consensus state_db is never mutated, so the committed root
         // is safe.
-        let iso_db = Arc::new(self.state_db.isolated_clone());
+        let iso_db = Arc::new(self.state_db.simulation_clone(skip_eip3607));
         Executor {
             state_db: iso_db,
-            state_store: self.state_store.clone(),
+            state_store,
             gas_schedule: self.gas_schedule.clone(),
             inference_service: self.inference_service.clone(),
             artifact_service: self.artifact_service.clone(),
@@ -2952,6 +3070,7 @@ impl Executor {
             // S3-7: a traced replay executor's simulation stays traced
             // (`debug_traceCall`); `None` on every other executor.
             call_tracer: self.call_tracer.clone(),
+            genesis_hash_recorder: self.genesis_hash_recorder,
         }
     }
 
@@ -3001,6 +3120,7 @@ impl Executor {
                     .load(std::sync::atomic::Ordering::SeqCst),
             ),
             call_tracer: None,
+            genesis_hash_recorder: self.genesis_hash_recorder,
         }
     }
 
@@ -3012,26 +3132,97 @@ impl Executor {
         self
     }
 
+    /// Simulate `tx` on an isolated copy of the latest state (nothing is
+    /// committed). Transaction semantics: the EIP-3607 sender-has-code check
+    /// applies, as it does at admission (the mempool's fee-exempt simulation
+    /// calls this) and in blocks. RPC calls use [`Self::simulate_rpc_call`].
     pub async fn simulate_transaction(
         &self,
         block: &Block,
         tx: &Transaction,
     ) -> Result<TransactionReceipt, ExecutionError> {
+        self.simulate_on(
+            self.isolated_for_simulation(),
+            block,
+            tx,
+            &crate::sim_override::StateOverrides::default(),
+        )
+        .await
+    }
+
+    /// RPC-AA: an `eth_call` / `eth_estimateGas` simulation, with geth's
+    /// semantics: the geth-style state `overrides` (third parameter) are
+    /// applied to the simulation's isolated copy only (see
+    /// [`crate::sim_override`]), and the EIP-3607 sender-has-code check does
+    /// not apply (a bundler simulates from the EntryPoint). Admission and
+    /// block execution are unchanged and keep EIP-3607.
+    ///
+    /// The sender is funded with `u128::MAX` as before, unless `overrides`
+    /// sets its balance (then that balance is used). The sender's nonce is the
+    /// transaction's, unless `overrides` sets it (then the transaction runs at
+    /// the overridden nonce).
+    pub async fn simulate_rpc_call(
+        &self,
+        block: &Block,
+        tx: &Transaction,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<TransactionReceipt, ExecutionError> {
+        overrides
+            .validate()
+            .map_err(|e| ExecutionError::Reverted(e.to_string()))?;
+        let store: Option<Arc<dyn StateStoreTrait>> = if overrides.is_empty() {
+            self.state_store.clone()
+        } else {
+            Some(Arc::new(crate::sim_override::SimulationStore::new(
+                self.state_store.clone(),
+                overrides.replaced_storage(),
+            )))
+        };
+        let sim = self.isolated_for_simulation_with(store, true);
+        self.simulate_on(sim, block, tx, overrides).await
+    }
+
+    /// Run `tx` on `sim` (an isolated simulation copy of `self`) after the
+    /// sender funding and `overrides`; nothing reaches `self`.
+    async fn simulate_on(
+        &self,
+        sim: Executor,
+        block: &Block,
+        tx: &Transaction,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<TransactionReceipt, ExecutionError> {
         // SRP-S4: run the WHOLE simulation on an ISOLATED state (never the shared
         // consensus state_db), so the block producer's lock-free root fold can never
         // observe the simulation's temporary balance/nonce overrides. No `exec_lock`
         // needed — there is no shared mutation to serialize.
-        let sim = self.isolated_for_simulation();
-
-        // Override the sender balance/nonce ON THE ISOLATED state only.
         let from = crate::address_utils::normalize_address(&tx.from);
-        sim.state_db
+        // Load the sender and every overridden account into the copy first, so
+        // a field the caller (or the sender funding below) sets does not stand
+        // in for the whole account (its code hash, nonce and balance stay).
+        sim.hydrate_for_simulation(&from);
+        for raw in overrides.accounts.keys() {
+            sim.hydrate_for_simulation(&Address(*raw));
+        }
+        sim.apply_state_overrides(overrides)?;
+
+        // Fund the sender ON THE ISOLATED state only (unless overridden).
+        if !overrides.overrides_balance(&from) {
+            sim.state_db
+                .accounts
+                .set_balance(from, U256::from(u128::MAX));
+        }
+        let mut tx = tx.clone();
+        let sender_nonce_overridden = overrides
             .accounts
-            .set_balance(from, U256::from(u128::MAX));
+            .get(&from.0)
+            .is_some_and(|o| o.nonce.is_some());
         let current_nonce = sim.state_db.accounts.get_nonce(&from);
-        if tx.nonce != current_nonce {
+        if sender_nonce_overridden {
+            tx.nonce = current_nonce;
+        } else if tx.nonce != current_nonce {
             sim.state_db.accounts.set_nonce(from, tx.nonce);
         }
+        let tx = &tx;
 
         // Execute into a pinned (never-committed) journal on the isolated executor.
         let mut context = ExecutionContext::new(block, tx);
@@ -3044,6 +3235,63 @@ impl Executor {
         // The isolated executor + its journal are dropped on return: nothing lands on
         // the shared state, no MVCC version bumps escape.
         result.map(|(receipt, _writes)| receipt)
+    }
+
+    /// RPC-AA: load `address` into this (simulation) executor's working set
+    /// from the store when it is not resident, without marking it dirty (the
+    /// REVM adapter's cold-cache rule, done up front).
+    fn hydrate_for_simulation(&self, address: &Address) {
+        if self.state_db.accounts.exists(address) {
+            return;
+        }
+        if let Some(account) = self.get_account_from_store(address) {
+            self.state_db.accounts.load_account(*address, account);
+        }
+    }
+
+    /// RPC-AA: write `overrides` into this executor's state. Called only on
+    /// the isolated copy [`Self::simulate_rpc_call`] builds;
+    /// refused on any db that is not a simulation copy.
+    fn apply_state_overrides(
+        &self,
+        overrides: &crate::sim_override::StateOverrides,
+    ) -> Result<(), ExecutionError> {
+        use crate::sim_override::StorageOverride;
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        if !self.state_db.is_simulation() {
+            return Err(ExecutionError::Reverted(
+                "state overrides apply only to a simulation".into(),
+            ));
+        }
+        for (raw, o) in &overrides.accounts {
+            let address = Address(*raw);
+            if let Some(balance) = o.balance {
+                self.state_db.accounts.set_balance(address, balance);
+            }
+            if let Some(nonce) = o.nonce {
+                self.state_db.accounts.set_nonce(address, nonce);
+            }
+            if let Some(code) = &o.code {
+                self.state_db.set_simulation_code(address, code.clone());
+            }
+            match &o.storage {
+                Some(StorageOverride::Replace(slots)) => {
+                    self.state_db.clear_simulation_storage(&address);
+                    for (k, v) in slots {
+                        self.state_db.set_storage(address, k.to_vec(), v.to_vec());
+                    }
+                }
+                Some(StorageOverride::Diff(slots)) => {
+                    for (k, v) in slots {
+                        self.state_db.set_storage(address, k.to_vec(), v.to_vec());
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// Parse transaction data into type.
@@ -5109,6 +5357,132 @@ mod tests {
 
         assert!(receipt.status);
         assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::from(1000));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // TOK1B E-6: no transaction leaves SALT at a codeless, non-exempt address.
+    // ─────────────────────────────────────────────────────────────────────
+
+    fn tok1b_on() -> citrate_consensus::tok1b_eoa::EoaPolicy {
+        citrate_consensus::tok1b_eoa::EoaPolicy::Tok1b(None)
+    }
+
+    /// A value transfer to a codeless address reverts on TOK1B: the recipient
+    /// gets nothing, the sender keeps its value, the nonce advances. Every
+    /// other genesis is unchanged.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_a_codeless_address_reverts() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let bob = PublicKey::new([2; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        let bob_addr = Address::from_public_key(&bob);
+        let funds = U256::from(1_000_000_000_000_000u128);
+        state_db.accounts.set_balance(alice_addr, funds);
+        // The sender's state nonce, read at run time (no fixed nonce value).
+        let mut tx = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx.gas_price = 0;
+
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("a revert is a receipt");
+        assert!(!receipt.status, "E-6 reverts the transfer");
+        assert!(
+            receipt
+                .revert_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("E-6")),
+            "{:?}",
+            receipt.revert_reason
+        );
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&alice_addr), funds);
+        assert_eq!(state_db.accounts.get_nonce(&alice_addr), 1);
+
+        // Every other genesis: the same transfer lands.
+        let mut tx2 = create_test_tx(
+            alice,
+            Some(bob),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx2.gas_price = 0;
+        let receipt = executor
+            .execute_transaction(&create_test_block(), &tx2)
+            .await
+            .expect("receipt");
+        assert!(receipt.status);
+        assert_eq!(state_db.accounts.get_balance(&bob_addr), U256::from(1000));
+    }
+
+    /// A value transfer to an address that holds code is not affected.
+    #[tokio::test]
+    async fn tok1b_e6_value_to_an_account_with_code_lands() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let alice = PublicKey::new([1; 32]);
+        let alice_addr = Address::from_public_key(&alice);
+        state_db
+            .accounts
+            .set_balance(alice_addr, U256::from(1_000_000_000_000_000u128));
+        // A contract that accepts value: STOP.
+        let mut k = [0u8; 32];
+        k[..20].copy_from_slice(&[0xc0; 20]);
+        let account = PublicKey::new(k);
+        let account_addr = Address::from_public_key(&account);
+        executor.set_code(&account_addr, vec![0x00]);
+        let mut tx = create_test_tx(
+            alice,
+            Some(account),
+            1000,
+            state_db.accounts.get_nonce(&alice_addr),
+        );
+        tx.gas_price = 0;
+        let receipt = with_eoa_policy(
+            tok1b_on(),
+            executor.execute_transaction(&create_test_block(), &tx),
+        )
+        .await
+        .expect("receipt");
+        assert!(receipt.status, "{:?}", receipt.revert_reason);
+        assert_eq!(
+            state_db.accounts.get_balance(&account_addr),
+            U256::from(1000)
+        );
+    }
+
+    /// The coinbase must hold code on TOK1B: a basic reward to a codeless
+    /// coinbase is not credited (it burns); elsewhere it is credited.
+    #[tokio::test]
+    async fn tok1b_e6_reward_to_a_codeless_coinbase_burns() {
+        let state_db = Arc::new(StateDB::new());
+        let executor = Executor::new(state_db.clone());
+        let codeless = Address([0x44; 20]);
+        let with_code = Address([0x45; 20]);
+        executor.set_code(&with_code, vec![0x00]);
+        let credits = [(codeless, U256::from(7u64)), (with_code, U256::from(9u64))];
+        with_eoa_policy(
+            tok1b_on(),
+            executor.settle_block_rewards(1, codeless.0, [0; 32], 0, &[], &[], &credits),
+        )
+        .await
+        .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::zero());
+        assert_eq!(state_db.accounts.get_balance(&with_code), U256::from(9u64));
+        executor
+            .settle_block_rewards(2, codeless.0, [0; 32], 0, &[], &[], &credits)
+            .await
+            .expect("settles");
+        assert_eq!(state_db.accounts.get_balance(&codeless), U256::from(7u64));
     }
 
     // ─────────────────────────────────────────────────────────────────────

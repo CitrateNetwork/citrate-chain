@@ -1751,16 +1751,52 @@ pub(crate) enum RoundKind {
     Produced,
     Failed,
     Panicked,
+    /// The pre-seal peer check refused the candidate and the round could not
+    /// name a transaction behind it. The breaker narrows it like a panic.
+    Rejected,
 }
 
 impl<T> RoundOutcome<T> {
     pub(crate) fn kind(&self) -> RoundKind {
         match self {
             RoundOutcome::Produced(_) => RoundKind::Produced,
-            RoundOutcome::Failed(_) => RoundKind::Failed,
+            RoundOutcome::Failed(e) => match e.downcast_ref::<PreSealRejected>() {
+                Some(r) if !r.isolated => RoundKind::Rejected,
+                _ => RoundKind::Failed,
+            },
             RoundOutcome::Panicked(_) => RoundKind::Panicked,
         }
     }
+}
+
+/// The error of a round whose candidate the pre-seal peer check refused.
+#[derive(Debug)]
+pub(crate) struct PreSealRejected {
+    height: u64,
+    rule: String,
+    /// The round named the transactions behind the rejection and evicted them
+    /// itself, so the breaker has nothing left to narrow.
+    isolated: bool,
+}
+
+impl std::fmt::Display for PreSealRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pre-seal peer check failed for candidate @ {}: {}",
+            self.height, self.rule
+        )
+    }
+}
+
+impl std::error::Error for PreSealRejected {}
+
+/// Log budget for slots skipped by the pre-seal peer check: a persistent rule
+/// mismatch would otherwise log once per slot.
+fn preseal_reject_log() -> &'static crate::admission::LogBudget {
+    static BUDGET: once_cell::sync::Lazy<crate::admission::LogBudget> =
+        once_cell::sync::Lazy::new(|| crate::admission::LogBudget::new(5, 60));
+    &BUDGET
 }
 
 /// Producer-side circuit breaker: finds a mempool transaction that makes
@@ -1786,14 +1822,13 @@ impl<T> RoundOutcome<T> {
 /// whichever transaction the halving isolates; that needs an existing panic
 /// bug and only affects what this producer proposes. Block validity is
 /// unchanged.
-/// Log budget for slots skipped by the pre-seal peer check: a persistent rule
-/// mismatch would otherwise log once per slot.
-fn preseal_reject_log() -> &'static crate::admission::LogBudget {
-    static BUDGET: once_cell::sync::Lazy<crate::admission::LogBudget> =
-        once_cell::sync::Lazy::new(|| crate::admission::LogBudget::new(5, 60));
-    &BUDGET
-}
-
+///
+/// A round the pre-seal peer check refuses is handled the same way
+/// ([`RoundKind::Rejected`]): a candidate that fails a peer rule because of
+/// a transaction it carries is narrowed, struck and evicted like a panicking
+/// one, so one such transaction cannot stop this producer. When the round
+/// itself names the transactions (they fail a rule on their own,
+/// `admission::tx_body_violation`), they are quarantined at once instead.
 #[derive(Default)]
 pub(crate) struct PanicBreaker {
     /// Candidate ids handed to the builder in the current round.
@@ -1872,8 +1907,9 @@ impl PanicBreaker {
                     self.control = None;
                     self.strike(culprit)
                 }
-                // Even an empty round panics: not the transaction's doing.
-                RoundKind::Panicked => {
+                // Even an empty round panics (or is refused): not the
+                // transaction's doing.
+                RoundKind::Panicked | RoundKind::Rejected => {
                     self.control = None;
                     self.suspects.clear();
                     self.forget(&culprit);
@@ -1892,7 +1928,7 @@ impl PanicBreaker {
                 Vec::new()
             }
             RoundKind::Failed => Vec::new(),
-            RoundKind::Panicked => {
+            RoundKind::Panicked | RoundKind::Rejected => {
                 match round.len() {
                     0 => {}
                     1 => {
@@ -1925,8 +1961,18 @@ impl PanicBreaker {
             self.suspects = vec![culprit];
             return Vec::new();
         }
+        self.quarantine_now(culprit);
+        vec![culprit]
+    }
+
+    /// Stop selecting `culprit` now (bounded; the oldest entry is dropped
+    /// first) and drop it from the suspects and strike records.
+    pub(crate) fn quarantine_now(&mut self, culprit: Hash) {
         self.forget(&culprit);
         self.suspects.retain(|h| *h != culprit);
+        if self.control == Some(culprit) {
+            self.control = None;
+        }
         if self.quarantine.insert(culprit) {
             self.quarantine_order.push_back(culprit);
             if self.quarantine_order.len() > PANIC_QUARANTINE_CAP {
@@ -1935,7 +1981,6 @@ impl PanicBreaker {
                 }
             }
         }
-        vec![culprit]
     }
 }
 
@@ -2694,11 +2739,13 @@ impl BlockProducer {
 
     /// VALIDATOR-S1 (v5): if `height` is a snapshot boundary S(E), rebuild the shared
     /// proposer selector from the registry against the just-applied state. Called after a
-    /// block is persisted so the executor state == state at S(E).
-    async fn maybe_sync_registry(&self, height: u64) {
+    /// block is persisted so the executor state == state at S(E). `timestamp` is that
+    /// block's header timestamp (the TOK1B vote label input, `citrate_consensus::
+    /// clock_epoch`).
+    async fn maybe_sync_registry(&self, height: u64, timestamp: u64) {
         if let Some(rs) = &self.registry_sync {
             if let Some(epoch) = crate::registry_sync::snapshot_epoch_at(height) {
-                match rs.sync_for_snapshot(height).await {
+                match rs.sync_for_snapshot(height, Some(timestamp)).await {
                     Ok(n) => info!(
                         "VALIDATOR-S1: synced validator set for epoch {} at snapshot height {} ({} validators)",
                         epoch, height, n
@@ -2813,8 +2860,8 @@ impl BlockProducer {
         let evict = self.panic_breaker.lock().end_round(outcome.kind());
         for hash in evict {
             warn!(
-                "block production panicked {} times on transaction {} alone; \
-                 removed it from the mempool and stopped selecting it",
+                "block production failed {} times on transaction {} alone (panic or \
+                 pre-seal rejection); removed it from the mempool and stopped selecting it",
                 PANIC_STRIKES_TO_EVICT, hash
             );
             let _ = self.mempool.remove_transaction(&hash).await;
@@ -3342,12 +3389,19 @@ impl BlockProducer {
         // txs (`gas_price < canonical base fee`) so a produced block never trips the
         // receiver's reject rule (`settle_block_rewards`). Real txs pay >= 1 gwei, so
         // this is a no-op in practice; it just keeps producer and importer agreeing on
-        // block validity. Off for v1/legacy (no execute-on-receive).
+        // block validity. Off for v1/legacy (no execute-on-receive). On a TOK1B
+        // genesis every tx is fee-exempt (tok1b_eoa E-4), the same waiver the
+        // importer's class-A and class-B rules apply.
         let transactions: Vec<citrate_consensus::types::Transaction> = if self.emit_v2_headers {
+            let eoa = citrate_consensus::tok1b_eoa::process_policy();
             transactions
                 .into_iter()
                 .filter(|t| {
-                    t.gas_price >= citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS
+                    citrate_consensus::acceptance::pays_base_fee(
+                        t,
+                        citrate_execution::block_rewards::CANONICAL_BASE_FEE_PER_GAS,
+                        eoa,
+                    )
                 })
                 .collect()
         } else {
@@ -3427,6 +3481,12 @@ impl BlockProducer {
             tamper(&mut block);
         }
 
+        // B21: never seal a block that cannot travel in one block message. The window
+        // keeps transactions under MAX_BLOCK_BYTES; this bounds the whole block (header,
+        // roots, sidecars, signatures) before it is hashed, signed or persisted. Ending
+        // the round here drops `round_state` uncommitted, as for the pre-seal check.
+        seal_size_guard(&block, citrate_consensus::tok1b_hardening::active())?;
+
         // C-05: Compute canonical block hash from ALL fields including commitment roots.
         // This must happen AFTER execution AND rewards so state_root is final.
         block.header.block_hash = block.compute_hash();
@@ -3464,11 +3524,17 @@ impl BlockProducer {
         // fails them would be rejected by every peer while this node built on it
         // alone (the r1006 split). Failing here ends the round: `round_state` is
         // dropped uncommitted, so the executor rolls back, and the slot is skipped.
-        // Any future drift between producer and peer rules then costs one slot.
+        // A transaction behind the failure must not be selected again, or every
+        // later slot fails the same way: one that fails a peer rule on its own is
+        // evicted and quarantined here; otherwise the round reports
+        // `RoundKind::Rejected` and the breaker narrows, strikes and evicts it as
+        // it does a panicking transaction. A drift that no transaction causes
+        // still skips slots until it is fixed.
         if let Err(rule) = self.peer_admission_verdict(&block).await {
             self.last_signed_slot
                 .store(prev_signed_slot, Ordering::SeqCst);
             citrate_api::metrics_server::record_producer_preseal_reject();
+            let isolated = self.evict_preseal_culprits(&block).await;
             let d = preseal_reject_log().check();
             if d.suppressed_in_previous_window > 0 {
                 warn!(
@@ -3483,11 +3549,11 @@ impl BlockProducer {
                     block.header.block_hash, block.header.height, rule
                 );
             }
-            return Err(anyhow::anyhow!(
-                "pre-seal peer check failed for candidate @ {}: {}",
-                block.header.height,
-                rule
-            ));
+            return Err(anyhow::Error::new(PreSealRejected {
+                height: block.header.height,
+                rule,
+                isolated,
+            }));
         }
 
         // SRP-S3b (restart/crash consistency): persist the BLOCK first, then the state +
@@ -3556,7 +3622,8 @@ impl BlockProducer {
         // VALIDATOR-S1 (v5): the executor state is now post-height H. If H is a snapshot
         // boundary S(E), rebuild the proposer selector from the registry as-of this state
         // so epoch-E membership is loaded before epoch-E blocks are validated.
-        self.maybe_sync_registry(block.header.height).await;
+        self.maybe_sync_registry(block.header.height, block.header.timestamp)
+            .await;
 
         // EXECUTE-ON-RECEIVE (step 2): update the IN-MEMORY applied-tip ring to this block
         // (the DURABLE tip was just advanced atomically with the state above). Keeps the
@@ -3858,6 +3925,37 @@ impl BlockProducer {
     ///
     /// A parentless block is only built on the legacy path where no genesis was
     /// seeded; there is no parent to judge it against, so it is not checked here.
+    /// After a pre-seal rejection: evict and quarantine every transaction of
+    /// the candidate that fails a block-body rule on its own (it would make any
+    /// block carrying it invalid). Returns whether any was found.
+    async fn evict_preseal_culprits(&self, block: &Block) -> bool {
+        let hardening = self.ghostdag.pba_hardening();
+        let culprits: Vec<(Hash, String)> = block
+            .transactions
+            .iter()
+            .filter_map(|t| {
+                crate::admission::tx_body_violation(
+                    hardening,
+                    block.header.height,
+                    block.header.base_fee_per_gas,
+                    t,
+                )
+                .err()
+                .map(|why| (t.hash, why))
+            })
+            .collect();
+        for (hash, why) in &culprits {
+            warn!(
+                "producer: transaction {} fails a peer admission rule on its own ({}); \
+                 removed it from the mempool and stopped selecting it",
+                hash, why
+            );
+            self.panic_breaker.lock().quarantine_now(*hash);
+            let _ = self.mempool.remove_transaction(hash).await;
+        }
+        !culprits.is_empty()
+    }
+
     async fn peer_admission_verdict(&self, block: &Block) -> Result<(), String> {
         if block.header.selected_parent_hash == Hash::default() {
             return Ok(());
@@ -4164,46 +4262,7 @@ impl BlockProducer {
     /// candidate does not fit is deferred with all its later nonces (they
     /// would be skipped on the nonce gap) and stays in the pool.
     fn pack_own_transactions(&self, candidates: &[Transaction]) -> Vec<Transaction> {
-        let mut out = Vec::new();
-        let mut declared: u64 = 0;
-        let mut deferred: std::collections::HashSet<PublicKey> = std::collections::HashSet::new();
-        let mut hashes: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-        let mut sender_nonces: std::collections::HashSet<(PublicKey, u64)> =
-            std::collections::HashSet::new();
-        let mut window = CandidateWindow::new(MAX_BLOCK_TXS, MAX_BLOCK_BYTES, usize::MAX);
-        for tx in candidates.iter().take(MAX_BLOCK_CANDIDATES) {
-            if window.is_full() {
-                break;
-            }
-            if deferred.contains(&tx.from)
-                || hashes.contains(&tx.hash)
-                || sender_nonces.contains(&(tx.from, tx.nonce))
-                || !window.fits(tx)
-            {
-                deferred.insert(tx.from);
-                continue;
-            }
-            match declared.checked_add(tx.gas_limit) {
-                Some(next) if next <= citrate_consensus::acceptance::INCLUDE_GAS_LIMIT => {
-                    declared = next;
-                }
-                _ => {
-                    deferred.insert(tx.from);
-                    continue;
-                }
-            }
-            window.record(tx);
-            hashes.insert(tx.hash);
-            sender_nonces.insert((tx.from, tx.nonce));
-            out.push(tx.clone());
-        }
-        debug!(
-            "packed {} own txs declaring {} gas ({} senders deferred)",
-            out.len(),
-            declared,
-            deferred.len()
-        );
-        out
+        pack_own(candidates, citrate_consensus::tok1b_eoa::process_policy())
     }
 
     /// Calculate transaction root. PBA-L1b-002: from the activation height the
@@ -4473,6 +4532,63 @@ impl BlockProducer {
     }
 }
 
+/// The block's own list from `candidates` (see `pack_own_transactions`), under the TOK1B EOA
+/// policy: on a TOK1B genesis the direct EOA->factory calls also stay within
+/// `tok1b_eoa::BOOTSTRAP_GAS_BUDGET` (E-5); a factory call that does not fit is deferred
+/// (it stays in the pool) while other candidates keep filling the block.
+pub(crate) fn pack_own(
+    candidates: &[Transaction],
+    eoa: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> Vec<Transaction> {
+    use citrate_consensus::tok1b_eoa::{bootstrap_gas, BOOTSTRAP_GAS_BUDGET};
+    let mut out = Vec::new();
+    let mut declared: u64 = 0;
+    let mut bootstrap: u64 = 0;
+    let mut deferred: std::collections::HashSet<PublicKey> = std::collections::HashSet::new();
+    let mut hashes: std::collections::HashSet<Hash> = std::collections::HashSet::new();
+    let mut sender_nonces: std::collections::HashSet<(PublicKey, u64)> =
+        std::collections::HashSet::new();
+    let mut window = CandidateWindow::new(MAX_BLOCK_TXS, MAX_BLOCK_BYTES, usize::MAX);
+    for tx in candidates.iter().take(MAX_BLOCK_CANDIDATES) {
+        if window.is_full() {
+            break;
+        }
+        if deferred.contains(&tx.from)
+            || hashes.contains(&tx.hash)
+            || sender_nonces.contains(&(tx.from, tx.nonce))
+            || !window.fits(tx)
+        {
+            deferred.insert(tx.from);
+            continue;
+        }
+        let next = declared
+            .checked_add(tx.gas_limit)
+            .filter(|n| *n <= citrate_consensus::acceptance::INCLUDE_GAS_LIMIT);
+        // E-5 (TOK1B): direct factory calls share BOOTSTRAP_GAS_BUDGET; 0 elsewhere.
+        let next_bootstrap = bootstrap
+            .checked_add(bootstrap_gas(tx, eoa))
+            .filter(|b| *b <= BOOTSTRAP_GAS_BUDGET);
+        let (Some(next), Some(next_bootstrap)) = (next, next_bootstrap) else {
+            deferred.insert(tx.from);
+            continue;
+        };
+        declared = next;
+        bootstrap = next_bootstrap;
+        window.record(tx);
+        hashes.insert(tx.hash);
+        sender_nonces.insert((tx.from, tx.nonce));
+        out.push(tx.clone());
+    }
+    debug!(
+        "packed {} own txs declaring {} gas ({} of it bootstrap; {} senders deferred)",
+        out.len(),
+        declared,
+        bootstrap,
+        deferred.len()
+    );
+    out
+}
+
 /// PBA-L1a-004: state-aware block-gas budget for transaction selection.
 ///
 /// A candidate is admitted only if (a) it can fit a block at all (skip, not
@@ -4489,7 +4605,16 @@ pub(crate) const PRODUCER_BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub(crate) const MAX_BLOCK_TXS: usize = 5_000;
 
 /// Serialized-size cap of one block's transactions (1 MB, the transport limit).
-pub(crate) const MAX_BLOCK_BYTES: usize = 1_000_000;
+pub(crate) const MAX_BLOCK_BYTES: usize = citrate_consensus::tx_size::MAX_BLOCK_TX_BYTES;
+
+/// B21: the producer's whole-block guard. On a TOK1B genesis (`tok1b`) a block whose
+/// serialization exceeds the block message cap
+/// (`citrate_consensus::tx_size::MAX_BLOCK_WIRE_BYTES`) is refused before it is sealed;
+/// peers would reject it under the same consensus rule. Off TOK1B: no guard.
+pub(crate) fn seal_size_guard(block: &Block, tok1b: bool) -> anyhow::Result<()> {
+    citrate_consensus::tx_size::block_wire_violation_at(block, tok1b)
+        .map_err(|e| anyhow::anyhow!("producer: refusing to seal over the block message cap: {e}"))
+}
 
 /// Most candidates one block considers (bounds selection and execution work
 /// for a large pool).
@@ -4524,9 +4649,20 @@ impl CandidateWindow {
         self.count >= self.max_count
     }
 
+    /// Bytes `tx` takes in the block. On a TOK1B genesis the exact wire size, the measure
+    /// the consensus block rule uses (`citrate_consensus::tx_size`), so a built block never
+    /// fails it; elsewhere the mempool's estimate, as before.
+    fn size_of(tx: &Transaction) -> usize {
+        if citrate_consensus::tok1b_hardening::active() {
+            citrate_consensus::tx_size::wire_size(tx)
+        } else {
+            Mempool::tx_size(tx)
+        }
+    }
+
     /// Whether `tx` fits the remaining count, bytes and its sender's slots.
     pub(crate) fn fits(&self, tx: &Transaction) -> bool {
-        let size = Mempool::tx_size(tx);
+        let size = Self::size_of(tx);
         self.count < self.max_count
             && self.bytes.saturating_add(size) <= self.max_bytes
             && self.per_sender.get(&tx.from).copied().unwrap_or(0) < self.max_per_sender
@@ -4534,7 +4670,7 @@ impl CandidateWindow {
 
     pub(crate) fn record(&mut self, tx: &Transaction) {
         self.count = self.count.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(Mempool::tx_size(tx));
+        self.bytes = self.bytes.saturating_add(Self::size_of(tx));
         let per_sender = self.per_sender.entry(tx.from).or_insert(0);
         *per_sender = per_sender.saturating_add(1);
     }
@@ -5321,6 +5457,67 @@ mod tests {
         }
     }
 
+    /// TOK1B E-5: the producer packs direct EOA->factory calls only up to
+    /// BOOTSTRAP_GAS_BUDGET of declared gas, defers the rest (they stay in
+    /// the pool), and still fills the block with EntryPoint calls; the packed
+    /// list passes the importers' class-A rule. Every other genesis packs to
+    /// INCLUDE_GAS_LIMIT as before.
+    #[test]
+    fn pack_respects_the_tok1b_bootstrap_budget() {
+        use citrate_consensus::acceptance::{class_a_violation_with, INCLUDE_GAS_LIMIT};
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable, BOOTSTRAP_GAS_BUDGET};
+        let factory = [0xfa; 20];
+        let entry = [0xe4; 20];
+        let on = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: factory,
+            entry_point: entry,
+        }));
+        let call = |seed: u16, to: [u8; 20], gas: u64| {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&to);
+            let mut from = [0u8; 32];
+            from[..2].copy_from_slice(&seed.to_be_bytes());
+            from[2] = 0x5e;
+            let mut h = from;
+            h[31] = to[0];
+            Transaction {
+                hash: Hash::new(h),
+                from: PublicKey::new(from),
+                to: Some(PublicKey::new(k)),
+                gas_limit: gas,
+                ..Default::default()
+            }
+        };
+        // 1.5x the budget of factory calls, then EntryPoint calls.
+        let per = 500_000u64;
+        let n_factory = (BOOTSTRAP_GAS_BUDGET * 3 / 2) / per;
+        let mut candidates: Vec<Transaction> = (0..n_factory as u16)
+            .map(|i| call(i, factory, per))
+            .collect();
+        candidates.extend((0..40u16).map(|i| call(1_000 + i, entry, per)));
+
+        let packed = pack_own(&candidates, on);
+        let factory_gas: u64 = packed
+            .iter()
+            .filter(|t| citrate_consensus::tok1b_eoa::bootstrap_gas(t, on) > 0)
+            .map(|t| t.gas_limit)
+            .sum();
+        assert_eq!(factory_gas, BOOTSTRAP_GAS_BUDGET / per * per);
+        assert!(factory_gas <= BOOTSTRAP_GAS_BUDGET);
+        let entry_in = packed.len() as u64 - factory_gas / per;
+        assert_eq!(
+            entry_in, 40,
+            "EntryPoint calls fill past the bootstrap budget"
+        );
+        assert!(class_a_violation_with(&packed, 0, on).is_ok());
+
+        // Off TOK1B the same candidates pack by INCLUDE_GAS_LIMIT alone.
+        let off = pack_own(&candidates, EoaPolicy::Off);
+        let off_gas: u64 = off.iter().map(|t| t.gas_limit).sum();
+        assert!(off_gas <= INCLUDE_GAS_LIMIT);
+        assert!(off.len() > packed.len());
+    }
+
     fn funded(state_db: &citrate_execution::StateDB, a: Address) {
         state_db.accounts.create_account_if_not_exists(a);
         state_db
@@ -5775,6 +5972,30 @@ mod tests {
         w.record(&b);
         assert!(!w.fits(&b), "byte cap");
         assert!(!CandidateWindow::new(0, 10_000, 10).fits(&b));
+    }
+
+    /// B21 (REVIEWER-3 on #627): the producer never seals a TOK1B block whose full
+    /// serialization exceeds the block message cap, whatever its transactions total.
+    #[test]
+    fn producer_never_seals_a_block_over_the_message_cap() {
+        use citrate_consensus::tx_size::{block_wire_size, MAX_BLOCK_WIRE_BYTES};
+        let mut block = citrate_consensus::types::BlockBuilder::new()
+            .height(1)
+            .build_unhashed();
+        assert!(seal_size_guard(&block, true).is_ok());
+        block.learning_embedding = Some(Vec::new());
+        let room = MAX_BLOCK_WIRE_BYTES - block_wire_size(&block);
+        block.learning_embedding = Some(vec![0.0f32; room / 4]);
+        assert!(block_wire_size(&block) <= MAX_BLOCK_WIRE_BYTES);
+        assert!(
+            seal_size_guard(&block, true).is_ok(),
+            "exactly at the cap seals"
+        );
+        block.learning_embedding = Some(vec![0.0f32; room / 4 + 1]);
+        let e = seal_size_guard(&block, true).unwrap_err().to_string();
+        assert!(e.contains("message cap"), "{e}");
+        // Off TOK1B the producer keeps its existing behaviour.
+        assert!(seal_size_guard(&block, false).is_ok());
     }
 
     /// AI operations beyond the slice never re-enter through the standard pass.
@@ -10351,6 +10572,101 @@ mod producer_panic_breaker {
         assert_eq!(solo_panics, PANIC_STRIKES_TO_EVICT);
     }
 
+    /// A round refused by the pre-seal peer check is narrowed like a panic:
+    /// the transaction behind it is evicted, the rest are produced.
+    #[test]
+    fn a_preseal_rejected_round_is_narrowed_and_its_culprit_evicted() {
+        let mut b = PanicBreaker::default();
+        let culprit = h(4);
+        let mut pool: Vec<u8> = vec![1, 2, 3, 4, 5];
+        let mut evicted = Vec::new();
+        let mut produced = 0;
+        for _ in 0..20 {
+            b.start_round();
+            let picked: Vec<Hash> = b
+                .filter(pool.iter().map(|x| tx(*x)).collect())
+                .iter()
+                .map(|t| t.hash)
+                .collect();
+            let kind = if picked.contains(&culprit) {
+                RoundKind::Rejected
+            } else {
+                produced += 1;
+                pool.retain(|x| !picked.contains(&h(*x)));
+                RoundKind::Produced
+            };
+            let ev = b.end_round(kind);
+            for e in &ev {
+                pool.retain(|x| h(*x) != *e);
+            }
+            evicted.extend(ev);
+        }
+        assert_eq!(evicted, vec![culprit]);
+        assert!(b.is_quarantined(&culprit));
+        assert!(pool.is_empty(), "every other transaction was produced");
+        assert!(produced >= 10, "{produced}");
+    }
+
+    /// An empty control round that is refused too clears the lone suspect: the
+    /// rejection is not its doing.
+    #[test]
+    fn a_rejected_empty_control_round_clears_the_suspect() {
+        let mut b = PanicBreaker::default();
+        b.start_round();
+        b.filter(vec![tx(7)]);
+        assert!(b.end_round(RoundKind::Rejected).is_empty());
+        b.start_round();
+        assert!(b.filter(vec![tx(7)]).is_empty(), "control round is empty");
+        assert!(b.end_round(RoundKind::Rejected).is_empty());
+        assert!(b.strikes.is_empty());
+        b.start_round();
+        assert_eq!(b.filter(vec![tx(7)]).len(), 1, "offered again");
+        assert!(!b.is_quarantined(&h(7)));
+    }
+
+    /// A pre-seal rejection maps to `Rejected` unless the round evicted the
+    /// culprits itself; any other error stays `Failed`.
+    #[test]
+    fn preseal_rejection_round_kind() {
+        let rejected = |isolated| {
+            RoundOutcome::<Hash>::Failed(anyhow::Error::new(PreSealRejected {
+                height: 9,
+                rule: "consistency".into(),
+                isolated,
+            }))
+        };
+        assert_eq!(rejected(false).kind(), RoundKind::Rejected);
+        assert_eq!(rejected(true).kind(), RoundKind::Failed);
+        assert_eq!(
+            RoundOutcome::<Hash>::Failed(anyhow::anyhow!("no parent")).kind(),
+            RoundKind::Failed
+        );
+        let RoundOutcome::Failed(e) = rejected(false) else {
+            panic!("built as Failed");
+        };
+        let msg = e.to_string();
+        assert_eq!(
+            msg,
+            "pre-seal peer check failed for candidate @ 9: consistency"
+        );
+    }
+
+    /// `quarantine_now` stops selection at once and clears the record.
+    #[test]
+    fn quarantine_now_stops_selection_immediately() {
+        let mut b = PanicBreaker {
+            suspects: vec![h(1), h(2)],
+            ..Default::default()
+        };
+        b.strikes.insert(h(2), 1);
+        b.quarantine_now(h(2));
+        assert!(b.is_quarantined(&h(2)));
+        assert_eq!(b.suspects, vec![h(1)]);
+        assert!(!b.strikes.contains_key(&h(2)));
+        b.start_round();
+        assert!(b.filter(vec![tx(2), tx(3)]).iter().all(|t| t.hash != h(2)));
+    }
+
     #[test]
     fn a_lone_poison_is_evicted_and_production_continues() {
         let mut b = PanicBreaker::default();
@@ -10643,6 +10959,78 @@ mod producer_panic_breaker {
             }
             other => panic!("production must resume, got {other:?}"),
         }
+    }
+
+    /// Hash byte of the transaction [`rejected_with_tx`] keys on.
+    const PRESEAL_BAD: u8 = 0xA7;
+
+    /// Stand-in for a peer rule that the pool and the producer's own filters
+    /// do not mirror: any candidate carrying the `PRESEAL_BAD` transaction gets
+    /// a header blue score above the band peers accept, so the pre-seal peer
+    /// check refuses it. The rule names no transaction, as a list-level rule
+    /// would not.
+    fn rejected_with_tx(b: &mut Block) {
+        if b.transactions.iter().any(|t| t.hash == h(PRESEAL_BAD)) {
+            b.header.blue_score = b.header.blue_score.saturating_add(5);
+            b.header.blue_work = citrate_consensus::types::blue_work_for_score(b.header.blue_score);
+        }
+    }
+
+    /// PRE-SEAL LIVENESS. A pooled transaction whose candidate block fails the
+    /// pre-seal peer check must not stop the producer. Before the fix the
+    /// failed round was an ordinary error to the breaker, so the same
+    /// transaction was selected again every slot and every slot was skipped
+    /// (a devnet stopped producing at height 89 that way).
+    #[tokio::test]
+    async fn a_transaction_failing_the_preseal_peer_check_is_evicted_and_production_continues() {
+        let bad_from = Address([0xAA; 20]);
+        let good_from = Address([0xB0; 20]);
+        let n = node(&[bad_from, good_from]).await;
+        // One block first, so the next candidates build on a stored parent and
+        // the peer verdict applies.
+        assert!(matches!(n.round().await, RoundOutcome::Produced(_)));
+
+        let bad = n.add(transfer(PRESEAL_BAD, bad_from, RECIPIENT, 5)).await;
+        let good = n.add(transfer(0x10, good_from, RECIPIENT, 7)).await;
+        n.producer.panic_breaker.lock().seal_tamper = Some(rejected_with_tx);
+
+        let mut produced = Vec::new();
+        for _ in 0..12 {
+            if let RoundOutcome::Produced(hash) = n.round().await {
+                produced.push(hash);
+            }
+            if !n.mempool.contains(&bad).await {
+                break;
+            }
+        }
+        assert!(
+            !n.mempool.contains(&bad).await,
+            "the transaction behind every pre-seal rejection must be evicted"
+        );
+        assert!(n.producer.panic_breaker.lock().is_quarantined(&bad));
+        assert!(
+            produced.len() >= 2,
+            "slots keep producing while the culprit is isolated ({} produced)",
+            produced.len()
+        );
+
+        // Production continues slot after slot once it is gone.
+        for _ in 0..3 {
+            match n.round().await {
+                RoundOutcome::Produced(hash) => produced.push(hash),
+                other => panic!("every following slot produces, got {other:?}"),
+            }
+        }
+        let included: Vec<Hash> = produced
+            .iter()
+            .filter_map(|b| n.storage.blocks.get_block(b).ok().flatten())
+            .flat_map(|b| b.transactions.into_iter().map(|t| t.hash))
+            .collect();
+        assert!(
+            included.contains(&good),
+            "the other pending transaction is mined"
+        );
+        assert!(!included.contains(&bad));
     }
 
     async fn aborted_round_leaves_state_untouched(kind: TestFault) {

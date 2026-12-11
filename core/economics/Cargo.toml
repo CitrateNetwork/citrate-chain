@@ -12,10 +12,20 @@ anyhow = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
 sha3 = { workspace = true }
+# The GenesisCheck result binds the allocation file by sha256 (tok1b_block0).
+sha2 = "0.10"
 
 citrate-execution = { path = "../execution" }
 citrate-consensus = { path = "../consensus" }
 citrate-storage = { path = "../storage" }
+# B22 GenesisCheck PQ-HOLDERS: the PQAccount config, CREATE2 derivation and holder check the
+# wallets use (lean crypto build: no keystore, no chain RPC).
+citrate-wallet-core = { path = "../../wallet-core", default-features = false, features = ["crypto"] }
 
 [dev-dependencies]
 proptest = "1.4"
+# X17 supply-cap tests publish the TOK1B flag (test-hooks never reach a node build).
+citrate-consensus = { path = "../consensus", features = ["test-hooks"] }
+# Test keys for the validator PoP re-verification tests (tok1b_validators); the same pinned
+# version as citrate-execution and wallet-core (no new crate in the lockfile).
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }

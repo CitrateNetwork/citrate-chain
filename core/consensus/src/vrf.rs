@@ -100,6 +100,11 @@ pub struct VrfProposerSelector {
 struct EpochSet {
     stakes: HashMap<PublicKey, u128>,
     min_stake: u128,
+    /// TOK1B clock epochs ([`crate::clock_epoch`]): the header timestamp of the snapshot
+    /// block S(E) this set was read after, as `registry_sync` applied it. `None` when
+    /// the recorder did not supply one (r1005-r1007 paths, untimed durable rows): such a
+    /// set still serves every non-TOK1B rule, and yields no vote label on TOK1B.
+    snapshot_ts: Option<u64>,
 }
 
 impl EpochSet {
@@ -181,7 +186,24 @@ impl VrfProposerSelector {
         entries: Vec<(PublicKey, u128)>,
         min_stake: u128,
     ) {
-        self.record_snapshot(snapshot_height, &entries, min_stake)
+        self.record_snapshot_inner(snapshot_height, None, &entries, min_stake)
+            .await;
+        self.sync_active_set(entries, min_stake).await;
+    }
+
+    /// [`Self::sync_active_set_at`], also recording the header timestamp of the snapshot
+    /// block S(E) (`snapshot_ts`), the input of the TOK1B vote label
+    /// ([`crate::clock_epoch`]). Set, history and time are written under one lock, so no
+    /// reader sees the set without its time. Data source: `registry_sync`, from the
+    /// applied block S(E).
+    pub async fn sync_active_set_at_time(
+        &self,
+        snapshot_height: u64,
+        snapshot_ts: u64,
+        entries: Vec<(PublicKey, u128)>,
+        min_stake: u128,
+    ) {
+        self.record_snapshot_inner(snapshot_height, Some(snapshot_ts), &entries, min_stake)
             .await;
         self.sync_active_set(entries, min_stake).await;
     }
@@ -195,12 +217,37 @@ impl VrfProposerSelector {
         entries: &[(PublicKey, u128)],
         min_stake: u128,
     ) {
+        self.record_snapshot_inner(snapshot_height, None, entries, min_stake)
+            .await;
+    }
+
+    /// [`Self::record_snapshot`] with the snapshot block's timestamp, when the durable
+    /// per-epoch row carries one (`None`: an untimed row).
+    pub async fn record_snapshot_at_time(
+        &self,
+        snapshot_height: u64,
+        snapshot_ts: Option<u64>,
+        entries: &[(PublicKey, u128)],
+        min_stake: u128,
+    ) {
+        self.record_snapshot_inner(snapshot_height, snapshot_ts, entries, min_stake)
+            .await;
+    }
+
+    async fn record_snapshot_inner(
+        &self,
+        snapshot_height: u64,
+        snapshot_ts: Option<u64>,
+        entries: &[(PublicKey, u128)],
+        min_stake: u128,
+    ) {
         let mut history = self.history.write().await;
         history.insert(
             snapshot_height,
             EpochSet {
                 stakes: entries.iter().copied().collect(),
                 min_stake,
+                snapshot_ts,
             },
         );
         while history.len() > PROPOSER_SET_HISTORY_SNAPSHOTS {
@@ -221,10 +268,33 @@ impl VrfProposerSelector {
     /// history. Data source: the per-epoch history filled by `registry_sync`
     /// from `ValidatorRegistry.activeSet()` + `minStake()` read at state S(E).
     pub async fn epoch_committee_set(&self, height: u64) -> Option<(u64, Vec<(PublicKey, u128)>)> {
+        let (snapshot_height, _ts, set) = self.epoch_committee_set_timed(height).await?;
+        Some((snapshot_height, set))
+    }
+
+    /// [`Self::epoch_committee_set`] plus the recorded timestamp of the snapshot block
+    /// (`None` if the set was recorded untimed), read under one lock so the set and its
+    /// time always belong to the same recording. Input of the TOK1B vote label
+    /// ([`crate::clock_epoch`]).
+    #[allow(clippy::type_complexity)]
+    pub async fn epoch_committee_set_timed(
+        &self,
+        height: u64,
+    ) -> Option<(u64, Option<u64>, Vec<(PublicKey, u128)>)> {
         let snapshot_height = self.governing_snapshot(height)?;
         let history = self.history.read().await;
         let set = history.get(&snapshot_height)?;
-        Some((snapshot_height, set.eligible_members()))
+        Some((snapshot_height, set.snapshot_ts, set.eligible_members()))
+    }
+
+    /// The recorded timestamp of the snapshot block at `snapshot_height`, if that
+    /// snapshot is held and was recorded with one.
+    pub async fn snapshot_timestamp(&self, snapshot_height: u64) -> Option<u64> {
+        self.history
+            .read()
+            .await
+            .get(&snapshot_height)
+            .and_then(|set| set.snapshot_ts)
     }
 
     /// WP-S.3 §11.5: the MOST RECENT snapshot set this node holds, as
