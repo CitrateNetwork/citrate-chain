@@ -322,7 +322,7 @@ pub mod v2_layout {
 /// Why a proposer has no payee (D1, owner decision 2026-12-10). Every case is decided from
 /// block state alone, so every node decides it alike; the share is not paid and stays in the
 /// pool (forfeited), as for a codeless coinbase (R6.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PayeeRefusal {
     /// The registry is not sealed (its MemberSBTv2 is not final).
     RegistryNotSealed,
