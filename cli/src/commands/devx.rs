@@ -199,28 +199,44 @@ pub fn execute(cmd: DevxCommands) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The embedded keyring contracts of the retired r1007 network (genesis 0xcf686345…).
+    /// The live book does not list them, so the vector below passes them explicitly.
+    const RETIRED_R1007_WALLET_FACTORY: &str = "0x6ee3b59099c9c812cdf1c9e7e6ff166b2558434c";
+    const RETIRED_R1007_WALLET_IMPLEMENTATION: &str = "0x2d742b98d867fc7363f530dd6d756622e4eb768d";
+
     #[test]
     fn predicts_the_onchain_vector() {
-        // On-chain CitrateWalletFactory.predictAddress(0x4242…) = 0xEFf9CC17…
-        // against the CURRENT vendored AA-stack addresses (the r1007 book, factory
-        // 0x6ee3b590…434c, unchanged from r1006 by CREATE2; verified 2026-11-12 with
-        // `cast call predictAddress(0x42…42)` against the live r1007 factory, genesis
-        // 0xcf686345…, and 2026-11-09 on r1006, genesis 0xa3651a27…). The previous golden 0x6Ef76179…
-        // was the r1005 factory; before that 0xfb43484C… (pre-r1005).
-        // The citrate-sdk-js prediction
-        // test asserts the same value, so this is Rust↔JS↔on-chain parity. The
-        // previous golden 0x1615Af12… was captured 2026-07-25, before the AA
-        // stack was redeployed; citrate-sdk-python still bundles the old
-        // factory/impl and must be re-synced (tracked separately).
-        let c = contract().expect("artifact parses");
-        let factory = parse_addr20(&c["aaStack"]["CitrateWalletFactory"]).expect("factory");
-        let implementation = parse_addr20(&c["aaStack"]["CitrateWallet"]).expect("impl");
+        // CitrateWalletFactory.predictAddress(0x4242…) = 0xEFf9CC17… on the retired r1007
+        // network (verified 2026-11-12 with `cast call predictAddress(0x42…42)` against
+        // that factory). The citrate-sdk-js prediction test asserts the same value, so
+        // this is Rust↔JS↔on-chain parity for the clone-address scheme. The addresses are
+        // passed explicitly: the vendored book is the live network's and has no keyring
+        // factory.
+        let factory = parse_addr20(&Value::from(RETIRED_R1007_WALLET_FACTORY)).expect("factory");
+        let implementation =
+            parse_addr20(&Value::from(RETIRED_R1007_WALLET_IMPLEMENTATION)).expect("impl");
         let uid = [0x42u8; 32];
         let addr = predict_address(factory, implementation, &uid);
         assert_eq!(
             to_checksum(&addr),
             "0xEFf9CC174Cdcbe60FF9D8D2b469Fb94008C8336D"
         );
+    }
+
+    #[test]
+    fn the_vendored_contract_is_the_live_network_book() {
+        let c = contract().expect("artifact parses");
+        assert_eq!(c["schemaVersion"], 2, "schema 2 is the tok1b artifact");
+        assert_eq!(c["chain"]["chainId"], 40204);
+        assert_eq!(c["chain"]["bookKind"], "tok1b");
+        assert_eq!(
+            vendored_genesis_hash().as_deref(),
+            Some("0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e")
+        );
+        // No address of the retired network is carried forward.
+        let text = CONTRACT_JSON.to_lowercase();
+        assert!(!text.contains(&RETIRED_R1007_WALLET_FACTORY.to_lowercase()));
+        assert!(!text.contains(&RETIRED_R1007_WALLET_IMPLEMENTATION.to_lowercase()));
     }
 
     #[test]
