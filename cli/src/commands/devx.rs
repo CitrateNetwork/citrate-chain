@@ -4,8 +4,10 @@
 //!
 //! Address prediction mirrors Solady `LibClone::predictDeterministicAddressERC1967`,
 //! the exact scheme `CitrateWalletFactory.predictAddress` uses on-chain and the
-//! `citrate-wallet-aa` crate replicates. The parity test pins the on-chain vector
-//! (`predictAddress(0x4242…) = 0x1615Af12…`), so this stays honest against a reroll.
+//! `citrate-wallet-aa` crate replicates. The parity test pins an on-chain vector of
+//! the retired r1007 network. The live book (kind tok1b) lists no keyring factory, so
+//! `predict-address` names the missing contract unless `--factory` and
+//! `--implementation` are passed.
 //!
 //! Addresses come from the vendored federation contract artifact (single source of
 //! truth), synced from `citrate-federation/contract/federation-contract.json`.
@@ -46,6 +48,14 @@ pub enum DevxCommands {
         /// OIDC subject UUID: keccak256(lowercase) becomes the userId.
         #[arg(long)]
         uuid: Option<String>,
+        /// Keyring factory address. Required on a network whose book does not list
+        /// CitrateWalletFactory.
+        #[arg(long)]
+        factory: Option<String>,
+        /// Keyring implementation address. Required on a network whose book does not
+        /// list CitrateWallet.
+        #[arg(long)]
+        implementation: Option<String>,
     },
 }
 
@@ -83,6 +93,29 @@ fn parse_addr20(v: &Value) -> Result<[u8; 20]> {
     let mut out = [0u8; 20];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// One embedded-keyring contract: the caller's address when given, else the vendored
+/// book's `aaStack` entry. A name the book does not list is an error that names it; it
+/// is never replaced by an address of another network or by a placeholder.
+fn keyring_contract(c: &Value, name: &str, flag: &str, given: Option<&str>) -> Result<[u8; 20]> {
+    if let Some(addr) = given {
+        return parse_addr20(&Value::from(addr)).with_context(|| format!("--{flag}"));
+    }
+    match c.get("aaStack").and_then(|aa| aa.get(name)) {
+        Some(v) if v.is_string() => parse_addr20(v).with_context(|| format!("aaStack.{name}")),
+        _ => {
+            let kind = c
+                .get("chain")
+                .and_then(|ch| ch.get("bookKind"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Err(anyhow!(
+                "{name} is not on this network (the vendored address book, kind {kind}, does \
+                 not list it). Pass --{flag} to predict for a network that has it."
+            ))
+        }
+    }
 }
 
 /// `keccak256(0xff || factory || keccak256(userId) || keccak256(initCode))[12..32]`.
@@ -169,20 +202,21 @@ pub fn execute(cmd: DevxCommands) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        DevxCommands::PredictAddress { user_id, uuid } => {
+        DevxCommands::PredictAddress {
+            user_id,
+            uuid,
+            factory,
+            implementation,
+        } => {
             let uid = resolve_user_id(user_id, uuid)?;
             let c = contract()?;
-            let factory = parse_addr20(
-                c.get("aaStack")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .get("CitrateWalletFactory")
-                    .unwrap_or(&serde_json::Value::Null),
-            )?;
-            let implementation = parse_addr20(
-                c.get("aaStack")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .get("CitrateWallet")
-                    .unwrap_or(&serde_json::Value::Null),
+            let factory =
+                keyring_contract(&c, "CitrateWalletFactory", "factory", factory.as_deref())?;
+            let implementation = keyring_contract(
+                &c,
+                "CitrateWallet",
+                "implementation",
+                implementation.as_deref(),
             )?;
             let addr = predict_address(factory, implementation, &uid);
             let out = serde_json::json!({
@@ -199,28 +233,96 @@ pub fn execute(cmd: DevxCommands) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The embedded keyring contracts of the retired r1007 network (genesis 0xcf686345…).
+    /// The live book does not list them, so the vector below passes them explicitly.
+    const RETIRED_R1007_WALLET_FACTORY: &str = "0x6ee3b59099c9c812cdf1c9e7e6ff166b2558434c";
+    const RETIRED_R1007_WALLET_IMPLEMENTATION: &str = "0x2d742b98d867fc7363f530dd6d756622e4eb768d";
+
     #[test]
     fn predicts_the_onchain_vector() {
-        // On-chain CitrateWalletFactory.predictAddress(0x4242…) = 0xEFf9CC17…
-        // against the CURRENT vendored AA-stack addresses (the r1007 book, factory
-        // 0x6ee3b590…434c, unchanged from r1006 by CREATE2; verified 2026-11-12 with
-        // `cast call predictAddress(0x42…42)` against the live r1007 factory, genesis
-        // 0xcf686345…, and 2026-11-09 on r1006, genesis 0xa3651a27…). The previous golden 0x6Ef76179…
-        // was the r1005 factory; before that 0xfb43484C… (pre-r1005).
-        // The citrate-sdk-js prediction
-        // test asserts the same value, so this is Rust↔JS↔on-chain parity. The
-        // previous golden 0x1615Af12… was captured 2026-07-25, before the AA
-        // stack was redeployed; citrate-sdk-python still bundles the old
-        // factory/impl and must be re-synced (tracked separately).
-        let c = contract().expect("artifact parses");
-        let factory = parse_addr20(&c["aaStack"]["CitrateWalletFactory"]).expect("factory");
-        let implementation = parse_addr20(&c["aaStack"]["CitrateWallet"]).expect("impl");
+        // CitrateWalletFactory.predictAddress(0x4242…) = 0xEFf9CC17… on the retired r1007
+        // network (verified 2026-11-12 with `cast call predictAddress(0x42…42)` against
+        // that factory). The citrate-sdk-js prediction test asserts the same value, so
+        // this is Rust↔JS↔on-chain parity for the clone-address scheme. The addresses are
+        // passed explicitly: the vendored book is the live network's and has no keyring
+        // factory.
+        let factory = parse_addr20(&Value::from(RETIRED_R1007_WALLET_FACTORY)).expect("factory");
+        let implementation =
+            parse_addr20(&Value::from(RETIRED_R1007_WALLET_IMPLEMENTATION)).expect("impl");
         let uid = [0x42u8; 32];
         let addr = predict_address(factory, implementation, &uid);
         assert_eq!(
             to_checksum(&addr),
             "0xEFf9CC174Cdcbe60FF9D8D2b469Fb94008C8336D"
         );
+    }
+
+    #[test]
+    fn the_vendored_contract_is_the_live_network_book() {
+        let c = contract().expect("artifact parses");
+        assert_eq!(c["schemaVersion"], 2, "schema 2 is the tok1b artifact");
+        assert_eq!(c["chain"]["chainId"], 40204);
+        assert_eq!(c["chain"]["bookKind"], "tok1b");
+        assert_eq!(
+            vendored_genesis_hash().as_deref(),
+            Some("0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e")
+        );
+        // No address of the retired network is carried forward.
+        let text = CONTRACT_JSON.to_lowercase();
+        assert!(!text.contains(&RETIRED_R1007_WALLET_FACTORY.to_lowercase()));
+        assert!(!text.contains(&RETIRED_R1007_WALLET_IMPLEMENTATION.to_lowercase()));
+    }
+
+    #[test]
+    fn predict_address_names_a_contract_the_book_does_not_list() {
+        let c = contract().expect("artifact parses");
+        let err = keyring_contract(&c, "CitrateWalletFactory", "factory", None)
+            .expect_err("the live book has no keyring factory");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CitrateWalletFactory is not on this network"),
+            "{msg}"
+        );
+        assert!(msg.contains("--factory"), "{msg}");
+        let err = keyring_contract(&c, "CitrateWallet", "implementation", None)
+            .expect_err("the live book has no keyring implementation");
+        assert!(err
+            .to_string()
+            .contains("CitrateWallet is not on this network"));
+    }
+
+    #[test]
+    fn predict_address_takes_the_callers_contracts() {
+        let c = contract().expect("artifact parses");
+        let factory = keyring_contract(
+            &c,
+            "CitrateWalletFactory",
+            "factory",
+            Some(RETIRED_R1007_WALLET_FACTORY),
+        )
+        .expect("factory");
+        let implementation = keyring_contract(
+            &c,
+            "CitrateWallet",
+            "implementation",
+            Some(RETIRED_R1007_WALLET_IMPLEMENTATION),
+        )
+        .expect("impl");
+        assert_eq!(
+            to_checksum(&predict_address(factory, implementation, &[0x42u8; 32])),
+            "0xEFf9CC174Cdcbe60FF9D8D2b469Fb94008C8336D"
+        );
+        assert!(keyring_contract(&c, "CitrateWallet", "implementation", Some("0x12")).is_err());
+    }
+
+    #[test]
+    fn a_book_that_lists_the_contracts_is_read() {
+        let c = serde_json::json!({ "aaStack": {
+            "CitrateWalletFactory": RETIRED_R1007_WALLET_FACTORY,
+            "CitrateWallet": RETIRED_R1007_WALLET_IMPLEMENTATION,
+        }});
+        assert!(keyring_contract(&c, "CitrateWalletFactory", "factory", None).is_ok());
+        assert!(keyring_contract(&c, "CitrateWallet", "implementation", None).is_ok());
     }
 
     #[test]

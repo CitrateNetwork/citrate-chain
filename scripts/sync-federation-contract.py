@@ -26,6 +26,8 @@ WHY THIS EXISTS
     current artifacts. The drift lived entirely in `contracts` and `provenance`,
     which the command has no section for. `predict-address` reads
     aaStack.CitrateWalletFactory and aaStack.CitrateWallet, also unchanged.
+    (Since schema 2, the tok1b book, those two names are not in the artifact and
+    `predict-address` says so unless the caller passes the addresses.)
 
     So nobody was served a wrong address. What existed was a vendored artifact
     drifting with nothing watching it, in a repo where the equivalent copies in
@@ -128,10 +130,16 @@ def main() -> int:
         raw = CANONICAL.read_text(encoding="utf-8")
 
     # Minimal shape gate so a malformed canonical cannot be baked into a binary.
+    # Schema 2 is the artifact generated from the tok1b root book. Schema 1 (the retired
+    # network's shape) is refused: the CLI reads the live network's book only.
     doc = json.loads(raw)
-    if doc.get("schemaVersion") != 1:
-        print(f"[sync-federation-contract] unexpected schemaVersion {doc.get('schemaVersion')}",
-              file=sys.stderr)
+    if doc.get("schemaVersion") != 2:
+        print(f"[sync-federation-contract] unexpected schemaVersion {doc.get('schemaVersion')}, "
+              f"this CLI reads schema 2", file=sys.stderr)
+        return 1
+    if doc.get("chain", {}).get("bookKind") != "tok1b":
+        print(f"[sync-federation-contract] bookKind {doc.get('chain', {}).get('bookKind')!r}, "
+              f"expected 'tok1b'", file=sys.stderr)
         return 1
     if doc.get("chain", {}).get("chainId") != 40204:
         print(f"[sync-federation-contract] chainId {doc.get('chain', {}).get('chainId')}, "
