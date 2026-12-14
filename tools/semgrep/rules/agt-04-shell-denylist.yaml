@@ -30,7 +30,7 @@ rules:
         - "agent-code/src/tools/shell_exec.rs"
     patterns:
       - pattern: |
-          const DENIED_COMMANDS: &[&str] = &[$...];
+          const DENIED_COMMANDS: &[&str] = &[...];
     metadata:
       audit-id: AGT-04
       severity: high

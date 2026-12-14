@@ -1,0 +1,16 @@
+# tools/semgrep/PARSE_KNOWN_BROKEN.txt (TOK1B-SGP, 2026-11-30): semgrep rule files that do NOT load
+# under semgrep 1.167.0 (`semgrep --validate --config <file>`), so they never run. Pre-existing on
+# main 3a8fd83e. Each needs a rule rewrite that keeps its intent; until then it is listed here,
+# never weakened or deleted. scripts/ci/semgrep_rules_parse.py fails on any other file that does
+# not load, and on a listed file that loads again (remove its line in the PR that fixes it).
+# Format: <path> | <why>
+tools/semgrep/rules/c-02-from-public-key-collision.yaml | pattern-not-inside `if !$PK.is_admissible() { ... return $_ ... }` does not parse as Rust (statement-position return inside ellipsis); the guard shape needs rewriting
+tools/semgrep/rules/ext-06-no-popup-on-connect.yaml | the JavaScript `if (...) { ...; return { connected: true, $... }; }` pattern does not parse (object-literal ellipsis metavariable)
+tools/semgrep/rules/gui-c-01-cosmetic-session.yaml | Rust struct-literal pattern `SessionStatus { ... remaining_seconds: Some(3600), ... }` does not parse
+tools/semgrep/rules/gui-c-04-mcp-policy-trusted-from-caller.yaml | Rust `fn $FN(...) $RET { ... }` with a trailing `...` on a method chain does not parse
+tools/semgrep/rules/gui-l-03-no-invite-ttl.yaml | Solidity function-body pattern with a bare `inviteExpiresAt[$H]` expression statement does not parse
+tools/semgrep/rules/h-06-legacy-vrf-fallback.yaml | Rust `match ... { ... 32 => $_, ... }` arm ellipsis does not parse (any form tried)
+tools/semgrep/rules/l1-1-hand-rolled-governance.yaml | Solidity state-variable patterns (`address public governor;`) do not parse in semgrep 1.167; needs a pattern-regex rewrite that keeps the Governable exclusions
+tools/semgrep/rules/m-seq-01-no-state-nonce-check.yaml | Rust struct-literal pattern `MempoolConfig { ... }` does not parse
+tools/semgrep/rules/sol-02-immutable-domain-separator.yaml | `bytes32 $_ immutable $NAME = $_;` (metavariable visibility) does not parse, and the spelled-out visibilities parse but match no state variable; needs a pattern-regex rewrite
+tools/semgrep/rules/wal-01-argon2-default.yaml | Rust `fn argon2_for_version(...) -> ... { ... }` (ellipsis return type) does not parse
