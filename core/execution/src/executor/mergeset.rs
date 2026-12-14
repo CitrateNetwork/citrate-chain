@@ -33,7 +33,7 @@ use citrate_consensus::acceptance::{
 };
 use citrate_consensus::types::{Block, BlockHeader, Hash, Transaction};
 use primitive_types::U256;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// The per-chain-block emission R(h) (spec 06 §3.8 step 3): the validator
 /// part, split among the accepted blue blocks, and the treasury part.
@@ -84,6 +84,85 @@ struct Recipient {
     emission: U256,
     /// §R' subsidy share, already split.
     subsidy: U256,
+}
+
+/// Why a TOK1B settlement recipient was not paid, as the node logs it. Log only: it is built
+/// after the settlement has decided (the share stays in the pool either way) and never feeds
+/// back into state, receipts or roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PayeeNotice {
+    /// The coinbase is not the proposer's operator owner.
+    CoinbaseNotOwner { coinbase: [u8; 20], owner: Address },
+    /// D1 found no payee for the proposer.
+    NoPayee(crate::tok1b_settlement::PayeeRefusal),
+    /// No payee was resolved for the proposer.
+    Unresolved,
+}
+
+/// How many distinct (proposer, notice) pairs one process remembers. Past it a new pair is
+/// still logged at WARN every time (never silenced), and the memory stays bounded however
+/// many proposer keys appear.
+const PAYEE_NOTICE_CAP: usize = 4096;
+
+/// The (proposer, notice) pairs this process has already logged at WARN. While producers are
+/// unbound (runbook J2) every block repeats the same notice for the same proposer; the first
+/// is a WARN and the repeats are DEBUG, so a syncing member node does not write one WARN per
+/// block. A changed notice for the same proposer (another refusal, another coinbase) is a new
+/// pair and is a WARN again. Process-local log state only, never consensus.
+struct PayeeNoticeLog {
+    seen: parking_lot::Mutex<std::collections::HashSet<([u8; 32], PayeeNotice)>>,
+}
+
+impl PayeeNoticeLog {
+    fn new() -> Self {
+        Self {
+            seen: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// True if this is the first time this process sees `(proposer, notice)` (log at WARN).
+    fn first(&self, proposer: &[u8; 32], notice: PayeeNotice) -> bool {
+        let mut seen = self.seen.lock();
+        if seen.contains(&(*proposer, notice)) {
+            return false;
+        }
+        if seen.len() < PAYEE_NOTICE_CAP {
+            seen.insert((*proposer, notice));
+        }
+        true
+    }
+}
+
+static PAYEE_NOTICES: once_cell::sync::Lazy<PayeeNoticeLog> =
+    once_cell::sync::Lazy::new(PayeeNoticeLog::new);
+
+/// Log why `proposer`'s TOK1B share at `height` was not paid: WARN the first time `log` sees
+/// this (proposer, notice), DEBUG after that.
+fn log_payee_notice(log: &PayeeNoticeLog, height: u64, proposer: &[u8; 32], notice: PayeeNotice) {
+    let msg = match notice {
+        PayeeNotice::CoinbaseNotOwner { coinbase, owner } => format!(
+            "TOK1B settlement @ {height}: proposer {} names coinbase {}, not its operator owner \
+             {}; its share stays in the emission pool",
+            hex::encode(proposer),
+            hex::encode(coinbase),
+            hex::encode(owner.0)
+        ),
+        PayeeNotice::NoPayee(why) => format!(
+            "TOK1B settlement @ {height}: proposer {} has no payee ({why}); its share stays in \
+             the emission pool",
+            hex::encode(proposer)
+        ),
+        PayeeNotice::Unresolved => format!(
+            "TOK1B settlement @ {height}: no payee resolved for proposer {}; its share stays in \
+             the emission pool",
+            hex::encode(proposer)
+        ),
+    };
+    if log.first(proposer, notice) {
+        warn!("{msg} (repeats for this proposer are logged at DEBUG)");
+    } else {
+        debug!("{msg}");
+    }
 }
 
 impl Executor {
@@ -837,29 +916,28 @@ impl Executor {
             let owner = match payees.and_then(|m| m.get(&r.proposer)) {
                 Some(Ok(o)) if o.0 == r.coinbase => *o,
                 Some(Ok(o)) => {
-                    warn!(
-                        "TOK1B settlement @ {height}: proposer {} names coinbase {}, not its \
-                         operator owner {}; its share stays in the emission pool",
-                        hex::encode(r.proposer),
-                        hex::encode(r.coinbase),
-                        hex::encode(o.0)
+                    log_payee_notice(
+                        &PAYEE_NOTICES,
+                        height,
+                        &r.proposer,
+                        PayeeNotice::CoinbaseNotOwner {
+                            coinbase: r.coinbase,
+                            owner: *o,
+                        },
                     );
                     continue;
                 }
                 Some(Err(why)) => {
-                    warn!(
-                        "TOK1B settlement @ {height}: proposer {} has no payee ({why}); its \
-                         share stays in the emission pool",
-                        hex::encode(r.proposer)
+                    log_payee_notice(
+                        &PAYEE_NOTICES,
+                        height,
+                        &r.proposer,
+                        PayeeNotice::NoPayee(*why),
                     );
                     continue;
                 }
                 None => {
-                    warn!(
-                        "TOK1B settlement @ {height}: no payee resolved for proposer {}; its \
-                         share stays in the emission pool",
-                        hex::encode(r.proposer)
-                    );
+                    log_payee_notice(&PAYEE_NOTICES, height, &r.proposer, PayeeNotice::Unresolved);
                     continue;
                 }
             };
@@ -1409,5 +1487,136 @@ mod tests {
             .into_iter()
             .fold(U256::zero(), |a, b| a + b);
         assert_eq!(total, U256::from(1_000_003u64));
+    }
+
+    /// Records the level and message of every event dispatched to it.
+    struct Capture(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct MessageOf<'a>(&'a mut String);
+
+    impl tracing::field::Visit for MessageOf<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut msg = String::new();
+            event.record(&mut MessageOf(&mut msg));
+            self.0.lock().push((*event.metadata().level(), msg));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn captured(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
+        let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(events.clone()), f);
+        let mut out = Vec::new();
+        std::mem::swap(&mut out, &mut *events.lock());
+        out
+    }
+
+    fn count(ev: &[(tracing::Level, String)], level: tracing::Level, needle: &str) -> usize {
+        ev.iter()
+            .filter(|(l, m)| *l == level && m.contains(needle))
+            .count()
+    }
+
+    #[test]
+    fn a_no_payee_warn_is_emitted_once_per_proposer() {
+        use crate::tok1b_settlement::PayeeRefusal;
+        let log = PayeeNoticeLog::new();
+        let (a, b) = ([0xAA; 32], [0xBB; 32]);
+        let (ha, hb) = (hex::encode(a), hex::encode(b));
+        let unbound = PayeeNotice::NoPayee(PayeeRefusal::NotOperatorKey);
+        let ev = captured(|| {
+            for h in 1..=50u64 {
+                log_payee_notice(&log, h, &a, unbound);
+                log_payee_notice(&log, h, &b, unbound);
+            }
+        });
+        assert_eq!(count(&ev, tracing::Level::WARN, &ha), 1, "{ev:?}");
+        assert_eq!(count(&ev, tracing::Level::WARN, &hb), 1, "{ev:?}");
+        assert_eq!(count(&ev, tracing::Level::DEBUG, &ha), 49);
+        assert_eq!(count(&ev, tracing::Level::DEBUG, &hb), 49);
+        let first = ev
+            .iter()
+            .find(|(l, m)| *l == tracing::Level::WARN && m.contains(&ha))
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
+        assert!(first.contains(&format!(
+            "TOK1B settlement @ 1: proposer {ha} has no payee (the proposer key is not bound \
+             to an operator token)"
+        )));
+
+        // A changed notice for the same proposer is a WARN again, once.
+        let ev = captured(|| {
+            for h in 51..=60u64 {
+                log_payee_notice(
+                    &log,
+                    h,
+                    &a,
+                    PayeeNotice::NoPayee(PayeeRefusal::TokenNotLive),
+                );
+                log_payee_notice(&log, h, &a, PayeeNotice::Unresolved);
+                log_payee_notice(
+                    &log,
+                    h,
+                    &a,
+                    PayeeNotice::CoinbaseNotOwner {
+                        coinbase: [1; 20],
+                        owner: Address([2; 20]),
+                    },
+                );
+                log_payee_notice(&log, h, &a, unbound);
+            }
+        });
+        assert_eq!(count(&ev, tracing::Level::WARN, "is not live"), 1);
+        assert_eq!(count(&ev, tracing::Level::WARN, "no payee resolved"), 1);
+        assert_eq!(count(&ev, tracing::Level::WARN, "names coinbase"), 1);
+        assert_eq!(count(&ev, tracing::Level::WARN, "not bound"), 0);
+        // 40 notices: the three new ones WARN once each, everything else is DEBUG.
+        assert_eq!(count(&ev, tracing::Level::DEBUG, &ha), 37);
+    }
+
+    #[test]
+    fn past_the_cap_a_new_proposer_is_still_warned() {
+        let log = PayeeNoticeLog::new();
+        for i in 0..PAYEE_NOTICE_CAP {
+            let mut p = [0u8; 32];
+            p[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(log.first(&p, PayeeNotice::Unresolved));
+        }
+        assert_eq!(log.seen.lock().len(), PAYEE_NOTICE_CAP);
+        let late = [0xFF; 32];
+        assert!(log.first(&late, PayeeNotice::Unresolved));
+        assert!(log.first(&late, PayeeNotice::Unresolved));
+        assert_eq!(log.seen.lock().len(), PAYEE_NOTICE_CAP);
+        assert!(!log.first(&[0u8; 32], PayeeNotice::Unresolved));
+    }
+
+    #[test]
+    fn settlement_logs_payee_notices_only_through_the_once_per_proposer_log() {
+        let src = include_str!("mergeset.rs");
+        let at = src.find("async fn settle_tok1b(").expect("fn");
+        let body = &src[at..];
+        let end = body.find("fn tok1b_pay_code_account(").expect("next fn");
+        let body = &body[..end];
+        assert_eq!(body.matches("log_payee_notice(").count(), 3);
+        assert!(!body.contains("has no payee"));
+        assert!(!body.contains("no payee resolved"));
+        assert!(!body.contains("names coinbase"));
     }
 }
