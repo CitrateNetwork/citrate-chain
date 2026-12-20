@@ -919,50 +919,11 @@ impl GossipProtocol {
 
     /// Validate transaction (basic checks)
     async fn validate_transaction(&self, tx: &Transaction) -> bool {
-        // Check transaction size.
-        // RM-B1 / WP-B1.5 (audit M-06): on serialize failure reject
-        // outright — see `validate_block` for rationale.
-        let size = match bincode::serialize(tx) {
-            Ok(bytes) => bytes.len(),
-            Err(_) => return false,
-        };
-        if size > self.config.max_message_size {
-            return false;
-        }
-
-        // Basic validation
-        if tx.gas_price == 0 || tx.gas_limit == 0 {
-            return false;
-        }
-
-        // Additional validation
-        // Check gas price meets minimum
-        const MIN_GAS_PRICE: u64 = 1_000_000_000; // 1 Gwei
-        if tx.gas_price < MIN_GAS_PRICE {
-            return false;
-        }
-
-        // Check gas limit is reasonable
-        const MAX_GAS_LIMIT: u64 = 30_000_000;
-        if tx.gas_limit > MAX_GAS_LIMIT {
-            return false;
-        }
-
-        // Validate value doesn't overflow
-        if tx.value > u128::MAX / 2 {
-            return false;
-        }
-
-        // Check data size
-        // B21: per-transaction cap shared with the mempool and consensus.
-        if tx.data.len() > citrate_consensus::tx_size::data_cap(tx) {
-            return false;
-        }
-
-        // Signature must be present (64 bytes for Ed25519)
-        // Note: Actual signature verification would be done by the mempool
-
-        true
+        basic_transaction_valid(
+            tx,
+            self.config.max_message_size,
+            citrate_consensus::tok1b_eoa::process_policy(),
+        )
     }
 
     /// Clean up old seen items
@@ -1056,10 +1017,193 @@ impl GossipProtocol {
     }
 }
 
+/// Gossip pre-filter for a peer-relayed transaction (the mempool re-checks everything).
+///
+/// On a TOK1B genesis (`tok1b_eoa` E-4) every EOA transaction pays no fee, so the gas-price
+/// floor below would drop the whole TOK1B transaction class at the first relay hop, and a
+/// zero-fee transaction (an ERC-4337 bundle) could only be mined when submitted straight to
+/// a producer. There the floor is replaced by the same E-4 rule the mempool and consensus
+/// apply ([`citrate_consensus::tok1b_eoa::check`]: zero fee, EntryPoint or factory target,
+/// no value), so only transactions a producer would admit are relayed. Every other genesis
+/// keeps the 1 gwei floor.
+fn basic_transaction_valid(
+    tx: &Transaction,
+    max_message_size: usize,
+    policy: citrate_consensus::tok1b_eoa::EoaPolicy,
+) -> bool {
+    // Check transaction size.
+    // RM-B1 / WP-B1.5 (audit M-06): on serialize failure reject
+    // outright — see `validate_block` for rationale.
+    let size = match bincode::serialize(tx) {
+        Ok(bytes) => bytes.len(),
+        Err(_) => return false,
+    };
+    if size > max_message_size {
+        return false;
+    }
+
+    if tx.gas_limit == 0 {
+        return false;
+    }
+
+    if citrate_consensus::tok1b_eoa::fee_exempt(policy) {
+        // TOK1B E-4: zero fee, allowed target, no value (the mempool's own rule).
+        if citrate_consensus::tok1b_eoa::check(tx, policy).is_err() {
+            return false;
+        }
+    } else {
+        // Check gas price meets minimum
+        const MIN_GAS_PRICE: u64 = 1_000_000_000; // 1 Gwei
+        if tx.gas_price < MIN_GAS_PRICE {
+            return false;
+        }
+    }
+
+    // Check gas limit is reasonable
+    const MAX_GAS_LIMIT: u64 = 30_000_000;
+    if tx.gas_limit > MAX_GAS_LIMIT {
+        return false;
+    }
+
+    // Validate value doesn't overflow
+    if tx.value > u128::MAX / 2 {
+        return false;
+    }
+
+    // Check data size
+    // B21: per-transaction cap shared with the mempool and consensus.
+    if tx.data.len() > citrate_consensus::tx_size::data_cap(tx) {
+        return false;
+    }
+
+    // Signature must be present (64 bytes for Ed25519)
+    // Note: Actual signature verification would be done by the mempool
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::peer::PeerManagerConfig;
+
+    mod tok1b_fee_exempt_relay {
+        //! Gossip pre-filter vs TOK1B E-4: a zero-fee bundle to the EntryPoint is relayed on a
+        //! TOK1B genesis (it was dropped at the first hop by the 1 gwei floor, so a bundler
+        //! behind a non-producing RPC node never landed a bundle); anything the E-4 rule
+        //! refuses is still dropped; other genesis keep the floor.
+        use super::super::basic_transaction_valid;
+        use citrate_consensus::tok1b_eoa::{EoaPolicy, SystemTable};
+        use citrate_consensus::types::{Hash, PublicKey, Signature, Transaction};
+
+        const FACTORY: [u8; 20] = [0xfa; 20];
+        const ENTRY: [u8; 20] = [0xe4; 20];
+        const TOK1B: EoaPolicy = EoaPolicy::Tok1b(Some(SystemTable {
+            pq_account_factory: FACTORY,
+            entry_point: ENTRY,
+        }));
+        const MAX: usize = 4 * 1024 * 1024;
+
+        fn key_of(addr: [u8; 20]) -> PublicKey {
+            let mut k = [0u8; 32];
+            k[..20].copy_from_slice(&addr);
+            PublicKey::new(k)
+        }
+
+        fn bundle(fee: u64) -> Transaction {
+            Transaction {
+                hash: Hash::default(),
+                nonce: 0,
+                from: key_of([0x11; 20]),
+                to: Some(key_of(ENTRY)),
+                value: 0,
+                gas_limit: 1_500_000,
+                gas_price: fee,
+                data: vec![0x76, 0x5e, 0x82, 0x7f],
+                signature: Signature::default(),
+                tx_type: None,
+                eth_tx_type: 2,
+                max_fee_per_gas: Some(fee),
+                max_priority_fee_per_gas: Some(0),
+                access_list: None,
+                chain_id: Some(40204),
+                ecdsa_verified: false,
+            }
+        }
+
+        #[test]
+        fn zero_fee_bundle_to_the_entry_point_is_relayed_on_tok1b() {
+            assert!(basic_transaction_valid(&bundle(0), MAX, TOK1B));
+        }
+
+        #[test]
+        fn zero_fee_first_factory_call_is_relayed_on_tok1b() {
+            let mut tx = bundle(0);
+            tx.to = Some(key_of(FACTORY));
+            assert!(basic_transaction_valid(&tx, MAX, TOK1B));
+        }
+
+        #[test]
+        fn a_fee_paying_tx_is_dropped_on_tok1b() {
+            // E-4 admits only zero-fee transactions; a producer would refuse it.
+            assert!(!basic_transaction_valid(&bundle(1_000_000_000), MAX, TOK1B));
+            let mut tip = bundle(0);
+            tip.max_priority_fee_per_gas = Some(1);
+            assert!(!basic_transaction_valid(&tip, MAX, TOK1B));
+        }
+
+        #[test]
+        fn zero_fee_tx_outside_the_system_table_is_dropped_on_tok1b() {
+            let mut other = bundle(0);
+            other.to = Some(key_of([0x22; 20]));
+            assert!(!basic_transaction_valid(&other, MAX, TOK1B));
+            let mut create = bundle(0);
+            create.to = None;
+            assert!(!basic_transaction_valid(&create, MAX, TOK1B));
+            let mut value = bundle(0);
+            value.value = 1;
+            assert!(!basic_transaction_valid(&value, MAX, TOK1B));
+        }
+
+        #[test]
+        fn tok1b_without_a_system_table_relays_nothing() {
+            assert!(!basic_transaction_valid(
+                &bundle(0),
+                MAX,
+                EoaPolicy::Tok1b(None)
+            ));
+        }
+
+        #[test]
+        fn zero_gas_limit_and_oversize_are_dropped_on_tok1b() {
+            let mut tx = bundle(0);
+            tx.gas_limit = 0;
+            assert!(!basic_transaction_valid(&tx, MAX, TOK1B));
+            let mut big = bundle(0);
+            big.gas_limit = 30_000_001;
+            assert!(!basic_transaction_valid(&big, MAX, TOK1B));
+            assert!(!basic_transaction_valid(&bundle(0), 8, TOK1B));
+        }
+
+        #[test]
+        fn other_genesis_keep_the_one_gwei_floor() {
+            assert!(!basic_transaction_valid(&bundle(0), MAX, EoaPolicy::Off));
+            assert!(!basic_transaction_valid(
+                &bundle(999_999_999),
+                MAX,
+                EoaPolicy::Off
+            ));
+            assert!(basic_transaction_valid(
+                &bundle(1_000_000_000),
+                MAX,
+                EoaPolicy::Off
+            ));
+            // Off: no target rule at this layer (the mempool decides).
+            let mut other = bundle(1_000_000_000);
+            other.to = Some(key_of([0x22; 20]));
+            assert!(basic_transaction_valid(&other, MAX, EoaPolicy::Off));
+        }
+    }
 
     #[tokio::test]
     async fn test_seen_cache() {
