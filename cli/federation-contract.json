@@ -120,7 +120,7 @@
     "genesisSource": "citrate-chain/core/consensus/src/tok1b_cut.rs GENESIS",
     "sourceHashes": {
       "chainAddresses": "1496cef3522f169b6cd517f1ca7e0b8d5286bd2c34e22c7eec079a6337a20655",
-      "entitlements": "d7c1167466eafbc3d2f8233c2adc32d310b4c73026b998e46e1b4f0c1fa461a1"
+      "entitlements": "9f0d7a12879bb42957946e2f4460a0789730d9d2ae6e40613299ae87a5dd29ee"
     }
   }
 }
