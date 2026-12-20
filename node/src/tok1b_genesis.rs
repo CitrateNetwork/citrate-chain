@@ -844,7 +844,7 @@ mod tests {
         ));
         assert_eq!(
             citrate_consensus::hardening::rules_for_genesis(40204, &hash),
-            Some(citrate_consensus::hardening::TOK1B_ACTIVATIONS)
+            Some(citrate_consensus::hardening::TOK1B_REHEARSAL_ACTIVATIONS)
         );
         // STARK mode 1 (owner round 8): the tx-size rule's per-genesis rows (chain#627) resolve
         // the registered rehearsal once the node publishes the TOK1B hardening for it.

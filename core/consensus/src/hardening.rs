@@ -247,12 +247,18 @@ pub struct GenesisActivations {
     /// ADR-2026-11-03 CV-14 (a)+(b)): an r1007 genesis rule. It changes every root
     /// value, so a running chain never gets it; r1006 keeps it unset.
     pub mpt_state_root: Option<u64>,
+    /// TOK1B only (owner decision 2026-12-20, "consensus fix in rc.3"): from this height a
+    /// PQAccount-wrapped `MemberSBTv2.reprove` gets the large-input data cap like a wrapped
+    /// mint (`crate::tx_size::is_wrapped_membership_proof`). A rule of a running chain, so
+    /// it has a height after the producers upgrade; off TOK1B it has no effect and stays
+    /// unset.
+    pub membership_reprove_large_input: Option<u64>,
 }
 
 impl GenesisActivations {
     /// Every rule, by name, with its height, in a fixed order (for logs and the
     /// consensus fingerprint).
-    pub fn entries(&self) -> [(&'static str, Option<u64>); 6] {
+    pub fn entries(&self) -> [(&'static str, Option<u64>); 7] {
         [
             ("pba_hardening", self.pba_hardening),
             ("exact_create_code", self.exact_create_code),
@@ -260,6 +266,10 @@ impl GenesisActivations {
             ("storage_root_hardening", self.storage_root_hardening),
             ("supply_hardening", self.supply_hardening),
             ("mpt_state_root", self.mpt_state_root),
+            (
+                "membership_reprove_large_input",
+                self.membership_reprove_large_input,
+            ),
         ]
     }
 
@@ -272,6 +282,7 @@ impl GenesisActivations {
         "storage_root_hardening",
         "supply_hardening",
         "mpt_state_root",
+        "membership_reprove_large_input",
     ];
 }
 
@@ -289,6 +300,7 @@ pub const R1006_ACTIVATIONS: GenesisActivations = GenesisActivations {
     storage_root_hardening: Some(0),
     supply_hardening: Some(0),
     mpt_state_root: None,
+    membership_reprove_large_input: None,
 };
 
 /// r1007's rules (S3-6; docs/consensus/R1007_GENESIS.md): every genesis-keyed rule from
@@ -310,13 +322,19 @@ pub const R1007_ACTIVATIONS: GenesisActivations = GenesisActivations {
     storage_root_hardening: Some(0),
     supply_hardening: Some(0),
     mpt_state_root: Some(0),
+    // A TOK1B-only rule (`crate::tx_size`): no effect on r1007, so unset.
+    membership_reprove_large_input: None,
 };
 
 /// The TOK1B genesis's rules (N1-4): every genesis-keyed rule from 0, as r1007, so the chain
 /// runs one rule set from its first block. `mpt_state_root: Some(0)` roots block 0 itself
 /// under the MPT rule (the builder's state-root rule, chain#561). The network cut adds the
 /// TOK1B row with these activations to [`GENESIS_ACTIVATIONS`]; until then a registered
-/// rehearsal TOK1B genesis (`tok1b_hardening::register_rehearsal_genesis`) resolves to them.
+/// rehearsal TOK1B genesis (`tok1b_hardening::register_rehearsal_genesis`) resolves to
+/// [`TOK1B_REHEARSAL_ACTIVATIONS`].
+///
+/// `membership_reprove_large_input` is the one rule of the running TOK1B chain with a height
+/// above 0: [`TOK1B_MEMBERSHIP_REPROVE_HEIGHT`].
 pub const TOK1B_ACTIVATIONS: GenesisActivations = GenesisActivations {
     pba_hardening: Some(0),
     exact_create_code: Some(0),
@@ -324,6 +342,31 @@ pub const TOK1B_ACTIVATIONS: GenesisActivations = GenesisActivations {
     storage_root_hardening: Some(0),
     supply_hardening: Some(0),
     mpt_state_root: Some(0),
+    membership_reprove_large_input: Some(TOK1B_MEMBERSHIP_REPROVE_HEIGHT),
+};
+
+/// The TOK1B height from which a PQAccount-wrapped `MemberSBTv2.reprove` gets the large-input
+/// data cap (owner decision 2026-12-20, "consensus fix in rc.3"; `crate::tx_size`). Before it
+/// such a transaction is over the 128 KiB cap (class A), exactly as in every earlier release,
+/// so a node built before this rule and a node built after it agree on every block below this
+/// height. Every node that follows the chain (producers, boot and RPC nodes, and the node inside
+/// every member's Core) must run a build with this rule before the chain reaches it: from this
+/// height a block carrying a wrapped reprove is valid here and invalid on an older node.
+///
+/// 2,400,000: the chain makes one block a second (measured 2026-12-20: 722,935 at unix
+/// 1797743454, 636,154 one day earlier), so about 19.4 days after 2026-12-20T05:10Z, around
+/// 2027-01-08T15:00Z. On 2026-12-20 no member token exists yet (`totalMinted() = 0`) and the
+/// first mints ship with the same release as this rule, so the first re-proof window (the last
+/// 7 of a token's 30 days) opens no earlier than about 23 days after that release; the height
+/// leaves the release and its forced update about two weeks to reach every node first.
+pub const TOK1B_MEMBERSHIP_REPROVE_HEIGHT: u64 = 2_400_000;
+
+/// A rehearsal TOK1B genesis's rules (N1-4): [`TOK1B_ACTIVATIONS`], with the wrapped
+/// re-proof admitted from block 0. A rehearsal block 0 is a new chain, so nothing before it
+/// is judged, and the soak exercises the re-proof without waiting for the network height.
+pub const TOK1B_REHEARSAL_ACTIVATIONS: GenesisActivations = GenesisActivations {
+    membership_reprove_large_input: Some(0),
+    ..TOK1B_ACTIVATIONS
 };
 
 /// Per-genesis activations compiled into this release, keyed by (chain id, block-0 hash),
@@ -354,7 +397,7 @@ pub const GENESIS_ACTIVATIONS: &[(u64, [u8; 32], GenesisActivations)] = &[
 /// for the r1006 profile but loads another genesis IS refused, by the node at start-up.
 ///
 /// A rehearsal TOK1B genesis this process registered (N1-4) resolves to
-/// [`TOK1B_ACTIVATIONS`] for its own (chain id, hash) only.
+/// [`TOK1B_REHEARSAL_ACTIVATIONS`] for its own (chain id, hash) only.
 pub fn rules_for_genesis(chain_id: u64, genesis: &[u8; 32]) -> Option<GenesisActivations> {
     rules_for_genesis_with(
         crate::tok1b_hardening::registered_rehearsal().as_ref(),
@@ -375,7 +418,7 @@ pub fn rules_for_genesis_with(
         .map(|(_, _, a)| *a)
         .or_else(|| {
             crate::tok1b_hardening::rehearsal_in(rehearsal, chain_id, Some(genesis))
-                .map(|_| TOK1B_ACTIVATIONS)
+                .map(|_| TOK1B_REHEARSAL_ACTIVATIONS)
         })
 }
 
@@ -425,7 +468,7 @@ pub fn genesis_activations(genesis: &[u8; 32]) -> Option<GenesisActivations> {
         .or_else(|| {
             crate::tok1b_hardening::registered_rehearsal()
                 .filter(|r| r.genesis_hash == *genesis)
-                .map(|_| TOK1B_ACTIVATIONS)
+                .map(|_| TOK1B_REHEARSAL_ACTIVATIONS)
         })
 }
 
@@ -1128,7 +1171,8 @@ mod tests {
         for (name, h) in R1006_ACTIVATIONS.entries() {
             // CV-14 (owner 2026-11-07): the MPT state root is an r1007 genesis rule and
             // would move every r1006 root, so it is the one rule r1006 leaves unset.
-            let want = if name == "mpt_state_root" {
+            // membership_reprove_large_input is a TOK1B-only rule: unset off TOK1B.
+            let want = if name == "mpt_state_root" || name == "membership_reprove_large_input" {
                 None
             } else {
                 Some(0)
@@ -1147,7 +1191,8 @@ mod tests {
                 "vrf_canonical_encoding",
                 "storage_root_hardening",
                 "supply_hardening",
-                "mpt_state_root"
+                "mpt_state_root",
+                "membership_reprove_large_input"
             ]
         );
         for w in GenesisActivations::WIRED {
@@ -1178,6 +1223,10 @@ mod tests {
         );
         assert_eq!(rules_for_genesis(1337, &R1007_GENESIS), None);
         for (name, h) in R1007_ACTIVATIONS.entries() {
+            if name == "membership_reprove_large_input" {
+                assert_eq!(h, None, "a TOK1B-only rule is unset on r1007");
+                continue;
+            }
             assert_eq!(h, Some(0), "{name}: every r1007 rule is on from block 0");
         }
         assert_eq!(
@@ -1220,9 +1269,9 @@ mod tests {
         );
         let r = rules_for_genesis(40204, &R1006_GENESIS).expect("r1006 has rules");
         assert!(
-            r.entries()
-                .iter()
-                .all(|(n, h)| *h == Some(0) || (*n == "mpt_state_root" && h.is_none())),
+            r.entries().iter().all(|(n, h)| *h == Some(0)
+                || ((*n == "mpt_state_root" || *n == "membership_reprove_large_input")
+                    && h.is_none())),
             "{r:?}"
         );
         assert_eq!(
@@ -1325,7 +1374,24 @@ mod tests {
     #[test]
     fn a_rehearsal_tok1b_genesis_runs_the_tok1b_schedule() {
         for (name, h) in TOK1B_ACTIVATIONS.entries() {
+            if name == "membership_reprove_large_input" {
+                assert_eq!(h, Some(TOK1B_MEMBERSHIP_REPROVE_HEIGHT));
+                continue;
+            }
             assert_eq!(h, Some(0), "TOK1B rule {name} runs from block 0");
+        }
+        // A rehearsal runs the same rules, with the wrapped re-proof from block 0.
+        for ((n, h), (rn, rh)) in TOK1B_ACTIVATIONS
+            .entries()
+            .iter()
+            .zip(TOK1B_REHEARSAL_ACTIVATIONS.entries().iter())
+        {
+            assert_eq!(n, rn);
+            if *n == "membership_reprove_large_input" {
+                assert_eq!(*rh, Some(0), "a rehearsal re-proves from block 0");
+            } else {
+                assert_eq!(h, rh, "{n}: a rehearsal runs the TOK1B schedule");
+            }
         }
         let r = crate::tok1b_hardening::RehearsalGenesis {
             chain_id: 40204,
@@ -1337,7 +1403,7 @@ mod tests {
         };
         assert_eq!(
             rules_for_genesis_with(Some(&r), 40204, &[0x5a; 32]),
-            Some(TOK1B_ACTIVATIONS)
+            Some(TOK1B_REHEARSAL_ACTIVATIONS)
         );
         assert_eq!(rules_for_genesis_with(Some(&r), 40204, &[0x5b; 32]), None);
         assert_eq!(rules_for_genesis_with(Some(&r), 1337, &[0x5a; 32]), None);
@@ -1348,5 +1414,25 @@ mod tests {
         );
         // No rehearsal registered in this test binary: the public resolver is unchanged.
         assert_eq!(rules_for_genesis(40204, &[0x5a; 32]), None);
+    }
+
+    /// Owner decision 2026-12-20 ("consensus fix in rc.3"): the wrapped re-proof rule is
+    /// scheduled only on the TOK1B network cut (a height above today's tip, so every block
+    /// already made keeps its verdict), and nowhere else.
+    #[test]
+    fn the_membership_reprove_rule_has_a_tok1b_height_only() {
+        assert_eq!(
+            rules_for_genesis(crate::tok1b_cut::CHAIN_ID, &crate::tok1b_cut::GENESIS)
+                .and_then(|a| a.membership_reprove_large_input),
+            Some(TOK1B_MEMBERSHIP_REPROVE_HEIGHT)
+        );
+        // The TOK1B chain passed 722,935 on 2026-12-20; the height must lie ahead of it.
+        const { assert!(TOK1B_MEMBERSHIP_REPROVE_HEIGHT > 722_935) };
+        for (_, g, a) in GENESIS_ACTIVATIONS {
+            if *g != crate::tok1b_cut::GENESIS {
+                assert_eq!(a.membership_reprove_large_input, None, "{}", hex::encode(g));
+            }
+        }
+        assert!(GenesisActivations::WIRED.contains(&"membership_reprove_large_input"));
     }
 }

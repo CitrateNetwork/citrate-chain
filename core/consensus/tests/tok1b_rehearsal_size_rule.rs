@@ -137,7 +137,7 @@ fn mempool_admits(tx: &Transaction) -> bool {
 /// The class-A (block / pre-seal) decision on a block holding just `tx`; `Err` text kept for
 /// the failure message.
 fn class_a(tx: &Transaction) -> Result<(), String> {
-    class_a_violation(std::slice::from_ref(tx), 0)
+    class_a_violation(std::slice::from_ref(tx), 0, 1)
 }
 
 #[test]
