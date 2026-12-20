@@ -259,6 +259,16 @@ pub fn recorder_in(
 pub fn init_for_genesis(chain_id: u64, genesis: Option<&[u8; 32]>) -> bool {
     let on = is_tok1b_genesis(chain_id, genesis);
     ACTIVE.store(on, Ordering::SeqCst);
+    // The wrapped re-proof's large-cap height (owner decision 2026-12-20), from the ONE
+    // genesis-keyed table, published with the TOK1B flag so every binary that calls this
+    // (node, RPC node, reference tools) applies the same size rule. Off TOK1B: unset.
+    crate::tx_size::set_membership_reprove_activation(if on {
+        genesis
+            .and_then(|g| crate::hardening::rules_for_genesis(chain_id, g))
+            .and_then(|a| a.membership_reprove_large_input)
+    } else {
+        None
+    });
     let recorder = if on {
         resolve_recorder(chain_id, genesis)
     } else {

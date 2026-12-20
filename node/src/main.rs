@@ -2624,6 +2624,21 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
             mempool_max_per_sender
         );
     }
+    // TOK1B wrapped re-proof (owner decision 2026-12-20): the mempool and transaction gossip
+    // admit a large wrapped reprove only once the next block (applied tip + 1) is at or above
+    // its activation height, read from the same applied tip as the native-signature policy.
+    // The block rule reads each block's own height. Unreadable tip: refused (fails closed).
+    citrate_consensus::tx_size::set_policy_tip_reader({
+        let st = storage.clone();
+        Arc::new(move || st.blocks.get_latest_height().ok())
+    });
+    match citrate_consensus::tx_size::membership_reprove_activation() {
+        Some(h) => info!("TOK1B wrapped membership re-proof: large input from height {h}"),
+        None if citrate_consensus::tok1b_hardening::active() => {
+            info!("TOK1B wrapped membership re-proof: not scheduled for this genesis")
+        }
+        None => {}
+    }
     let mempool = Arc::new(
         Mempool::new(MempoolConfig {
             max_size: mempool_max_size,

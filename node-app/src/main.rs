@@ -226,6 +226,13 @@ async fn main() -> Result<()> {
         None => {}
     }
 
+    // TOK1B wrapped re-proof (owner decision 2026-12-20): the same applied-tip policy as the
+    // node, so this binary's pool admits a large wrapped reprove exactly when the node's does.
+    citrate_consensus::tx_size::set_policy_tip_reader({
+        let storage = storage.clone();
+        Arc::new(move || storage.blocks.get_latest_height().ok())
+    });
+
     // Mempool (default config).
     // TOK1B zero-fee class (ADR 5.3): the same outer-call simulator as the node, so this
     // pool drops a call that reverts against the latest state instead of refusing the whole

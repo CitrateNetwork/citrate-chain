@@ -20,8 +20,23 @@
 //! Genesis cut: [`TOK1B_MEMBERSHIP_MINT`] is set from the final book and checked against
 //! block 0 with [`check_compiled_membership_mint`] (an item on the genesis-cut checklist,
 //! `scripts/genesis/CEREMONY_RUNBOOK.md` §6.1).
+//!
+//! Re-proof (owner decision 2026-12-20, "consensus fix in rc.3"): a member token lapses 30
+//! days after its proof unless the member re-proves with `MemberSBTv2.reprove`, whose STARK
+//! proof is as large as the mint's. From the genesis-keyed height
+//! `GenesisActivations::membership_reprove_large_input` (TOK1B:
+//! [`crate::hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT`]) a PQAccount-wrapped reprove on the
+//! same mint contract gets the large cap, under exactly the wrapped-mint rules
+//! ([`is_wrapped_membership_proof`]). Below that height it is over the cap, as before, so
+//! nodes built before and after the rule agree on every earlier block. The block rule reads
+//! the block's own height ([`block_size_violation`]); the mempool and transaction gossip
+//! ([`data_cap`]) admit a wrapped reprove only once the next block (the applied tip + 1, from
+//! the reader the node registers with [`set_policy_tip_reader`]) is at or above the height,
+//! and refuse it when no tip can be read (fail closed).
 
 use crate::types::{Block, Signature, Transaction};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Data cap of every transaction (unchanged from before B21).
 pub const MAX_TX_DATA_BYTES: usize = 128 * 1024;
@@ -97,6 +112,73 @@ pub const MAX_WRAPPED_SIGNATURE_BYTES: usize = 16 * 1024;
 const HANDLE_OPS: [u8; 4] = [0x76, 0x5e, 0x82, 0x7f]; // handleOps(PackedUserOperation[],address)
 const EXECUTE: [u8; 4] = [0xb6, 0x1d, 0x27, 0xf6]; // PQAccount.execute(address,uint256,bytes)
 const MINT_V2: [u8; 4] = [0x0c, 0x8e, 0x0e, 0x23]; // MemberSBTv2.mint(address,(bytes,bytes,bytes),address)
+const REPROVE_V2: [u8; 4] = [0xc2, 0xf3, 0x97, 0xd9]; // MemberSBTv2.reprove(uint256,(bytes,bytes,bytes))
+
+const UNSET: u64 = u64::MAX;
+
+/// The process-wide height from which a wrapped reprove gets the large cap
+/// ([`crate::hardening::GenesisActivations::membership_reprove_large_input`]), published by
+/// `tok1b_hardening::init_for_genesis` from the genesis-keyed table. Unset by default.
+static REPROVE_ACTIVATION: AtomicU64 = AtomicU64::new(UNSET);
+
+/// Reads the applied chain tip height for the mempool / gossip policy. `None`: unreadable.
+pub type PolicyTipReader = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+static POLICY_TIP: RwLock<Option<PolicyTipReader>> = RwLock::new(None);
+
+/// Publish the process-wide re-proof activation height. `None` = not scheduled.
+///
+/// DANGER: a consensus parameter. `tok1b_hardening::init_for_genesis` publishes it from the
+/// compiled genesis-keyed table; nothing else in a node may set it.
+pub fn set_membership_reprove_activation(height: Option<u64>) {
+    REPROVE_ACTIVATION.store(height.unwrap_or(UNSET), Ordering::SeqCst);
+}
+
+/// The process-wide re-proof activation height, if one is scheduled.
+pub fn membership_reprove_activation() -> Option<u64> {
+    match REPROVE_ACTIVATION.load(Ordering::SeqCst) {
+        UNSET => None,
+        h => Some(h),
+    }
+}
+
+/// Whether a block at `height` admits a wrapped reprove under `activation` (pure). Block 0
+/// is never judged; the boundary is inclusive.
+pub fn reprove_active_at(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height > 0 && height >= a,
+        None => false,
+    }
+}
+
+/// Register the applied-tip reader the mempool / gossip policy uses for the re-proof rule
+/// (the node registers the same reader as its mempool's). Without one the policy refuses a
+/// large wrapped reprove (fails closed).
+pub fn set_policy_tip_reader(reader: PolicyTipReader) {
+    match POLICY_TIP.write() {
+        Ok(mut r) => *r = Some(reader),
+        Err(p) => *p.into_inner() = Some(reader),
+    }
+}
+
+/// The height of the next block the policy admits for: applied tip + 1. `None` when no
+/// reader is registered or the tip cannot be read.
+pub fn policy_next_height() -> Option<u64> {
+    let reader = match POLICY_TIP.read() {
+        Ok(r) => r.clone(),
+        Err(p) => p.into_inner().clone(),
+    }?;
+    reader()?.checked_add(1)
+}
+
+/// Whether the mempool / gossip policy admits a large wrapped reprove now: the next block is
+/// at or above the activation height. Unknown tip or no schedule: no (fails closed).
+pub fn reprove_admitted_by_policy() -> bool {
+    match policy_next_height() {
+        Some(h) => reprove_active_at(membership_reprove_activation(), h),
+        None => false,
+    }
+}
 
 fn abi_word(d: &[u8], at: usize) -> Option<&[u8; 32]> {
     d.get(at..at.checked_add(32)?)?.try_into().ok()
@@ -134,8 +216,10 @@ fn abi_bytes(d: &[u8], at: usize) -> Option<(&[u8], usize)> {
     Some((d.get(start..end)?, padded))
 }
 
-/// `PQAccount.execute(mint, 0, data)` with `data` a MemberSBTv2 V2 mint, canonically encoded.
-fn is_execute_mint(call: &[u8], mint: [u8; 20]) -> bool {
+/// `PQAccount.execute(mint, 0, data)` with `data` a MemberSBTv2 membership proof call,
+/// canonically encoded: a V2 `mint`, or with `reprove` a `reprove` (re-proof), on the same
+/// mint contract. Exactly one call, value 0, the exact contract, nothing after the encoding.
+fn is_execute_membership_proof(call: &[u8], mint: [u8; 20], reprove: bool) -> bool {
     let inner = || -> Option<bool> {
         if call.get(..4)? != EXECUTE {
             return Some(false);
@@ -145,7 +229,8 @@ fn is_execute_mint(call: &[u8], mint: [u8; 20]) -> bool {
             return Some(false);
         }
         let (data, end) = abi_bytes(call, 100)?;
-        Some(end == call.len() && data.get(..4) == Some(&MINT_V2[..]))
+        let selector = data.get(..4)?;
+        Some(end == call.len() && (selector == MINT_V2 || (reprove && selector == REPROVE_V2)))
     };
     inner().unwrap_or(false)
 }
@@ -153,8 +238,16 @@ fn is_execute_mint(call: &[u8], mint: [u8; 20]) -> bool {
 /// Whether `data` is `EntryPoint.handleOps([op], beneficiary)` (v0.7, canonical ABI, nothing
 /// after it) whose ONE op calls `execute(mint, 0, mint(...))`, with initCode, paymasterAndData
 /// and signature within their bounds. Owner round 8 item 5: under the bootstrap-only EOA rule
-/// this is how a member's STARK mint reaches the chain.
+/// this is how a member's STARK mint reaches the chain. A wrapped reprove is not a wrapped
+/// mint ([`is_wrapped_membership_proof`]).
 pub fn is_wrapped_mint(data: &[u8], mint: [u8; 20]) -> bool {
+    is_wrapped_membership_proof(data, mint, false)
+}
+
+/// [`is_wrapped_mint`], and with `reprove` (the re-proof rule is active at the height in
+/// question) also the same wrap around ONE `execute(mint, 0, reprove(...))` on the same mint
+/// contract, under the same bounds.
+pub fn is_wrapped_membership_proof(data: &[u8], mint: [u8; 20], reprove: bool) -> bool {
     // Fixed layout up to the op tuple: selector (4), ops offset 0x40 (4), beneficiary (36),
     // ops length 1 (68), first element offset 0x20 (100), the tuple at 132.
     const T: usize = 132;
@@ -190,7 +283,10 @@ pub fn is_wrapped_mint(data: &[u8], mint: [u8; 20]) -> bool {
             }
             cursor = end.checked_sub(T)?;
         }
-        Some(T.checked_add(cursor)? == data.len() && is_execute_mint(call, mint))
+        Some(
+            T.checked_add(cursor)? == data.len()
+                && is_execute_membership_proof(call, mint, reprove),
+        )
     };
     inner().unwrap_or(false)
 }
@@ -208,48 +304,69 @@ pub fn evm_to(tx: &Transaction) -> Option<[u8; 20]> {
     Some(out)
 }
 
-/// Whether `tx` calls a large-input target, given the genesis' mint contract.
+/// Whether `tx` calls a large-input target, given the genesis' mint contract, under the
+/// mempool / gossip policy (a wrapped reprove counts once [`reprove_admitted_by_policy`]).
 pub fn is_large_target_with(tx: &Transaction, mint: Option<[u8; 20]>) -> bool {
-    is_large_target_full(tx, mint, active_entry_point())
+    let ep = active_entry_point();
+    is_large_target_full(tx, mint, ep, false)
+        || (is_large_target_full(tx, mint, ep, true) && reprove_admitted_by_policy())
 }
 
-/// [`is_large_target_with`] with the EntryPoint given explicitly: 0x0131, the mint contract,
-/// or the EntryPoint carrying exactly one wrapped mint ([`is_wrapped_mint`]).
+/// [`is_large_target_with`] with the EntryPoint and the re-proof rule given explicitly:
+/// 0x0131, the mint contract, or the EntryPoint carrying exactly one wrapped mint (with
+/// `reprove`, or one wrapped reprove: [`is_wrapped_membership_proof`]).
 pub fn is_large_target_full(
     tx: &Transaction,
     mint: Option<[u8; 20]>,
     entry_point: Option<[u8; 20]>,
+    reprove: bool,
 ) -> bool {
     match evm_to(tx) {
         Some(a) if a == STARK_VERIFY || mint == Some(a) => true,
         Some(a) => match (entry_point, mint) {
-            (Some(ep), Some(m)) if a == ep => is_wrapped_mint(&tx.data, m),
+            (Some(ep), Some(m)) if a == ep => is_wrapped_membership_proof(&tx.data, m, reprove),
             _ => false,
         },
         None => false,
     }
 }
 
-/// Data cap for `tx` given whether the TOK1B rules are active and the mint contract.
+/// Data cap for `tx` given whether the TOK1B rules are active and the mint contract, under
+/// the mempool / gossip policy (see [`data_cap`]).
 pub fn data_cap_with(tx: &Transaction, tok1b: bool, mint: Option<[u8; 20]>) -> usize {
-    data_cap_full(tx, tok1b, mint, active_entry_point())
+    let ep = active_entry_point();
+    let cap = data_cap_full(tx, tok1b, mint, ep, false);
+    // Only a transaction over the normal cap that the re-proof rule would lift is parsed again
+    // and consults the tip reader; for every other one the normal cap decides the same way.
+    if cap < MAX_LARGE_TX_DATA_BYTES
+        && tx.data.len() > cap
+        && data_cap_full(tx, tok1b, mint, ep, true) == MAX_LARGE_TX_DATA_BYTES
+        && reprove_admitted_by_policy()
+    {
+        return MAX_LARGE_TX_DATA_BYTES;
+    }
+    cap
 }
 
-/// [`data_cap_with`] with the EntryPoint given explicitly.
+/// [`data_cap_with`] with the EntryPoint and the re-proof rule given explicitly.
 pub fn data_cap_full(
     tx: &Transaction,
     tok1b: bool,
     mint: Option<[u8; 20]>,
     entry_point: Option<[u8; 20]>,
+    reprove: bool,
 ) -> usize {
-    if tok1b && is_large_target_full(tx, mint, entry_point) {
+    if tok1b && is_large_target_full(tx, mint, entry_point, reprove) {
         MAX_LARGE_TX_DATA_BYTES
     } else {
         MAX_TX_DATA_BYTES
     }
 }
 
-/// Data cap for `tx` on this node's genesis.
+/// Data cap for `tx` on this node's genesis: the mempool and transaction gossip policy. A
+/// wrapped reprove gets the large cap only once the next block is at or above the re-proof
+/// activation height ([`reprove_admitted_by_policy`]), so the pool never holds what the
+/// block rule at that height refuses.
 pub fn data_cap(tx: &Transaction) -> usize {
     data_cap_with(
         tx,
@@ -359,21 +476,33 @@ pub fn check_compiled_entry_point(code_len_at: impl Fn(&[u8; 20]) -> usize) -> R
     check_entry_point_in_genesis(TOK1B_ENTRY_POINT, code_len_at)
 }
 
-/// The TOK1B size rules over a block's transactions: each within its data cap, all
-/// together within [`MAX_BLOCK_TX_BYTES`]. `Err` names the first violation.
-pub fn block_size_violation(txs: &[Transaction], mint: Option<[u8; 20]>) -> Result<(), String> {
-    block_size_violation_full(txs, mint, active_entry_point())
+/// The TOK1B size rules over the transactions of a block at `height`: each within its data
+/// cap, all together within [`MAX_BLOCK_TX_BYTES`]. A wrapped reprove gets the large cap
+/// from the re-proof activation height ([`membership_reprove_activation`]). `Err` names the
+/// first violation.
+pub fn block_size_violation(
+    txs: &[Transaction],
+    mint: Option<[u8; 20]>,
+    height: u64,
+) -> Result<(), String> {
+    block_size_violation_full(
+        txs,
+        mint,
+        active_entry_point(),
+        reprove_active_at(membership_reprove_activation(), height),
+    )
 }
 
-/// [`block_size_violation`] with the EntryPoint given explicitly.
+/// [`block_size_violation`] with the EntryPoint and the re-proof rule given explicitly.
 pub fn block_size_violation_full(
     txs: &[Transaction],
     mint: Option<[u8; 20]>,
     entry_point: Option<[u8; 20]>,
+    reprove: bool,
 ) -> Result<(), String> {
     let mut bytes: usize = 0;
     for (i, tx) in txs.iter().enumerate() {
-        let cap = data_cap_full(tx, true, mint, entry_point);
+        let cap = data_cap_full(tx, true, mint, entry_point, reprove);
         if tx.data.len() > cap {
             return Err(format!(
                 "tx #{i} ({}): data is {} bytes; its cap is {cap}",
@@ -461,29 +590,34 @@ mod tests {
     fn block_rule_bounds_each_tx_and_the_total() {
         let mint = Some(MINT);
         let proof_tx = tx(1, Some(evm(MINT)), 568 * 1024);
-        assert!(block_size_violation(std::slice::from_ref(&proof_tx), mint).is_ok());
+        assert!(block_size_violation(std::slice::from_ref(&proof_tx), mint, 1).is_ok());
         // Exactly at the large cap is fine; one byte over is not.
         assert!(block_size_violation(
             &[tx(2, Some(evm(STARK_VERIFY)), MAX_LARGE_TX_DATA_BYTES)],
-            mint
+            mint,
+            1
         )
         .is_ok());
         assert!(block_size_violation(
             &[tx(3, Some(evm(STARK_VERIFY)), MAX_LARGE_TX_DATA_BYTES + 1)],
-            mint
+            mint,
+            1
         )
         .is_err());
         // A non-target transaction keeps 128 KiB.
         assert!(
-            block_size_violation(&[tx(4, Some(evm([0x11; 20])), MAX_TX_DATA_BYTES)], mint).is_ok()
+            block_size_violation(&[tx(4, Some(evm([0x11; 20])), MAX_TX_DATA_BYTES)], mint, 1)
+                .is_ok()
         );
-        assert!(
-            block_size_violation(&[tx(5, Some(evm([0x11; 20])), MAX_TX_DATA_BYTES + 1)], mint)
-                .is_err()
-        );
+        assert!(block_size_violation(
+            &[tx(5, Some(evm([0x11; 20])), MAX_TX_DATA_BYTES + 1)],
+            mint,
+            1
+        )
+        .is_err());
         // Two proof-sized transactions exceed the block bytes.
         let two = vec![proof_tx.clone(), tx(6, Some(evm(MINT)), 568 * 1024)];
-        let e = block_size_violation(&two, mint).unwrap_err();
+        let e = block_size_violation(&two, mint, 1).unwrap_err();
         assert!(e.contains("serialize"), "{e}");
         // One large plus small ones up to the cap is fine; the wire size counts headers.
         let mut many = vec![tx(7, Some(evm(STARK_VERIFY)), 900_000)];
@@ -495,9 +629,9 @@ mod tests {
             t.hash = Hash::new([(i % 250) as u8 + 1; 32]);
             many.push(t);
         }
-        assert!(block_size_violation(&many, mint).is_ok());
+        assert!(block_size_violation(&many, mint, 1).is_ok());
         many.push(small);
-        assert!(block_size_violation(&many, mint).is_err());
+        assert!(block_size_violation(&many, mint, 1).is_err());
     }
 
     #[test]
@@ -525,7 +659,7 @@ mod tests {
             txs.push(t);
             i += 1;
         }
-        assert!(block_size_violation(&txs, None).is_ok());
+        assert!(block_size_violation(&txs, None, 1).is_ok());
         crate::types::BlockBuilder::new()
             .height(1)
             .transactions(txs)
@@ -546,7 +680,7 @@ mod tests {
         let room = MAX_BLOCK_WIRE_BYTES - block_wire_size(&b);
         let floats = room / 4 + 1;
         b.learning_embedding = Some(vec![0.5f32; floats]);
-        assert!(block_size_violation(&b.transactions, None).is_ok());
+        assert!(block_size_violation(&b.transactions, None, 1).is_ok());
         assert!(block_wire_size(&b) > MAX_BLOCK_WIRE_BYTES);
         let e = block_wire_violation_at(&b, true).unwrap_err();
         assert!(e.contains("serializes"), "{e}");
@@ -760,10 +894,13 @@ mod wrapped_mint_tests {
         assert!(t.data.len() > MAX_TX_DATA_BYTES && t.data.len() < MAX_LARGE_TX_DATA_BYTES);
         assert!(is_wrapped_mint(&t.data, MINT));
         assert_eq!(
-            data_cap_full(&t, true, Some(MINT), Some(EP)),
+            data_cap_full(&t, true, Some(MINT), Some(EP), false),
             MAX_LARGE_TX_DATA_BYTES
         );
-        assert!(block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP)).is_ok());
+        assert!(
+            block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP), false)
+                .is_ok()
+        );
         // The first op of a new member also deploys its account (small initCode).
         let first = op(
             &[0xFA; 20 + 600],
@@ -776,7 +913,8 @@ mod wrapped_mint_tests {
 
     #[test]
     fn anything_else_through_the_entry_point_keeps_the_normal_cap() {
-        let cap = |data: Vec<u8>| data_cap_full(&tx_to(EP, data), true, Some(MINT), Some(EP));
+        let cap =
+            |data: Vec<u8>| data_cap_full(&tx_to(EP, data), true, Some(MINT), Some(EP), false);
         // another target, value, another selector inside, a non-execute account call
         assert_eq!(
             cap(handle_ops(&[op(
@@ -876,19 +1014,25 @@ mod wrapped_mint_tests {
         let data = handle_ops(&[mint_op(622_038)]);
         // another address, no entry point / mint compiled yet, or off TOK1B
         assert_eq!(
-            data_cap_full(&tx_to([0x44; 20], data.clone()), true, Some(MINT), Some(EP)),
+            data_cap_full(
+                &tx_to([0x44; 20], data.clone()),
+                true,
+                Some(MINT),
+                Some(EP),
+                false
+            ),
             MAX_TX_DATA_BYTES
         );
         assert_eq!(
-            data_cap_full(&tx_to(EP, data.clone()), true, Some(MINT), None),
+            data_cap_full(&tx_to(EP, data.clone()), true, Some(MINT), None, false),
             MAX_TX_DATA_BYTES
         );
         assert_eq!(
-            data_cap_full(&tx_to(EP, data.clone()), true, None, Some(EP)),
+            data_cap_full(&tx_to(EP, data.clone()), true, None, Some(EP), false),
             MAX_TX_DATA_BYTES
         );
         assert_eq!(
-            data_cap_full(&tx_to(EP, data.clone()), false, Some(MINT), Some(EP)),
+            data_cap_full(&tx_to(EP, data.clone()), false, Some(MINT), Some(EP), false),
             MAX_TX_DATA_BYTES
         );
         // the existing direct targets are unchanged
@@ -897,12 +1041,13 @@ mod wrapped_mint_tests {
                 &tx_to(STARK_VERIFY, data.clone()),
                 true,
                 Some(MINT),
-                Some(EP)
+                Some(EP),
+                false
             ),
             MAX_LARGE_TX_DATA_BYTES
         );
         assert_eq!(
-            data_cap_full(&tx_to(MINT, data), true, Some(MINT), Some(EP)),
+            data_cap_full(&tx_to(MINT, data), true, Some(MINT), Some(EP), false),
             MAX_LARGE_TX_DATA_BYTES
         );
     }
@@ -1060,6 +1205,358 @@ mod wrapped_mint_tests {
     #[ignore = "writes tests/vectors/wrapped_mint_v1.json"]
     fn write_wrapped_mint_vectors() {
         std::fs::write(VECTORS, vectors_json()).expect("write vectors");
+    }
+
+    // ---- Re-proof (owner decision 2026-12-20, "consensus fix in rc.3") ----
+
+    /// `MemberSBTv2.reprove(tokenId, proof)` calldata stand-in: the selector and `n` bytes.
+    fn reprove_data(n: usize) -> Vec<u8> {
+        let mut d = vec![0xc2, 0xf3, 0x97, 0xd9];
+        d.resize(4 + n, 0xAB);
+        d
+    }
+
+    fn reprove_op(proof: usize) -> Vec<u8> {
+        op(
+            &[],
+            &execute(MINT, 0, &reprove_data(proof)),
+            &[0x9A; 5325],
+            &[0x51; 5400],
+        )
+    }
+
+    #[test]
+    fn a_wrapped_reprove_gets_the_large_cap_only_with_the_rule() {
+        let t = tx_to(EP, handle_ops(&[reprove_op(622_038)]));
+        assert!(t.data.len() > MAX_TX_DATA_BYTES && t.data.len() < MAX_LARGE_TX_DATA_BYTES);
+        // Never a wrapped MINT: the shared mint vectors and every earlier caller are unchanged.
+        assert!(!is_wrapped_mint(&t.data, MINT));
+        assert!(!is_wrapped_membership_proof(&t.data, MINT, false));
+        assert!(is_wrapped_membership_proof(&t.data, MINT, true));
+        // Before the activation height: over the cap (class A), as in every earlier release.
+        assert_eq!(
+            data_cap_full(&t, true, Some(MINT), Some(EP), false),
+            MAX_TX_DATA_BYTES
+        );
+        assert!(
+            block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP), false)
+                .is_err()
+        );
+        // From it: the large cap, exactly like a wrapped mint.
+        assert_eq!(
+            data_cap_full(&t, true, Some(MINT), Some(EP), true),
+            MAX_LARGE_TX_DATA_BYTES
+        );
+        assert!(
+            block_size_violation_full(std::slice::from_ref(&t), Some(MINT), Some(EP), true).is_ok()
+        );
+        // The rule leaves a wrapped mint large on both sides of the height.
+        let m = tx_to(EP, handle_ops(&[mint_op(622_038)]));
+        for reprove in [false, true] {
+            assert_eq!(
+                data_cap_full(&m, true, Some(MINT), Some(EP), reprove),
+                MAX_LARGE_TX_DATA_BYTES
+            );
+        }
+        // Off TOK1B, at another address, or with no mint / EntryPoint compiled: 128 KiB.
+        assert_eq!(
+            data_cap_full(&t, false, Some(MINT), Some(EP), true),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(
+                &tx_to([0x44; 20], t.data.clone()),
+                true,
+                Some(MINT),
+                Some(EP),
+                true
+            ),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&t, true, None, Some(EP), true),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            data_cap_full(&t, true, Some(MINT), None, true),
+            MAX_TX_DATA_BYTES
+        );
+    }
+
+    #[test]
+    fn a_wrapped_reprove_is_held_to_the_wrapped_mint_strictness() {
+        // With the rule active, every look-alike keeps the normal cap.
+        let cap = |data: Vec<u8>| data_cap_full(&tx_to(EP, data), true, Some(MINT), Some(EP), true);
+        let pm = [0x9A; 64];
+        let sig = [0x51; 64];
+        // another contract, value, another selector on the mint contract, a non-execute call
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute([0x33; 20], 0, &reprove_data(1000)),
+                &pm,
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 1, &reprove_data(1000)),
+                &pm,
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        let mut other_sel = reprove_data(1000);
+        other_sel[3] ^= 0x01;
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &other_sel),
+                &pm,
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        let mut not_execute = execute(MINT, 0, &reprove_data(1000));
+        not_execute[0] = 0x00;
+        assert_eq!(
+            cap(handle_ops(&[op(&[], &not_execute, &pm, &sig)])),
+            MAX_TX_DATA_BYTES
+        );
+        // extra calls: two ops (reprove + reprove, mint + reprove)
+        assert_eq!(
+            cap(handle_ops(&[reprove_op(1000), reprove_op(1000)])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[mint_op(1000), reprove_op(1000)])),
+            MAX_TX_DATA_BYTES
+        );
+        // large bytes outside the proof call
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[0xFA; MAX_WRAPPED_INIT_CODE_BYTES + 1],
+                &execute(MINT, 0, &reprove_data(10)),
+                &pm,
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &reprove_data(10)),
+                &[1; MAX_WRAPPED_PAYMASTER_DATA_BYTES + 1],
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &reprove_data(10)),
+                &pm,
+                &[2; MAX_WRAPPED_SIGNATURE_BYTES + 1]
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        // does not decode cleanly: trailing bytes (outer and inner), skewed offset, truncated,
+        // a selector cut short
+        let mut junk = handle_ops(&[reprove_op(1000)]);
+        junk.extend_from_slice(&[0u8; 400_000]);
+        assert_eq!(cap(junk), MAX_TX_DATA_BYTES);
+        let mut inner_junk = execute(MINT, 0, &reprove_data(1000));
+        inner_junk.extend_from_slice(&[0u8; 64]);
+        assert_eq!(
+            cap(handle_ops(&[op(&[], &inner_junk, &pm, &sig)])),
+            MAX_TX_DATA_BYTES
+        );
+        let mut skew = handle_ops(&[reprove_op(1000)]);
+        skew[4 + 31] = 0x60;
+        assert_eq!(cap(skew), MAX_TX_DATA_BYTES);
+        let full = handle_ops(&[reprove_op(1000)]);
+        for n in [0, 4, 100, full.len() - 1] {
+            assert_eq!(
+                cap(full[..n].to_vec()),
+                MAX_TX_DATA_BYTES,
+                "truncated at {n}"
+            );
+        }
+        assert_eq!(
+            cap(handle_ops(&[op(
+                &[],
+                &execute(MINT, 0, &[0xc2, 0xf3, 0x97]),
+                &pm,
+                &sig
+            )])),
+            MAX_TX_DATA_BYTES
+        );
+        // and the canonical one passes
+        assert_eq!(
+            cap(handle_ops(&[reprove_op(1000)])),
+            MAX_LARGE_TX_DATA_BYTES
+        );
+    }
+
+    #[test]
+    fn the_reprove_rule_starts_at_its_height_inclusive_and_never_judges_block_0() {
+        assert!(!reprove_active_at(None, 1));
+        assert!(!reprove_active_at(None, u64::MAX));
+        assert!(!reprove_active_at(Some(1000), 999));
+        assert!(reprove_active_at(Some(1000), 1000));
+        assert!(reprove_active_at(Some(1000), 1001));
+        assert!(!reprove_active_at(Some(0), 0), "block 0 is never judged");
+        assert!(reprove_active_at(Some(0), 1));
+        let h = crate::hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT;
+        assert!(!reprove_active_at(Some(h), h - 1));
+        assert!(reprove_active_at(Some(h), h));
+    }
+
+    /// Shared re-proof vectors for citrate-bundler's gate: each case's verdict before the
+    /// activation height (`wrapped`, the mint rule alone) and from it (`wrappedWithReprove`).
+    fn reprove_vectors() -> Vec<(&'static str, Vec<u8>, bool, bool)> {
+        let pm = [0x9A; 64];
+        let sig = [0x51; 64];
+        let one = |call: Vec<u8>| handle_ops(&[op(&[], &call, &pm, &sig)]);
+        let mut trailing = one(execute(MINT, 0, &reprove_data(1000)));
+        trailing.extend_from_slice(&[0u8; 64]);
+        let mut inner_junk = execute(MINT, 0, &reprove_data(1000));
+        inner_junk.extend_from_slice(&[0u8; 32]);
+        let mut other_sel = reprove_data(1000);
+        other_sel[3] ^= 0x01;
+        vec![
+            (
+                "canonical-mint",
+                one(execute(MINT, 0, &mint_data(1000))),
+                true,
+                true,
+            ),
+            (
+                "canonical-reprove",
+                one(execute(MINT, 0, &reprove_data(1000))),
+                false,
+                true,
+            ),
+            (
+                "deploy-and-reprove",
+                handle_ops(&[op(
+                    &[0xFA; 620],
+                    &execute(MINT, 0, &reprove_data(1000)),
+                    &pm,
+                    &sig,
+                )]),
+                false,
+                true,
+            ),
+            (
+                "reprove-other-target",
+                one(execute([0x33; 20], 0, &reprove_data(1000))),
+                false,
+                false,
+            ),
+            (
+                "reprove-value",
+                one(execute(MINT, 1, &reprove_data(1000))),
+                false,
+                false,
+            ),
+            (
+                "reprove-near-selector",
+                one(execute(MINT, 0, &other_sel)),
+                false,
+                false,
+            ),
+            (
+                "reprove-two-ops",
+                handle_ops(&[
+                    op(&[], &execute(MINT, 0, &reprove_data(10)), &pm, &sig),
+                    op(&[], &execute(MINT, 0, &reprove_data(10)), &pm, &sig),
+                ]),
+                false,
+                false,
+            ),
+            (
+                "mint-and-reprove",
+                handle_ops(&[
+                    op(&[], &execute(MINT, 0, &mint_data(10)), &pm, &sig),
+                    op(&[], &execute(MINT, 0, &reprove_data(10)), &pm, &sig),
+                ]),
+                false,
+                false,
+            ),
+            ("reprove-trailing-bytes", trailing, false, false),
+            (
+                "reprove-execute-trailing-bytes",
+                one(inner_junk),
+                false,
+                false,
+            ),
+            (
+                "reprove-signature-over-bound",
+                handle_ops(&[op(
+                    &[],
+                    &execute(MINT, 0, &reprove_data(10)),
+                    &pm,
+                    &[2; MAX_WRAPPED_SIGNATURE_BYTES + 1],
+                )]),
+                false,
+                false,
+            ),
+        ]
+    }
+
+    const REPROVE_VECTORS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/wrapped_membership_proof_v1.json"
+    );
+
+    fn reprove_vectors_json() -> String {
+        let cases: Vec<serde_json::Value> = reprove_vectors()
+            .into_iter()
+            .map(|(n, d, before, after)| serde_json::json!({"name": n, "data": format!("0x{}", hex::encode(d)), "wrapped": before, "wrappedWithReprove": after}))
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "_comment": "Owner decision 2026-12-20 (consensus fix in rc.3): EntryPoint.handleOps calldata and whether it gets the large cap before the re-proof activation height (wrapped: tx_size::is_wrapped_mint) and from it (wrappedWithReprove: tx_size::is_wrapped_membership_proof with the rule). Shared with citrate-bundler's gate.",
+            "mint": format!("0x{}", hex::encode(MINT)),
+            "reproveSelector": "0xc2f397d9",
+            "tok1bActivationHeight": crate::hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT,
+            "cases": cases,
+        }))
+        .unwrap_or_default()
+            + "\n"
+    }
+
+    #[test]
+    fn reprove_vectors_hold_and_match_the_committed_file() {
+        for (name, data, before, after) in reprove_vectors() {
+            assert_eq!(is_wrapped_mint(&data, MINT), before, "{name}: before");
+            assert_eq!(
+                is_wrapped_membership_proof(&data, MINT, false),
+                before,
+                "{name}: before"
+            );
+            assert_eq!(
+                is_wrapped_membership_proof(&data, MINT, true),
+                after,
+                "{name}: from the height"
+            );
+        }
+        let committed = std::fs::read_to_string(REPROVE_VECTORS).expect(
+            "tests/vectors/wrapped_membership_proof_v1.json (write it with --ignored write_reprove_vectors)",
+        );
+        assert_eq!(
+            committed,
+            reprove_vectors_json(),
+            "the committed re-proof vectors drifted from the code"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes tests/vectors/wrapped_membership_proof_v1.json"]
+    fn write_reprove_vectors() {
+        std::fs::write(REPROVE_VECTORS, reprove_vectors_json()).expect("write vectors");
     }
 
     #[test]

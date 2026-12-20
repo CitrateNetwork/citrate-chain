@@ -1224,6 +1224,7 @@ impl Executor {
         if let Err(e) = citrate_consensus::acceptance::class_a_violation(
             &block.transactions,
             block.header.base_fee_per_gas,
+            block.header.height,
         ) {
             return Err(ExecutionError::InvalidBlockBody(e));
         }

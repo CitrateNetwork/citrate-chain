@@ -122,6 +122,7 @@ pub(crate) fn verify_block_body(
     citrate_consensus::acceptance::class_a_violation(
         &block.transactions,
         block.header.base_fee_per_gas,
+        height,
     )
     .map_err(|e| format!("body: {e} (class A)"))?;
     // B21: on a TOK1B genesis the whole block fits one block message, so a block valid
@@ -152,7 +153,7 @@ pub(crate) fn tx_body_violation(
     }
     citrate_consensus::tx_auth::authenticate_for_block(tx)
         .map_err(|e| format!("tx {}: {e} (PBA-L1b-001)", tx.hash))?;
-    citrate_consensus::acceptance::class_a_violation(std::slice::from_ref(tx), base_fee)
+    citrate_consensus::acceptance::class_a_violation(std::slice::from_ref(tx), base_fee, height)
         .map_err(|e| format!("{e} (class A)"))?;
     Ok(())
 }

@@ -133,13 +133,19 @@ impl InclusionColor {
 /// existing PBA body rules.
 ///
 /// B21: on a TOK1B genesis it also applies the transaction-data and block-size rules of
-/// [`crate::tx_size`] (`class_a_violation_at`).
-pub fn class_a_violation(txs: &[crate::types::Transaction], base_fee: u64) -> Result<(), String> {
+/// [`crate::tx_size`] (`class_a_violation_at`) for a block at `height` (the wrapped
+/// re-proof gets the large cap from its activation height).
+pub fn class_a_violation(
+    txs: &[crate::types::Transaction],
+    base_fee: u64,
+    height: u64,
+) -> Result<(), String> {
     class_a_violation_at(
         txs,
         base_fee,
         crate::tok1b_hardening::active(),
         crate::tx_size::active_membership_mint(),
+        height,
     )
 }
 
@@ -156,15 +162,17 @@ pub fn block_wire_violation_at(block: &crate::types::Block, tok1b: bool) -> Resu
 }
 
 /// [`class_a_violation`] with the TOK1B flag and mint contract given explicitly (tests): the
-/// B21 size rules on a TOK1B genesis, then the class-A rules under this process's EOA policy.
+/// B21 size rules on a TOK1B genesis for a block at `height`, then the class-A rules under
+/// this process's EOA policy.
 pub fn class_a_violation_at(
     txs: &[crate::types::Transaction],
     base_fee: u64,
     tok1b: bool,
     mint: Option<[u8; 20]>,
+    height: u64,
 ) -> Result<(), String> {
     if tok1b {
-        crate::tx_size::block_size_violation(txs, mint)?;
+        crate::tx_size::block_size_violation(txs, mint, height)?;
     }
     class_a_violation_with(txs, base_fee, crate::tok1b_eoa::process_policy())
 }
@@ -242,7 +250,7 @@ mod tests {
     #[test]
     fn class_a_accepts_a_clean_list() {
         let txs = vec![tx(1, 1, 0, 21_000, 10), tx(2, 1, 1, 21_000, 10)];
-        assert!(class_a_violation(&txs, 10).is_ok());
+        assert!(class_a_violation(&txs, 10, 1).is_ok());
     }
 
     /// B21: the size rules bind only on a TOK1B genesis.
@@ -252,11 +260,11 @@ mod tests {
         t.data = vec![0u8; crate::tx_size::MAX_TX_DATA_BYTES + 1];
         let txs = vec![t];
         assert!(
-            class_a_violation_at(&txs, 10, false, None).is_ok(),
+            class_a_violation_at(&txs, 10, false, None, 1).is_ok(),
             "off TOK1B: no consensus size rule"
         );
         assert!(
-            class_a_violation_at(&txs, 10, true, None).is_err(),
+            class_a_violation_at(&txs, 10, true, None, 1).is_err(),
             "TOK1B: 128 KiB + 1 to a plain target"
         );
         let mut k = [0u8; 32];
@@ -265,11 +273,11 @@ mod tests {
         big.to = Some(PublicKey::new(k));
         big.data = vec![0u8; 600_000];
         assert!(
-            class_a_violation_at(&[big], 10, true, None).is_ok(),
+            class_a_violation_at(&[big], 10, true, None, 1).is_ok(),
             "TOK1B: 0x0131 call may be large"
         );
         // The process default (no TOK1B genesis published) keeps today's behaviour.
-        assert!(class_a_violation(&txs, 10).is_ok());
+        assert!(class_a_violation(&txs, 10, 1).is_ok());
     }
 
     /// B21: the whole-block size rule binds only on a TOK1B genesis.
@@ -290,13 +298,13 @@ mod tests {
     #[test]
     fn class_a_rejects_include_gas_overflow_repeats_and_low_price() {
         let big = vec![tx(1, 1, 0, INCLUDE_GAS_LIMIT, 10), tx(2, 2, 0, 1, 10)];
-        assert!(class_a_violation(&big, 10).is_err());
+        assert!(class_a_violation(&big, 10, 1).is_err());
         let dup_hash = vec![tx(1, 1, 0, 21_000, 10), tx(1, 2, 0, 21_000, 10)];
-        assert!(class_a_violation(&dup_hash, 10).is_err());
+        assert!(class_a_violation(&dup_hash, 10, 1).is_err());
         let dup_nonce = vec![tx(1, 1, 0, 21_000, 10), tx(2, 1, 0, 21_000, 10)];
-        assert!(class_a_violation(&dup_nonce, 10).is_err());
+        assert!(class_a_violation(&dup_nonce, 10, 1).is_err());
         let cheap = vec![tx(1, 1, 0, 21_000, 9)];
-        assert!(class_a_violation(&cheap, 10).is_err());
+        assert!(class_a_violation(&cheap, 10, 1).is_err());
     }
 
     /// TOK1B (E-4, E-5): every transaction is fee-exempt, so the base-fee
@@ -325,7 +333,7 @@ mod tests {
         let free = vec![call(1, 1, entry, 21_000)];
         assert!(class_a_violation_with(&free, 1_000_000_000, on).is_ok());
         assert!(class_a_violation_with(&free, 1_000_000_000, EoaPolicy::Off).is_err());
-        assert!(class_a_violation(&free, 1_000_000_000).is_err());
+        assert!(class_a_violation(&free, 1_000_000_000, 1).is_err());
         // The budget: exactly full passes (with EntryPoint gas filling the rest) ...
         let full = vec![
             call(1, 1, factory, BOOTSTRAP_GAS_BUDGET),
