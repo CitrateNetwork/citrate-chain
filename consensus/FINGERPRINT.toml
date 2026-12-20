@@ -11,8 +11,8 @@ version = 1
 "genesis.team_testnet" = "0xfa747aff0d22a3edb1e24d16a38a9a4ddf739f97a69251a53eb4fc09ee0583fc"
 "genesis.testnet_beta" = "0x0f104c6e21c0002055e8f7bf26ea28efb500fa139903676d896610fdaad7cfc5"
 "genesis.tok1b" = "0x494fbe8b9220be52e819e7564b043c9e206f35a095863226b385f3d56df492c6"
-params = "0x7fee4770c2eaf18461e0143e5d25b137933ac2b613326e08140f20b90c412e38"
-source = "0x18cffc95243d4117afb0870f806b7f134d8ea9f181dac7d8d625726633ceb9d4"
+params = "0xc055e240bc50dab9b826441e5ac0793b01fe1b00b8d12a8a2287ac16aa6441bb"
+source = "0x8d0f6c9284e67d4e5dc29e7e60bcd1a3d186d0636872e1bc6bd02a6ba44b5d20"
 vote_layout = "0xb99e417972041ba8bbc9eea1f12b5e0bca8821968d7cf11360338dd65e87164f"
 
 [lines]
@@ -66,7 +66,7 @@ params = [
   "chain_params.40204.0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e=slot_duration_secs=1,max_future_drift_secs=15,pruning_depth=10000,undo_window=10000,ghostdag_k=18,max_parents=10,merge_depth=100,checkpoint_interval=50,committee_size=100,checkpoint_vote_depth=3,include_gas_limit=30000000,accept_gas_limit=60000000,validator_activation_height=18446744073709551615",
   "activations.40204.0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:unset|membership_reprove_large_input:unset",
   "activations.40204.0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0|membership_reprove_large_input:unset",
-  "activations.40204.0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0|membership_reprove_large_input:2400000",
+  "activations.40204.0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e=pba_hardening:0|exact_create_code:0|vrf_canonical_encoding:0|storage_root_hardening:0|supply_hardening:0|mpt_state_root:0|membership_reprove_large_input:870000",
   "activations.wired=pba_hardening|exact_create_code|vrf_canonical_encoding|storage_root_hardening|supply_hardening|mpt_state_root|membership_reprove_large_input",
   "pinned_activations=[(40204, Some(0))]",
   "agent_precompiles_pins=[(40204, Some(0))]",
