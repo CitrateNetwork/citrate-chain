@@ -353,13 +353,13 @@ pub const TOK1B_ACTIVATIONS: GenesisActivations = GenesisActivations {
 /// every member's Core) must run a build with this rule before the chain reaches it: from this
 /// height a block carrying a wrapped reprove is valid here and invalid on an older node.
 ///
-/// 2,400,000: the chain makes one block a second (measured 2026-12-20: 722,935 at unix
-/// 1797743454, 636,154 one day earlier), so about 19.4 days after 2026-12-20T05:10Z, around
-/// 2027-01-08T15:00Z. On 2026-12-20 no member token exists yet (`totalMinted() = 0`) and the
-/// first mints ship with the same release as this rule, so the first re-proof window (the last
-/// 7 of a token's 30 days) opens no earlier than about 23 days after that release; the height
-/// leaves the release and its forced update about two weeks to reach every node first.
-pub const TOK1B_MEMBERSHIP_REPROVE_HEIGHT: u64 = 2_400_000;
+/// 870,000 (owner decision 2026-12-20 17:15Z, moved from 2,400,000 so the rule is live within a
+/// day): the chain makes one block a second (measured 2026-12-20: 766,497 at 17:17Z), so about
+/// 2026-12-21T22:00Z. On 2026-12-20 no member token exists yet (`totalMinted() = 0`), so no
+/// honest re-proof can exist before this height. Any wrapped reprove of this size (even one that
+/// reverts) is a valid block here and an invalid block on an older node, so every node, including
+/// the node inside every member's Core, must run a build with this rule before the chain gets here.
+pub const TOK1B_MEMBERSHIP_REPROVE_HEIGHT: u64 = 870_000;
 
 /// A rehearsal TOK1B genesis's rules (N1-4): [`TOK1B_ACTIVATIONS`], with the wrapped
 /// re-proof admitted from block 0. A rehearsal block 0 is a new chain, so nothing before it
@@ -1426,8 +1426,8 @@ mod tests {
                 .and_then(|a| a.membership_reprove_large_input),
             Some(TOK1B_MEMBERSHIP_REPROVE_HEIGHT)
         );
-        // The TOK1B chain passed 722,935 on 2026-12-20; the height must lie ahead of it.
-        const { assert!(TOK1B_MEMBERSHIP_REPROVE_HEIGHT > 722_935) };
+        // The TOK1B chain passed 766,497 on 2026-12-20 17:17Z; the height must lie ahead of it.
+        const { assert!(TOK1B_MEMBERSHIP_REPROVE_HEIGHT > 766_497) };
         for (_, g, a) in GENESIS_ACTIVATIONS {
             if *g != crate::tok1b_cut::GENESIS {
                 assert_eq!(a.membership_reprove_large_input, None, "{}", hex::encode(g));
