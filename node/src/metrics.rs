@@ -137,6 +137,15 @@ pub const METRIC_FINALITY_FINALIZE_RETRY_RECOVERED_TOTAL: &str =
 /// Quorum checkpoints currently waiting for a finalize retry.
 pub const METRIC_FINALITY_FINALIZE_RETRY_PENDING: &str = "citrate_finality_finalize_retry_pending";
 
+// Applied-tip swaps (REORG-LOG-066, node/src/reorg_swap_log.rs). Observability
+// only: counted after a reorg commits.
+/// Applied-tip swaps by depth (blocks reverted), label `depth` = "1" | "2" | "3+".
+pub const METRIC_REORG_SWAPS_TOTAL: &str = "citrate_reorg_swaps_total";
+/// Applied-tip swaps whose new tip is at a different height from the old tip.
+pub const METRIC_REORG_CROSS_HEIGHT_TOTAL: &str = "citrate_reorg_cross_height_total";
+/// Applied-tip swaps back to a tip this node left earlier at the same height.
+pub const METRIC_REORG_RETURNS_TOTAL: &str = "citrate_reorg_returns_total";
+
 // ============================================================================
 // Initialization
 // ============================================================================
@@ -343,6 +352,20 @@ fn register_metric_descriptions() {
         METRIC_FINALITY_FINALIZE_RETRY_PENDING,
         "Quorum checkpoints waiting for a finalize retry (certificate not yet durable)"
     );
+
+    // Applied-tip swaps (REORG-LOG-066)
+    describe_counter!(
+        METRIC_REORG_SWAPS_TOTAL,
+        "Applied-tip swaps by depth in blocks reverted (label depth: 1, 2, 3+)"
+    );
+    describe_counter!(
+        METRIC_REORG_CROSS_HEIGHT_TOTAL,
+        "Applied-tip swaps whose new tip is at a different height from the old tip"
+    );
+    describe_counter!(
+        METRIC_REORG_RETURNS_TOTAL,
+        "Applied-tip swaps back to a tip this node left earlier at the same height"
+    );
 }
 
 // ============================================================================
@@ -507,6 +530,21 @@ pub fn record_finality_conflict() {
     counter!(METRIC_FINALITY_CONFLICTS_TOTAL, 1);
 }
 
+/// Count one applied-tip swap (REORG-LOG-066). A pure forward step (nothing
+/// reverted, `depth` is `None`) is not a swap and counts nothing.
+pub(crate) fn record_reorg_swap(report: &crate::reorg_swap_log::SwapReport) {
+    let Some(depth) = report.depth else {
+        return;
+    };
+    counter!(METRIC_REORG_SWAPS_TOTAL, 1, "depth" => depth.label());
+    if report.cross_height {
+        counter!(METRIC_REORG_CROSS_HEIGHT_TOTAL, 1);
+    }
+    if report.returned {
+        counter!(METRIC_REORG_RETURNS_TOTAL, 1);
+    }
+}
+
 /// Record sync status
 pub fn record_sync_status(is_syncing: bool, progress: f64, sync_peers: usize) {
     gauge!(METRIC_SYNC_STATUS, if is_syncing { 1.0 } else { 0.0 });
@@ -639,6 +677,15 @@ mod tests {
         record_mempool_size(10, 1000);
         record_inbound_drops(&[("NewBlock", 2), ("GetBlocks", 7)]);
         record_serve_drops(&[("GetHeaders", 3)]);
+        // REORG-LOG-066: every swap shape records without a recorder.
+        let mut o = crate::reorg_swap_log::ReorgSwapObserver::new();
+        let a = citrate_consensus::types::Hash::new([1; 32]);
+        let b = citrate_consensus::types::Hash::new([2; 32]);
+        record_reorg_swap(&o.observe((a, 10), (b, 10), 1));
+        record_reorg_swap(&o.observe((b, 10), (a, 10), 1));
+        record_reorg_swap(&o.observe((a, 10), (b, 12), 2));
+        record_reorg_swap(&o.observe((b, 12), (a, 12), 4));
+        record_reorg_swap(&o.observe((a, 12), (b, 15), 0));
     }
 
     /// PIL-13 WP-13.5: the RSS sampler reads a real, plausible value from the

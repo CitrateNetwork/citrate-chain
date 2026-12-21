@@ -100,6 +100,7 @@ mod prior_snapshot;
 mod producer;
 mod registration_proof;
 mod registry_sync;
+mod reorg_swap_log;
 mod rollback;
 mod serve_plane;
 #[cfg(test)]
