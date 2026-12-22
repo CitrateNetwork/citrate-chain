@@ -16,8 +16,12 @@
 // - DEBUG: depth 1, same height (reverted 1, applied 1).
 // - INFO:  depth 2, or a swap that changes the tip height; also a pure forward
 //          step through `reorg_to` (reverted 0), which was INFO before.
-// - WARN:  depth >= 3, or a return to a tip this node left earlier at the same
-//          height (a flip-back), detected with a bounded per-height history.
+// - WARN:  depth >= 3, or the FIRST return at a height to a tip this node left
+//          earlier there (a flip-back), detected with a bounded per-height
+//          history. Later returns at that height (two siblings trading places)
+//          are logged at the level their shape gives (DEBUG for depth 1, same
+//          height) and still counted, so a flip-flop cannot bring the noise
+//          back at WARN.
 
 // PANIC-S1 G2: runs on the apply path (T1); panic-free outside tests.
 #![cfg_attr(
@@ -94,7 +98,11 @@ pub(crate) struct SwapReport {
     /// was reverted).
     pub cross_height: bool,
     /// The new tip is a block this node left earlier at the same height.
+    /// Counted every time.
     pub returned: bool,
+    /// This is the first return at this height, the only one logged at WARN
+    /// for being a return.
+    pub first_return: bool,
 }
 
 /// The level for a tip change: `reverted` blocks rolled back, old and new tip
@@ -136,7 +144,14 @@ pub(crate) fn drain_line_level(reverted: u64, applied: u64) -> SwapLevel {
 /// `LEFT_TIPS_PER_HEIGHT` hashes (64 x 8 x 32 bytes, about 16 KiB).
 #[derive(Debug, Default)]
 pub(crate) struct ReorgSwapObserver {
-    left: BTreeMap<u64, Vec<Hash>>,
+    left: BTreeMap<u64, LeftAt>,
+}
+
+/// Tips left at one height, and whether a return there was already WARNed.
+#[derive(Debug, Default)]
+struct LeftAt {
+    hashes: Vec<Hash>,
+    return_warned: bool,
 }
 
 impl ReorgSwapObserver {
@@ -159,20 +174,26 @@ impl ReorgSwapObserver {
             && self
                 .left
                 .get(&new_height)
-                .is_some_and(|hashes| hashes.contains(&new_hash));
+                .is_some_and(|at| at.hashes.contains(&new_hash));
+        let first_return = returned
+            && self
+                .left
+                .get_mut(&new_height)
+                .is_some_and(|at| !std::mem::replace(&mut at.return_warned, true));
         if depth.is_some() {
             self.remember_left(old_hash, old_height);
         }
         SwapReport {
-            level: classify(reverted, old_height, new_height, returned),
+            level: classify(reverted, old_height, new_height, first_return),
             depth,
             cross_height: depth.is_some() && old_height != new_height,
             returned,
+            first_return,
         }
     }
 
     fn remember_left(&mut self, hash: Hash, height: u64) {
-        let hashes = self.left.entry(height).or_default();
+        let hashes = &mut self.left.entry(height).or_default().hashes;
         if !hashes.contains(&hash) {
             if hashes.len() >= LEFT_TIPS_PER_HEIGHT {
                 hashes.remove(0);
@@ -191,7 +212,10 @@ impl ReorgSwapObserver {
 
     #[cfg(test)]
     fn left_at(&self, height: u64) -> Vec<Hash> {
-        self.left.get(&height).cloned().unwrap_or_default()
+        self.left
+            .get(&height)
+            .map(|at| at.hashes.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -215,6 +239,7 @@ mod tests {
                 depth: Some(DepthBucket::One),
                 cross_height: false,
                 returned: false,
+                first_return: false,
             }
         );
     }
@@ -267,6 +292,7 @@ mod tests {
         // A -> B -> A at height 100: the second swap is a flip-back.
         let back = o.observe((h(2), 100), (h(1), 100), 1);
         assert!(back.returned);
+        assert!(back.first_return);
         assert_eq!(back.level, SwapLevel::Warn);
         // A third sibling C is not a return.
         let c = o.observe((h(1), 100), (h(3), 100), 1);
@@ -276,6 +302,36 @@ mod tests {
         let mut o = ReorgSwapObserver::new();
         o.observe((h(1), 100), (h(2), 100), 1);
         assert!(!o.observe((h(2), 101), (h(1), 101), 1).returned);
+    }
+
+    #[test]
+    fn only_the_first_return_at_a_height_is_warn() {
+        let mut o = ReorgSwapObserver::new();
+        // A -> B (debug), B -> A (first return: WARN).
+        assert_eq!(
+            o.observe((h(1), 100), (h(2), 100), 1).level,
+            SwapLevel::Debug
+        );
+        let first = o.observe((h(2), 100), (h(1), 100), 1);
+        assert_eq!(first.level, SwapLevel::Warn);
+        assert!(first.returned && first.first_return);
+        // A and B keep trading places at 100: every later return is DEBUG
+        // but still reported as a return (so it is counted).
+        for (from, to) in [(1, 2), (2, 1), (1, 2), (2, 1)] {
+            let r = o.observe((h(from), 100), (h(to), 100), 1);
+            assert!(r.returned, "{from} -> {to} is a return");
+            assert!(!r.first_return, "{from} -> {to} is not the first return");
+            assert_eq!(r.level, SwapLevel::Debug, "{from} -> {to}");
+        }
+        // A later deep return at the same height is still WARN for its depth.
+        let deep = o.observe((h(1), 100), (h(2), 100), 3);
+        assert!(deep.returned && !deep.first_return);
+        assert_eq!(deep.level, SwapLevel::Warn);
+        // A first return at another height is WARN again.
+        o.observe((h(5), 101), (h(6), 101), 1);
+        let other = o.observe((h(6), 101), (h(5), 101), 1);
+        assert!(other.first_return);
+        assert_eq!(other.level, SwapLevel::Warn);
     }
 
     #[test]

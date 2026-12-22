@@ -3025,8 +3025,9 @@ impl CanonicalApplicator {
         }
         // REORG-LOG-066: level + counters only, after the commit above. A
         // depth-1 same-height sibling swap (the 1 s multi-producer norm) is
-        // DEBUG; depth 2 / cross-height INFO; depth >= 3 or a return to a tip
-        // left earlier at that height WARN.
+        // DEBUG; depth 2 / cross-height INFO; depth >= 3 or the first return
+        // at a height to a tip left earlier there WARN (later returns at that
+        // height take their shape's level and are counted).
         let swap = self.reorg_swaps.lock().observe(
             (pre_tip.hash, pre_tip.height),
             (tip.hash, tip.height),
@@ -3045,7 +3046,7 @@ impl CanonicalApplicator {
         match swap.level {
             crate::reorg_swap_log::SwapLevel::Debug => debug!("{reorg_line}"),
             crate::reorg_swap_log::SwapLevel::Info => info!("{reorg_line}"),
-            crate::reorg_swap_log::SwapLevel::Warn if swap.returned => warn!(
+            crate::reorg_swap_log::SwapLevel::Warn if swap.first_return => warn!(
                 "{reorg_line}; returned to a tip this node left earlier at height {}",
                 tip.height
             ),
@@ -5815,8 +5816,10 @@ pub(crate) mod tests {
 
     /// REORG-LOG-066: through the real `reorg_to`, a depth-1 same-height swap
     /// (a2 -> b2) logs its REORG line at DEBUG, and swapping back to the tip it
-    /// left (b2 -> a2) logs WARN as a return. Both reorgs still commit exactly
-    /// as before (reverted 1, applied 1, tip and durable tip follow).
+    /// left (b2 -> a2) logs WARN as a return. Trading places again (a2 -> b2)
+    /// is a second return at that height and drops back to DEBUG. Every reorg
+    /// still commits exactly as before (reverted 1, applied 1, tip and durable
+    /// tip follow).
     #[tokio::test]
     async fn reorg_line_level_follows_the_swap_shape() {
         let (exec, storage, _dir) = fresh();
@@ -5835,6 +5838,7 @@ pub(crate) mod tests {
         for (target, what) in [
             (b2.header.block_hash, "a2 -> b2"),
             (a2.header.block_hash, "b2 -> a2"),
+            (b2.header.block_hash, "a2 -> b2 again"),
         ] {
             match app.reorg_to(&mut state, target).await {
                 ReorgOutcome::Reorged {
@@ -5863,7 +5867,7 @@ pub(crate) mod tests {
         drop(state);
         assert_eq!(
             storage.blocks.get_applied_tip().expect("tip"),
-            Some((a2.header.block_hash, 2))
+            Some((b2.header.block_hash, 2))
         );
 
         let text = String::from_utf8_lossy(&logs.0.lock().expect("log buffer")).into_owned();
@@ -5871,7 +5875,7 @@ pub(crate) mod tests {
             .lines()
             .filter(|l| l.contains("execute-on-receive: REORG"))
             .collect();
-        assert_eq!(lines.len(), 2, "one REORG line per swap:\n{text}");
+        assert_eq!(lines.len(), 3, "one REORG line per swap:\n{text}");
         let swap = lines.first().expect("swap line");
         let back = lines.get(1).expect("return line");
         assert!(
@@ -5881,6 +5885,11 @@ pub(crate) mod tests {
         assert!(
             back.contains("WARN") && back.contains("returned to a tip this node left earlier"),
             "a return to a left tip is WARN: {back}"
+        );
+        let again = lines.get(2).expect("second return line");
+        assert!(
+            again.contains("DEBUG"),
+            "a second return at the same height is DEBUG: {again}"
         );
     }
 
