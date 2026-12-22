@@ -981,6 +981,11 @@ pub struct CanonicalApplicator {
     /// r1007 S3-3b (spec 06 §3.7): the BLOCKHASH window of the last chain
     /// block this applicator accepted, so the next one reads one header.
     recent_chain: crate::mergeset::RecentChain,
+    /// REORG-LOG-066: picks the log level and counters for each committed tip
+    /// swap (bounded left-tip history; see `reorg_swap_log`). Observability
+    /// only: written after a reorg commits, never read by fork choice, apply,
+    /// reorg or the mempool. Only touched under the advance lock.
+    reorg_swaps: parking_lot::Mutex<crate::reorg_swap_log::ReorgSwapObserver>,
 }
 
 impl CanonicalApplicator {
@@ -1114,6 +1119,7 @@ impl CanonicalApplicator {
             drain_wake: Arc::new(tokio::sync::Notify::new()),
             ghostdag: None,
             recent_chain: crate::mergeset::RecentChain::default(),
+            reorg_swaps: parking_lot::Mutex::new(crate::reorg_swap_log::ReorgSwapObserver::new()),
         }
     }
 
@@ -3017,7 +3023,18 @@ impl CanonicalApplicator {
                 tip.hash, tip.height, e
             );
         }
-        info!(
+        // REORG-LOG-066: level + counters only, after the commit above. A
+        // depth-1 same-height sibling swap (the 1 s multi-producer norm) is
+        // DEBUG; depth 2 / cross-height INFO; depth >= 3 or the first return
+        // at a height to a tip left earlier there WARN (later returns at that
+        // height take their shape's level and are counted).
+        let swap = self.reorg_swaps.lock().observe(
+            (pre_tip.hash, pre_tip.height),
+            (tip.hash, tip.height),
+            pre_tip.height.saturating_sub(fork.height),
+        );
+        crate::metrics::record_reorg_swap(&swap);
+        let reorg_line = format!(
             "execute-on-receive: REORG {} @ {} → {} @ {} (reverted {}, applied {})",
             pre_tip.hash,
             pre_tip.height,
@@ -3026,6 +3043,15 @@ impl CanonicalApplicator {
             pre_tip.height.saturating_sub(fork.height),
             branch.len()
         );
+        match swap.level {
+            crate::reorg_swap_log::SwapLevel::Debug => debug!("{reorg_line}"),
+            crate::reorg_swap_log::SwapLevel::Info => info!("{reorg_line}"),
+            crate::reorg_swap_log::SwapLevel::Warn if swap.first_return => warn!(
+                "{reorg_line}; returned to a tip this node left earlier at height {}",
+                tip.height
+            ),
+            crate::reorg_swap_log::SwapLevel::Warn => warn!("{reorg_line}; deep reorg"),
+        }
         self.reinject_abandoned(pre_tip, fork, &carried).await;
         ReorgOutcome::Reorged {
             new_tip: tip.hash,
@@ -3197,9 +3223,19 @@ impl CanonicalApplicator {
                                 reverted,
                                 applied,
                             } => {
-                                info!(
-                                    "periodic drain: fork-choice reorged to {new_tip} @ {height} (reverted {reverted}, applied {applied})"
-                                );
+                                // REORG-LOG-066: the depth-1 same-height
+                                // swap is DEBUG here too; the `reorg_to`
+                                // line carries any WARN.
+                                match crate::reorg_swap_log::drain_line_level(
+                                    reverted, applied,
+                                ) {
+                                    crate::reorg_swap_log::SwapLevel::Debug => debug!(
+                                        "periodic drain: fork-choice reorged to {new_tip} @ {height} (reverted {reverted}, applied {applied})"
+                                    ),
+                                    _ => info!(
+                                        "periodic drain: fork-choice reorged to {new_tip} @ {height} (reverted {reverted}, applied {applied})"
+                                    ),
+                                }
                             }
                             ReorgOutcome::NoChange => {}
                             ReorgOutcome::BeyondReorgWindow {
@@ -5756,6 +5792,104 @@ pub(crate) mod tests {
                 height: 3
             },
             "equal-height sibling drove the reorg to the heavier branch"
+        );
+    }
+
+    /// Captured tracing output for one test (thread-local subscriber).
+    #[derive(Clone, Default)]
+    struct ReorgLogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for ReorgLogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ReorgLogBuf {
+        type Writer = ReorgLogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// REORG-LOG-066: through the real `reorg_to`, a depth-1 same-height swap
+    /// (a2 -> b2) logs its REORG line at DEBUG, and swapping back to the tip it
+    /// left (b2 -> a2) logs WARN as a return. Trading places again (a2 -> b2)
+    /// is a second return at that height and drops back to DEBUG. Every reorg
+    /// still commits exactly as before (reverted 1, applied 1, tip and durable
+    /// tip follow).
+    #[tokio::test]
+    async fn reorg_line_level_follows_the_swap_shape() {
+        let (exec, storage, _dir) = fresh();
+        let app = CanonicalApplicator::new(exec.clone(), storage.clone());
+        let (_a1, a2, b2, _b3) = setup_fork(&app, &storage).await; // tip = a2 @ 2
+        let logs = ReorgLogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let lock = app.advance_lock();
+        let mut state = lock.lock().await;
+        for (target, what) in [
+            (b2.header.block_hash, "a2 -> b2"),
+            (a2.header.block_hash, "b2 -> a2"),
+            (b2.header.block_hash, "a2 -> b2 again"),
+        ] {
+            match app.reorg_to(&mut state, target).await {
+                ReorgOutcome::Reorged {
+                    new_tip,
+                    height,
+                    reverted,
+                    applied,
+                } => {
+                    assert_eq!(
+                        (new_tip, height, reverted, applied),
+                        (target, 2, 1, 1),
+                        "{what}"
+                    );
+                }
+                other => panic!("{what}: expected Reorged, got {other:?}"),
+            }
+            assert_eq!(
+                state.tip,
+                AppliedTip {
+                    hash: target,
+                    height: 2
+                },
+                "{what}"
+            );
+        }
+        drop(state);
+        assert_eq!(
+            storage.blocks.get_applied_tip().expect("tip"),
+            Some((b2.header.block_hash, 2))
+        );
+
+        let text = String::from_utf8_lossy(&logs.0.lock().expect("log buffer")).into_owned();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("execute-on-receive: REORG"))
+            .collect();
+        assert_eq!(lines.len(), 3, "one REORG line per swap:\n{text}");
+        let swap = lines.first().expect("swap line");
+        let back = lines.get(1).expect("return line");
+        assert!(
+            swap.contains("DEBUG"),
+            "depth-1 same-height swap is DEBUG: {swap}"
+        );
+        assert!(
+            back.contains("WARN") && back.contains("returned to a tip this node left earlier"),
+            "a return to a left tip is WARN: {back}"
+        );
+        let again = lines.get(2).expect("second return line");
+        assert!(
+            again.contains("DEBUG"),
+            "a second return at the same height is DEBUG: {again}"
         );
     }
 
