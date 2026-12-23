@@ -6,7 +6,7 @@
 # Every specs/tla/tok1b/*.cfg carries two header lines:
 #   \* SPEC: <Module>                 the module it checks
 #   \* EXPECT: pass                   TLC must finish with no error, or
-#   \* EXPECT: violated <Invariant>   TLC must report exactly that invariant violated
+#   \* EXPECT: violated <Name>        named invariant or a sole, final PROPERTY selector
 # Each module ships at least one *.negative.cfg (a seeded bug the invariant must catch), so a
 # vacuous invariant fails this job. A cfg without both headers fails the job, and so does a
 # module without a negative cfg. Generated constants, when present, are read from
@@ -46,6 +46,8 @@ Init == x = 0
 Next == x < Max /\ x' = x + 1
 Inv == x <= Max
 Bound == x < 2
+EventuallyMax == <>(x = Max)
+EventuallyZero == <>(x = 0)
 ====
 TLA
   }
@@ -76,6 +78,19 @@ TLA
   mk "$d/wrong-inv"; cfg "$d/wrong-inv/Counter.cfg" Counter pass Inv
   cfg "$d/wrong-inv/Counter_bound.negative.cfg" Counter "violated Inv" Bound
   case_run "a negative violating another invariant than its EXPECT FAILS" 1 "$d/wrong-inv"
+
+  mk "$d/live"
+  live_cfg() {
+    printf '\\* SPEC: Counter\n\\* EXPECT: violated %s\nCONSTANT Max = 3\nINIT Init\nNEXT Next\n%s\n' "$1" "$2" > "$d/live/Counter_live.negative.cfg"
+  }
+  live_cfg EventuallyMax "PROPERTY EventuallyMax"
+  case_run "a single matching temporal property violation passes" 0 "$d/live"
+  live_cfg EventuallyZero "PROPERTY EventuallyMax"
+  case_run "a different temporal property FAILS" 1 "$d/live"
+  live_cfg EventuallyZero $'PROPERTY EventuallyMax\nPROPERTY EventuallyZero'
+  case_run "an ambiguous temporal violation FAILS" 1 "$d/live"
+  live_cfg EventuallyZero $'PROPERTY EventuallyZero\n  EventuallyMax'
+  case_run "a continued property list FAILS" 1 "$d/live"
 
   mk "$d/no-neg"; cfg "$d/no-neg/Counter.cfg" Counter pass Inv
   case_run "a module without a negative cfg FAILS" 1 "$d/no-neg"
@@ -125,6 +140,22 @@ declare -A has_negative=()
 lib=()
 [ -d "$SPECS/generated" ] && lib=("-DTLA-Library=$SPECS/generated")
 
+# TLC 1.7.1 does not identify the violated temporal property. Attribute that
+# diagnostic only for a sole PROPERTY <Name> on the last content line. Reject
+# lists, continuation lines and ambiguous syntax instead of guessing.
+sole_property() {
+  awk -v expected="$2" '
+    { sub(/\\\*.*/, "") }
+    !NF { next }
+    {
+      if (index($0, "(*") || index($0, "*)")) ambiguous=1
+      if (/(^|[^A-Za-z0-9_])PROPERT(Y|IES)([^A-Za-z0-9_]|$)/) count++
+      match_last = (NF==2 && $1=="PROPERTY" && $2==expected)
+    }
+    END { exit !(!ambiguous && count==1 && match_last) }
+  ' "$1"
+}
+
 for cfg in "${cfgs[@]}"; do
   name="$(basename "$cfg")"
   [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]] && continue
@@ -138,31 +169,34 @@ for cfg in "${cfgs[@]}"; do
   : "${has_negative[$spec]:=0}"
   tmp="$(mktemp -d)"
   start=$(date +%s)
+  status=0
   out="$(cd "$SPECS" && timeout "$TIMEOUT" "$JAVA" "-Xmx${HEAP}" "${lib[@]}" -XX:+UseParallelGC -cp "$JAR" \
-          tlc2.TLC -config "$cfg" -workers "$WORKERS" -metadir "$tmp" -deadlock "$spec.tla" 2>&1)" || true
+          tlc2.TLC -config "$cfg" -workers "$WORKERS" -metadir "$tmp" -deadlock "$spec.tla" 2>&1)" || status=$?
   rm -rf "${tmp:?}"
   secs=$(( $(date +%s) - start ))
   states="$(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1 | tr -d ',' | cut -d' ' -f1 || true)"
   if [ "$expect" = "pass" ]; then
-    if grep -q "Model checking completed. No error has been found." <<<"$out"; then
+    if [ "$status" = 0 ] && grep -qF "Model checking completed. No error has been found." <<<"$out"; then
       printf '  PASS        %-48s %s states, %ss\n' "$name" "${states:-?}" "$secs"
     else
-      printf '  FAIL        %-48s expected no violation\n' "$name"
-      grep -E "Error|violated|Exception|Assum" <<<"$out" | head -6 | sed 's/^/      /'
+      printf '  FAIL        %-48s expected no violation (exit %s)\n' "$name" "$status"
+      awk '/Error|violated|Exception|Assum/ && ++n<=6 { print "      " $0 }' <<<"$out"
       fails=$((fails + 1))
     fi
   else
     inv="${expect#violated }"
-    if [ "$inv" = "$expect" ] || [ -z "$inv" ]; then
-      printf '  FAIL        %-48s EXPECT must be "pass" or "violated <Invariant>", got "%s"\n' "$name" "$expect"
+    if [ "$inv" = "$expect" ] || [[ ! "$inv" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      printf '  FAIL        %-48s EXPECT must be "pass" or "violated <Name>", got "%s"\n' "$name" "$expect"
       fails=$((fails + 1)); continue
     fi
     # TLC 1.7.1 words a violation in a reachable state and in the initial state differently.
-    if grep -qE "^Error: (Invariant $inv is violated|The invariant of $inv is equal to FALSE)" <<<"$out"; then
+    # Pinned tlc2.output.EC.ExitStatus: 12 = safety, 13 = liveness.
+    if { [ "$status" = 12 ] && grep -qE "^Error: (Invariant $inv is violated|The invariant of $inv is equal to FALSE)" <<<"$out"; } ||
+       { [ "$status" = 13 ] && grep -qxF "Error: Temporal properties were violated." <<<"$out" && sole_property "$cfg" "$inv"; }; then
       printf '  VIOLATED    %-48s %s (as expected), %ss\n' "$name" "$inv" "$secs"
     else
-      printf '  FAIL        %-48s expected %s violated\n' "$name" "$inv"
-      grep -E "Error|violated|Exception|No error" <<<"$out" | head -6 | sed 's/^/      /'
+      printf '  FAIL        %-48s expected %s violated (exit %s)\n' "$name" "$inv" "$status"
+      awk '/Error|violated|Exception|No error/ && ++n<=6 { print "      " $0 }' <<<"$out"
       fails=$((fails + 1))
     fi
   fi
