@@ -11,6 +11,7 @@ use citrate_consensus::crypto;
 use citrate_consensus::hardening::PbaHardening;
 use citrate_consensus::tx_auth::{native_tx_id, tx_root_for_height};
 use citrate_consensus::types::{Block, BlockBuilder, Hash, PublicKey, Transaction, VrfProof};
+use citrate_execution::executor::fixed_reward;
 use citrate_execution::{address_utils, Executor, StateDB};
 use primitive_types::U256;
 use std::collections::HashMap;
@@ -75,6 +76,7 @@ async fn honest_state_root(sender: PublicKey, txs: &[Transaction]) -> Hash {
         coinbase: COINBASE,
         prevrandao: *template.header.vrf_reveal.output.as_bytes(),
         block_hashes: HashMap::new(),
+        gas_limit: None,
     });
     let mut receipts = Vec::new();
     for tx in &template.transactions {
@@ -121,7 +123,7 @@ async fn content_bound_root_applies() {
     let root = tx_root_for_height(PbaHardening::at(0), 1, &txs);
     let block = block_with_root(txs, state_root, root);
     let f = follower(sender);
-    f.apply_block(&block, COINBASE, &[])
+    f.apply_block(&block, COINBASE, &fixed_reward(&[]))
         .await
         .expect("honest block applies");
     assert_eq!(payee_balance(&f), U256::from(12u64));
@@ -137,7 +139,7 @@ async fn legacy_root_is_refused_after_activation() {
     assert_ne!(legacy, tx_root_for_height(PbaHardening::at(0), 1, &txs));
     let block = block_with_root(txs, state_root, legacy);
     let f = follower(sender);
-    let r = f.apply_block(&block, COINBASE, &[]).await;
+    let r = f.apply_block(&block, COINBASE, &fixed_reward(&[])).await;
     assert!(
         r.is_err(),
         "a block whose tx_root is not content-bound must be refused, got {r:?}"
@@ -160,7 +162,7 @@ async fn root_of_another_body_is_refused() {
     let wrong = tx_root_for_height(PbaHardening::at(0), 1, &other);
     let block = block_with_root(txs, state_root, wrong);
     let f = follower(sender);
-    let r = f.apply_block(&block, COINBASE, &[]).await;
+    let r = f.apply_block(&block, COINBASE, &fixed_reward(&[])).await;
     assert!(
         r.is_err(),
         "a root over a different body must be refused, got {r:?}"
