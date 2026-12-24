@@ -166,6 +166,7 @@ consensus_tripwires() {
     "scripts/ci/historical_state_read_tripwire.sh" \
     "scripts/ci/rpc_height_index_tripwire.sh" \
     "scripts/ci/finalization_publish_order_tripwire.sh" \
+    "scripts/tests/test_deploy_testnet_release_source.sh" \
     "scripts/ci/shell_safety_tripwire.sh" \
     "scripts/ci/synthetic_pid_signal_tripwire.sh" \
     "scripts/ci/tla_frame_tripwire.sh" \
