@@ -59,3 +59,9 @@ jobs:
         run: scripts/ci/direct_state_write_tripwire.sh --self-test
       - name: Execution writes state through the per-tx journal (or an allowed legacy/out-of-tx form)
         run: scripts/ci/direct_state_write_tripwire.sh
+      # The deploy script builds its download and clone URLs from RELEASE_REPO,
+      # so pin the variable itself, not just literal owner names.
+      - name: Deploy script release-source self-test
+        run: bash scripts/tests/test_deploy_testnet_release_source.sh --self-test
+      - name: Deploy script installs only from the pinned release repo
+        run: bash scripts/tests/test_deploy_testnet_release_source.sh .
