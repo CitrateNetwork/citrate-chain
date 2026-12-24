@@ -59,3 +59,7 @@ jobs:
         run: scripts/ci/direct_state_write_tripwire.sh --self-test
       - name: Execution writes state through the per-tx journal (or an allowed legacy/out-of-tx form)
         run: scripts/ci/direct_state_write_tripwire.sh
+      - name: Sequencer devnet tripwire self-test
+        run: scripts/ci/sequencer_devnet_tripwire.py --self-test
+      - name: Sequencer devnet tripwire (no in-repo build enables citrate-sequencer/devnet)
+        run: scripts/ci/sequencer_devnet_tripwire.py
