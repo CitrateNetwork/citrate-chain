@@ -366,6 +366,20 @@ mod tests {
     /// the retained chain with its pre-restart scores.
     #[tokio::test]
     async fn producer_eager_load_starts_at_the_pruning_floor() {
+        check_producer_restart(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn producer_reuses_restored_tips_without_replaying_history() {
+        check_producer_restart(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn producer_repairs_missing_tail_after_tip_restore() {
+        check_producer_restart(true, true).await;
+    }
+
+    async fn check_producer_restart(restored: bool, missing_tail: bool) {
         use crate::persistent_dag::RocksDbKvStore;
         use crate::producer::BlockProducer;
         use citrate_consensus::crypto::Ed25519SigningKey;
@@ -445,6 +459,19 @@ mod tests {
             Some(storage.state.clone()),
             40204,
         ));
+        if restored {
+            assert_eq!(ghostdag.reconcile_tips_from_dag_store().await, 1);
+        }
+        // A chain-only tail must still be admitted and become selectable.
+        if missing_tail {
+            let next = mk(N + 1, chain[N as usize].header.block_hash);
+            storage
+                .blocks
+                .put_block(&next)
+                .expect("persist chain-only tail");
+            chain.push(next);
+        }
+        let before = ghostdag.relation_count().await;
         let _producer = BlockProducer::with_shared_dag(
             storage.clone(),
             executor,
@@ -461,6 +488,12 @@ mod tests {
         )
         .await;
 
+        if restored {
+            assert_eq!(
+                ghostdag.relation_count().await,
+                before + usize::from(missing_tail)
+            );
+        }
         for b in &chain[..floor as usize] {
             assert!(
                 !dag.has_block(&b.header.block_hash).await,
@@ -480,7 +513,9 @@ mod tests {
             Some(tip_score),
             "the retained chain is registered with its pre-restart score"
         );
-        assert_eq!(ghostdag.select_tip().await.ok(), Some(tip));
+        let expected = chain.last().expect("tip").header.block_hash;
+        assert!(dag.has_block(&expected).await);
+        assert_eq!(ghostdag.select_tip().await.ok(), Some(expected));
     }
 
     #[test]

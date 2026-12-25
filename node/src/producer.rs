@@ -2383,6 +2383,12 @@ impl BlockProducer {
         // failed once per pruned height (no parent to verify the VRF against),
         // with a warn line each and a fallback-scored fork-choice entry for a
         // block the DAG no longer holds.
+        // start_node already restored this persistent store and reconciled its tips.
+        // Re-registering historical parents would transiently insert them as live tips
+        // while the drain is applying peer blocks. Still repair missing DAG entries.
+        let restored =
+            dag_store.is_persistent() && ghostdag.dag_hydrated_handle().load(Ordering::SeqCst);
+        let mut reconcile = !restored;
         let latest_height = storage.blocks.get_latest_height().unwrap_or(0);
         let floor = crate::dag_prune::pruned_below(&dag_store).await;
         if latest_height > 0 {
@@ -2395,6 +2401,10 @@ impl BlockProducer {
             );
             for height in floor..=latest_height {
                 if let Ok(Some(block_hash)) = storage.blocks.get_block_by_height(height) {
+                    if restored && dag_store.has_block(&block_hash).await {
+                        continue;
+                    }
+                    reconcile = true;
                     if let Ok(Some(block)) = storage.blocks.get_block(&block_hash) {
                         // SYNC-S1 D2.3 (R3): a discarded DAG write here left the
                         // block chain-present / DAG-absent with no log line,
@@ -2456,11 +2466,15 @@ impl BlockProducer {
         // Reconcile the in-memory tips to the DAG store's AUTHORITATIVE set (which
         // `load_from_persistent` reconstructs from header parentage), and mark DAG
         // hydration complete so the applicator's runtime deep-fork rebuild may fire.
-        let n_tips = ghostdag.reconcile_tips_from_dag_store().await;
-        info!(
-            "DAG rehydration: reconciled to {} authoritative tip(s)",
-            n_tips
-        );
+        if reconcile {
+            let n_tips = ghostdag.reconcile_tips_from_dag_store().await;
+            info!(
+                "DAG rehydration: reconciled to {} authoritative tip(s)",
+                n_tips
+            );
+        } else {
+            info!("Producer reused the restored DAG without replaying historical tips");
+        }
 
         let tip_selector = Arc::new(TipSelector::new(
             dag_store.clone(),
