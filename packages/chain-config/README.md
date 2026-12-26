@@ -1,75 +1,71 @@
+---
+created: 2026-12-26T22:40:00Z
+branch: feat/tok1b-sdk-20261226
+author: Codex
+status: draft
+---
+
 # @citratelabs/chain-config
 
-The single source of truth for Citrate chain-40204 addresses, published as a typed
-package so the federation **imports** it instead of vendoring raw JSON copies that
-silently rot after every re-roll.
+The typed package embeds the [chain 40204 root book](../../contracts/addresses/40204.json).
+Version 0.4.0-rc.1 is a TOK1B release candidate. Build it locally with `npm pack` from this directory. The published 0.3.0 package targets r1007.
+Chain ID 40204 has been reused. Verify the RPC's chain ID and block-0 hash before using any address.
 
-Generated from [`citrate-chain/contracts/addresses/40204.json`](../../contracts/addresses/40204.json)
-(via [`scripts/generate.mjs`](scripts/generate.mjs)). That file remains the canonical
-source; this package is its typed, versioned distribution.
+## Migration from r1007
 
-## Versions
+The earlier 0.3.0 source snapshot embedded the [archived r1007 book](../../contracts/addresses/r1007/40204.root.json).
+The TOK1B snapshot contains the final block-0 contracts, precompiles and holder PQAccounts.
+These are breaking changes.
 
-| Version | Network | Block-0 hash |
-|---------|---------|--------------|
-| 0.3.0 | r1007 (live since 2026-11-12T14:00Z; **not published yet**) | `0xcf68634502b4fca1e977ac8dd35aa006bb40c04208d5cd55f1c2b508bba96631` |
-| 0.2.0 | r1006 (retired; root book archived as `contracts/addresses/r1006/40204.root.json`) | `0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4` |
-| 0.1.0 | r1005 (retired; book archived in `contracts/addresses/r1005/`) | state root `0x1dcfc490…` |
-
-0.2.0 is a breaking release (a new network generation): most addresses moved, the r1005-only
-names `LiquidStakingPool`, `QuorumAnchorRegistry` and `CitAgentTimelock` are gone (`getAddress`
-throws for them), the post-genesis registries are added under their own keys (for example
-`Quorum.AnchorRegistry`), addresses are lowercase, and `governance` carries only `GOVERNANCE` and
-`GUARDIAN`. New export: `genesisHash`. Check it against `eth_getBlockByNumber(0x0).hash` before
-trusting any address.
-
-0.3.0 is a new network generation. The block-0 contracts keep their addresses (CREATE2). The 28
-post-genesis contracts all moved: the r1007 post-genesis deployer is new. Names are unchanged. New
-export: `accounts`, the operator EOAs (for example `Bundler` and `Faucet`), which `getAddress` does
-not resolve.
-
-## Why
-
-The 2026-07-27 federation sweep found stale vendored addresses in ~13 repos, each a
-beta/mainnet blocker, because there was no shared source and the per-repo drift gates
-were absent or self-referential. This package + its `check` CLI is the fix (backlog
-item `CL-C2`).
+- `raw` and the `./40204.json` subpath reproduce the root book. Import `aaStack` separately.
+  It selects EntryPoint, PQAccount, PQAccountFactory, Paymaster and available recovery and
+  sender-creation contracts from `contracts`.
+- `memberSBTv2` and `membership.MemberSBTv2` identify the current membership contract.
+  The retired `memberSBT` and `membershipVault` exports are null. Use the v2 ABI for v2 calls.
+- `accounts` maps holder labels such as `producer:0` to PQAccounts. Only contract and
+  precompile names resolve through `getAddress`. An unknown or retired name throws.
+- A book entry records an address. Runtime availability of a precompile or service
+  requires a separate check against the connected node.
 
 ## Use
 
 ```js
-import { contracts, aaStack, memberSBT, genesisHash, getAddress, checkDrift } from '@citratelabs/chain-config'
+import { chainId, genesisHash, aaStack, memberSBTv2, getAddress } from '@citratelabs/chain-config'
 
-contracts.X402Facilitator      // "0x0c51…"
-genesisHash                    // r1006 block 0; compare with the chain at boot
-aaStack.EntryPoint             // ERC-4337 entrypoint
-getAddress('ComputeMarketplace')
-memberSBT                       // nonce-based — getCode-verify at boot (it MOVES every re-roll)
+// Pass a JSON-RPC request function that returns the decoded result.
+async function addresses(request) {
+  const id = await request('eth_chainId', [])
+  const genesis = await request('eth_getBlockByNumber', ['0x0', false])
+  if (Number(id) !== chainId || genesis?.hash?.toLowerCase() !== genesisHash) {
+    throw new Error('Unexpected network')
+  }
+  return { factory: aaStack.PQAccountFactory, memberSBTv2, verify: getAddress('Mldsa65Verify') }
+}
 ```
 
-## CI drift gate (every consumer repo)
-
-Replace hand-rolled `sync-addresses` checks with a blocking step:
-
-```yaml
-- run: npx @citratelabs/chain-config check ./path/to/vendored/addresses.json
-```
-
-Exit 1 on any missing/mismatched address, so a re-roll fails CI loudly instead of
-shipping dead contracts. In an on-disk federation checkout you can compare directly
-against the sibling canonical file:
+## Consumer drift check
 
 ```bash
-citrate-chain-config check ./src/generated/addresses.json \
-  --canonical ../citrate-chain/contracts/addresses/40204.json
+citrate-chain-config check ./addresses.json
+citrate-chain-config check ./pins.json --subset --canonical ../citrate-chain/contracts/addresses/40204.json
 ```
 
-## Regeneration (citrate-chain, after every re-roll)
+The CLI and `checkDrift(candidate, { subset: true })` compare contract and precompile
+pins case-insensitively. Supply a root book, a grouped address map or a flat name-to-address
+map. Supplied top-level chain ID, book kind and genesis hash in grouped books must match.
+The checker excludes holder accounts. Unknown pins fail. A subset may omit pins and must
+include at least one. An explicit canonical file must describe the same TOK1B genesis.
+The CLI exits 1 for drift and 2 for invalid input or options.
+
+## Regeneration
+
+From the chain repository root, run the following commands after a network cut.
 
 ```bash
-node packages/chain-config/scripts/generate.mjs          # refresh embedded snapshot
-node packages/chain-config/scripts/generate.mjs --check   # CI gate: fails if stale
+node packages/chain-config/scripts/generate.mjs
+node packages/chain-config/scripts/generate.mjs --check
+npm --prefix packages/chain-config test
 ```
 
-The `chain-config-selfcheck` CI job runs `--check` so the published package can never
-lag the on-chain book. `src/addresses.40204.json` is generated — never hand-edit it.
+The generator checks the final TOK1B genesis against `core/consensus/src/tok1b_cut.rs`.
+CI and the prepublication hook run the snapshot check and tests. Keep the JSON generated.

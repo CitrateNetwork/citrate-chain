@@ -10,12 +10,9 @@
 // (e.g. the sibling citrate-chain/contracts/addresses/40204.json in an on-disk
 // federation checkout) instead of the package's embedded snapshot.
 //
-// --subset: for repos that intentionally pin only a slice of the book (e.g.
-// citrate-radar), treat addresses that are absent from the vendored file as OK
-// and fail only on MISMATCH of an address the repo does pin. Without --subset,
-// a missing canonical address is also a failure.
+// --subset: require at least one matching address. Retired or unknown names still fail.
 import { readFileSync } from 'node:fs'
-import { checkDrift, flatten } from '../src/index.mjs'
+import { checkDrift } from '../src/index.mjs'
 
 const argv = process.argv.slice(2)
 const cmd = argv[0]
@@ -26,40 +23,35 @@ if (cmd !== 'check') {
 const target = argv[1]
 if (!target) { console.error('error: missing <path-to-vendored-json>'); process.exit(2) }
 
-const subset = argv.includes('--subset')
-const ci = argv.indexOf('--canonical')
-const canonicalPath = ci !== -1 ? argv[ci + 1] : null
-
-let candidate
-try { candidate = JSON.parse(readFileSync(target, 'utf8')) }
-catch (e) { console.error(`error: cannot read/parse ${target}: ${e.message}`); process.exit(2) }
-
-let result
-if (canonicalPath) {
-  const canon = JSON.parse(readFileSync(canonicalPath, 'utf8'))
-  const expected = flatten(canon)
-  const actual = candidate.contracts || candidate.aaStack ? flatten(candidate) : candidate
-  const norm = (a) => (typeof a === 'string' ? a.toLowerCase() : a)
-  const missing = [], mismatched = []
-  for (const [n, a] of Object.entries(expected)) {
-    if (!(n in actual)) missing.push(n)
-    else if (norm(actual[n]) !== norm(a)) mismatched.push({ name: n, expected: a, actual: actual[n] })
+let subset = false
+let canonicalPath
+for (let i = 2; i < argv.length; ++i) {
+  if (argv[i] === '--subset') subset = true
+  else if (argv[i] === '--canonical' && !canonicalPath && argv[i + 1] && !argv[i + 1].startsWith('--')) {
+    canonicalPath = argv[++i]
+  } else {
+    console.error(`error: invalid or incomplete option ${argv[i]}`)
+    process.exit(2)
   }
-  result = { ok: !missing.length && !mismatched.length, missing, mismatched, extra: [] }
-} else {
-  result = checkDrift(candidate)
 }
 
-// --subset: a repo that pins only a slice of the book passes as long as every
-// address it DOES pin matches canonical; absent addresses are not drift.
-if (subset) result.ok = result.mismatched.length === 0
+const read = path => JSON.parse(readFileSync(path, 'utf8'))
+let result
+try {
+  const canonical = canonicalPath ? read(canonicalPath) : undefined
+  result = checkDrift(read(target), { canonical, subset })
+} catch (error) {
+  console.error(error.message)
+  process.exit(2)
+}
 
 if (result.ok) {
-  const scope = subset ? `${Object.keys(candidate).length ? '' : ''}matches canonical (subset ✓)` : 'matches canonical ✓'
-  console.log(`[chain-config] ${target} ${scope}`)
+  console.log(`[chain-config] ${target} matches canonical${subset ? ' (subset)' : ''} ✓`)
   process.exit(0)
 }
 console.error(`[chain-config] DRIFT in ${target}:`)
+if (result.extra.length) console.error(`  unknown names: ${result.extra.join(', ')}`)
+if (subset && !result.extra.length && !result.mismatched.length) console.error('  no pins supplied')
 if (!subset && result.missing.length) console.error(`  missing (${result.missing.length}): ${result.missing.join(', ')}`)
 for (const m of result.mismatched) console.error(`  mismatch ${m.name}: vendored ${m.actual} != canonical ${m.expected}`)
 console.error('\n[chain-config] re-sync this repo from canonical 40204.json before merging.')
