@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "about": "TOK1B A1-4 remediation register: one row per finding from the internal suite (AUD-S2 A2-1..A2-5, A2-7) or any audit on the freeze. Fields: id (TOK1B-AUD-001), title, severity (critical|high|medium|low|info), status (open|fixed|accepted), source (skill or audit and its report path), red_test (fixed), fix_commit (fixed), accepted_by + evidence (accepted; critical/high only by the owner). A commit after the freeze that touches frozen scope carries `Remediates: <id>`. Private findings stay in citrate-security; their row here holds only the id, severity, status and a generic title.",
+  "findings": []
+}
