@@ -1,3 +1,10 @@
+---
+created: 2026-12-26T23:08:00Z
+branch: feat/tok1b-sdk-20261226
+author: Citrate contributors
+status: active
+---
+
 # citrate-chain
 
 *Part of the **[Citrate Network](https://citrate.ai)** — own the means of computation. · [Docs](https://docs.citrate.ai) · [Run a node](https://citrate.ai/download) · [Contribute → free membership](https://github.com/CitrateNetwork/.github/blob/main/CONTRIBUTING.md)*
@@ -11,9 +18,17 @@
 
 `citrate-chain` is the chain itself: the `citrate` node binary (GhostDAG engine +
 LVM/REVM execution + libp2p networking + JSON-RPC), the `citrate-cli`/wallet
-tooling, and the Foundry contract book under `contracts/` (ModelRegistry,
-WrappedSALT, the x402 facilitator, the compute marketplace, the ERC-4337 AA stack,
-and more). Chain ID is **40204**; the native token is **SALT** (18 decimals).
+tooling, and the Foundry contracts under `contracts/`. The current TOK1B
+[deployment book](contracts/addresses/40204.json) identifies the available contracts.
+Chain 40204 uses **SALT** (18 decimals). Earlier networks shared its chain ID.
+
+## Check a client before use
+
+Build `cargo build --release -p citrate-cli` and run
+`target/release/citrate-cli --rpc https://rpc.citrate.ai network doctor`.
+The [CLI migration guide](cli/README.md) covers transaction restrictions,
+read-only model queries and retired commands. The [chain-config candidate](packages/chain-config/README.md)
+checks the compiled genesis and exposes the current PQAccount and membership addresses.
 
 Everything else in the federation — the [bundler](https://github.com/CitrateNetwork/citrate-bundler),
 the [inference gateway](https://github.com/CitrateNetwork/citrate-inference-gateway),

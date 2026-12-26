@@ -1,17 +1,13 @@
 //citrate/cli/src/commands/signer.rs
 //
-// Local transaction signing for the CLI's write commands.
+// Local transaction signing for development chains. TOK1B member calls must
+// go through a hybrid PQAccount. Check the network before opening a key.
 //
-// The CLI used to send `eth_sendTransaction` and let the node sign. Public
-// nodes refuse that, so every write signs locally and goes out through
-// `eth_sendRawTransaction`:
-//
+//   * use --allow-foreign-chain only for a different chain ID.
 //   * key: the CLI keystore (`--account`, password from `--password-file` or a
 //     prompt) or the `PRIVATE_KEY` environment variable. Never argv.
 //   * nonce, chain id and gas price come from the node; the gas limit comes
 //     from `eth_estimateGas` unless `--gas-limit` is given.
-//   * the node must be chain 40204 at the genesis in the root address book
-//     (`contracts/addresses/40204.json`), unless `--allow-foreign-chain`.
 //   * signing is citrate-wallet's `TransactionBuilder::build_and_sign`
 //     (native ed25519, chain-bound V2 digest) and its bincode raw encoding.
 //     No crypto lives in this file.
@@ -27,10 +23,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+use super::rpc::{self, call as rpc, hex_u64};
 use crate::config::Config;
 use crate::utils::keystore;
 
-/// The chain the CLI signs for unless `--allow-foreign-chain`.
+/// The public chain identified by the compiled address book.
 pub const EXPECTED_CHAIN_ID: u64 = 40204;
 
 /// The environment variable a raw signing key may come from (32-byte ed25519
@@ -58,7 +55,7 @@ pub struct SignerArgs {
     #[arg(long)]
     pub gas_limit: Option<u64>,
 
-    /// Sign for a node whose chain id is not 40204 (a local development chain).
+    /// Allow local signing on a development chain with an ID other than 40204.
     /// A chain-40204 node at another genesis is always refused.
     #[arg(long)]
     pub allow_foreign_chain: bool,
@@ -80,7 +77,7 @@ pub struct SignerArgs {
     pub yes: bool,
 }
 
-/// Default `--max-gas-price`, in gwei (r1007 charges 1 gwei).
+/// Default `--max-gas-price`, in gwei for explicit development networks.
 pub const DEFAULT_MAX_GAS_PRICE_GWEI: u64 = 100;
 
 /// Default `--max-fee`, in SALT.
@@ -175,7 +172,7 @@ pub fn expected_genesis() -> Result<String> {
         .context("contracts/addresses/40204.json has no genesisHash")
 }
 
-/// Refuse to sign for a node that is not the expected chain.
+/// Validate chain identity. A matching identity alone never authorizes a direct write.
 ///
 /// A node that reports chain 40204 must be at the expected genesis, always:
 /// a 40204 transaction signed against another genesis (an old network, a
@@ -190,10 +187,7 @@ pub fn check_chain(
     if node_chain_id == EXPECTED_CHAIN_ID {
         if !node_genesis.eq_ignore_ascii_case(expected_genesis) {
             anyhow::bail!(
-                "Refusing to sign: the node reports chain {EXPECTED_CHAIN_ID} but its genesis is \
-                 {node_genesis}, not {expected_genesis} (contracts/addresses/40204.json). A \
-                 transaction signed for it would be valid on the live chain. Point --rpc at a \
-                 live node, or update the CLI. --allow-foreign-chain does not override this."
+                "Refusing to sign on chain {EXPECTED_CHAIN_ID} with genesis {node_genesis}. The expected genesis is {expected_genesis} (contracts/addresses/40204.json). Check network doctor. --allow-foreign-chain cannot override this."
             );
         }
         return Ok(());
@@ -345,38 +339,20 @@ pub struct Sent {
     pub receipt: Value,
 }
 
-/// One JSON-RPC call to the configured endpoint; an RPC error becomes an error.
-async fn rpc(
+/// This signer builds direct transactions. No caller here assembles the
+/// factory bootstrap or EntryPoint operations allowed by tok1b_eoa.
+async fn direct_chain(
     client: &reqwest::Client,
     config: &Config,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
-    let body: Value = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?
-        .json()
-        .await
-        .with_context(|| format!("{method}: the endpoint did not answer with JSON"))?;
-    if let Some(err) = body.get("error") {
-        let message = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
-        anyhow::bail!("{method}: {message}");
+    allow_foreign: bool,
+) -> Result<u64> {
+    let (chain_id, genesis) = rpc::chain(client, config).await?;
+    let expected = expected_genesis()?;
+    check_chain(chain_id, &genesis, &expected, allow_foreign)?;
+    if chain_id == EXPECTED_CHAIN_ID || genesis == expected {
+        anyhow::bail!("TOK1B requires a sponsored PQAccount operation. Use Citrate Core to review and approve supported calls. No signing key was loaded.");
     }
-    Ok(body.get("result").cloned().unwrap_or(Value::Null))
-}
-
-fn hex_u64(v: &Value, what: &str) -> Result<u64> {
-    let s = v
-        .as_str()
-        .with_context(|| format!("{what}: expected a hex quantity"))?;
-    u64::from_str_radix(s.trim_start_matches("0x"), 16)
-        .with_context(|| format!("{what}: invalid hex quantity {s}"))
+    Ok(chain_id)
 }
 
 /// Sign and submit one transaction, then wait for its receipt.
@@ -392,6 +368,20 @@ pub async fn sign_and_send(
     value: u128,
     data: Vec<u8>,
 ) -> Result<Sent> {
+    sign_and_send_with_data(config, args, to, value, || Ok(data)).await
+}
+
+/// Wait for the network guard before opening a potentially sensitive bytecode file.
+pub(super) async fn sign_and_send_with_data(
+    config: &Config,
+    args: &SignerArgs,
+    to: Option<[u8; 20]>,
+    value: u128,
+    read_data: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Sent> {
+    let client = rpc::client()?;
+    let chain_id = direct_chain(&client, config, args.allow_foreign_chain).await?;
+    let data = read_data()?;
     let password_file = args.password_file.clone();
     let password = move || -> Result<Zeroizing<String>> {
         if let Some(path) = &password_file {
@@ -428,29 +418,6 @@ pub async fn sign_and_send(
         .context("--max-gas-price is too large")?;
     let max_fee_wei =
         crate::commands::account::parse_salt_amount(&args.max_fee).context("--max-fee")?;
-
-    let client = reqwest::Client::new();
-    let chain_id = hex_u64(
-        &rpc(&client, config, "eth_chainId", json!([])).await?,
-        "eth_chainId",
-    )?;
-    let genesis = rpc(
-        &client,
-        config,
-        "eth_getBlockByNumber",
-        json!(["0x0", false]),
-    )
-    .await?
-    .get("hash")
-    .and_then(Value::as_str)
-    .map(str::to_string)
-    .context("the node did not return block 0")?;
-    check_chain(
-        chain_id,
-        &genesis,
-        &expected_genesis()?,
-        args.allow_foreign_chain,
-    )?;
 
     let nonce = hex_u64(
         &rpc(
@@ -564,7 +531,7 @@ mod tests {
         SigningKey::from_bytes(&[0x42; 32])
     }
 
-    /// The root book is the TOK1B root book (network cut): the CLI signs for the compiled TOK1B
+    /// The root book is the TOK1B root book (network cut): the CLI identifies the compiled TOK1B
     /// genesis and refuses r1007's.
     #[test]
     fn expects_the_compiled_tok1b_genesis_from_the_root_book() {
@@ -574,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn signs_for_chain_40204_at_the_expected_genesis() {
+    fn recognizes_chain_40204_at_the_expected_genesis() {
         assert!(check_chain(40204, R1007_GENESIS, R1007_GENESIS, false).is_ok());
         // Case does not matter.
         let upper = R1007_GENESIS.to_uppercase().replacen("0X", "0x", 1);

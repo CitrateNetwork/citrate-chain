@@ -34,13 +34,16 @@ const INIT_TAIL: [u8; 32] = [
 
 #[derive(Subcommand)]
 pub enum DevxCommands {
-    /// Print the federation contract table (addresses, chainId, endpoints).
+    /// Print the vendored federation contract as JSON.
     Contract {
-        /// Section: all | chain | aa | identity | gateway | entitlements
-        #[arg(long, default_value = "all")]
+        /// "all" prints the full artifact. "aa" includes the account stack and membership.
+        #[arg(long, default_value = "all", value_parser = [
+            "all", "chain", "aa", "contracts", "precompiles", "provenance",
+            "identity", "gateway", "entitlements",
+        ])]
         section: String,
     },
-    /// Predict the embedded Citrate Keyring address for a user.
+    /// Legacy Kernel address prediction only. This cannot derive a TOK1B PQAccount.
     PredictAddress {
         /// 0x-prefixed 32-byte userId.
         #[arg(long)]
@@ -67,8 +70,24 @@ fn keccak(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn contract() -> Result<Value> {
+pub(super) fn contract() -> Result<Value> {
     serde_json::from_str(CONTRACT_JSON).context("parsing vendored federation-contract.json")
+}
+
+fn contract_section(section: &str) -> Result<Value> {
+    let c = contract()?;
+    let field = |name: &str| {
+        c.get(name)
+            .with_context(|| format!("missing federation contract section '{name}'"))
+    };
+    match section {
+        "all" => Ok(c),
+        "aa" => Ok(serde_json::json!({
+            "aaStack": field("aaStack")?,
+            "membership": field("membership")?,
+        })),
+        name => Ok(field(name)?.clone()),
+    }
 }
 
 /// The genesis hash the vendored federation contract was written for
@@ -180,26 +199,7 @@ fn resolve_user_id(user_id: Option<String>, uuid: Option<String>) -> Result<[u8;
 pub fn execute(cmd: DevxCommands) -> Result<()> {
     match cmd {
         DevxCommands::Contract { section } => {
-            let c = contract()?;
-            let out = match section.as_str() {
-                "chain" => c.get("chain").unwrap_or(&serde_json::Value::Null).clone(),
-                "aa" => {
-                    serde_json::json!({ "aaStack": c.get("aaStack").unwrap_or(&serde_json::Value::Null), "membership": c.get("membership").unwrap_or(&serde_json::Value::Null) })
-                }
-                "identity" => c
-                    .get("identity")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .clone(),
-                "gateway" => c.get("gateway").unwrap_or(&serde_json::Value::Null).clone(),
-                "entitlements" => c
-                    .get("entitlements")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .clone(),
-                _ => serde_json::json!({
-                    "chain": c.get("chain").unwrap_or(&serde_json::Value::Null), "aaStack": c.get("aaStack").unwrap_or(&serde_json::Value::Null), "membership": c.get("membership").unwrap_or(&serde_json::Value::Null),
-                    "identity": c.get("identity").unwrap_or(&serde_json::Value::Null), "entitlements": c.get("entitlements").unwrap_or(&serde_json::Value::Null), "gateway": c.get("gateway").unwrap_or(&serde_json::Value::Null),
-                }),
-            };
+            let out = contract_section(&section)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         DevxCommands::PredictAddress {
@@ -232,6 +232,51 @@ pub fn execute(cmd: DevxCommands) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_section(args: &[&str]) -> Result<String, clap::Error> {
+        let matches = DevxCommands::augment_subcommands(clap::Command::new("devx"))
+            .try_get_matches_from(["devx", "contract"].into_iter().chain(args.iter().copied()))?;
+        let cmd = matches.subcommand_matches("contract").expect("contract");
+        Ok(cmd.get_one::<String>("section").expect("section").clone())
+    }
+
+    #[test]
+    fn contract_prints_complete_artifact_by_default_and_for_all() {
+        let c = contract().expect("artifact");
+        for args in [&[][..], &["--section", "all"][..]] {
+            let section = parse_section(args).expect("valid arguments");
+            assert_eq!(contract_section(&section).expect("all"), c);
+        }
+    }
+
+    #[test]
+    fn contract_prints_only_requested_section() {
+        let c = contract().expect("artifact");
+        for name in [
+            "contracts",
+            "precompiles",
+            "provenance",
+            "chain",
+            "identity",
+            "gateway",
+            "entitlements",
+        ] {
+            let section = parse_section(&["--section", name]).expect("valid section");
+            assert_eq!(contract_section(&section).expect("section"), c[name]);
+        }
+        let aa = parse_section(&["--section", "aa"]).expect("aa");
+        assert_eq!(
+            contract_section(&aa).expect("account stack"),
+            serde_json::json!({ "aaStack": c["aaStack"], "membership": c["membership"] })
+        );
+    }
+
+    #[test]
+    fn contract_rejects_unknown_section() {
+        let err = parse_section(&["--section", "typo"]).expect_err("unknown section");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("typo"));
+    }
 
     /// The embedded keyring contracts of the retired r1007 network (genesis 0xcf686345…).
     /// The live book does not list them, so the vector below passes them explicitly.

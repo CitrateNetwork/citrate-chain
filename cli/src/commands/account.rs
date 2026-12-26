@@ -36,7 +36,7 @@ pub enum AccountCommands {
     /// List all accounts
     List,
 
-    /// Send SALT, signed locally (keystore account or PRIVATE_KEY)
+    /// Development chains only. Send SALT with a local signing key.
     Send {
         /// Recipient address
         #[arg(long)]

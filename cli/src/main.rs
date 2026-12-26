@@ -27,9 +27,9 @@ use commands::{account, advanced, contract, devx, governance, model, network, wi
 
 #[derive(Parser)]
 #[command(
-    name = "citrate",
+    name = "citrate-cli",
     version,
-    about = "Citrate v3 CLI - AI-native Layer-1 BlockDAG",
+    about = "Citrate network diagnostics, model queries and development tools",
     long_about = None
 )]
 struct Cli {
@@ -41,7 +41,13 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// RPC endpoint
-    #[arg(short, long, global = true, env = "CITRATE_RPC")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "CITRATE_RPC",
+        hide_env_values = true
+    )]
     rpc: Option<String>,
 
     /// Verbosity level
@@ -55,7 +61,7 @@ enum Commands {
     #[command(subcommand)]
     Account(account::AccountCommands),
 
-    /// Model deployment and management
+    /// Model queries, inference previews and local downloads
     #[command(subcommand)]
     Model(model::ModelCommands),
 
@@ -75,11 +81,11 @@ enum Commands {
     #[command(subcommand)]
     Advanced(advanced::AdvancedCommands),
 
-    /// Interactive wizards for setup and deployment
+    /// Interactive development setup and network checks
     #[command(subcommand)]
     Wizard(wizard::WizardCommands),
 
-    /// Developer tools: federation contract table + embedded Keyring address prediction
+    /// Federation contract and legacy Kernel address prediction
     #[command(subcommand)]
     Devx(devx::DevxCommands),
 

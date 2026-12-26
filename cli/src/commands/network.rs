@@ -1,14 +1,18 @@
 //citrate/cli/src/commands/network.rs
 
+use super::rpc;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use colored::Colorize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::config::Config;
 
 #[derive(Subcommand)]
 pub enum NetworkCommands {
+    /// Check TOK1B chain identity, sync state and deployed account contracts (JSON, read only)
+    Doctor,
+
     /// Get network status
     Status,
 
@@ -53,6 +57,7 @@ pub enum NetworkCommands {
 
 pub async fn execute(cmd: NetworkCommands, config: &Config) -> Result<()> {
     match cmd {
+        NetworkCommands::Doctor => doctor(config).await?,
         NetworkCommands::Status => get_status(config).await?,
         NetworkCommands::Block { block } => get_block(config, &block).await?,
         NetworkCommands::Transaction { tx_hash } => get_transaction(config, &tx_hash).await?,
@@ -204,91 +209,89 @@ async fn check_bootnodes(bootnodes_arg: Option<String>, timeout_ms: u64) -> Resu
     Ok(())
 }
 
+/// Sources: chain IDs from eth_chainId and citrate_nodeIdentity, block zero from
+/// eth_getBlockByNumber and contract code presence from eth_getCode at latest.
+/// This is a deployment check. It does not authenticate bytecode or submit operations.
+async fn doctor(config: &Config) -> Result<()> {
+    let client = rpc::client()?;
+    let (id, genesis) = rpc::configured_chain(&client, config).await?;
+    let fc = super::devx::contract()?;
+    anyhow::ensure!(
+        id == super::signer::EXPECTED_CHAIN_ID
+            && fc.pointer("/chain/chainId").and_then(Value::as_u64) == Some(id)
+            && fc.pointer("/chain/bookKind").and_then(Value::as_str) == Some("tok1b")
+            && fc.pointer("/chain/genesisHash").and_then(Value::as_str) == Some(genesis.as_str()),
+        "the selected network does not match the TOK1B federation contract"
+    );
+    let identity = rpc::call(&client, config, "citrate_nodeIdentity", json!([])).await?;
+    let identity_id = identity
+        .get("chainId")
+        .context("missing node identity chainId")?;
+    anyhow::ensure!(
+        rpc::hex_u64(identity_id, "node identity chainId")? == id
+            && identity
+                .get("genesisHash")
+                .and_then(Value::as_str)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&genesis)),
+        "citrate_nodeIdentity disagrees with eth_chainId or block zero"
+    );
+    let state = identity
+        .pointer("/syncState/state")
+        .and_then(Value::as_str)
+        .context("node identity has no sync state")?;
+    let mut deployments = serde_json::Map::new();
+    for name in ["PQAccountFactory", "PQAccount", "EntryPoint", "Paymaster"] {
+        let addr = fc
+            .pointer(&format!("/aaStack/{name}"))
+            .and_then(Value::as_str)
+            .with_context(|| format!("missing TOK1B {name}"))?;
+        let code = rpc::call(&client, config, "eth_getCode", json!([addr, "latest"])).await?;
+        let bytes = code
+            .as_str()
+            .and_then(|s| s.strip_prefix("0x"))
+            .and_then(|s| hex::decode(s).ok())
+            .filter(|bytes| !bytes.is_empty())
+            .with_context(|| format!("missing or invalid code for {name} at {addr}"))?;
+        deployments.insert(
+            name.to_owned(),
+            json!({"address":addr,"codeBytes":bytes.len()}),
+        );
+    }
+    let report = json!({
+        "profile":"tok1b","chainId":id,"genesisHash":genesis,
+        "gitSha":identity.get("gitSha"),"version":identity.get("version"),
+        "consensusFingerprint":identity.get("consensusFingerprint"),
+        "syncState":identity.get("syncState"),
+        "directTransactions":false,"accountStack":deployments,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    anyhow::ensure!(state == "synced", "node sync state is {state}");
+    Ok(())
+}
+
 async fn get_status(config: &Config) -> Result<()> {
-    let client = reqwest::Client::new();
-
-    // Get network ID
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "net_version",
-            "params": [],
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-    let network_id = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_str()
-        .unwrap_or("Unknown");
-
-    // Get latest block
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "eth_blockNumber",
-            "params": [],
-            "id": 1
-        }))
-        .send()
-        .await?;
-
-    let result: serde_json::Value = response.json().await?;
-    let block_number = if let Some(hex) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_str()
-    {
-        u64::from_str_radix(hex.get(2..).unwrap_or_default(), 16).unwrap_or(0)
-    } else {
-        0
+    let client = rpc::client()?;
+    let network = rpc::call(&client, config, "net_version", json!([])).await?;
+    let network_id = network.as_str().context("net_version missing network ID")?;
+    let height = rpc::call(&client, config, "eth_blockNumber", json!([])).await?;
+    let block_number = rpc::hex_u64(&height, "eth_blockNumber")?;
+    let sync = rpc::call(&client, config, "eth_syncing", json!([])).await?;
+    let syncing = match sync {
+        Value::Bool(active) => active,
+        Value::Object(_) => true,
+        _ => anyhow::bail!("invalid eth_syncing response"),
     };
-
-    // Get syncing status
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "eth_syncing",
-            "params": [],
-            "id": 1
-        }))
-        .send()
-        .await?;
-
-    let result: serde_json::Value = response.json().await?;
-    let syncing = !result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .is_boolean();
-
-    // Which chain this endpoint serves: eth_chainId and the hash of block 0.
-    let node_chain_id = rpc_result(&client, config, "eth_chainId", json!([]))
-        .await
-        .and_then(|v| v.as_str().map(str::to_string))
-        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-    let node_genesis = rpc_result(
-        &client,
-        config,
-        "eth_getBlockByNumber",
-        json!(["0x0", false]),
-    )
-    .await
-    .and_then(|b| b.get("hash").and_then(|h| h.as_str()).map(str::to_string));
-
+    let (id, genesis) = rpc::chain(&client, config).await?;
     println!("{}", "Network Status:".bold());
-    println!("RPC Endpoint: {}", config.rpc_endpoint.cyan());
+    println!(
+        "RPC Endpoint: {}",
+        super::rpc_hint::endpoint_origin(&config.rpc_endpoint).cyan()
+    );
     println!("Network ID: {}", network_id);
     for line in super::rpc_hint::chain_lines(
-        node_chain_id,
+        Some(id),
         config.chain_id,
-        node_genesis.as_deref(),
+        Some(&genesis),
         super::devx::vendored_genesis_hash().as_deref(),
     ) {
         if line.starts_with("WARNING") {
@@ -308,23 +311,6 @@ async fn get_status(config: &Config) -> Result<()> {
     );
 
     Ok(())
-}
-
-/// One JSON-RPC call; `None` on a transport error, an error reply or a null result.
-async fn rpc_result(
-    client: &reqwest::Client,
-    config: &Config,
-    method: &str,
-    params: serde_json::Value,
-) -> Option<serde_json::Value> {
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 1 }))
-        .send()
-        .await
-        .ok()?;
-    let body: serde_json::Value = response.json().await.ok()?;
-    body.get("result").filter(|v| !v.is_null()).cloned()
 }
 
 async fn get_block(config: &Config, block: &str) -> Result<()> {
@@ -633,80 +619,30 @@ async fn get_gas_price(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Source: core/api/src/methods/network.rs get_peer_info.
+pub(super) async fn peers(client: &reqwest::Client, config: &Config) -> Result<Vec<Value>> {
+    let response = rpc::call(client, config, "net_peerInfo", json!([])).await?;
+    serde_json::from_value(response).context("net_peerInfo expected a peer array")
+}
+
 async fn get_peers(config: &Config) -> Result<()> {
-    let client = reqwest::Client::new();
-
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "net_peerCount",
-            "params": [],
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(count_hex) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_str()
-    {
-        let count = u64::from_str_radix(count_hex.trim_start_matches("0x"), 16).unwrap_or(0);
-
-        println!("{}", "Network Peers:".bold());
-        println!("Connected Peers: {}", count);
-
-        // Try to get more detailed peer info
-        let response = client
-            .post(&config.rpc_endpoint)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "admin_peers",
-                "params": [],
-                "id": 1
-            }))
-            .send()
-            .await;
-
-        if let Ok(response) = response {
-            let result: serde_json::Value = response.json().await?;
-
-            if let Some(peers) = result
-                .get("result")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_array()
-            {
-                if !peers.is_empty() {
-                    println!("\nPeer Details:");
-                    for (i, peer) in peers.iter().take(5).enumerate() {
-                        if let Some(enode) = peer["enode"].as_str() {
-                            println!(
-                                "  {}. {}",
-                                i.saturating_add(1),
-                                enode.get(..60).unwrap_or(enode)
-                            );
-                        }
-                    }
-
-                    if peers.len() > 5 {
-                        println!("  ... and {} more", peers.len().saturating_sub(5));
-                    }
-                }
+    let client = rpc::client()?;
+    let count = rpc::call(&client, config, "net_peerCount", json!([])).await?;
+    println!(
+        "Connected Peers: {}",
+        rpc::hex_u64(&count, "net_peerCount")?
+    );
+    match peers(&client, config).await {
+        Ok(list) => {
+            for peer in list.iter().take(5) {
+                println!("{}", serde_json::to_string(peer)?);
+            }
+            if list.len() > 5 {
+                println!("... and {} more", list.len().saturating_sub(5));
             }
         }
-    } else if let Some(error) = result.get("error").filter(|v| v.is_object()) {
-        anyhow::bail!(
-            "Query failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
-    } else {
-        anyhow::bail!("Unexpected response");
+        Err(e) => eprintln!("Peer details unavailable: {e}"),
     }
-
     Ok(())
 }
 
