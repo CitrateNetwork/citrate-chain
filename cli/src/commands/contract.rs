@@ -15,7 +15,7 @@ use crate::config::Config;
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum ContractCommands {
-    /// Deploy a smart contract
+    /// Development chains only. Deploy a smart contract.
     Deploy {
         /// Path to contract bytecode or WASM file
         contract: PathBuf,
@@ -33,7 +33,7 @@ pub enum ContractCommands {
         signer: SignerArgs,
     },
 
-    /// Call a contract method
+    /// Development chains only. Call a contract method.
     Call {
         /// Contract address
         address: String,
@@ -332,27 +332,21 @@ async fn deploy_contract(
     value: String,
     signer_args: &SignerArgs,
 ) -> Result<()> {
-    println!("{}", "Deploying contract...".cyan());
-
-    // Read contract bytecode
-    let bytecode = if contract_path.extension().and_then(|s| s.to_str()) == Some("wasm") {
-        // WASM contract
-        let wasm_bytes = fs::read(&contract_path)
-            .with_context(|| format!("Failed to read WASM file {:?}", contract_path))?;
-        hex::encode(wasm_bytes)
-    } else {
-        // Assume hex bytecode
-        let content = fs::read_to_string(&contract_path)
-            .with_context(|| format!("Failed to read contract file {:?}", contract_path))?;
-        content.trim().trim_start_matches("0x").to_string()
-    };
-
-    // Constructor arguments are not ABI-encoded here; refuse rather than drop them.
+    // Validate the arguments without reading the file. The signer checks the
+    // network before invoking this loader or asking for a keystore password.
     check_deploy_args(args.as_deref())?;
-    let code = hex::decode(&bytecode).context("Contract file is not hex bytecode")?;
     let value_wei = value.parse::<u128>().context("Invalid value")?;
-
-    let sent = signer::sign_and_send(config, signer_args, None, value_wei, code).await?;
+    let sent = signer::sign_and_send_with_data(config, signer_args, None, value_wei, || {
+        if contract_path.extension().and_then(|s| s.to_str()) == Some("wasm") {
+            return fs::read(&contract_path)
+                .with_context(|| format!("Failed to read WASM file {contract_path:?}"));
+        }
+        let content = fs::read_to_string(&contract_path)
+            .with_context(|| format!("Failed to read contract file {contract_path:?}"))?;
+        hex::decode(content.trim().trim_start_matches("0x"))
+            .context("Contract file is not hex bytecode")
+    })
+    .await?;
     println!("Transaction: {}", sent.hash.cyan());
     let receipt = &sent.receipt;
     match receipt.get("contractAddress").and_then(|v| v.as_str()) {

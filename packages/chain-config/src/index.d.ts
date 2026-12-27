@@ -10,15 +10,31 @@ export const deployedAt: string
 /** block-0 hash of the network this book describes */
 export const genesisHash: string
 
+export const bookKind: 'tok1b'
 export const contracts: AddressMap
-export const aaStack: AddressMap
+export const aaStack: {
+  EntryPoint: Address
+  PQAccount: Address
+  PQAccountFactory: Address
+  Paymaster: Address
+  SenderCreator?: Address
+  GuardianRecoveryModule?: Address
+  GuardianRecoveryModuleV2?: Address
+}
 export const precompiles: AddressMap
-/** nonce-based, MOVES every re-roll — always getCode-verify at boot */
-export const memberSBT: Address
-/** nonce-based, MOVES every re-roll — always getCode-verify at boot */
-export const membershipVault: Address
-/** operator EOAs (no code), e.g. Bundler and Faucet; not contracts, not resolved by getAddress */
-export const accounts: Record<string, Address>
+export const membership: {
+  MemberSBTv2: Address
+  NodeGrantPool?: Address
+  CitrateMemberSBT: null
+  MembershipStakeVault: null
+}
+export const memberSBTv2: Address
+/** @deprecated The legacy contract is absent on TOK1B. */
+export const memberSBT: null
+/** @deprecated The legacy vault is absent on TOK1B. */
+export const membershipVault: null
+/** Holder PQAccounts. Look up these labels separately from getAddress. */
+export const accounts: AddressMap
 
 export interface AddressBook {
   chainId: number
@@ -29,7 +45,10 @@ export interface AddressBook {
   deployedAt: string
   genesisHash: string
   contracts: AddressMap
-  aaStack: AddressMap
+  bookKind: string
+  placeholder: boolean
+  accounts: AddressMap
+  aaStack?: AddressMap
   precompiles: AddressMap
   CitrateMemberSBT?: Address
   MembershipStakeVault?: Address
@@ -38,15 +57,16 @@ export interface AddressBook {
 
 export const raw: AddressBook
 
-export function flatten(src?: AddressBook): AddressMap
+export function flatten(src?: Partial<AddressBook>): AddressMap
 export function getAddress(name: string): Address
 
 export interface DriftResult {
   ok: boolean
   missing: string[]
-  mismatched: Array<{ name: string; expected: Address; actual: Address }>
+  mismatched: Array<{ name: string; expected: string | number; actual: unknown }>
   extra: string[]
 }
 
 /** Compare a candidate address set against canonical (case-insensitive). */
-export function checkDrift(candidate: Partial<AddressBook> | AddressMap): DriftResult
+export function checkDrift(candidate: Partial<AddressBook> | AddressMap,
+  options?: { canonical?: AddressBook; subset?: boolean }): DriftResult

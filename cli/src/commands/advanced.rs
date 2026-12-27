@@ -1,48 +1,14 @@
 //citrate/cli/src/commands/advanced.rs
 
+use super::{network, rpc};
+use crate::config::Config;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use clap::Subcommand;
 use colored::Colorize;
-use rand::Rng;
-use serde_json::json;
-use std::collections::HashMap;
+use serde_json::{json, Value};
 use std::fs;
 use std::time::Duration;
-use tokio::time::{interval, sleep};
-
-use crate::config::Config;
-
-/// Generate a valid test transaction for benchmarking
-fn generate_test_transaction(nonce: u64, to: Option<&str>, value: u64) -> String {
-    // Create a simple transaction JSON that can be sent via eth_sendTransaction
-    // This will be signed by the node if a default account is configured
-    let tx = json!({
-        "nonce": format!("0x{:x}", nonce),
-        "to": to.unwrap_or("0x0000000000000000000000000000000000000000"),
-        "value": format!("0x{:x}", value),
-        "gas": "0x5208", // 21000 gas (minimum for transfer)
-        "gasPrice": "0x3b9aca00", // 1 gwei
-        "data": "0x", // Empty data
-        "chainId": "0x9d0c" // Citrate testnet beta (40204)
-    });
-
-    serde_json::to_string(&tx).unwrap_or_default()
-}
-
-/// Generate random test transaction data for stress testing
-fn generate_random_transaction() -> String {
-    let mut rng = rand::thread_rng();
-    let nonce = rng.gen::<u32>() as u64;
-    let value = rng.gen_range(1..1000); // Random value between 1-1000 wei
-
-    // Generate random recipient address
-    let mut addr_bytes = [0u8; 20];
-    rng.fill(&mut addr_bytes);
-    let to_addr = format!("0x{}", hex::encode(addr_bytes));
-
-    generate_test_transaction(nonce, Some(&to_addr), value)
-}
+use tokio::time::interval;
 
 #[derive(Subcommand)]
 pub enum AdvancedCommands {
@@ -65,7 +31,8 @@ pub enum AdvancedCommands {
         mempool: bool,
     },
 
-    /// Benchmark network performance
+    /// Retired. The node cannot process the old benchmark transactions.
+    #[command(hide = true)]
     Benchmark {
         /// Number of transactions to send
         #[arg(short, long, default_value = "100")]
@@ -91,7 +58,8 @@ pub enum AdvancedCommands {
         export: Option<String>,
     },
 
-    /// Run network stress test
+    /// Retired. The node cannot process the old stress test transactions.
+    #[command(hide = true)]
     StressTest {
         /// Duration in seconds
         #[arg(short, long, default_value = "60")]
@@ -116,7 +84,8 @@ pub enum AdvancedCommands {
         trace: bool,
     },
 
-    /// Model analytics and insights
+    /// Retired. Use model info for per-model usage totals.
+    #[command(hide = true)]
     ModelStats {
         /// Model ID to analyze
         model_id: Option<String>,
@@ -141,32 +110,17 @@ pub async fn execute(cmd: AdvancedCommands, config: &Config) -> Result<()> {
         } => {
             monitor_network(config, interval, count, dag, mempool).await?;
         }
-        AdvancedCommands::Benchmark {
-            txs,
-            concurrency,
-            size,
-        } => {
-            benchmark_network(config, txs, concurrency, size).await?;
+        AdvancedCommands::Benchmark { .. } | AdvancedCommands::StressTest { .. } => {
+            anyhow::bail!("Retired unsigned load command. Use advanced monitor for read-only metrics or the repository's tests/load suite on an authorized test network.");
         }
         AdvancedCommands::Topology { peers, export } => {
             analyze_topology(config, peers, export).await?;
         }
-        AdvancedCommands::StressTest {
-            duration,
-            tps,
-            workers,
-        } => {
-            stress_test(config, duration, tps, workers).await?;
-        }
         AdvancedCommands::TxDebug { tx_hash, trace } => {
             debug_transaction(config, &tx_hash, trace).await?;
         }
-        AdvancedCommands::ModelStats {
-            model_id,
-            range,
-            csv,
-        } => {
-            model_analytics(config, model_id, &range, csv).await?;
+        AdvancedCommands::ModelStats { .. } => {
+            anyhow::bail!("Model time-range analytics are unavailable. Use model info <id> for cumulative usage_stats.");
         }
     }
     Ok(())
@@ -183,284 +137,49 @@ async fn monitor_network(
     println!("Press Ctrl+C to stop");
     println!();
 
+    anyhow::ensure!(interval_secs > 0, "monitor interval must be positive");
     let mut ticker = interval(Duration::from_secs(interval_secs));
-    let mut iterations = 0;
-
-    loop {
-        if count > 0 && iterations >= count {
-            break;
-        }
-
-        let client = reqwest::Client::new();
-
-        // Get basic network stats
-        let mut stats = HashMap::new();
-
-        // Chain height
-        if let Ok(response) = client
-            .post(&config.rpc_endpoint)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "eth_blockNumber",
-                "params": [],
-                "id": 1
-            }))
-            .send()
-            .await
-        {
-            if let Ok(result) = response.json::<serde_json::Value>().await {
-                if let Some(height) = result
-                    .get("result")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .as_str()
-                {
-                    stats.insert("height", height.to_string());
-                }
-            }
-        }
-
-        // Peer count
-        if let Ok(response) = client
-            .post(&config.rpc_endpoint)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "net_peerCount",
-                "params": [],
-                "id": 2
-            }))
-            .send()
-            .await
-        {
-            if let Ok(result) = response.json::<serde_json::Value>().await {
-                if let Some(peers) = result
-                    .get("result")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .as_str()
-                {
-                    stats.insert("peers", peers.to_string());
-                }
-            }
-        }
-
-        // Gas price
-        if let Ok(response) = client
-            .post(&config.rpc_endpoint)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "eth_gasPrice",
-                "params": [],
-                "id": 3
-            }))
-            .send()
-            .await
-        {
-            if let Ok(result) = response.json::<serde_json::Value>().await {
-                if let Some(gas_price) = result
-                    .get("result")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .as_str()
-                {
-                    stats.insert("gas_price", gas_price.to_string());
-                }
-            }
-        }
-
-        // Display stats
-        print!("\x1B[2J\x1B[1;1H"); // Clear screen
-        println!("{}", "🔍 Citrate Network Monitor".cyan().bold());
-        println!(
-            "Time: {}",
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
-        );
-        println!();
-
-        println!("{}", "Basic Metrics:".bold());
-        if let Some(height) = stats.get("height") {
-            println!("  Block Height: {}", height.cyan());
-        }
-        if let Some(peers) = stats.get("peers") {
-            println!("  Connected Peers: {}", peers.cyan());
-        }
-        if let Some(gas_price) = stats.get("gas_price") {
-            println!("  Gas Price: {} wei", gas_price.cyan());
-        }
-
-        if show_dag {
-            println!();
-            println!("{}", "DAG Metrics:".bold());
-
-            // Get DAG-specific metrics
-            if let Ok(response) = client
-                .post(&config.rpc_endpoint)
-                .json(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "citrate_getDAGInfo",
-                    "params": [],
-                    "id": 4
-                }))
-                .send()
-                .await
-            {
-                if let Ok(result) = response.json::<serde_json::Value>().await {
-                    if let Some(dag_info) = result.get("result").filter(|v| v.is_object()) {
-                        println!(
-                            "  Blue Score: {}",
-                            dag_info["blue_score"].as_str().unwrap_or("0").cyan()
-                        );
-                        println!(
-                            "  DAG Width: {}",
-                            dag_info["dag_width"]
-                                .as_u64()
-                                .unwrap_or(1)
-                                .to_string()
-                                .cyan()
-                        );
-                    } else {
-                        println!("  Blue Score: {}", "N/A".yellow());
-                        println!("  DAG Width: {}", "N/A".yellow());
-                    }
-                }
-            } else {
-                println!("  Blue Score: {}", "N/A".yellow());
-                println!("  DAG Width: {}", "N/A".yellow());
-            }
-        }
-
-        if show_mempool {
-            println!();
-            println!("{}", "Mempool Status:".bold());
-
-            // Get mempool metrics
-            if let Ok(response) = client
-                .post(&config.rpc_endpoint)
-                .json(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "citrate_getMempoolInfo",
-                    "params": [],
-                    "id": 5
-                }))
-                .send()
-                .await
-            {
-                if let Ok(result) = response.json::<serde_json::Value>().await {
-                    if let Some(mempool_info) = result.get("result").filter(|v| v.is_object()) {
-                        println!(
-                            "  Pending Txs: {}",
-                            mempool_info["pending_count"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .to_string()
-                                .cyan()
-                        );
-                        println!(
-                            "  Queue Size: {}",
-                            mempool_info["queue_size"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .to_string()
-                                .cyan()
-                        );
-                    } else {
-                        println!("  Pending Txs: {}", "N/A".yellow());
-                        println!("  Queue Size: {}", "N/A".yellow());
-                    }
-                }
-            } else {
-                println!("  Pending Txs: {}", "N/A".yellow());
-                println!("  Queue Size: {}", "N/A".yellow());
-            }
-        }
-
-        iterations = iterations.saturating_add(1);
+    let mut iterations = 0usize;
+    let client = rpc::client()?;
+    while count == 0 || iterations < count {
         ticker.tick().await;
+        println!("Network metrics at {}", chrono::Utc::now().to_rfc3339());
+        for (method, label) in [
+            ("eth_blockNumber", "Block height"),
+            ("net_peerCount", "Connected peers"),
+            ("eth_gasPrice", "Gas price in wei"),
+        ] {
+            let value = rpc::call(&client, config, method, json!([])).await?;
+            println!("{label}: {}", rpc::hex_u64(&value, method)?);
+        }
+        // Source: node_rpc::dag_stats_json and economics_rpc::citrate_getMempoolStats.
+        if show_dag {
+            let stats = rpc::call(&client, config, "citrate_getDagStats", json!([])).await?;
+            println!("Max blue score: {}", metric(&stats, "maxBlueScore")?);
+            println!("Tips: {}", metric(&stats, "tipsCount")?);
+        }
+        if show_mempool {
+            let stats = rpc::call(&client, config, "citrate_getMempoolStats", json!([])).await?;
+            println!(
+                "Pending transactions: {}",
+                metric(&stats, "pendingTransactions")?
+            );
+            println!(
+                "Queued for execution: {}",
+                metric(&stats, "queuedForExecution")?
+            );
+        }
+        iterations = iterations.saturating_add(1);
     }
-
     Ok(())
 }
 
-async fn benchmark_network(
-    config: &Config,
-    tx_count: usize,
-    concurrency: usize,
-    _tx_size: usize, // Size parameter kept for API compatibility but not used
-) -> Result<()> {
-    println!("{}", "⚡ Network Benchmark".cyan().bold());
-    println!("Transactions: {}", tx_count);
-    println!("Concurrency: {}", concurrency);
-    println!("Note: Using standard transaction format for testing");
-    println!();
-
-    let start_time = std::time::Instant::now();
-    let client = reqwest::Client::new();
-    let mut handles = Vec::new();
-
-    println!("🚀 Starting benchmark...");
-
-    // Send transactions in batches
-    // `--concurrency 0` used to divide by zero; treat it as 1.
-    let concurrency = concurrency.max(1);
-    for batch in 0..tx_count.checked_div(concurrency).unwrap_or(0) {
-        for tx_index in 0..concurrency {
-            let client = client.clone();
-            let endpoint = config.rpc_endpoint.clone();
-            let nonce = batch.saturating_mul(concurrency).saturating_add(tx_index) as u64;
-
-            let handle = tokio::spawn(async move {
-                // Generate a unique test transaction for each request
-                let tx_data = generate_test_transaction(nonce, None, 1);
-
-                client
-                    .post(&endpoint)
-                    .json(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "eth_sendTransaction",
-                        "params": [serde_json::from_str::<serde_json::Value>(&tx_data).unwrap_or_default()],
-                        "id": nonce
-                    }))
-                    .send()
-                    .await
-            });
-
-            handles.push(handle);
-        }
-
-        // Progress indicator
-        let progress = batch
-            .saturating_add(1)
-            .saturating_mul(concurrency)
-            .saturating_mul(100)
-            .checked_div(tx_count)
-            .unwrap_or(100);
-        print!("\rProgress: {}% ", progress);
-        use std::io::{self, Write};
-        let _ = io::stdout().flush();
-
-        // Small delay between batches to avoid overwhelming the node
-        tokio::time::sleep(Duration::from_millis(10)).await;
+fn metric(stats: &Value, key: &str) -> Result<String> {
+    match stats.get(key) {
+        Some(Value::Null) => Ok("not tracked".into()),
+        Some(v) if v.is_u64() => Ok(v.to_string()),
+        _ => anyhow::bail!("missing or invalid field {key}"),
     }
-
-    // Wait for all transactions
-    let mut successful = 0usize;
-    let mut failed = 0usize;
-
-    for handle in handles {
-        match handle.await {
-            Ok(Ok(_)) => successful = successful.saturating_add(1),
-            _ => failed = failed.saturating_add(1),
-        }
-    }
-
-    let duration = start_time.elapsed();
-    let tps = tx_count as f64 / duration.as_secs_f64();
-
-    println!();
-    println!("{}", "Benchmark Results:".bold());
-    println!("  Total time: {:.2}s", duration.as_secs_f64());
-    println!("  Successful: {}", successful.to_string().green());
-    println!("  Failed: {}", failed.to_string().red());
-    println!("  TPS: {:.2}", tps.to_string().cyan());
-
-    Ok(())
 }
 
 async fn analyze_topology(
@@ -468,83 +187,35 @@ async fn analyze_topology(
     show_peers: bool,
     export_format: Option<String>,
 ) -> Result<()> {
-    println!("{}", "🌐 Network Topology Analysis".cyan().bold());
-
-    let client = reqwest::Client::new();
-    let mut peers_data = Vec::new();
+    // The node reports local links and directions, never peer-to-peer adjacency.
+    let client = rpc::client()?;
+    let peers_data = network::peers(&client, config).await?;
+    let network_info = rpc::call(&client, config, "citrate_nodeIdentity", json!([])).await?;
+    let chain_id = network_info
+        .get("chainId")
+        .context("missing node identity chainId")?;
+    println!("Chain ID: {}", rpc::hex_u64(chain_id, "chainId")?);
+    println!("Known peers: {}", peers_data.len());
     let mut connections = Vec::new();
-
-    // Get peer information
-    if let Ok(response) = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_getPeers",
-            "params": [],
-            "id": 1
-        }))
-        .send()
-        .await
-    {
-        if let Ok(result) = response.json::<serde_json::Value>().await {
-            if let Some(peers) = result
-                .get("result")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_array()
-            {
-                peers_data = peers.clone();
-
-                if show_peers {
-                    println!("Connected Peers: {}", peers.len());
-                    for (i, peer) in peers.iter().enumerate() {
-                        println!(
-                            "  Peer {}: {}",
-                            i.saturating_add(1),
-                            peer.get("address")
-                                .unwrap_or(&serde_json::Value::Null)
-                                .as_str()
-                                .unwrap_or("Unknown")
-                        );
-                    }
-                }
-
-                // Collect connection information
-                for peer in peers {
-                    if let Some(peer_connections) = peer["connections"].as_array() {
-                        connections.extend(peer_connections.iter().cloned());
-                    }
-                }
-            }
+    for peer in &peers_data {
+        if show_peers {
+            println!("{}", serde_json::to_string(peer)?);
         }
-    } else {
-        println!("{}", "⚠️  Could not fetch peer information".yellow());
+        if peer.get("state").and_then(Value::as_str) != Some("connected") {
+            continue;
+        }
+        let id = peer
+            .get("id")
+            .and_then(Value::as_str)
+            .context("net_peerInfo missing peer id")?;
+        let (from, to) = match peer.get("direction").and_then(Value::as_str) {
+            Some("inbound") => (id, "local"),
+            Some("outbound") => ("local", id),
+            _ => anyhow::bail!("net_peerInfo missing peer direction"),
+        };
+        connections.push(json!({"from":from,"to":to}));
     }
-
-    // Get additional network information
-    let network_info = if let Ok(response) = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_getNetworkInfo",
-            "params": [],
-            "id": 2
-        }))
-        .send()
-        .await
-    {
-        response
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|r| {
-                r.get("result")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .clone()
-                    .into()
-            })
-    } else {
-        None
-    };
+    println!("Connected peers: {}", connections.len());
 
     if let Some(format) = export_format {
         match format.as_str() {
@@ -573,26 +244,24 @@ async fn analyze_topology(
                 dot_content
                     .push_str("  node [shape=circle, style=filled, fillcolor=lightblue];\n\n");
 
-                // Add nodes (peers)
-                for (i, peer) in peers_data.iter().enumerate() {
-                    let default_id = format!("peer_{}", i);
-                    let peer_id = peer["id"].as_str().unwrap_or(&default_id);
-                    let peer_addr = peer["address"].as_str().unwrap_or("unknown");
+                dot_content.push_str("  local [label=\"This node\"];\n");
+                for peer in &peers_data {
+                    let id = peer
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .context("net_peerInfo missing peer id")?;
+                    let addr = peer
+                        .get("addr")
+                        .and_then(Value::as_str)
+                        .context("net_peerInfo missing addr")?;
                     dot_content.push_str(&format!(
-                        "  \"{}\" [label=\"{}\\n{}\"];\n",
-                        peer_id, peer_id, peer_addr
+                        "  {} [label={}];\n",
+                        json!(id),
+                        json!(format!("{id}\\n{addr}"))
                     ));
                 }
-
-                dot_content.push('\n');
-
-                // Add edges (connections)
-                for connection in &connections {
-                    if let (Some(from), Some(to)) =
-                        (connection["from"].as_str(), connection["to"].as_str())
-                    {
-                        dot_content.push_str(&format!("  \"{}\" -> \"{}\";\n", from, to));
-                    }
+                for link in &connections {
+                    dot_content.push_str(&format!("  {} -> {};\n", link["from"], link["to"]));
                 }
 
                 dot_content.push_str("}\n");
@@ -613,100 +282,6 @@ async fn analyze_topology(
             }
         }
     }
-
-    Ok(())
-}
-
-async fn stress_test(
-    config: &Config,
-    duration: u64,
-    target_tps: u64,
-    workers: usize,
-) -> Result<()> {
-    println!("{}", "💥 Network Stress Test".cyan().bold());
-    println!("Duration: {}s", duration);
-    println!("Target TPS: {}", target_tps);
-    println!("Workers: {}", workers);
-    println!();
-
-    let start_time = std::time::Instant::now();
-    let end_time = start_time
-        .checked_add(Duration::from_secs(duration))
-        .unwrap_or(start_time);
-
-    let mut handles = Vec::new();
-    let client = reqwest::Client::new();
-
-    // Start worker tasks
-    for worker_id in 0..workers {
-        let client = client.clone();
-        let endpoint = config.rpc_endpoint.clone();
-        // A target below the worker count (or 0 workers) used to divide by zero.
-        let worker_tps = target_tps.checked_div(workers as u64).unwrap_or(0).max(1);
-
-        let handle = tokio::spawn(async move {
-            let mut tx_count = 0u64;
-            let mut interval = interval(Duration::from_millis(
-                1000u64.checked_div(worker_tps).unwrap_or(1000),
-            ));
-
-            while std::time::Instant::now() < end_time {
-                interval.tick().await;
-
-                // Generate a valid test transaction
-                let tx_data = generate_random_transaction();
-
-                // Send the transaction
-                let _result = client
-                    .post(&endpoint)
-                    .json(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "eth_sendTransaction",
-                        "params": [serde_json::from_str::<serde_json::Value>(&tx_data).unwrap_or_default()],
-                        "id": format!("worker-{}-tx-{}", worker_id, tx_count)
-                    }))
-                    .send()
-                    .await;
-
-                tx_count = tx_count.saturating_add(1);
-            }
-
-            tx_count
-        });
-
-        handles.push(handle);
-    }
-
-    // Monitor progress
-    while std::time::Instant::now() < end_time {
-        let elapsed = start_time.elapsed().as_secs();
-        let remaining = duration.saturating_sub(elapsed);
-        print!("\rTime remaining: {}s ", remaining);
-        use std::io::{self, Write};
-        let _ = io::stdout().flush();
-        sleep(Duration::from_secs(1)).await;
-    }
-
-    // Collect results
-    let mut total_txs = 0u64;
-    for handle in handles {
-        if let Ok(count) = handle.await {
-            total_txs = total_txs.saturating_add(count);
-        }
-    }
-
-    let actual_duration = start_time.elapsed().as_secs_f64();
-    let actual_tps = total_txs as f64 / actual_duration;
-
-    println!();
-    println!("{}", "Stress Test Results:".bold());
-    println!("  Duration: {:.2}s", actual_duration);
-    println!("  Total transactions: {}", total_txs);
-    println!("  Actual TPS: {:.2}", actual_tps.to_string().cyan());
-    println!("  Target TPS: {}", target_tps);
-
-    let efficiency = (actual_tps / target_tps as f64) * 100.0;
-    println!("  Efficiency: {:.1}%", efficiency.to_string().cyan());
 
     Ok(())
 }
@@ -847,126 +422,6 @@ async fn debug_transaction(config: &Config, tx_hash: &str, show_trace: bool) -> 
         }
     } else {
         println!("{}", "Transaction not found".red());
-    }
-
-    Ok(())
-}
-
-async fn model_analytics(
-    config: &Config,
-    model_id: Option<String>,
-    range: &str,
-    csv_output: Option<String>,
-) -> Result<()> {
-    println!("{}", "📊 Model Analytics".cyan().bold());
-
-    if let Some(ref id) = model_id {
-        println!("Model ID: {}", id.cyan());
-    } else {
-        println!("Analyzing all models");
-    }
-
-    println!("Time range: {}", range);
-    println!();
-
-    let client = reqwest::Client::new();
-
-    // Get model statistics
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_getModelStats",
-            "params": {
-                "model_id": model_id,
-                "range": range
-            },
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(stats) = result.get("result").filter(|v| v.is_object()) {
-        println!("{}", "Model Statistics:".bold());
-        println!(
-            "  Total Inferences: {}",
-            stats["total_inferences"].as_u64().unwrap_or(0)
-        );
-        println!(
-            "  Average Execution Time: {}ms",
-            stats["avg_execution_time"].as_f64().unwrap_or(0.0)
-        );
-        println!(
-            "  Total Revenue: {} wei",
-            stats["total_revenue"].as_str().unwrap_or("0")
-        );
-        println!(
-            "  Success Rate: {}%",
-            stats["success_rate"].as_f64().unwrap_or(0.0)
-        );
-
-        if let Some(csv_path) = csv_output {
-            println!();
-            println!("Exporting to CSV: {}", csv_path);
-
-            // Create CSV content with headers
-            let mut csv_content = String::from("timestamp,model_id,total_inferences,avg_execution_time_ms,total_revenue_wei,success_rate_percent\n");
-
-            // Add the data row
-            let timestamp = Utc::now().to_rfc3339();
-            let model_id_str = model_id.as_deref().unwrap_or("all_models");
-            let total_inferences = stats["total_inferences"].as_u64().unwrap_or(0);
-            let avg_execution_time = stats["avg_execution_time"].as_f64().unwrap_or(0.0);
-            let total_revenue = stats["total_revenue"].as_str().unwrap_or("0");
-            let success_rate = stats["success_rate"].as_f64().unwrap_or(0.0);
-
-            csv_content.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                timestamp,
-                model_id_str,
-                total_inferences,
-                avg_execution_time,
-                total_revenue,
-                success_rate
-            ));
-
-            // Try to get detailed inference data if available
-            if let Some(inference_history) = stats["inference_history"].as_array() {
-                csv_content.push_str("\n# Detailed inference history\n");
-                csv_content.push_str(
-                    "inference_timestamp,model_id,execution_time_ms,gas_used,revenue_wei,status\n",
-                );
-
-                for inference in inference_history {
-                    let inf_timestamp = inference["timestamp"].as_str().unwrap_or("");
-                    let inf_model_id = inference["model_id"].as_str().unwrap_or(model_id_str);
-                    let inf_exec_time = inference["execution_time"].as_f64().unwrap_or(0.0);
-                    let inf_gas_used = inference["gas_used"].as_u64().unwrap_or(0);
-                    let inf_revenue = inference["revenue"].as_str().unwrap_or("0");
-                    let inf_status = inference["status"].as_str().unwrap_or("unknown");
-
-                    csv_content.push_str(&format!(
-                        "{},{},{},{},{},{}\n",
-                        inf_timestamp,
-                        inf_model_id,
-                        inf_exec_time,
-                        inf_gas_used,
-                        inf_revenue,
-                        inf_status
-                    ));
-                }
-            }
-
-            fs::write(&csv_path, csv_content)
-                .with_context(|| format!("Failed to write CSV file: {}", csv_path))?;
-
-            println!("✅ Analytics exported to {}", csv_path.green());
-        }
-    } else {
-        println!("{}", "No statistics available".yellow());
     }
 
     Ok(())

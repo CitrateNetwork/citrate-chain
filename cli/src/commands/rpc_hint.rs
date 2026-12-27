@@ -7,23 +7,21 @@
 /// The public JSON-RPC endpoint for chain 40204.
 pub const PUBLIC_RPC: &str = "https://rpc.citrate.ai";
 
-/// The message a write command reports for a JSON-RPC error.
-///
-/// The load tools (`advanced benchmark`, `advanced stress-test`) send
-/// `eth_sendTransaction`, which asks the node to sign. Public nodes refuse it,
-/// so that error gets the next step appended. Every other message is returned
-/// unchanged.
+/// Explain node-side signing errors without suggesting incompatible TOK1B direct transfers.
 pub fn explain_send_error(message: &str) -> String {
     if message.contains("eth_sendTransaction is disabled") {
-        format!(
-            "{message}\n\nThis command sends an unsigned transaction for the node to sign \
-             (eth_sendTransaction), which public endpoints such as {PUBLIC_RPC} refuse. It is \
-             meant for a local development node. `account send`, `contract deploy`, \
-             `contract call` and the `governance` writes sign locally and work on {PUBLIC_RPC}."
-        )
+        format!("{message}\nUse a sponsored PQAccount through Core on TOK1B. Commands such as account send sign locally only on explicit development chains.")
     } else {
         message.to_string()
     }
+}
+
+pub(super) fn endpoint_origin(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http"))
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "configured RPC".into())
 }
 
 /// A hint to print when a command could not reach the RPC endpoint at all
@@ -37,6 +35,7 @@ pub fn connect_failure_hint(err: &anyhow::Error, endpoint: &str) -> Option<Strin
     if !is_connect {
         return None;
     }
+    let endpoint = endpoint_origin(endpoint);
     Some(format!(
         "Could not reach a node at {endpoint}. To use the public network, pass \
          --rpc {PUBLIC_RPC} or set CITRATE_RPC={PUBLIC_RPC}. To use your own node, \
@@ -104,17 +103,29 @@ mod tests {
 
     #[test]
     fn a_refused_eth_send_transaction_says_what_to_do() {
-        let msg = explain_send_error(
-            "eth_sendTransaction is disabled. Use eth_sendRawTransaction with a signed transaction.",
-        );
+        let msg = explain_send_error("eth_sendTransaction is disabled. Use eth_sendRawTransaction with a signed transaction.");
         assert!(msg.starts_with("eth_sendTransaction is disabled"), "{msg}");
         assert!(msg.contains("sign locally"), "{msg}");
         assert!(msg.contains("account send"), "{msg}");
+        assert!(msg.contains("PQAccount"), "{msg}");
     }
 
     #[test]
     fn other_rpc_errors_pass_through_unchanged() {
         assert_eq!(explain_send_error("nonce too low"), "nonce too low");
+    }
+
+    #[test]
+    fn endpoint_origin_drops_credentials_and_query() {
+        assert_eq!(
+            endpoint_origin("https://user:secret@example.com/secret?token=secret"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn invalid_endpoint_is_redacted() {
+        assert_eq!(endpoint_origin("secret"), "configured RPC");
     }
 
     /// A real connection failure: port 1 on loopback has no listener.

@@ -1,7 +1,7 @@
 //citrate/cli/src/commands/model.rs
 
+use super::rpc;
 use anyhow::{Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Subcommand;
 use colored::Colorize;
 use serde::Deserialize;
@@ -11,7 +11,6 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::time::sleep;
 
 use crate::config::Config;
 
@@ -57,7 +56,8 @@ struct HFLfs {
 
 #[derive(Subcommand)]
 pub enum ModelCommands {
-    /// Deploy a model to the network
+    /// Retired. See the CLI migration guide.
+    #[command(hide = true)]
     Deploy {
         /// Path to model file (ONNX, PyTorch, TensorFlow)
         model: PathBuf,
@@ -87,7 +87,7 @@ pub enum ModelCommands {
         price: Option<String>,
     },
 
-    /// Run inference on a deployed model
+    /// Preview inference on a deployed model via the configured RPC
     Inference {
         /// Model ID (hex)
         #[arg(long)]
@@ -112,8 +112,8 @@ pub enum ModelCommands {
         #[arg(short, long)]
         owner: Option<String>,
 
-        /// Filter by model type
-        #[arg(short, long)]
+        /// Retired filter. The node cannot filter by model type.
+        #[arg(short, long, hide = true)]
         model_type: Option<String>,
 
         /// Maximum number of results
@@ -127,7 +127,8 @@ pub enum ModelCommands {
         model_id: String,
     },
 
-    /// Update model metadata
+    /// Retired. See the CLI migration guide.
+    #[command(hide = true)]
     Update {
         /// Model ID (hex)
         model_id: String,
@@ -148,7 +149,8 @@ pub enum ModelCommands {
         cid: Option<String>,
     },
 
-    /// Verify a model proof
+    /// Retired. See the CLI migration guide.
+    #[command(hide = true)]
     Verify {
         /// Proof file path
         proof: PathBuf,
@@ -186,33 +188,15 @@ pub enum ModelCommands {
         output_dir: Option<PathBuf>,
 
         /// HuggingFace API token for gated models
-        #[arg(long, env = "HF_TOKEN")]
+        #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
 }
 
 pub async fn execute(cmd: ModelCommands, config: &Config) -> Result<()> {
     match cmd {
-        ModelCommands::Deploy {
-            model,
-            metadata,
-            name,
-            version,
-            account,
-            access_policy,
-            price,
-        } => {
-            deploy_model(
-                config,
-                model,
-                metadata,
-                name,
-                version,
-                account,
-                access_policy,
-                price,
-            )
-            .await?;
+        ModelCommands::Deploy { .. } | ModelCommands::Update { .. } => {
+            anyhow::bail!(MODEL_MUTATION_RETIRED)
         }
         ModelCommands::Inference {
             model_id,
@@ -232,18 +216,9 @@ pub async fn execute(cmd: ModelCommands, config: &Config) -> Result<()> {
         ModelCommands::Info { model_id } => {
             get_model_info(config, &model_id).await?;
         }
-        ModelCommands::Update {
-            model_id,
-            metadata,
-            account,
-            model,
-            cid,
-        } => {
-            update_model(config, &model_id, metadata, model, cid, account).await?;
-        }
-        ModelCommands::Verify { proof, output_hash } => {
-            verify_proof(config, proof, output_hash).await?;
-        }
+        ModelCommands::Verify { .. } => anyhow::bail!(
+            "Model proof verification is unavailable on this RPC. No proof was submitted."
+        ),
         ModelCommands::Search { query, limit, gguf } => {
             search_hf_models(&query, limit, gguf).await?;
         }
@@ -259,184 +234,10 @@ pub async fn execute(cmd: ModelCommands, config: &Config) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn deploy_model(
-    config: &Config,
-    model_path: PathBuf,
-    metadata_path: Option<PathBuf>,
-    name: Option<String>,
-    version: Option<String>,
-    account: Option<String>,
-    access_policy: String,
-    price: Option<String>,
-) -> Result<()> {
-    println!("{}", "Deploying model...".cyan());
-
-    // Read model file
-    let model_data = fs::read(&model_path)
-        .with_context(|| format!("Failed to read model file {:?}", model_path))?;
-
-    // Determine model format from extension
-    let model_format = model_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("unknown");
-
-    // Read or generate metadata
-    let mut metadata = if let Some(path) = metadata_path {
-        let content = fs::read_to_string(path).context("Failed to read metadata file")?;
-        serde_json::from_str(&content)?
-    } else {
-        json!({
-            "name": name.as_deref().unwrap_or("Unnamed Model"),
-            "version": version.as_deref().unwrap_or("1.0.0"),
-            "format": model_format,
-            "size": model_data.len(),
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "description": format!("{} model", model_format.to_uppercase()),
-            "framework": model_format,
-            "input_shape": [1],
-            "output_shape": [1],
-        })
-    };
-
-    let metadata_obj = metadata
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Metadata JSON must be an object"))?;
-
-    if let Some(name) = name {
-        metadata_obj.insert("name".to_string(), json!(name));
-    } else {
-        metadata_obj
-            .entry("name".to_string())
-            .or_insert(json!("Unnamed Model"));
-    }
-
-    if let Some(version) = version {
-        metadata_obj.insert("version".to_string(), json!(version));
-    } else {
-        metadata_obj
-            .entry("version".to_string())
-            .or_insert(json!("1.0.0"));
-    }
-
-    metadata_obj.insert("framework".to_string(), json!(model_format));
-    metadata_obj
-        .entry("description".to_string())
-        .or_insert(json!(format!("{} model", model_format.to_uppercase())));
-    metadata_obj
-        .entry("input_shape".to_string())
-        .or_insert(json!([1]));
-    metadata_obj
-        .entry("output_shape".to_string())
-        .or_insert(json!([1]));
-    metadata_obj.insert("size_bytes".to_string(), json!(model_data.len()));
-
-    // Get account address
-    let from_account = account
-        .or(config.default_account.clone())
-        .context("No account specified and no default account configured")?;
-
-    // Prepare deployment transaction
-    let model_hash = sha3::Keccak256::digest(&model_data);
-    let model_hash_hex = format!("0x{}", hex::encode(model_hash));
-    let size_bytes = model_data.len() as u64;
-    let model_b64 = base64::engine::general_purpose::STANDARD.encode(&model_data);
-
-    // Make RPC call to deploy
-    let client = reqwest::Client::new();
-    let mut params = serde_json::Map::new();
-    params.insert("from".to_string(), json!(from_account));
-    params.insert("model_data".to_string(), json!(model_b64));
-    params.insert("metadata".to_string(), metadata);
-    params.insert("model_hash".to_string(), json!(model_hash_hex));
-    params.insert("size_bytes".to_string(), json!(size_bytes));
-    params.insert("access_policy".to_string(), json!(access_policy));
-    params.insert("gas_price".to_string(), json!(config.gas_price));
-    params.insert("gas_limit".to_string(), json!(config.gas_limit));
-    if let Some(price) = price {
-        params.insert("inference_price".to_string(), json!(price));
-    }
-
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_deployModel",
-            "params": params,
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(res) = result.get("result").and_then(|v| v.as_object()) {
-        let tx_hash = res
-            .get("tx_hash")
-            .and_then(|v| v.as_str())
-            .context("RPC response missing tx_hash")?;
-
-        println!("{}", "✓ Transaction submitted".green());
-        println!("Transaction: {}", tx_hash.cyan());
-
-        if let Some(model_id) = res.get("model_id").and_then(|v| v.as_str()) {
-            println!("Model ID: {}", model_id.cyan());
-        }
-        if let Some(cid) = res.get("artifact_cid").and_then(|v| v.as_str()) {
-            println!("Artifact CID: {}", cid.cyan());
-        }
-        println!("Model Hash: 0x{}", hex::encode(model_hash));
-
-        println!("Waiting for confirmation...");
-        let receipt = wait_for_receipt(config, tx_hash).await?;
-
-        let status = receipt
-            .get("status")
-            .unwrap_or(&serde_json::Value::Null)
-            .as_str()
-            .unwrap_or_default();
-        if status == "0x1" || status == "0x01" {
-            println!("{}", "✓ Model deployment confirmed".green().bold());
-            if let Some(block) = receipt
-                .get("blockNumber")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("Included in block: {}", block);
-            }
-            if let Some(gas_used) = receipt
-                .get("gasUsed")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("Gas Used: {}", gas_used);
-            }
-            println!(
-                "{}",
-                "Model registered on-chain. You can query it via `citrate_getModel`.".italic()
-            );
-        } else {
-            println!("{}", "✗ Model deployment reverted".red().bold());
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
-            anyhow::bail!("Model deployment transaction failed");
-        }
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Deployment failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
-    } else {
-        anyhow::bail!("Unexpected response from RPC");
-    }
-
-    Ok(())
-}
+// server.rs requires operator authentication for both mutations. A returned
+// model ID cannot serve as a transaction receipt.
+pub(super) const MODEL_MUTATION_RETIRED: &str = "Model deployment and updates are operator-only. \
+    Use the authenticated node operator workflow. No model was uploaded.";
 
 async fn run_inference(
     config: &Config,
@@ -445,7 +246,10 @@ async fn run_inference(
     output_path: Option<PathBuf>,
     with_proof: bool,
 ) -> Result<()> {
-    println!("{}", "Running inference...".cyan());
+    // Check the configured chain before opening user input or sharing it with a node.
+    let client = rpc::client()?;
+    rpc::configured_chain(&client, config).await?;
+    println!("{}", "Previewing inference...".cyan());
 
     // Read input data
     let input_data = fs::read_to_string(&input_path)
@@ -454,468 +258,126 @@ async fn run_inference(
     let input_json: serde_json::Value =
         serde_json::from_str(&input_data).context("Invalid JSON input")?;
 
-    // Make RPC call for inference
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_runInference",
-            "params": {
-                "model_id": model_id,
-                "input": input_json,
-                "with_proof": with_proof,
-            },
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(output) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
+    // Source: core/api/src/server.rs citrate_runInference, a synchronous preview.
+    let result = rpc::call(
+        &client,
+        config,
+        "citrate_runInference",
+        json!({
+            "model_id":model_id,"input":input_json,"with_proof":with_proof,
+        }),
+    )
+    .await?;
+    let output = result
         .get("output")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        println!("{}", "✓ Inference completed successfully".green());
-
-        // Save output if path specified
-        if let Some(path) = output_path {
-            let output_str = serde_json::to_string_pretty(output)?;
-            fs::write(&path, output_str)
-                .with_context(|| format!("Failed to write output to {:?}", path))?;
-            println!("Output saved to: {:?}", path);
-        } else {
-            println!("Output:");
-            println!("{}", serde_json::to_string_pretty(output)?);
-        }
-
-        if with_proof {
-            if let Some(proof) = result
-                .get("result")
-                .unwrap_or(&serde_json::Value::Null)
-                .get("proof")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("\nProof ID: {}", proof.cyan());
-            }
-        }
-
-        if let Some(exec_time) = result
-            .get("result")
-            .unwrap_or(&serde_json::Value::Null)
-            .get("execution_time_ms")
-            .unwrap_or(&serde_json::Value::Null)
-            .as_u64()
-        {
-            println!("Execution time: {}ms", exec_time);
-        }
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Inference failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
+        .context("inference response missing output")?;
+    let serialized = serde_json::to_string_pretty(output)?;
+    if let Some(path) = output_path {
+        fs::write(&path, serialized)
+            .with_context(|| format!("Failed to write output to {path:?}"))?;
+        println!("Output saved to {path:?}");
     } else {
-        anyhow::bail!("Unexpected response from RPC");
+        println!("{serialized}");
     }
-
+    if let Some(encoding) = result.get("encoding").and_then(|v| v.as_str()) {
+        println!("Encoding: {encoding}");
+    }
+    if with_proof {
+        match result.get("proof").and_then(|v| v.as_str()) {
+            Some(proof) => println!("Proof: {proof}"),
+            None => println!("The node returned no proof."),
+        }
+    }
+    if let Some(ms) = result.get("execution_time_ms").and_then(|v| v.as_u64()) {
+        println!("Execution time: {ms}ms");
+    }
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct Summary {
+    model_id: String,
+    name: String,
+    owner: String,
+    version: String,
+}
+
+/// Source: core/api/src/server.rs citrate_listModels. A malformed owner silently
+/// disables filtering on the server, so validate both the arguments and results.
 async fn list_models(
     config: &Config,
     owner: Option<String>,
     model_type: Option<String>,
     limit: usize,
 ) -> Result<()> {
-    // Make RPC call to list models
-    let client = reqwest::Client::new();
-
-    let mut params = json!({
-        "limit": limit,
-    });
-
-    if let Some(owner) = owner {
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("owner".into(), json!(owner));
-        }
-    }
-    if let Some(model_type) = model_type {
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("type".into(), json!(model_type));
-        }
-    }
-
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_listModels",
-            "params": params,
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(models) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .get("models")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_array()
-    {
-        if models.is_empty() {
-            println!("{}", "No models found".yellow());
-        } else {
-            println!("{}", format!("Found {} model(s):", models.len()).bold());
-            println!();
-
-            for model in models {
-                println!("Model ID: {}", model["id"].as_str().unwrap_or("N/A").cyan());
-                println!("  Name: {}", model["name"].as_str().unwrap_or("Unnamed"));
-                println!("  Version: {}", model["version"].as_str().unwrap_or("N/A"));
-                println!("  Owner: {}", model["owner"].as_str().unwrap_or("N/A"));
-                println!("  Type: {}", model["type"].as_str().unwrap_or("Unknown"));
-                println!(
-                    "  Deployed: {}",
-                    model["timestamp"].as_str().unwrap_or("N/A")
-                );
-                println!();
-            }
-        }
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Query failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
+    anyhow::ensure!(
+        model_type.is_none(),
+        "--model-type is unsupported. Use model info <id> for metadata."
+    );
+    if let Some(addr) = &owner {
+        let digits = addr.strip_prefix("0x").unwrap_or(addr);
+        anyhow::ensure!(
+            digits.len() == 40 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+            "--owner must be a 20-byte hex address"
         );
-    } else {
-        anyhow::bail!("Unexpected response from RPC");
     }
-
+    let result = rpc::call(
+        &rpc::client()?,
+        config,
+        "citrate_listModels",
+        json!([owner, limit]),
+    )
+    .await?;
+    let models = result
+        .get("models")
+        .and_then(|v| v.as_array())
+        .context("missing model list")?;
+    anyhow::ensure!(
+        models.len() <= limit,
+        "node did not respect the model limit"
+    );
+    let summaries: Vec<Summary> = models
+        .iter()
+        .map(Summary::deserialize)
+        .collect::<Result<_, _>>()?;
+    if let Some(addr) = owner {
+        let digits = addr.strip_prefix("0x").unwrap_or(&addr);
+        anyhow::ensure!(
+            summaries.iter().all(|model| model
+                .owner
+                .strip_prefix("0x")
+                .is_some_and(|v| v.eq_ignore_ascii_case(digits))),
+            "node did not respect the owner filter"
+        );
+    }
+    if summaries.is_empty() {
+        println!("No models found");
+    } else {
+        println!("Found {} model(s)", summaries.len());
+        for model in summaries {
+            println!(
+                "Model ID: {}\n  Name: {}\n  Version: {}\n  Owner: {}",
+                model.model_id, model.name, model.version, model.owner
+            );
+        }
+    }
     Ok(())
 }
 
 async fn get_model_info(config: &Config, model_id: &str) -> Result<()> {
-    // Make RPC call to get model info
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_getModel",
-            "params": {
-                "model_id": model_id,
-            },
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(model) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
+    let result = rpc::call(
+        &rpc::client()?,
+        config,
+        "citrate_getModel",
+        json!([model_id]),
+    )
+    .await?;
+    anyhow::ensure!(!result.is_null(), "Model not found");
+    let model = result
         .get("model")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        println!("{}", "Model Information:".bold());
-        println!("{}", serde_json::to_string_pretty(model)?);
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Query failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
-    } else {
-        anyhow::bail!("Model not found");
-    }
-
-    Ok(())
-}
-
-async fn update_model(
-    config: &Config,
-    model_id: &str,
-    metadata_path: PathBuf,
-    model_path: Option<PathBuf>,
-    cid_override: Option<String>,
-    account: Option<String>,
-) -> Result<()> {
-    println!("{}", "Updating model metadata...".cyan());
-
-    // Read metadata
-    let metadata_str = fs::read_to_string(&metadata_path)
-        .with_context(|| format!("Failed to read metadata file {:?}", metadata_path))?;
-
-    let mut metadata_value: serde_json::Value =
-        serde_json::from_str(&metadata_str).context("Invalid JSON metadata")?;
-    let metadata_obj = metadata_value
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Metadata JSON must be an object"))?;
-
-    metadata_obj
-        .entry("name".to_string())
-        .or_insert(json!("Updated Model"));
-    metadata_obj
-        .entry("version".to_string())
-        .or_insert(json!("1.0.1"));
-    metadata_obj
-        .entry("description".to_string())
-        .or_insert(json!("Updated model"));
-    metadata_obj
-        .entry("framework".to_string())
-        .or_insert(json!("Unknown"));
-    metadata_obj
-        .entry("input_shape".to_string())
-        .or_insert(json!([1]));
-    metadata_obj
-        .entry("output_shape".to_string())
-        .or_insert(json!([1]));
-
-    let mut model_data_b64: Option<String> = None;
-
-    if let Some(path) = model_path {
-        let bytes = fs::read(&path)
-            .with_context(|| format!("Failed to read updated model file {:?}", path))?;
-        metadata_obj.insert("size_bytes".to_string(), json!(bytes.len()));
-        model_data_b64 = Some(STANDARD.encode(bytes));
-    }
-
-    if !metadata_obj.contains_key("size_bytes") {
-        metadata_obj.insert("size_bytes".to_string(), json!(0));
-    }
-
-    // Get account
-    let from_account = account
-        .or(config.default_account.clone())
-        .context("No account specified and no default account configured")?;
-
-    let mut params = serde_json::Map::new();
-    params.insert("model_id".to_string(), json!(model_id));
-    params.insert(
-        "metadata".to_string(),
-        serde_json::Value::Object(metadata_obj.clone()),
-    );
-    params.insert("from".to_string(), json!(from_account));
-
-    if let Some(data_b64) = model_data_b64 {
-        params.insert("model_data".to_string(), json!(data_b64));
-    }
-
-    if let Some(cid) = cid_override {
-        params.insert("ipfs_cid".to_string(), json!(cid));
-    }
-
-    params.insert("gas_price".to_string(), json!(config.gas_price));
-    params.insert("gas_limit".to_string(), json!(config.gas_limit));
-
-    // Make RPC call to update
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_updateModel",
-            "params": params,
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(res) = result.get("result").and_then(|v| v.as_object()) {
-        let tx_hash = res
-            .get("tx_hash")
-            .and_then(|v| v.as_str())
-            .context("RPC response missing tx_hash")?;
-
-        println!("{}", "✓ Transaction submitted".green());
-        println!("Transaction: {}", tx_hash.cyan());
-        if let Some(cid) = res.get("artifact_cid").and_then(|v| v.as_str()) {
-            println!("Artifact CID: {}", cid.cyan());
-        }
-        if let Some(model_hex) = res.get("model_id").and_then(|v| v.as_str()) {
-            println!("Model ID: {}", model_hex.cyan());
-        }
-
-        println!("Waiting for confirmation...");
-        let receipt = wait_for_receipt(config, tx_hash).await?;
-        let status = receipt
-            .get("status")
-            .unwrap_or(&serde_json::Value::Null)
-            .as_str()
-            .unwrap_or_default();
-        if status == "0x1" || status == "0x01" {
-            println!("{}", "✓ Model update confirmed".green().bold());
-            if let Some(block) = receipt
-                .get("blockNumber")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("Included in block: {}", block);
-            }
-            if let Some(gas_used) = receipt
-                .get("gasUsed")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("Gas Used: {}", gas_used);
-            }
-        } else {
-            println!("{}", "✗ Model update reverted".red().bold());
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
-            anyhow::bail!("Model update transaction failed");
-        }
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Update failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
-    } else {
-        anyhow::bail!("Unexpected response from RPC");
-    }
-
-    Ok(())
-}
-
-async fn verify_proof(
-    config: &Config,
-    proof_path: PathBuf,
-    output_hash: Option<String>,
-) -> Result<()> {
-    println!("{}", "Verifying proof...".cyan());
-
-    // Read proof file
-    let proof_data = fs::read_to_string(&proof_path)
-        .with_context(|| format!("Failed to read proof file {:?}", proof_path))?;
-
-    let proof_json: serde_json::Value =
-        serde_json::from_str(&proof_data).context("Invalid JSON proof")?;
-
-    // Make RPC call to verify
-    let client = reqwest::Client::new();
-
-    let mut params = json!({
-        "proof": proof_json,
-    });
-
-    if let Some(hash) = output_hash.as_ref() {
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("output_hash".into(), json!(hash));
-        }
-    }
-
-    let response = client
-        .post(&config.rpc_endpoint)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "citrate_verifyProof",
-            "params": params,
-            "id": 1
-        }))
-        .send()
-        .await
-        .context("Failed to connect to RPC endpoint")?;
-
-    let result: serde_json::Value = response.json().await?;
-
-    if let Some(valid) = result
-        .get("result")
-        .unwrap_or(&serde_json::Value::Null)
-        .get("valid")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_bool()
-    {
-        if valid {
-            println!("{}", "✓ Proof is VALID".green().bold());
-
-            if let Some(details) = result
-                .get("result")
-                .unwrap_or(&serde_json::Value::Null)
-                .get("details")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_object()
-            {
-                println!("\nProof Details:");
-                println!(
-                    "  Model ID: {}",
-                    details["model_id"].as_str().unwrap_or("N/A")
-                );
-                println!(
-                    "  Execution ID: {}",
-                    details["execution_id"].as_str().unwrap_or("N/A")
-                );
-                println!(
-                    "  Timestamp: {}",
-                    details["timestamp"].as_str().unwrap_or("N/A")
-                );
-
-                if let Some(computed_hash) = details["output_hash"].as_str() {
-                    println!("  Output Hash: {}", computed_hash);
-
-                    if let Some(expected) = output_hash.as_ref() {
-                        if computed_hash == expected {
-                            println!("  {}", "✓ Output hash matches expected value".green());
-                        } else {
-                            println!("  {}", "✗ Output hash does not match expected value".red());
-                        }
-                    }
-                }
-            }
-        } else {
-            println!("{}", "✗ Proof is INVALID".red().bold());
-
-            if let Some(reason) = result
-                .get("result")
-                .unwrap_or(&serde_json::Value::Null)
-                .get("reason")
-                .unwrap_or(&serde_json::Value::Null)
-                .as_str()
-            {
-                println!("Reason: {}", reason);
-            }
-        }
-    } else if let Some(error) = result
-        .get("error")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_object()
-    {
-        anyhow::bail!(
-            "Verification failed: {}",
-            error["message"].as_str().unwrap_or("Unknown error")
-        );
-    } else {
-        anyhow::bail!("Unexpected response from RPC");
-    }
-
+        .filter(|v| v.is_object())
+        .context("missing model detail")?;
+    println!("{}", serde_json::to_string_pretty(model)?);
     Ok(())
 }
 
@@ -1318,47 +780,6 @@ async fn auto_pin_to_ipfs(client: &reqwest::Client, file_path: &PathBuf) -> Resu
         .to_string();
 
     Ok(cid)
-}
-
-async fn wait_for_receipt(config: &Config, tx_hash: &str) -> Result<serde_json::Value> {
-    let client = reqwest::Client::new();
-    let mut attempts = 0usize;
-    const MAX_ATTEMPTS: usize = 30;
-
-    loop {
-        attempts = attempts.saturating_add(1);
-
-        let response = client
-            .post(&config.rpc_endpoint)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "eth_getTransactionReceipt",
-                "params": [tx_hash],
-                "id": 1
-            }))
-            .send()
-            .await
-            .context("Failed to connect to RPC endpoint")?;
-
-        let result: serde_json::Value = response.json().await?;
-
-        if let Some(receipt) = result
-            .get("result")
-            .unwrap_or(&serde_json::Value::Null)
-            .as_object()
-        {
-            return Ok(serde_json::Value::Object(receipt.clone()));
-        }
-
-        if attempts >= MAX_ATTEMPTS {
-            anyhow::bail!(
-                "Transaction receipt not found after {} attempts",
-                MAX_ATTEMPTS
-            );
-        }
-
-        sleep(Duration::from_secs(2)).await;
-    }
 }
 
 #[cfg(test)]

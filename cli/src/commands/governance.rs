@@ -10,14 +10,14 @@ use crate::config::Config;
 
 #[derive(Subcommand)]
 pub enum GovernanceCommands {
-    /// Set governance admin (address hex)
+    /// Development chains only. Set governance admin (address hex)
     SetAdmin {
         address: String,
         #[command(flatten)]
         signer: SignerArgs,
     },
 
-    /// Queue parameter update with timelock
+    /// Development chains only. Queue parameter update with timelock
     QueueParam {
         key: String,
         value: String,
@@ -26,7 +26,7 @@ pub enum GovernanceCommands {
         signer: SignerArgs,
     },
 
-    /// Execute parameter update after timelock
+    /// Development chains only. Execute parameter update after timelock
     ExecuteParam {
         key: String,
         #[command(flatten)]
