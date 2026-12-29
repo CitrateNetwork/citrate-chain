@@ -90,6 +90,34 @@ pub fn advertised_head(storage: &StorageManager) -> Option<(Hash, u64)> {
     storage.blocks.get_applied_tip().ok().flatten()
 }
 
+/// True when a cold resync request or interrupted resync journal is present in
+/// `data_dir`.
+pub fn has_pending(data_dir: &Path) -> bool {
+    data_dir.join(REQUEST_FILE).exists() || data_dir.join(JOURNAL_FILE).exists()
+}
+
+/// Refuse to open `data_dir` from an auxiliary CLI subcommand while a cold
+/// resync is pending or interrupted: opening RocksDB on an empty or half-moved
+/// directory creates a fresh DB whose files would collide with the aside copy
+/// on the next node boot.
+pub fn refuse_if_pending(data_dir: &Path, op: &str) -> anyhow::Result<()> {
+    if data_dir.join(JOURNAL_FILE).exists() {
+        anyhow::bail!(
+            "refusing to run `{op}` on {}: an interrupted cold resync journal ({JOURNAL_FILE}) \
+             is present; restart the node first so it can finish the cold resync",
+            data_dir.display()
+        );
+    }
+    if data_dir.join(REQUEST_FILE).exists() {
+        anyhow::bail!(
+            "refusing to run `{op}` on {}: a pending cold resync request ({REQUEST_FILE}) \
+             is present; restart the node first so it can apply the cold resync",
+            data_dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// The `[recovery]` settings in the units the decision uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -528,7 +556,16 @@ fn move_chain_db(from: &Path, to: &Path) -> anyhow::Result<usize> {
         if !is_chain_db_entry(name) {
             continue;
         }
-        std::fs::rename(entry.path(), to.join(name))?;
+        let dest = to.join(name);
+        if dest.symlink_metadata().is_ok() {
+            anyhow::bail!(
+                "refusing to overwrite existing aside entry {} while moving {} — \
+                 another process may have opened the chain database during a cold resync",
+                dest.display(),
+                entry.path().display()
+            );
+        }
+        std::fs::rename(entry.path(), dest)?;
         moved = moved.saturating_add(1);
     }
     Ok(moved)
@@ -1372,5 +1409,132 @@ mod tests {
         assert!(main.contains("Some(finality_gadget.clone()),"));
         assert!(main.contains("cold_resync::advertised_head(&storage_head)"));
         assert!(main.contains("cold_resync::advertised_head(&storage)"));
+    }
+
+    /// Issue #491 probe fixture: after a crash in `Phase::Moving` (files already moved
+    /// into `aside`, journal still at `Moving`), a fresh DB created in `data_dir` must
+    /// NOT overwrite the aside copy on the next boot.
+    #[test]
+    fn mid_move_crash_with_fresh_db_does_not_overwrite_aside() {
+        let dir = TempDir::new().expect("tempdir");
+        let data = dir.path();
+        {
+            let s = StorageManager::new(data, PruningConfig::default()).expect("storage");
+            signed_votes::import(&s.db, &[vote(93_050, 1), vote(95_350, 2)]).expect("seed");
+            s.db.flush().expect("flush");
+        }
+
+        // Simulate a crash right after `move_chain_db` moved every entry into `aside`,
+        // before the journal advanced from `Phase::Moving` to `Phase::Moved`.
+        let aside = data.join(ASIDE_DIR).join("10000");
+        std::fs::create_dir_all(&aside).expect("aside dir");
+        move_chain_db(data, &aside).expect("initial move");
+        write_journal(
+            data,
+            &Journal {
+                aside: aside.display().to_string(),
+                phase: Phase::Moving,
+                expected: None,
+            },
+        )
+        .expect("moving journal");
+        let aside_identity_before = std::fs::read(aside.join("IDENTITY")).expect("aside IDENTITY");
+
+        // An unguarded CLI open creates a fresh RocksDB in `data` (new IDENTITY/CURRENT/MANIFEST).
+        {
+            let _fresh = StorageManager::new(data, PruningConfig::default()).expect("fresh db");
+        }
+        assert!(data.join("IDENTITY").exists());
+
+        // Next boot resumes `Phase::Moving`: it MUST bail instead of renaming over `aside`.
+        let err = apply_pending_at(data, policy(), 10_000)
+            .expect_err("must refuse to overwrite existing aside entries");
+        assert!(
+            err.to_string().contains("overwrite"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(aside.join("IDENTITY")).expect("aside IDENTITY after"),
+            aside_identity_before,
+            "PROBE: aside overwritten"
+        );
+        // The aside DB still holds the validator's signed-vote record intact.
+        let aside_db = StorageManager::new(&aside, PruningConfig::default()).expect("aside opens");
+        assert_eq!(votes_in(&aside_db), vec![2, 93_050, 95_350]);
+    }
+
+    /// Issue #491: `refuse_if_pending` rejects both a pending request and an
+    /// interrupted journal with a message instructing the operator to restart
+    /// the node first, and every storage-opening CLI subcommand and state bin
+    /// checks it before opening RocksDB.
+    #[test]
+    fn refuse_if_pending_and_subcommand_guards() {
+        let dir = TempDir::new().expect("tempdir");
+        let data = dir.path();
+        assert!(!has_pending(data));
+        refuse_if_pending(data, "consensus").expect("clean dir allowed");
+
+        std::fs::write(data.join(REQUEST_FILE), b"{}").expect("request");
+        assert!(has_pending(data));
+        let err = refuse_if_pending(data, "consensus").expect_err("request refused");
+        assert!(
+            err.to_string().contains("restart the node"),
+            "missing restart guidance: {err}"
+        );
+        std::fs::remove_file(data.join(REQUEST_FILE)).expect("rm request");
+
+        std::fs::write(data.join(JOURNAL_FILE), b"{}").expect("journal");
+        assert!(has_pending(data));
+        let err = refuse_if_pending(data, "rollback").expect_err("journal refused");
+        assert!(
+            err.to_string().contains("restart the node"),
+            "missing restart guidance: {err}"
+        );
+
+        let main = include_str!("main.rs");
+        for (arm, guard, open) in [
+            (
+                "Some(Commands::Consensus { json }) =>",
+                "cold_resync::refuse_if_pending(&c.storage.data_dir, \"consensus\")?",
+                "StorageManager::new(&c.storage.data_dir",
+            ),
+            (
+                "Some(Commands::ClearDisqualified) =>",
+                "cold_resync::refuse_if_pending(&data_dir, \"clear-disqualified\")?",
+                "StorageManager::with_config(",
+            ),
+            (
+                "Some(Commands::Rollback {",
+                "cold_resync::refuse_if_pending(&data_dir, \"rollback\")?",
+                "StorageManager::with_config(",
+            ),
+        ] {
+            let start = main
+                .find(arm)
+                .unwrap_or_else(|| panic!("arm {arm} present"));
+            let slice = &main[start..];
+            let g_pos = slice
+                .find(guard)
+                .unwrap_or_else(|| panic!("guard {guard} present in {arm}"));
+            let o_pos = slice
+                .find(open)
+                .unwrap_or_else(|| panic!("open {open} present in {arm}"));
+            assert!(g_pos < o_pos, "{arm} must guard before opening storage");
+        }
+
+        for (name, src) in [
+            ("state_digest.rs", include_str!("bin/state_digest.rs")),
+            ("state_dump.rs", include_str!("bin/state_dump.rs")),
+        ] {
+            let g_pos = src
+                .find("refuse_if_cold_resync_pending(")
+                .unwrap_or_else(|| panic!("{name} must check pending cold resync"));
+            let o_pos = src
+                .find("StorageManager::new(&dir")
+                .unwrap_or_else(|| panic!("{name} opens StorageManager"));
+            assert!(g_pos < o_pos, "{name} must guard before opening storage");
+            assert!(src.contains(REQUEST_FILE), "{name} checks REQUEST_FILE");
+            assert!(src.contains(JOURNAL_FILE), "{name} checks JOURNAL_FILE");
+        }
     }
 }

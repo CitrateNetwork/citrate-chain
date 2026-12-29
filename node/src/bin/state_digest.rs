@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("chain id {raw}: {e}"))?,
         None => 40204,
     };
+    refuse_if_cold_resync_pending(std::path::Path::new(&dir))?;
     let storage = StorageManager::new(&dir, PruningConfig::default())?;
     // The storage-root rule is keyed by this data directory's block 0.
     let genesis: Option<[u8; 32]> = storage
@@ -109,5 +110,21 @@ fn main() -> anyhow::Result<()> {
     }
     let root = state_db.calculate_state_root();
     println!("ROOT={}", hex::encode(root.as_bytes()));
+    Ok(())
+}
+
+/// Refuse to open a data dir while a cold resync request or journal is present
+/// (issue #491): RocksDB creates a missing DB on open, which could collide with
+/// the aside copy on the next node boot.
+fn refuse_if_cold_resync_pending(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    for marker in ["cold-resync.journal.json", "cold-resync.request.json"] {
+        if data_dir.join(marker).exists() {
+            anyhow::bail!(
+                "refusing to run `state-digest` on {}: cold resync file ({marker}) is present; \
+                 restart the node first so it can finish the cold resync",
+                data_dir.display()
+            );
+        }
+    }
     Ok(())
 }

@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
     let dir = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("usage: state-dump <data-dir>"))?;
+    refuse_if_cold_resync_pending(std::path::Path::new(&dir))?;
     let storage = StorageManager::new(&dir, PruningConfig::default())?;
     let state_db = StateDB::new();
 
@@ -90,5 +91,21 @@ fn main() -> anyhow::Result<()> {
         "accounts": by_addr.into_values().map(Value::Object).collect::<Vec<_>>(),
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Refuse to open a data dir while a cold resync request or journal is present
+/// (issue #491): RocksDB creates a missing DB on open, which could collide with
+/// the aside copy on the next node boot.
+fn refuse_if_cold_resync_pending(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    for marker in ["cold-resync.journal.json", "cold-resync.request.json"] {
+        if data_dir.join(marker).exists() {
+            anyhow::bail!(
+                "refusing to run `state-dump` on {}: cold resync file ({marker}) is present; \
+                 restart the node first so it can finish the cold resync",
+                data_dir.display()
+            );
+        }
+    }
     Ok(())
 }

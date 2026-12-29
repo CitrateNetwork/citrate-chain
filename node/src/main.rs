@@ -771,6 +771,9 @@ async fn node_main() -> Result<()> {
             let profile = file_cfg
                 .as_ref()
                 .and_then(|c| c.chain.genesis_profile.clone());
+            if let Some(c) = file_cfg.as_ref() {
+                cold_resync::refuse_if_pending(&c.storage.data_dir, "consensus")?;
+            }
             let from_data_dir: Option<[u8; 32]> = file_cfg.as_ref().and_then(|c| {
                 StorageManager::new(&c.storage.data_dir, PruningConfig::default())
                     .ok()
@@ -950,6 +953,7 @@ async fn node_main() -> Result<()> {
                     NodeConfig::from_file(&path)?.storage.data_dir
                 }
             };
+            cold_resync::refuse_if_pending(&data_dir, "clear-disqualified")?;
             // Opening the data directory fails while the node runs (RocksDB LOCK).
             let storage = StorageManager::with_config(
                 &data_dir,
@@ -984,6 +988,7 @@ async fn node_main() -> Result<()> {
                     NodeConfig::from_file(&path)?.storage.data_dir
                 }
             };
+            cold_resync::refuse_if_pending(&data_dir, "rollback")?;
             // Opening the data directory fails while the node runs (RocksDB LOCK).
             let storage = StorageManager::with_config(
                 &data_dir,
