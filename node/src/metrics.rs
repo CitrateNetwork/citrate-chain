@@ -448,9 +448,12 @@ pub fn record_tx_included() {
     counter!(METRIC_TX_INCLUDED_TOTAL, 1);
 }
 
-/// Record block height
+/// Record block height (issue #657: publishes to both the `metrics` facade and the
+/// scraped `citrate_api::metrics_server` Prometheus registry so `BlockStall` and
+/// `FinalityLag` alerts observe live height updates).
 pub fn record_block_height(height: u64) {
     gauge!(METRIC_BLOCK_HEIGHT, height as f64);
+    citrate_api::metrics_server::update_block_height(height);
 }
 
 /// Record block production
@@ -639,6 +642,18 @@ mod tests {
         record_mempool_size(10, 1000);
         record_inbound_drops(&[("NewBlock", 2), ("GetBlocks", 7)]);
         record_serve_drops(&[("GetHeaders", 3)]);
+    }
+
+    /// Issue #657: `record_block_height` must publish `citrate_block_height` onto the
+    /// scraped `citrate_api::metrics_server` registry so `BlockStall` can fire.
+    #[test]
+    fn record_block_height_populates_scraped_metrics_server_exporter() {
+        record_block_height(42_123);
+        assert_eq!(
+            citrate_api::metrics_server::block_height(),
+            42_123.0,
+            "scraped metrics server citrate_block_height must reflect recorded height"
+        );
     }
 
     /// PIL-13 WP-13.5: the RSS sampler reads a real, plausible value from the
