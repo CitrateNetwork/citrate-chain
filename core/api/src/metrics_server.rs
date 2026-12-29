@@ -3,7 +3,8 @@
 use axum::{body::Body, http::StatusCode, response::Response, routing::get, Router};
 use once_cell::sync::Lazy;
 use prometheus::{
-    register_counter_vec, register_gauge_vec, register_histogram_vec, Encoder, TextEncoder,
+    register_counter_vec, register_gauge, register_gauge_vec, register_histogram_vec, Encoder,
+    TextEncoder,
 };
 use std::net::SocketAddr;
 use tracing::info;
@@ -474,4 +475,53 @@ pub fn update_equivocations_recorded(count: usize) {
 /// Read side of `citrate_equivocations_recorded`.
 pub fn equivocations_recorded() -> f64 {
     EQUIVOCATIONS_RECORDED.with_label_values(&[]).get()
+}
+
+/// Process resident set size in bytes on the scraped `/metrics` exporter
+/// (issue #656 / B20 producer memory policy). Matches the standard Prometheus
+/// series name read by `ProducerMemoryHigh`, `ProducerMemoryNearCap`,
+/// `ProducerMemoryAtCap`, and `ProducerMemoryMetricMissing` in
+/// `node/monitoring/alerts/citrate-alerts.yml`.
+pub static PROCESS_RESIDENT_MEMORY_BYTES: Lazy<prometheus::Gauge> = Lazy::new(|| {
+    crate::metrics::must(
+        register_gauge!(
+            "process_resident_memory_bytes",
+            "Process resident set size in bytes"
+        ),
+        "Failed to register process_resident_memory_bytes metric",
+    )
+});
+
+/// Publish the sampled process RSS in bytes onto the scraped Prometheus registry.
+pub fn update_process_resident_memory_bytes(bytes: u64) {
+    PROCESS_RESIDENT_MEMORY_BYTES.set(bytes as f64);
+}
+
+/// Read side of `process_resident_memory_bytes`.
+pub fn process_resident_memory_bytes() -> f64 {
+    PROCESS_RESIDENT_MEMORY_BYTES.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_endpoint_serves_process_resident_memory_bytes() {
+        let sample: u64 = 1_234_567_890;
+        update_process_resident_memory_bytes(sample);
+        assert_eq!(process_resident_memory_bytes(), sample as f64);
+
+        let resp = metrics_handler().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 prometheus text");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("process_resident_memory_bytes ")),
+            "expected process_resident_memory_bytes series in /metrics output:\n{text}"
+        );
+    }
 }

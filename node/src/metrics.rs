@@ -378,11 +378,14 @@ pub fn process_rss_bytes() -> Option<u64> {
     }
 }
 
-/// Sample + export the process RSS gauge (PIL-13 WP-13.5). Returns the
-/// sampled value so callers/tests can assert on it.
+/// Sample + export the process RSS gauge (PIL-13 WP-13.5, issue #656). Returns the
+/// sampled value so callers/tests can assert on it. Publishes to both the `metrics`
+/// facade (port 9090) and the scraped `citrate_api::metrics_server` Prometheus
+/// registry (port 9100) so B20 producer memory alerts see live RSS samples.
 pub fn record_process_rss() -> Option<u64> {
     let rss = process_rss_bytes()?;
     gauge!(METRIC_PROCESS_RSS, rss as f64);
+    citrate_api::metrics_server::update_process_resident_memory_bytes(rss);
     Some(rss)
 }
 
@@ -655,5 +658,18 @@ mod tests {
         );
         // And the gauge path does not panic without an installed recorder.
         let _ = record_process_rss();
+    }
+
+    /// Issue #656: `record_process_rss()` must publish `process_resident_memory_bytes`
+    /// onto the scraped `citrate_api::metrics_server` registry (port 9100), not only
+    /// the `metrics` crate recorder (port 9090), so B20 memory alerts can fire.
+    #[test]
+    fn record_process_rss_populates_scraped_metrics_server_exporter() {
+        let sampled = record_process_rss().expect("RSS readable on this platform");
+        assert_eq!(
+            citrate_api::metrics_server::process_resident_memory_bytes(),
+            sampled as f64,
+            "scraped metrics server gauge must reflect sampled RSS"
+        );
     }
 }
