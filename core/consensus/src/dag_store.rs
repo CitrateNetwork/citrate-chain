@@ -9,6 +9,9 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+/// A fallible, object-safe row visitor. Borrows expire before advancing the scan.
+pub type KvVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), String> + 'a;
+
 /// WP-S.1: Key-value store trait for DAG persistence.
 /// Implemented by RocksDB in the node crate; DagStore uses this for write-through persistence.
 ///
@@ -32,6 +35,15 @@ pub trait KvStore: Send + Sync {
     /// Iterate all key-value pairs in a column family.
     #[allow(clippy::type_complexity)]
     fn kv_iter_cf(&self, cf: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String>;
+
+    /// Stop on the first read or visitor failure. Disk-backed stores must
+    /// override this compatibility adapter to avoid collecting entire columns.
+    fn kv_visit_cf(&self, cf: &str, visit: &mut KvVisitor<'_>) -> Result<(), String> {
+        for (key, value) in self.kv_iter_cf(cf)? {
+            visit(&key, &value)?;
+        }
+        Ok(())
+    }
 
     /// Apply a sequence of operations as a single atomic write.
     ///
@@ -705,18 +717,17 @@ impl DagStore {
         }
         let mut ops: Vec<KvOp> = Vec::new();
         let mut removed = 0usize;
-        for (key, _) in kv
-            .kv_iter_cf(cf::DAG_BLOCKS)
-            .map_err(|e| err("blocks", e))?
-        {
-            if key.len() == 32 && doomed.contains(&Hash::from_bytes(&key)) {
+        kv.kv_visit_cf(cf::DAG_BLOCKS, &mut |key, _| {
+            if key.len() == 32 && doomed.contains(&Hash::from_bytes(key)) {
                 removed = removed.saturating_add(1);
                 ops.push(KvOp::Delete {
                     cf: cf::DAG_BLOCKS.to_string(),
-                    key: key.clone(),
+                    key: key.to_vec(),
                 });
             }
-        }
+            Ok(())
+        })
+        .map_err(|e| err("blocks", e))?;
         for h in doomed {
             ops.push(KvOp::Delete {
                 cf: cf::DAG_TIPS.to_string(),
@@ -727,50 +738,47 @@ impl DagStore {
                 key: h.as_bytes().to_vec(),
             });
         }
-        for (key, value) in kv
-            .kv_iter_cf(cf::DAG_CHILDREN)
-            .map_err(|e| err("children", e))?
-        {
-            if key.len() == 32 && doomed.contains(&Hash::from_bytes(&key)) {
+        kv.kv_visit_cf(cf::DAG_CHILDREN, &mut |key, value| {
+            if key.len() == 32 && doomed.contains(&Hash::from_bytes(key)) {
                 ops.push(KvOp::Delete {
                     cf: cf::DAG_CHILDREN.to_string(),
-                    key,
+                    key: key.to_vec(),
                 });
-                continue;
+                return Ok(());
             }
-            let Ok((parent, list)) = bincode::deserialize::<(Hash, Vec<Hash>)>(&value) else {
-                continue;
+            let Ok((parent, list)) = bincode::deserialize::<(Hash, Vec<Hash>)>(value) else {
+                return Ok(());
             };
             if list.iter().any(|c| doomed.contains(c)) {
                 let kept: Vec<Hash> = list.into_iter().filter(|c| !doomed.contains(c)).collect();
                 push_children_op(&mut ops, &parent, &kept);
             }
-        }
-        for (key, value) in kv
-            .kv_iter_cf(cf::DAG_HEIGHT_INDEX)
-            .map_err(|e| err("height index", e))?
-        {
-            let Ok(list) = bincode::deserialize::<Vec<Hash>>(&value) else {
-                continue;
+            Ok(())
+        })
+        .map_err(|e| err("children", e))?;
+        kv.kv_visit_cf(cf::DAG_HEIGHT_INDEX, &mut |key, value| {
+            let Ok(list) = bincode::deserialize::<Vec<Hash>>(value) else {
+                return Ok(());
             };
             if list.iter().any(|c| doomed.contains(c)) {
                 let kept: Vec<Hash> = list.into_iter().filter(|c| !doomed.contains(c)).collect();
                 if kept.is_empty() {
                     ops.push(KvOp::Delete {
                         cf: cf::DAG_HEIGHT_INDEX.to_string(),
-                        key,
+                        key: key.to_vec(),
                     });
                 } else {
-                    let bytes = bincode::serialize(&kept)
-                        .map_err(|e| err("height index", e.to_string()))?;
+                    let bytes = bincode::serialize(&kept).map_err(|e| e.to_string())?;
                     ops.push(KvOp::Put {
                         cf: cf::DAG_HEIGHT_INDEX.to_string(),
-                        key,
+                        key: key.to_vec(),
                         value: bytes,
                     });
                 }
             }
-        }
+            Ok(())
+        })
+        .map_err(|e| err("height index", e))?;
         kv.kv_write_batch(&ops).map_err(|e| err("purge batch", e))?;
         Ok(removed)
     }
@@ -782,18 +790,20 @@ impl DagStore {
             None => return Ok(()),
         };
 
-        // Load blocks
-        let block_entries = kv
-            .kv_iter_cf(cf::DAG_BLOCKS)
-            .map_err(|e| DagStoreError::StorageError(format!("load blocks: {}", e)))?;
-
+        // Decode directly from each borrowed row. Keep the reconstructed
+        // indexes local until all reads have succeeded. In particular, never
+        // hold a second, serialized copy of the full block history.
+        let err = |what: &str, e: String| DagStoreError::StorageError(format!("load {what}: {e}"));
         let mut blocks = HashMap::new();
         let mut blocks_by_height: HashMap<u64, Vec<Hash>> = HashMap::new();
         let mut loaded_stripped: HashSet<Hash> = HashSet::new();
-        for (_key, value) in &block_entries {
-            let block: Block = bincode::deserialize(value)
-                .map_err(|e| DagStoreError::StorageError(format!("deserialize block: {}", e)))?;
+        kv.kv_visit_cf(cf::DAG_BLOCKS, &mut |key, value| {
+            let block: Block =
+                bincode::deserialize(value).map_err(|e| format!("deserialize block: {e}"))?;
             let hash = block.hash();
+            if key != hash.as_bytes() {
+                return Err("block key does not match stored hash".into());
+            }
             blocks_by_height
                 .entry(block.header.height)
                 .or_default()
@@ -805,45 +815,60 @@ impl DagStore {
             strip_body(&mut block);
             loaded_stripped.insert(hash);
             blocks.insert(hash, block);
-        }
+            Ok(())
+        })
+        .map_err(|e| err("blocks", e))?;
 
         // Load children
-        let child_entries = kv
-            .kv_iter_cf(cf::DAG_CHILDREN)
-            .map_err(|e| DagStoreError::StorageError(format!("load children: {}", e)))?;
         let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
-        for (_key, value) in &child_entries {
-            let (parent, child_list): (Hash, Vec<Hash>) = bincode::deserialize(value)
-                .map_err(|e| DagStoreError::StorageError(format!("deserialize children: {}", e)))?;
+        kv.kv_visit_cf(cf::DAG_CHILDREN, &mut |key, value| {
+            let (parent, child_list): (Hash, Vec<Hash>) =
+                bincode::deserialize(value).map_err(|e| format!("deserialize children: {e}"))?;
+            if key != parent.as_bytes() {
+                return Err("children key does not match stored parent".into());
+            }
             children.insert(parent, child_list);
-        }
+            Ok(())
+        })
+        .map_err(|e| err("children", e))?;
 
-        // Load tips
-        let tip_entries = kv
-            .kv_iter_cf(cf::DAG_TIPS)
-            .map_err(|e| DagStoreError::StorageError(format!("load tips: {}", e)))?;
+        // Tips are advisory and reconciled against parentage below (PIL-42).
         let mut tips = HashSet::new();
-        for (key, _value) in &tip_entries {
+        kv.kv_visit_cf(cf::DAG_TIPS, &mut |key, _| {
             if key.len() == 32 {
                 tips.insert(Hash::from_bytes(key));
             }
-        }
+            Ok(())
+        })
+        .map_err(|e| err("tips", e))?;
 
         // Load finalized
-        let finalized_entries = kv
-            .kv_iter_cf(cf::DAG_FINALIZED)
-            .map_err(|e| DagStoreError::StorageError(format!("load finalized: {}", e)))?;
         let mut finalized = HashSet::new();
-        for (key, _value) in &finalized_entries {
-            if key.len() == 32 {
-                finalized.insert(Hash::from_bytes(key));
+        kv.kv_visit_cf(cf::DAG_FINALIZED, &mut |key, _| {
+            if key.len() != 32 {
+                return Err(format!(
+                    "finalized key has {} bytes, expected 32",
+                    key.len()
+                ));
             }
-        }
+            finalized.insert(Hash::from_bytes(key));
+            Ok(())
+        })
+        .map_err(|e| err("finalized", e))?;
 
-        // Load pruning point
-        let pruning_point = match kv.kv_get(cf::DAG_METADATA, b"pruning_point") {
-            Ok(Some(bytes)) if bytes.len() == 32 => Hash::from_bytes(&bytes),
-            _ => Hash::default(),
+        // Only a genuinely absent pruning point represents a fresh store.
+        let pruning_point = match kv
+            .kv_get(cf::DAG_METADATA, b"pruning_point")
+            .map_err(|e| err("pruning point", e))?
+        {
+            Some(bytes) if bytes.len() == 32 => Hash::from_bytes(&bytes),
+            Some(bytes) => {
+                return Err(err(
+                    "pruning point",
+                    format!("{} bytes, expected 32", bytes.len()),
+                ))
+            }
+            None => Hash::default(),
         };
 
         // r1007 G9: the slot origin, from the metadata, or from a stored
@@ -876,10 +901,6 @@ impl DagStore {
                 )))
             }
         };
-        if let Some(o) = origin {
-            let _ = self.slot_origin.set(o);
-        }
-
         // r1007 G10: the slot index over the stored blocks, and the recorded
         // equivocation evidence.
         let mut slot_index: BTreeMap<u64, Vec<(PublicKey, Hash)>> = BTreeMap::new();
@@ -897,18 +918,16 @@ impl DagStore {
             }
         }
         let mut equivocations = BTreeMap::new();
-        for (key, value) in kv
-            .kv_iter_cf(cf::DAG_METADATA)
-            .map_err(|e| DagStoreError::StorageError(format!("load metadata: {e}")))?
-        {
+        kv.kv_visit_cf(cf::DAG_METADATA, &mut |key, value| {
             if !key.starts_with(slots::EQUIVOCATION_KEY_PREFIX) {
-                continue;
+                return Ok(());
             }
-            let ev: EquivocationEvidence = bincode::deserialize(&value).map_err(|e| {
-                DagStoreError::StorageError(format!("decode equivocation evidence: {e}"))
-            })?;
+            let ev: EquivocationEvidence = bincode::deserialize(value)
+                .map_err(|e| format!("decode equivocation evidence: {e}"))?;
             equivocations.insert((ev.proposer.0, ev.slot), ev);
-        }
+            Ok(())
+        })
+        .map_err(|e| err("metadata", e))?;
 
         // PIL-42: Reconstruct the tip set from authoritative block-header
         // parentage rather than trusting the persisted `dag_tips` CF, and drop
@@ -964,6 +983,9 @@ impl DagStore {
         }
 
         // Populate in-memory state
+        if let Some(o) = origin {
+            let _ = self.slot_origin.set(o);
+        }
         // These try_write() calls are made during construction (before the DagStore is shared),
         // so the locks should never be contended. We use map_err to surface any poisoning as a
         // DagStoreError instead of panicking.
@@ -2254,6 +2276,181 @@ mod tests {
                 .get(cf)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default())
+        }
+    }
+
+    /// Refuse every collecting read, including reads of empty columns. An
+    /// injected failure occurs after the first row has reached the visitor.
+    struct StreamOnly {
+        db: Arc<MemKvStore>,
+        fail: Option<&'static str>,
+    }
+
+    impl KvStore for StreamOnly {
+        fn kv_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if self.fail == Some("pruning point")
+                && cf == cf::DAG_METADATA
+                && key == b"pruning_point"
+            {
+                return Err("injected read failure".into());
+            }
+            self.db.kv_get(cf, key)
+        }
+
+        fn kv_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<(), String> {
+            self.db.kv_put(cf, key, value)
+        }
+
+        fn kv_delete(&self, cf: &str, key: &[u8]) -> Result<(), String> {
+            self.db.kv_delete(cf, key)
+        }
+
+        fn kv_exists(&self, cf: &str, key: &[u8]) -> Result<bool, String> {
+            self.db.kv_exists(cf, key)
+        }
+
+        fn kv_iter_cf(&self, cf: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Err(format!("collected {cf}"))
+        }
+
+        fn kv_visit_cf(&self, cf: &str, visit: &mut KvVisitor<'_>) -> Result<(), String> {
+            let data = self.db.data.lock().expect("test store");
+            if let Some(rows) = data.get(cf) {
+                for (key, value) in rows {
+                    visit(key, value)?;
+                    if self.fail == Some(cf) {
+                        return Err("injected read failure".into());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn streaming_restore_preserves_forks(parents in proptest::collection::vec(0usize..32, 1..32)) {
+            let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let db = Arc::new(MemKvStore::new());
+                let store = DagStore::persistent_with_strict_vrf(db.clone(), false).expect("create");
+                let root = create_test_block([0xff; 32], 0, Hash::default());
+                let mut history = vec![(root.hash(), 0u64)];
+                store.store_block(root).await.expect("genesis");
+                for parent_index in parents {
+                    let (parent, height) = history[parent_index % history.len()];
+                    let block = create_test_block([history.len() as u8; 32], height + 1, parent);
+                    history.push((block.hash(), height + 1));
+                    store.store_block(block).await.expect("child");
+                }
+                let first = history[1].0;
+                store.finalize_block(&first).await.expect("finalize");
+                store.update_pruning_point(first).await.expect("pruning point");
+                let restored = DagStore::persistent(Arc::new(StreamOnly { db, fail: None })).expect("restore");
+                assert_eq!(restored.get_stats().await.total_blocks, history.len());
+                assert_eq!(restored.resident_body_count(), 0);
+                assert!(restored.is_finalized(&first).await);
+                assert_eq!(restored.get_pruning_point().await, first);
+                let hashes = |tips: Vec<Tip>| tips.into_iter().map(|t| t.hash).collect::<HashSet<_>>();
+                assert_eq!(hashes(restored.get_tips().await), hashes(store.get_tips().await));
+                for (hash, height) in history {
+                    assert_eq!(restored.get_header(&hash).await.expect("header").height, height);
+                    assert_eq!(restored.get_children(&hash).await, store.get_children(&hash).await);
+                    assert_eq!(restored.get_block(&hash).await.expect("body").hash(), hash);
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_restore_and_purge_abort_on_partial_reads() {
+        let db = Arc::new(MemKvStore::new());
+        let store = DagStore::persistent_with_strict_vrf(db.clone(), false).expect("create");
+        let first = create_test_block([1; 32], 0, Hash::default());
+        let root = first.hash();
+        let child = create_test_block([2; 32], 1, root);
+        let doomed = HashSet::from([child.hash()]);
+        store.store_block(first).await.expect("genesis");
+        store.store_block(child).await.expect("child");
+        store.finalize_block(&root).await.expect("finalize");
+        store
+            .update_pruning_point(root)
+            .await
+            .expect("pruning point");
+        drop(store);
+        for column in [
+            cf::DAG_BLOCKS,
+            cf::DAG_CHILDREN,
+            cf::DAG_TIPS,
+            cf::DAG_FINALIZED,
+            cf::DAG_METADATA,
+            "pruning point",
+        ] {
+            let kv = Arc::new(StreamOnly {
+                db: db.clone(),
+                fail: Some(column),
+            });
+            assert!(
+                matches!(DagStore::persistent(kv), Err(DagStoreError::StorageError(msg)) if msg.contains("injected read failure")),
+                "{column}"
+            );
+        }
+        let before = db.data.lock().expect("read").clone();
+        for column in [cf::DAG_BLOCKS, cf::DAG_CHILDREN, cf::DAG_HEIGHT_INDEX] {
+            let kv = StreamOnly {
+                db: db.clone(),
+                fail: Some(column),
+            };
+            assert!(
+                matches!(DagStore::purge_persisted_blocks(&kv, &doomed), Err(DagStoreError::StorageError(msg)) if msg.contains("injected read failure")),
+                "{column}"
+            );
+            assert_eq!(*db.data.lock().expect("read"), before);
+        }
+        let kv = Arc::new(StreamOnly { db, fail: None });
+        assert_eq!(
+            DagStore::purge_persisted_blocks(kv.as_ref(), &doomed).expect("purge"),
+            1
+        );
+        let store = DagStore::persistent(kv).expect("reload after purge");
+        assert_eq!(store.get_stats().await.total_blocks, 1);
+        assert!(store.get_children(&root).await.is_empty());
+    }
+
+    #[test]
+    fn streaming_restore_rejects_malformed_rows_and_wrong_keys() {
+        let block = create_test_block([1; 32], 0, Hash::default());
+        for (cf, key, value) in [
+            (cf::DAG_BLOCKS, vec![1; 32], vec![0]),
+            (
+                cf::DAG_BLOCKS,
+                vec![2; 32],
+                bincode::serialize(&block).expect("block"),
+            ),
+            (
+                cf::DAG_CHILDREN,
+                vec![2; 32],
+                bincode::serialize(&(block.hash(), Vec::<Hash>::new())).expect("children"),
+            ),
+            (cf::DAG_FINALIZED, vec![1; 31], vec![1]),
+            (cf::DAG_METADATA, b"pruning_point".to_vec(), vec![1; 31]),
+            (
+                cf::DAG_METADATA,
+                slots::EQUIVOCATION_KEY_PREFIX.to_vec(),
+                vec![0],
+            ),
+        ] {
+            let db = Arc::new(MemKvStore::new());
+            db.kv_put(cf, &key, &value).expect("write bad row");
+            let kv = Arc::new(StreamOnly { db, fail: None });
+            assert!(
+                matches!(
+                    DagStore::persistent(kv),
+                    Err(DagStoreError::StorageError(_))
+                ),
+                "{cf}"
+            );
         }
     }
 

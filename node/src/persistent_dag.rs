@@ -1,6 +1,6 @@
 // WP-S.1: RocksDB KvStore implementation for persistent DAG storage.
 
-use citrate_consensus::dag_store::{KvOp, KvStore};
+use citrate_consensus::dag_store::{KvOp, KvStore, KvVisitor};
 use citrate_storage::db::RocksDB;
 use std::sync::Arc;
 
@@ -36,6 +36,12 @@ impl KvStore for RocksDbKvStore {
         self.db
             .iter_cf(cf)
             .map(|iter| iter.map(|(k, v)| (k.to_vec(), v.to_vec())).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn kv_visit_cf(&self, cf: &str, visit: &mut KvVisitor<'_>) -> Result<(), String> {
+        self.db
+            .for_each_strict_cf(cf, |k, v| visit(k, v).map_err(anyhow::Error::msg))
             .map_err(|e| e.to_string())
     }
 
@@ -121,6 +127,43 @@ mod tests {
             FinalityGadget::with_switch(mgr, Some(Arc::new(sel)), true),
             db,
         )
+    }
+
+    #[tokio::test]
+    async fn streaming_restore_reopens_encrypted_dag_and_propagates_row_errors() {
+        use citrate_consensus::dag_store::cf;
+        use citrate_storage::crypto::at_rest::EncryptionAtRestConfig;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = EncryptionAtRestConfig::with_raw_key([7; 32]);
+        let open = || {
+            let db = RocksDB::open_encrypted(dir.path(), &config).expect("open");
+            Arc::new(RocksDbKvStore::new(Arc::new(db)))
+        };
+        {
+            let store = DagStore::persistent_with_strict_vrf(open(), false).expect("empty DAG");
+            let root = BlockBuilder::new().hash(hash(1)).height(0).build_unhashed();
+            let child = BlockBuilder::new()
+                .hash(hash(2))
+                .height(1)
+                .parent(hash(1))
+                .build_unhashed();
+            store.store_block(root).await.expect("root");
+            store.store_block(child).await.expect("child");
+        }
+        let kv = open();
+        let store = DagStore::persistent(kv.clone()).expect("reopen");
+        assert_eq!(store.get_children(&hash(1)).await, vec![hash(2)]);
+        assert_eq!(
+            store.get_block(&hash(2)).await.expect("block").hash(),
+            hash(2)
+        );
+        drop(store);
+        kv.kv_put(cf::DAG_BLOCKS, hash(3).as_bytes(), b"bad")
+            .expect("invalid block");
+        assert!(
+            matches!(DagStore::persistent(kv), Err(e) if e.to_string().contains("deserialize block"))
+        );
     }
 
     /// `kv_put_durable` on the production store is a synced (fsync'd) RocksDB
