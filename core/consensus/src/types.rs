@@ -228,6 +228,13 @@ fn default_gas_limit() -> u64 {
     30_000_000 // 30M gas default
 }
 
+impl BlockHeader {
+    /// Structural only. Consensus admission must still check genesis identity.
+    pub(crate) fn is_parentless(&self) -> bool {
+        self.selected_parent_hash == Hash::default() && self.merge_parent_hashes.is_empty()
+    }
+}
+
 /// Full block structure as specified in CLAUDE.md
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -436,8 +443,7 @@ impl Block {
     /// signature check. Admission gates MUST use [`Self::is_configured_genesis`]
     /// instead, which additionally binds height and the canonical genesis hash.
     pub fn is_genesis(&self) -> bool {
-        self.header.selected_parent_hash == Hash::default()
-            && self.header.merge_parent_hashes.is_empty()
+        self.header.is_parentless()
     }
 
     /// SECREM-A001: consensus-admission genesis IDENTITY predicate.
@@ -1270,11 +1276,15 @@ pub struct Tip {
 
 impl Tip {
     pub fn new(block: &Block) -> Self {
+        Self::from_header(&block.header)
+    }
+
+    pub(crate) fn from_header(header: &BlockHeader) -> Self {
         Self {
-            hash: block.hash(),
-            blue_score: block.header.blue_score,
-            height: block.header.height,
-            timestamp: block.header.timestamp,
+            hash: header.block_hash,
+            blue_score: header.blue_score,
+            height: header.height,
+            timestamp: header.timestamp,
         }
     }
 }

@@ -1,7 +1,7 @@
 // citrate/core/consensus/src/dag_store.rs
 
 use crate::slots::{self, EquivocationEvidence};
-use crate::types::{Block, BlockHeader, Hash, PublicKey, Tip};
+use crate::types::{Block, BlockHeader, Hash, PublicKey, Signature, Tip};
 use crate::vrf::VrfProposerSelector;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -156,26 +156,48 @@ pub const DEFAULT_RESIDENT_BODY_CAP: usize = 256;
 struct BodyResidency {
     /// Blocks whose body is resident, oldest first.
     order: VecDeque<Hash>,
-    /// Blocks whose in-memory entry was stripped to its skeleton.
-    stripped: HashSet<Hash>,
 }
 
-/// Drop the parts of a block that only the body readers need. The header,
-/// roots, params and signature stay, so DAG / fork-choice code that reads the
-/// skeleton is unaffected; `hash()` is the header's stored hash.
-fn strip_body(block: &mut Block) {
-    block.transactions = Vec::new();
-    block.embedded_models = Vec::new();
-    block.required_pins = Vec::new();
-    block.learning_embedding = None;
-    block.learning_confidence = None;
+/// Keep map buckets small even during a resize. An archived entry retains
+/// exactly what the header, fork-choice and equivocation readers need. Its
+/// full block has already reached durable storage. The variant replaces a
+/// second set of every historical hash and cannot drift out of sync with it.
+enum BlockEntry {
+    Resident(Box<Block>),
+    Archived(Box<(BlockHeader, Signature)>),
+}
+
+impl BlockEntry {
+    fn archive(block: Block) -> Self {
+        Self::Archived(Box::new((block.header, block.signature)))
+    }
+
+    fn header(&self) -> &BlockHeader {
+        match self {
+            Self::Resident(block) => &block.header,
+            Self::Archived(pair) => &pair.0,
+        }
+    }
+
+    fn signature(&self) -> Signature {
+        match self {
+            Self::Resident(block) => block.signature,
+            Self::Archived(pair) => pair.1,
+        }
+    }
+
+    fn evict(&mut self) {
+        if let Self::Resident(block) = self {
+            *self = Self::Archived(Box::new((block.header.clone(), block.signature)));
+        }
+    }
 }
 
 /// DAG storage manager.
 /// WP-S.1: Optionally backed by a persistent KvStore for write-through persistence.
 pub struct DagStore {
     /// Blocks indexed by hash
-    blocks: Arc<RwLock<HashMap<Hash, Block>>>,
+    blocks: Arc<RwLock<HashMap<Hash, BlockEntry>>>,
 
     /// Blocks indexed by height
     blocks_by_height: Arc<RwLock<HashMap<u64, Vec<Hash>>>>,
@@ -498,15 +520,6 @@ impl DagStore {
         }
     }
 
-    /// Whether this block's in-memory entry is a stripped skeleton. Callers
-    /// hold the `blocks` lock so the answer matches the map.
-    fn is_stripped(&self, hash: &Hash) -> bool {
-        match self.residency.lock() {
-            Ok(r) => r.stripped.contains(hash),
-            Err(p) => p.into_inner().stripped.contains(hash),
-        }
-    }
-
     /// Reload a stripped block's full body from the backend. Fails closed: a
     /// missing or undecodable entry, or one whose hash does not match, is an
     /// error, never a block with a silently empty body.
@@ -533,11 +546,10 @@ impl DagStore {
 
     /// The full block for an entry of the in-memory map: the resident clone,
     /// or the backend copy when the entry is a skeleton.
-    fn full_block(&self, hash: &Hash, entry: &Block) -> Result<Block, DagStoreError> {
-        if self.is_stripped(hash) {
-            self.load_full_block(hash)
-        } else {
-            Ok(entry.clone())
+    fn full_block(&self, hash: &Hash, entry: &BlockEntry) -> Result<Block, DagStoreError> {
+        match entry {
+            BlockEntry::Resident(block) => Ok((**block).clone()),
+            BlockEntry::Archived(_) => self.load_full_block(hash),
         }
     }
 
@@ -636,7 +648,9 @@ impl DagStore {
             .map(|(slot, entries)| {
                 let merges = entries
                     .iter()
-                    .filter_map(|(_, h)| blocks.get(h).map(|b| b.header.merge_parent_hashes.len()))
+                    .filter_map(|(_, h)| {
+                        blocks.get(h).map(|b| b.header().merge_parent_hashes.len())
+                    })
                     .collect();
                 (*slot, merges)
             })
@@ -746,9 +760,11 @@ impl DagStore {
                 });
                 return Ok(());
             }
-            let Ok((parent, list)) = bincode::deserialize::<(Hash, Vec<Hash>)>(value) else {
-                return Ok(());
-            };
+            let (parent, list): (Hash, Vec<Hash>) =
+                bincode::deserialize(value).map_err(|e| format!("deserialize children: {e}"))?;
+            if key != parent.as_bytes() {
+                return Err("children key does not match stored parent".into());
+            }
             if list.iter().any(|c| doomed.contains(c)) {
                 let kept: Vec<Hash> = list.into_iter().filter(|c| !doomed.contains(c)).collect();
                 push_children_op(&mut ops, &parent, &kept);
@@ -757,9 +773,11 @@ impl DagStore {
         })
         .map_err(|e| err("children", e))?;
         kv.kv_visit_cf(cf::DAG_HEIGHT_INDEX, &mut |key, value| {
-            let Ok(list) = bincode::deserialize::<Vec<Hash>>(value) else {
-                return Ok(());
-            };
+            if key.len() != 8 {
+                return Err("height index key must be eight bytes".into());
+            }
+            let list: Vec<Hash> = bincode::deserialize(value)
+                .map_err(|e| format!("deserialize height index: {e}"))?;
             if list.iter().any(|c| doomed.contains(c)) {
                 let kept: Vec<Hash> = list.into_iter().filter(|c| !doomed.contains(c)).collect();
                 if kept.is_empty() {
@@ -796,7 +814,6 @@ impl DagStore {
         let err = |what: &str, e: String| DagStoreError::StorageError(format!("load {what}: {e}"));
         let mut blocks = HashMap::new();
         let mut blocks_by_height: HashMap<u64, Vec<Hash>> = HashMap::new();
-        let mut loaded_stripped: HashSet<Hash> = HashSet::new();
         kv.kv_visit_cf(cf::DAG_BLOCKS, &mut |key, value| {
             let block: Block =
                 bincode::deserialize(value).map_err(|e| format!("deserialize block: {e}"))?;
@@ -808,13 +825,7 @@ impl DagStore {
                 .entry(block.header.height)
                 .or_default()
                 .push(hash);
-            // Bodies are on disk; keep the skeleton only. `get_block` reloads a
-            // body on demand, so a restart no longer pulls every transaction of
-            // the stored history into memory.
-            let mut block = block;
-            strip_body(&mut block);
-            loaded_stripped.insert(hash);
-            blocks.insert(hash, block);
+            blocks.insert(hash, BlockEntry::archive(block));
             Ok(())
         })
         .map_err(|e| err("blocks", e))?;
@@ -887,8 +898,8 @@ impl DagStore {
             Ok(None) => {
                 let roots: Vec<u64> = blocks
                     .values()
-                    .filter(|b| b.header.height == 0 && b.is_genesis())
-                    .map(|b| b.header.timestamp)
+                    .filter(|b| b.header().height == 0 && b.header().is_parentless())
+                    .map(|b| b.header().timestamp)
                     .collect();
                 match roots.as_slice() {
                     [only] => Some(*only),
@@ -906,14 +917,14 @@ impl DagStore {
         let mut slot_index: BTreeMap<u64, Vec<(PublicKey, Hash)>> = BTreeMap::new();
         if let Some(o) = origin {
             for (hash, block) in &blocks {
-                if block.header.height == 0 && block.is_genesis() {
+                if block.header().height == 0 && block.header().is_parentless() {
                     continue;
                 }
-                if let Some(slot) = slots::slot_of(block.header.timestamp, o) {
+                if let Some(slot) = slots::slot_of(block.header().timestamp, o) {
                     slot_index
                         .entry(slot)
                         .or_default()
-                        .push((block.header.proposer_pubkey, *hash));
+                        .push((block.header().proposer_pubkey, *hash));
                 }
             }
         }
@@ -953,11 +964,11 @@ impl DagStore {
         // is authoritative and self-heals a corrupted `dag_tips` CF on load.
         let mut non_tip_parents: HashSet<Hash> = HashSet::new();
         for block in blocks.values() {
-            let sp = block.selected_parent();
+            let sp = block.header().selected_parent_hash;
             if sp != Hash::default() {
                 non_tip_parents.insert(sp);
             }
-            for merge_parent in &block.header.merge_parent_hashes {
+            for merge_parent in &block.header().merge_parent_hashes {
                 if *merge_parent != Hash::default() {
                     non_tip_parents.insert(*merge_parent);
                 }
@@ -967,7 +978,7 @@ impl DagStore {
         let mut derived_tips: HashSet<Hash> = HashSet::new();
         for (hash, block) in &blocks {
             let has_children = non_tip_parents.contains(hash);
-            let is_root_genesis = block.header.height == 0 && !only_block;
+            let is_root_genesis = block.header().height == 0 && !only_block;
             if !has_children && !is_root_genesis {
                 derived_tips.insert(*hash);
             }
@@ -1015,10 +1026,7 @@ impl DagStore {
         })? = equivocations;
         *self.residency.lock().map_err(|_| {
             DagStoreError::StorageError("residency lock poisoned during load".into())
-        })? = BodyResidency {
-            order: VecDeque::new(),
-            stripped: loaded_stripped,
-        };
+        })? = BodyResidency::default();
 
         let stats = self.get_stats_sync();
         info!(
@@ -1319,7 +1327,7 @@ impl DagStore {
             )
         })?;
 
-        let prev_vrf_output = parent.header.vrf_reveal.output;
+        let prev_vrf_output = parent.header().vrf_reveal.output;
 
         // FWA-C1-01: prefer the node's live, stake-populated selector when
         // wired, so leader-election eligibility is enforced against the
@@ -1492,8 +1500,8 @@ impl DagStore {
                         evidence = Some(EquivocationEvidence {
                             proposer,
                             slot,
-                            first: fb.header.clone(),
-                            first_signature: fb.signature,
+                            first: fb.header().clone(),
+                            first_signature: fb.signature(),
                             second: block.header.clone(),
                             second_signature: block.signature,
                         });
@@ -1715,7 +1723,7 @@ impl DagStore {
         let stored_height = block.header.height;
         {
             let mut blocks = self.blocks.write().await;
-            blocks.insert(hash, block);
+            blocks.insert(hash, BlockEntry::Resident(Box::new(block)));
             // Bound resident bodies: once more than `resident_body_cap` blocks
             // hold a body, strip the oldest down to its skeleton. Only a body
             // that reached the backend is ever stripped (it must be reloadable).
@@ -1730,8 +1738,7 @@ impl DagStore {
                         break;
                     };
                     if let Some(entry) = blocks.get_mut(&old) {
-                        strip_body(entry);
-                        res.stripped.insert(old);
+                        entry.evict();
                     }
                 }
             }
@@ -1761,7 +1768,7 @@ impl DagStore {
             .read()
             .await
             .get(hash)
-            .map(|b| b.header.clone())
+            .map(|b| b.header().clone())
             .ok_or(DagStoreError::BlockNotFound(*hash))
     }
 
@@ -1811,7 +1818,11 @@ impl DagStore {
         let blocks = self.blocks.read().await;
 
         tips.iter()
-            .filter_map(|hash| blocks.get(hash).map(Tip::new))
+            .filter_map(|hash| {
+                blocks
+                    .get(hash)
+                    .map(|entry| Tip::from_header(entry.header()))
+            })
             .collect()
     }
 
@@ -1883,7 +1894,7 @@ impl DagStore {
             if let Some(hashes) = blocks_by_height.remove(&height) {
                 for hash in hashes {
                     if let Some(removed) = blocks.remove(&hash) {
-                        if let Some(slot) = self.slot_of(removed.header.timestamp) {
+                        if let Some(slot) = self.slot_of(removed.header().timestamp) {
                             unindexed.push((slot, hash));
                         }
                         self.forget_residency(&hash);
@@ -1949,7 +1960,6 @@ impl DagStore {
             Ok(r) => r,
             Err(p) => p.into_inner(),
         };
-        res.stripped.remove(hash);
         res.order.retain(|h| h != hash);
     }
 
@@ -1987,6 +1997,13 @@ pub struct DagStats {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_map_buckets_do_not_inline_blocks() {
+        use std::mem::size_of;
+        assert!(size_of::<super::BlockEntry>() <= 2 * size_of::<usize>());
+        assert!(size_of::<(super::BlockHeader, super::Signature)>() < size_of::<super::Block>());
+    }
+
     use super::*;
     use crate::types::*;
 
@@ -2416,6 +2433,35 @@ mod tests {
         let store = DagStore::persistent(kv).expect("reload after purge");
         assert_eq!(store.get_stats().await.total_blocks, 1);
         assert!(store.get_children(&root).await.is_empty());
+    }
+
+    #[test]
+    fn malformed_purge_indexes_abort_before_writes() {
+        let child = Hash::new([9; 32]);
+        let doomed = HashSet::from([child]);
+        let parent = Hash::new([2; 32]);
+        for (column, key, value) in [
+            (cf::DAG_CHILDREN, vec![2; 32], vec![0]),
+            (
+                cf::DAG_CHILDREN,
+                vec![3; 32],
+                bincode::serialize(&(parent, vec![child])).expect("children"),
+            ),
+            (cf::DAG_HEIGHT_INDEX, vec![0; 8], vec![0]),
+            (
+                cf::DAG_HEIGHT_INDEX,
+                vec![0; 7],
+                bincode::serialize(&vec![child]).expect("heights"),
+            ),
+        ] {
+            let db = MemKvStore::new();
+            db.kv_put(cf::DAG_TIPS, child.as_bytes(), &[1])
+                .expect("tip");
+            db.kv_put(column, &key, &value).expect("bad index");
+            let before = db.data.lock().expect("before").clone();
+            assert!(DagStore::purge_persisted_blocks(&db, &doomed).is_err());
+            assert_eq!(*db.data.lock().expect("after"), before);
+        }
     }
 
     #[test]
