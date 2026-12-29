@@ -172,6 +172,7 @@ mod panic_s1_tests {
         Lazy::force(&crate::metrics_server::CACHE_HIT_RATE);
         Lazy::force(&crate::metrics_server::CACHE_SIZE);
         Lazy::force(&crate::metrics_server::DAG_HEIGHT);
+        Lazy::force(&crate::metrics_server::BLOCK_HEIGHT);
         Lazy::force(&crate::metrics_server::DAG_TIPS_COUNT);
         Lazy::force(&crate::metrics_server::DAG_BLUE_SCORE);
         Lazy::force(&crate::metrics_server::EXECUTION_TIME);

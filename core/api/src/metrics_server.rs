@@ -98,6 +98,16 @@ pub static DAG_HEIGHT: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
     )
 });
 
+/// Current applied block height on the scraped `/metrics` exporter (issue #657).
+/// Read by `BlockStall` and `FinalityLag` in `node/monitoring/alerts/citrate-alerts.yml`
+/// as well as the node Grafana dashboards.
+pub static BLOCK_HEIGHT: Lazy<prometheus::Gauge> = Lazy::new(|| {
+    crate::metrics::must(
+        prometheus::register_gauge!("citrate_block_height", "Current applied block height"),
+        "Failed to register block height metric",
+    )
+});
+
 pub static DAG_TIPS_COUNT: Lazy<prometheus::GaugeVec> = Lazy::new(|| {
     crate::metrics::must(
         register_gauge_vec!("citrate_dag_tips_count", "Number of current tips", &[]),
@@ -319,6 +329,16 @@ pub fn update_dag_metrics(height: u64, tips: usize, blue_score: u64) {
     DAG_BLUE_SCORE.with_label_values(&[]).set(blue_score as f64);
 }
 
+/// Publish the node's current applied block height onto `citrate_block_height` (issue #657).
+pub fn update_block_height(height: u64) {
+    BLOCK_HEIGHT.set(height as f64);
+}
+
+/// Read side of `citrate_block_height`.
+pub fn block_height() -> f64 {
+    BLOCK_HEIGHT.get()
+}
+
 /// VERIFY-255-F2-M1: publish the producer F2 catch-up gate status (read-only) to the
 /// loopback-bound metrics surface the fleet monitor scrapes. `refusing`/`alert_latched`
 /// are mutually reported so a dashboard can show producing vs refusing(gap=N) vs latched.
@@ -348,6 +368,32 @@ pub fn update_producer_catchup_status(
     PRODUCER_CATCHUP_HEIGHTS
         .with_label_values(&["applied_tip"])
         .set(applied_tip as f64);
+    update_block_height(applied_tip);
+}
+
+#[cfg(test)]
+mod block_height_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_endpoint_serves_citrate_block_height() {
+        update_producer_catchup_status(false, false, 0, 500, 500);
+        assert_eq!(block_height(), 500.0);
+
+        update_block_height(512);
+        assert_eq!(block_height(), 512.0);
+
+        let resp = metrics_handler().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 prometheus text");
+        assert!(
+            text.lines().any(|l| l == "citrate_block_height 512"),
+            "expected citrate_block_height 512 in /metrics output:\n{text}"
+        );
+    }
 }
 
 /// Publish the producer split guard (`citrate_producer_catchup_state{state="split_guard"}`):

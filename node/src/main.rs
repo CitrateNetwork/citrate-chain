@@ -3813,6 +3813,7 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
                     .flatten()
                     .map(|(_, h)| h)
                     .unwrap_or(0);
+                metrics::record_block_height(applied_height);
                 // CHAIN-B-A007: clamp the target to a sane distance above our own
                 // applied tip. `seen` is fed (in part) by unauthenticated
                 // `Hello`/`HelloAck` `head_height` and gossip; a single peer
