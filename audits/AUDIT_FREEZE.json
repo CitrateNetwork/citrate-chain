@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "about": "TOK1B A1-4, ADR CV-13: one signed audit-freeze tag on the genesis commit 0.6.0 ships (TOK1B block 0 with the V60-GEN contracts). The freeze is the tag: once it exists, its own copy of this file (scope, allowed_signers) is binding and HEAD may only widen the scope. commit is optional (derived from the tag). Checked by verification/check_audit_freeze.py",
+  "freeze": {
+    "tag": "audit-freeze/tok1b-genesis",
+    "commit": null,
+    "scope": [
+      "audits/AUDIT_FREEZE.json",
+      "verification/check_audit_freeze.py",
+      ".github/workflows/claims-truth.yml",
+      "contracts/src/governance/",
+      "contracts/src/identity/",
+      "contracts/src/econ/",
+      "contracts/src/genesis/",
+      "contracts/src/core_membership/",
+      "contracts/src/lib/",
+      "contracts/src/ValidatorRegistry.sol",
+      "contracts/src/FederatedRoundLedger.sol",
+      "contracts/src/work/",
+      "contracts/src/data/",
+      "contracts/src/amc/",
+      "contracts/src/aa/",
+      "contracts/script/lib/V060GenesisSpec.sol",
+      "contracts/script/DeployV060Genesis.s.sol",
+      "economics/",
+      "scripts/econ/",
+      "core/genesis/",
+      "core/economics/",
+      "core/consensus/",
+      "specs/tla/tok1b/"
+    ]
+  },
+  "allowed_signers": null,
+  "genesis": {
+    "hash": null,
+    "pins": [],
+    "deploy_specs": [
+      "contracts/script/lib/V060GenesisSpec.sol",
+      "contracts/script/DeployV060Genesis.s.sol"
+    ]
+  }
+}
