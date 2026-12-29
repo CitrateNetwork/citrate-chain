@@ -802,7 +802,7 @@ mod tests {
             let path = Path::new(&dir);
             crate::fd_limit::set_soft(256).expect("lower soft limit to 256");
             assert_eq!(crate::fd_limit::current().map(|l| l.soft), Some(256));
-            assert_eq!(crate::fd_limit::rocksdb_max_open_files(), 64);
+            assert_eq!(crate::fd_limit::rocksdb_max_open_files(), 128);
             {
                 let db = RocksDB::open(path).expect("open a 300+ SST db under a 256 fd limit");
                 for i in (0..MANY_SST_KEYS).step_by(7) {

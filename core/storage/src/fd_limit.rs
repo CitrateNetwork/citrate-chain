@@ -25,7 +25,7 @@
 // soft limit of that kind. CITRATE_ROCKSDB_MAX_OPEN_FILES still bounds it.
 
 use std::sync::OnceLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Soft limit the node asks for at start-up (clamped to what the OS allows).
 pub const TARGET_NOFILE: u64 = 65_536;
@@ -53,6 +53,15 @@ pub const MIN_MAX_OPEN_FILES: i32 = 64;
 /// paying for the descriptors it holds).
 pub const MAX_MAX_OPEN_FILES: i32 = 8_192;
 
+/// Below this soft fd limit, budget for one database instead of two so the
+/// floor does not override the socket/WAL reserve (issue #493: the scratch
+/// store exists only during recovery).
+pub const SINGLE_DB_NOFILE_THRESHOLD: u64 = 384;
+
+/// Below this soft fd limit (`MIN_RESERVE + MIN_MAX_OPEN_FILES`), even one
+/// database at the 64-file floor eats into the 128-fd reserve; log an ERROR.
+pub const CRITICAL_NOFILE_THRESHOLD: u64 = 192;
+
 /// Descriptors always left for everything that is not a table file: sockets
 /// (P2P, RPC, WebSocket), logs, sidecar pipes, WAL/MANIFEST/LOCK files and
 /// compaction outputs. A quarter of the limit, at least this many.
@@ -60,6 +69,17 @@ const MIN_RESERVE: u64 = 128;
 
 /// Soft limit assumed when `getrlimit` fails (the macOS GUI default).
 const FALLBACK_SOFT: u64 = 256;
+
+/// Severity of the effective open-file limit after raising.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitHealth {
+    /// Met the OS-capped target with headroom above the low-limit threshold.
+    Healthy,
+    /// Below the OS-capped target, below `SINGLE_DB_NOFILE_THRESHOLD`, or at the floor.
+    Degraded,
+    /// Below `CRITICAL_NOFILE_THRESHOLD`: even a single DB at the floor eats into the reserve.
+    Critical,
+}
 
 /// One reading of RLIMIT_NOFILE. `hard` is `u64::MAX` for RLIM_INFINITY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +103,30 @@ pub struct RaiseReport {
 }
 
 impl RaiseReport {
-    /// Log the before and after values (info), and every refused attempt and
-    /// a limit left below the target (warn).
+    /// Classify the effective open-file limit without comparing against `hard`
+    /// (issue #493): a low `hard` limit (e.g. 256) still warns, a very low limit
+    /// (< 192) is critical, and hitting a macOS `per_process_cap` cleanly does
+    /// not emit a spurious warning.
+    pub fn health(&self) -> Option<LimitHealth> {
+        let a = self.after?;
+        if a.soft < CRITICAL_NOFILE_THRESHOLD {
+            return Some(LimitHealth::Critical);
+        }
+        let plan_target = self
+            .per_process_cap
+            .map_or(TARGET_NOFILE, |cap| TARGET_NOFILE.min(cap));
+        let budget = max_open_files_for(a.soft, ROCKSDB_INSTANCES);
+        if a.soft < SINGLE_DB_NOFILE_THRESHOLD
+            || budget <= MIN_MAX_OPEN_FILES
+            || a.soft < plan_target
+        {
+            return Some(LimitHealth::Degraded);
+        }
+        Some(LimitHealth::Healthy)
+    }
+
+    /// Log the before and after values (info), every refused attempt (warn),
+    /// and a degraded or critical effective limit (warn / error).
     pub fn log(&self) {
         match (self.before, self.after) {
             (Some(b), Some(a)) => info!(
@@ -113,12 +155,17 @@ impl RaiseReport {
             );
         }
         if let Some(a) = self.after {
-            if a.soft < TARGET_NOFILE.min(a.hard) {
-                warn!(
-                    "open-file limit stays at {}; RocksDB keeps at most {} table files open per database",
-                    a.soft,
-                    max_open_files_for(a.soft, ROCKSDB_INSTANCES)
-                );
+            let budget = max_open_files_for(a.soft, ROCKSDB_INSTANCES);
+            match self.health() {
+                Some(LimitHealth::Critical) => error!(
+                    "open-file limit is critically low at {} (< {}); RocksDB floor ({}) leaves insufficient headroom for sockets and WAL/compaction",
+                    a.soft, CRITICAL_NOFILE_THRESHOLD, budget
+                ),
+                Some(LimitHealth::Degraded) => warn!(
+                    "open-file limit stays low at {}; RocksDB keeps at most {} table files open per database",
+                    a.soft, budget
+                ),
+                Some(LimitHealth::Healthy) | None => {}
             }
         }
     }
@@ -180,11 +227,20 @@ pub fn apply_plan(
 /// `instances` databases: a quarter of the limit (at least 128) is reserved for
 /// everything else, the rest is split between the databases, then clamped to
 /// [`MIN_MAX_OPEN_FILES`, `MAX_MAX_OPEN_FILES`].
+///
+/// Below [`SINGLE_DB_NOFILE_THRESHOLD`] (384), budgets for a single database
+/// because the canonical-recovery scratch store exists only during recovery,
+/// preserving the 128-fd reserve down to [`CRITICAL_NOFILE_THRESHOLD`] (192).
 pub fn max_open_files_for(soft: u64, instances: u64) -> i32 {
+    let effective_instances = if soft < SINGLE_DB_NOFILE_THRESHOLD {
+        1
+    } else {
+        instances.max(1)
+    };
     let reserve = (soft / 4).max(MIN_RESERVE);
     let per_db = soft
         .saturating_sub(reserve)
-        .checked_div(instances.max(1))
+        .checked_div(effective_instances)
         .unwrap_or(0);
     let clamped = per_db.clamp(MIN_MAX_OPEN_FILES as u64, MAX_MAX_OPEN_FILES as u64);
     i32::try_from(clamped).unwrap_or(MAX_MAX_OPEN_FILES)
@@ -454,8 +510,11 @@ mod tests {
 
     #[test]
     fn max_open_files_leaves_a_reserve_and_is_bounded() {
-        // macOS GUI default: 128 reserved, 64 per database.
-        assert_eq!(max_open_files_for(256, 2), 64);
+        // Below 384: single-DB budget preserves the 128-fd reserve down to 192 (#493).
+        assert_eq!(max_open_files_for(256, 2), 128);
+        assert_eq!(max_open_files_for(192, 2), MIN_MAX_OPEN_FILES);
+        // At 384 and above: 2-DB split with 128 reserve.
+        assert_eq!(max_open_files_for(384, 2), 128);
         // Tiny or failed limits still give the floor.
         assert_eq!(max_open_files_for(0, 2), MIN_MAX_OPEN_FILES);
         assert_eq!(max_open_files_for(100, 2), MIN_MAX_OPEN_FILES);
@@ -467,9 +526,14 @@ mod tests {
         assert_eq!(max_open_files_for(u64::MAX, 2), MAX_MAX_OPEN_FILES);
         // Zero instances is treated as one.
         assert_eq!(max_open_files_for(1024, 0), 768);
+        // Single-DB budget below 384 leaves the full 128-fd reserve down to 192.
+        for soft in [192u64, 256, 320] {
+            let per = max_open_files_for(soft, ROCKSDB_INSTANCES) as u64;
+            assert!(per + MIN_RESERVE <= soft, "soft {soft} per {per}");
+        }
         // Every database's budget plus the reserve fits in the limit once
-        // the limit is above the floor.
-        for soft in [512u64, 1024, 4096, 10_240, 24_576] {
+        // the limit is at or above SINGLE_DB_NOFILE_THRESHOLD.
+        for soft in [384u64, 512, 1024, 4096, 10_240, 24_576] {
             let per = max_open_files_for(soft, ROCKSDB_INSTANCES) as u64;
             assert!(per * ROCKSDB_INSTANCES + MIN_RESERVE <= soft, "soft {soft}");
         }
@@ -477,13 +541,47 @@ mod tests {
 
     #[test]
     fn max_open_files_env_override() {
-        assert_eq!(max_open_files_from(None, 256), 64);
+        assert_eq!(max_open_files_from(None, 256), 128);
         assert_eq!(max_open_files_from(Some(" 500 "), 256), 500);
         assert_eq!(max_open_files_from(Some("10"), 256), MIN_MAX_OPEN_FILES);
         // -1 (RocksDB's keep-everything-open) and junk are ignored.
-        assert_eq!(max_open_files_from(Some("-1"), 256), 64);
-        assert_eq!(max_open_files_from(Some("0"), 256), 64);
+        assert_eq!(max_open_files_from(Some("-1"), 256), 128);
+        assert_eq!(max_open_files_from(Some("0"), 256), 128);
         assert_eq!(max_open_files_from(Some("lots"), 10_240), 3840);
+    }
+
+    #[test]
+    fn raise_report_health_warns_on_low_hard_limit_and_stays_quiet_at_os_cap() {
+        let report = |soft: u64, hard: u64, cap: Option<u64>| RaiseReport {
+            before: Some(lim(soft, hard)),
+            after: Some(lim(soft, hard)),
+            per_process_cap: cap,
+            refused: Vec::new(),
+        };
+        // Issue #493 P2.1: hard=256, soft=256 previously skipped the warning; now Degraded.
+        assert_eq!(report(256, 256, None).health(), Some(LimitHealth::Degraded));
+        assert_eq!(report(192, 192, None).health(), Some(LimitHealth::Degraded));
+        // Issue #493 P2.2: below 192 is Critical (ERROR).
+        assert_eq!(report(128, 128, None).health(), Some(LimitHealth::Critical));
+        assert_eq!(
+            report(191, u64::MAX, None).health(),
+            Some(LimitHealth::Critical)
+        );
+        // Issue #493 P2.1: macOS maxfilesperproc=24576 reached cleanly -> Healthy (no spurious warn).
+        assert_eq!(
+            report(24_576, u64::MAX, Some(24_576)).health(),
+            Some(LimitHealth::Healthy)
+        );
+        // Fell back below per_process_cap -> Degraded.
+        assert_eq!(
+            report(10_240, u64::MAX, Some(24_576)).health(),
+            Some(LimitHealth::Degraded)
+        );
+        // Linux target reached -> Healthy.
+        assert_eq!(
+            report(TARGET_NOFILE, 1_048_576, None).health(),
+            Some(LimitHealth::Healthy)
+        );
     }
 
     #[cfg(unix)]
