@@ -37,6 +37,7 @@ fn hex0x(b: &[u8]) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    citrate_storage::fd_limit::raise_nofile_limit();
     let dir = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("usage: state-dump <data-dir>"))?;
