@@ -667,7 +667,8 @@ async fn handle_inbound(
     info.head_height = remote_head_height;
     info.reported_head_height = remote_head_height;
     info.reported_at = Instant::now();
-    info.head_hash = remote_head_hash;
+    info.head_hash =
+        normalize_genesis_head(remote_head_height, remote_head_hash, params.genesis_hash);
     // Gates V2 native transaction relay to this peer (`Peer::send`).
     info.version = Some(version);
     let peer = Arc::new(Peer::new(info, to_wire_tx.clone(), from_wire_rx));
@@ -1219,7 +1220,7 @@ async fn handle_outbound(
         info.head_height = head_height;
         info.reported_head_height = head_height;
         info.reported_at = Instant::now();
-        info.head_hash = head_hash;
+        info.head_hash = normalize_genesis_head(head_height, head_hash, params.genesis_hash);
         // Gates V2 native transaction relay to this peer (`Peer::send`).
         info.version = Some(version);
         let peer = Arc::new(Peer::new(info, to_wire_tx.clone(), from_wire_rx));
@@ -1387,6 +1388,18 @@ async fn handle_outbound(
 }
 
 // helper functions removed in favor of split-based loops
+
+/// Issue #659: after Hello/HelloAck have verified that a peer is on the same
+/// `genesis_hash`, a peer at height 0 that advertises `Hash::default()` is at
+/// that verified genesis. Normalize its `head_hash` to `genesis_hash` so
+/// `peer_head_heard` recognizes it at a fresh multi-producer genesis.
+fn normalize_genesis_head(height: u64, head_hash: Hash, genesis_hash: Hash) -> Hash {
+    if height == 0 && head_hash == Hash::default() {
+        genesis_hash
+    } else {
+        head_hash
+    }
+}
 
 /// First 16 hex chars of a key, for logs.
 fn short_hex(hex: &str) -> String {

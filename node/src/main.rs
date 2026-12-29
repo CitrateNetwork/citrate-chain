@@ -3226,6 +3226,9 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
 
     // Start P2P listener and connect to bootstrap nodes
     {
+        // The handshake, gossip and DAG store bind this; never the zero hash
+        // (every peer refuses that handshake: "network mismatch").
+        let genesis_hash = bound_genesis_hash(&storage)?;
         // Prepare head info — advertise our APPLIED tip (height + hash), NOT the
         // stored height index. A follower stores gossiped tips far ahead of its
         // applied chain; advertising the stored max makes it look caught up to
@@ -3233,12 +3236,11 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
         // and mis-drives fork choice. The applied tip is our true synced head.
         // CV-7b: a node held on a dead branch advertises its fork point, not
         // the dead tip (cold_resync::advertised_head).
-        let (head_hash, head_height) = cold_resync::advertised_head(&storage)
-            .unwrap_or((citrate_consensus::types::Hash::default(), 0));
+        // Issue #659: at a fresh genesis (no applied tip yet), advertise
+        // `(genesis_hash, 0)` instead of `Hash::default()` so peers on the same
+        // genesis count each other as heard and clear the `#126` initial-sync gate.
+        let (head_hash, head_height) = cold_resync::initial_advertised_head(&storage, genesis_hash);
         max_seen_height.fetch_max(head_height, std::sync::atomic::Ordering::Relaxed);
-        // The handshake, gossip and DAG store bind this; never the zero hash
-        // (every peer refuses that handshake: "network mismatch").
-        let genesis_hash = bound_genesis_hash(&storage)?;
         // SECREM-A001: bind the shared DAG store to this chain's canonical
         // genesis identity BEFORE any network block is admitted, so a block
         // merely shaped like genesis (parentless, arbitrary height) cannot
@@ -6964,6 +6966,98 @@ mod genesis_order_tests {
             .find("        if ensure_genesis_block(\n            probe.clone(),")
             .expect("ensure in the start-up step");
         assert!(apply < ensure && ensure < start);
+    }
+
+    /// Issue #659: at a fresh multi-producer genesis (all peers at height 0,
+    /// `expects_peers = true`), handshaking peers on the same genesis must count as
+    /// heard (`peer_head_heard`) so `initial_sync_complete` clears and block 1 can
+    /// seal without needing a `bootstrap_nodes = []` canary workaround.
+    #[tokio::test]
+    async fn fresh_multi_producer_genesis_clears_initial_sync_gate() {
+        let genesis = Hash::new([0x5a; 32]);
+        let make_wire = |adv_hash: Hash| {
+            let keypair = citrate_network::NoiseKeypair::generate().expect("noise keypair");
+            let id = keypair.derive_peer_id();
+            let pm = Arc::new(citrate_network::PeerManager::new(
+                citrate_network::PeerManagerConfig::default(),
+            ));
+            let params = citrate_network::transport::HandshakeParams {
+                network_id: u32::try_from(CHAIN).expect("chain id fits u32"),
+                genesis_hash: genesis,
+                head: Arc::new(tokio::sync::RwLock::new((0, adv_hash))),
+            };
+            let transport = citrate_network::NetworkTransport::new(pm.clone(), id.clone(), params)
+                .with_noise(keypair);
+            Wire { pm, transport, id }
+        };
+
+        // Case 1: peer advertising `(0, Hash::default())` (pre-#659 node at fresh genesis)
+        // connects to a fresh-genesis producer on the same genesis.
+        let prod_a = make_wire(genesis);
+        let prod_b_legacy = make_wire(Hash::default());
+        assert!(
+            handshakes(&prod_a, &prod_b_legacy).await,
+            "fresh-genesis producers on the same genesis handshake"
+        );
+
+        let mut heard_a = 0usize;
+        for p in prod_a.pm.get_all_peers() {
+            let info = p.info.read().await;
+            if info.state == citrate_network::peer::PeerState::Connected
+                && sync_recovery::peer_head_heard(&info.head_hash)
+            {
+                heard_a += 1;
+            }
+        }
+        assert_eq!(
+            heard_a, 1,
+            "inbound peer at height 0 on the same genesis must count as heard"
+        );
+        assert!(
+            sync_recovery::initial_sync_complete(0, 0, heard_a, Duration::from_secs(1), true),
+            "initial-sync gate must clear at fresh genesis once a same-genesis peer connects"
+        );
+
+        let mut heard_b = 0usize;
+        for p in prod_b_legacy.pm.get_all_peers() {
+            let info = p.info.read().await;
+            if info.state == citrate_network::peer::PeerState::Connected
+                && sync_recovery::peer_head_heard(&info.head_hash)
+            {
+                heard_b += 1;
+            }
+        }
+        assert_eq!(
+            heard_b, 1,
+            "outbound peer at height 0 on the same genesis must count as heard"
+        );
+
+        // Case 2: fresh genesis storage must advertise genesis_hash (not zero hash) on start.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = open(dir.path());
+        assert!(storage.blocks.get_applied_tip().unwrap().is_none());
+        assert_eq!(
+            cold_resync::initial_advertised_head(&storage, genesis),
+            (genesis, 0),
+            "fresh genesis DB must advertise (genesis_hash, 0)"
+        );
+        let main_src = include_str!("main.rs");
+        assert!(
+            main_src.contains(concat!(
+                "cold_resync::initial_advertised_head(",
+                "&storage, genesis_hash)"
+            )),
+            "start_node must seed advertised_head via cold_resync::initial_advertised_head"
+        );
+
+        // Control: an isolated producer with bootstrap nodes and 0 connected peers still blocks.
+        assert!(!sync_recovery::initial_sync_complete(
+            0,
+            0,
+            0,
+            sync_recovery::INITIAL_SYNC_MAX_WAIT,
+            true
+        ));
     }
 
     /// The previous process crashed in the resync's `Moving` phase with the

@@ -90,6 +90,18 @@ pub fn advertised_head(storage: &StorageManager) -> Option<(Hash, u64)> {
     storage.blocks.get_applied_tip().ok().flatten()
 }
 
+/// The head a node advertises on startup: [`advertised_head`] when an applied
+/// tip (or dead-branch fork point) exists, otherwise `(genesis_hash, 0)`.
+/// Advertising the genesis hash at height 0 (instead of `Hash::default()`)
+/// lets peers on a fresh multi-producer genesis count each other as heard
+/// (`sync_recovery::peer_head_heard`) and clear the `#126` initial-sync gate (#659).
+pub fn initial_advertised_head(storage: &StorageManager, genesis_hash: Hash) -> (Hash, u64) {
+    match advertised_head(storage) {
+        Some((hash, height)) if height > 0 || hash != Hash::default() => (hash, height),
+        _ => (genesis_hash, 0),
+    }
+}
+
 /// The `[recovery]` settings in the units the decision uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
