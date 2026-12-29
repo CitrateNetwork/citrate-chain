@@ -179,5 +179,6 @@ mod panic_s1_tests {
         Lazy::force(&crate::metrics_server::PEER_COUNT);
         Lazy::force(&crate::metrics_server::NETWORK_BYTES_RECEIVED);
         Lazy::force(&crate::metrics_server::NETWORK_BYTES_SENT);
+        Lazy::force(&crate::metrics_server::PROCESS_RESIDENT_MEMORY_BYTES);
     }
 }
