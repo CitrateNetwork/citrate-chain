@@ -493,6 +493,9 @@ struct Episode {
     body_answered: bool,
     /// This node's applied tip when the episode started.
     start_applied: Hash,
+    /// Block hashes verified or served on this episode's own branch (issue #484:
+    /// an unrelated tip move on a live chain does not clear this peer's idle streak).
+    branch_hashes: std::collections::HashSet<Hash>,
 }
 
 /// The episode driver described at the top of this file.
@@ -683,14 +686,25 @@ impl AncestorSync {
         let idle = match &outcome {
             Outcome::Budget { fetched } if *fetched > 0 => {
                 let streak = self.idle_budgets.entry(episode.peer.clone()).or_insert(0);
-                if self.applied_now == episode.start_applied {
-                    *streak = streak.saturating_add(1);
-                } else {
+                // Issue #484: count progress only when fork choice moved onto this episode's
+                // own branch (or reached its tip), not when another producer moved applied_now.
+                let branch_advanced = self.applied_now != episode.start_applied
+                    && (episode.branch_hashes.contains(&self.applied_now)
+                        || episode.held.is_some_and(|(h, _)| h == self.applied_now)
+                        || (episode.peer_tip.0 != Hash::default()
+                            && episode.peer_tip.0 == self.applied_now));
+                if branch_advanced {
                     *streak = 0;
+                } else {
+                    *streak = streak.saturating_add(1);
                 }
                 *streak >= MAX_IDLE_BUDGETS
             }
             Outcome::PeerLeft => false,
+            // Issue #484: a failure outcome (Timeout/Stalled/BadHeader/...) must not wipe
+            // the idle-budget streak, or alternating one real block with a stall stays at
+            // the base cooldown forever.
+            o if o.is_failure() => false,
             _ => {
                 self.idle_budgets.remove(&episode.peer);
                 false
@@ -902,6 +916,7 @@ impl AncestorSync {
             fetched: 0,
             body_answered: false,
             start_applied: view.applied.0,
+            branch_hashes: std::collections::HashSet::new(),
         });
         Request::Locate { peer, locator }
     }
@@ -1108,6 +1123,7 @@ impl AncestorSync {
                 e.work_ok = true;
             }
             e.headers.push_back((hash, h.height));
+            e.branch_hashes.insert(hash);
             e.last = Some(Link {
                 hash,
                 height: h.height,
@@ -1206,19 +1222,25 @@ impl AncestorSync {
         }
         e.asked = None;
         e.unsent = 0;
-        e.body_answered = true;
-        let mut moved = false;
+        let mut served_any = false;
         while let Some((hash, height)) = e.headers.front().copied() {
             if !holds(&hash) {
                 break;
             }
             let from = e.held.map(|h| h.1).unwrap_or(height);
-            e.fetched = e.fetched.saturating_add(height.saturating_sub(from));
+            // Issue #484: only hashes carried by this peer's `received` answer earn
+            // `fetched` credit and `owns_sync`; blocks already held via gossip or
+            // another peer advance the cursor without crediting this peer.
+            if received.contains(&hash) {
+                e.fetched = e.fetched.saturating_add(height.saturating_sub(from));
+                served_any = true;
+            }
             e.held = Some((hash, height));
+            e.branch_hashes.insert(hash);
             e.headers.pop_front();
-            moved = true;
         }
-        if moved {
+        e.body_answered = served_any;
+        if served_any {
             e.stalled = 0;
         } else {
             e.stalled = e.stalled.saturating_add(1);
@@ -1897,15 +1919,20 @@ mod tests {
                         Some(peer.hash_at(height)),
                         "anchor on the peer's chain"
                     );
+                    let mut served = Vec::new();
                     if admit {
                         for x in height..=height + u64::from(BODY_WINDOW) {
                             if x <= peer.tip().1 {
-                                me.held.insert(peer.hash_at(x));
+                                let h = peer.hash_at(x);
+                                me.held.insert(h);
+                                served.push(h);
                             }
                         }
+                    } else {
+                        served.push(from);
                     }
                     let held = me.held.clone();
-                    if let Some(o) = a.on_blocks("peer", &[from], now, |h| held.contains(h)) {
+                    if let Some(o) = a.on_blocks("peer", &served, now, |h| held.contains(h)) {
                         return (Some(o), locates, bodies);
                     }
                 }
@@ -2411,15 +2438,18 @@ mod tests {
                         |h| me.header(h),
                     );
                 }
-                Some(Request::Bodies { from, height, .. }) => {
+                Some(Request::Bodies { height, .. }) => {
                     anchors.push(height);
                     // First message: the anchor and 7 heights. It is matched
                     // and the cursor moves to its end.
+                    let mut first_chunk = Vec::new();
                     for x in height..=height + 7 {
-                        me.held.insert(peer.hash_at(x));
+                        let h = peer.hash_at(x);
+                        me.held.insert(h);
+                        first_chunk.push(h);
                     }
                     let held = me.held.clone();
-                    let _ = a.on_blocks("peer", &[from], now, |h| held.contains(h));
+                    let _ = a.on_blocks("peer", &first_chunk, now, |h| held.contains(h));
                     // The rest of the answer, in later messages that carry no
                     // anchor: stored, never matched.
                     for x in height + 8..=(height + u64::from(BODY_WINDOW)).min(1_200) {
@@ -3195,18 +3225,125 @@ mod tests {
             None,
             "idle budgets cooled the peer"
         );
-        // Progress resets it: the applied tip moved during the episode.
+        // Progress on the episode's own branch resets it.
         let t1 = t0 + COOLDOWN_BASE * 4;
-        assert!(start(&mut a, t1, &view).is_some());
+        let Some(Request::Locate { locator, .. }) = start(&mut a, t1, &view) else {
+            panic!("expected Locate after cooldown");
+        };
+        let _ = reply(&mut a, &me, &peer, &locator, t1);
         let moved = View {
-            applied: (hb(7, 121), 121),
+            applied: (peer.hash_at(121), 121),
             ..view
         };
         let _ = a.tick(t1, &moved, &[peer.candidate()], |h| Some(me.hash_at(h)));
         let _ = a.end(Outcome::Budget { fetched: 5 }, t1);
         assert!(
             start(&mut a, t1, &moved).is_some(),
-            "a moving tip restarts at once"
+            "a tip move onto the episode's branch restarts at once"
+        );
+    }
+
+    /// Issue #484 (1): an unrelated tip move on a live chain (other producers
+    /// advancing the canonical chain) must NOT reset a side-branch peer's idle
+    /// budget streak, and a failure outcome (Timeout/Stalled) must NOT clear
+    /// that streak either.
+    #[test]
+    fn idle_budget_cooldown_holds_on_live_moving_chain_and_across_failures() {
+        let me = Me::new(100, 120, 3, 0);
+        let peer = Peer {
+            fork: 100,
+            len: 50,
+            per: 4,
+            claim: None,
+        };
+        let mut a = AncestorSync::new();
+        let t0 = Instant::now();
+        let mut view = me.view();
+        let start = |a: &mut AncestorSync, t: Instant, v: &View| {
+            a.note_deferred("peer", t);
+            a.tick(t, v, &[peer.candidate()], |h| Some(me.hash_at(h))).0
+        };
+
+        // First side-branch budget while an unrelated producer advances our tip.
+        assert!(start(&mut a, t0, &view).is_some());
+        view = View {
+            applied: (hb(7, 121), 121),
+            ..view
+        };
+        let _ = a.tick(t0, &view, &[peer.candidate()], |h| Some(me.hash_at(h)));
+        let _ = a.end(Outcome::Budget { fetched: 5 }, t0);
+
+        // Interleave a failure outcome: must NOT wipe the idle streak.
+        assert!(start(&mut a, t0, &view).is_some());
+        let _ = a.end(Outcome::Stalled, t0);
+        let t1 = t0 + COOLDOWN_BASE;
+
+        // Second side-branch budget (with another unrelated tip move) hits MAX_IDLE_BUDGETS
+        // and cools the peer down instead of restarting immediately.
+        assert!(start(&mut a, t1, &view).is_some());
+        view = View {
+            applied: (hb(7, 122), 122),
+            ..view
+        };
+        let _ = a.tick(t1, &view, &[peer.candidate()], |h| Some(me.hash_at(h)));
+        let _ = a.end(Outcome::Budget { fetched: 5 }, t1);
+        assert_eq!(
+            start(&mut a, t1, &view),
+            None,
+            "idle streak must survive unrelated tip moves and failures and cool the peer"
+        );
+    }
+
+    /// Issue #484 (2): `on_blocks` must NOT credit headers that became held via
+    /// gossip or another peer when this peer's `received` answer did not carry them.
+    #[test]
+    fn on_blocks_does_not_credit_blocks_delivered_by_another_route() {
+        let mut me = Me::new(1_000, 1_100, 3, 0);
+        let peer = Peer {
+            fork: 1_000,
+            len: 600,
+            per: 4,
+            claim: None,
+        };
+        let mut a = AncestorSync::new();
+        let mut now = Instant::now();
+        a.note_deferred("peer", now);
+        let mut asked_anchor = None;
+        for _ in 0..32 {
+            now += Duration::from_millis(10);
+            let req = match a.next(now) {
+                Some(r) => Some(r),
+                None => {
+                    a.tick(now, &me.view(), &[peer.candidate()], |h| {
+                        Some(me.hash_at(h))
+                    })
+                    .0
+                }
+            };
+            match req {
+                Some(Request::Locate { locator, .. }) => {
+                    let _ = reply(&mut a, &me, &peer, &locator, now);
+                }
+                Some(Request::Bodies { from, height, .. }) => {
+                    asked_anchor = Some((from, height));
+                    break;
+                }
+                None => {}
+            }
+        }
+        let (anchor, height) = asked_anchor.expect("reached body request");
+        // Another route (e.g. gossip) delivers the next 10 blocks into our store.
+        for x in height..=height + 10 {
+            me.held.insert(peer.hash_at(x));
+        }
+        let held = me.held.clone();
+        // `peer` answers with ONLY the anchor (zero new blocks above anchor).
+        let _ = a.on_blocks("peer", &[anchor], now, |h| held.contains(h));
+        let next_req = a.next(now + Duration::from_millis(10));
+        assert!(matches!(next_req, Some(Request::Bodies { .. })));
+        assert!(
+            !a.owns_sync(),
+            "peer that served zero new blocks must NOT earn fetched credit or owns_sync"
         );
     }
 
@@ -3241,7 +3378,7 @@ mod tests {
                     let _ = reply(&mut a, &me, &peer, &locator, now);
                     assert!(!a.owns_sync(), "between header pages");
                 }
-                Some(Request::Bodies { from, height, .. }) => {
+                Some(Request::Bodies { height, .. }) => {
                     bodies += 1;
                     if bodies == 1 {
                         assert!(
@@ -3254,13 +3391,16 @@ mod tests {
                             "a body request after a delivered, admitted window"
                         );
                     }
+                    let mut served = Vec::new();
                     for x in height..=height + u64::from(BODY_WINDOW) {
                         if x <= peer.tip().1 {
-                            me.held.insert(peer.hash_at(x));
+                            let h = peer.hash_at(x);
+                            me.held.insert(h);
+                            served.push(h);
                         }
                     }
                     let held = me.held.clone();
-                    let _ = a.on_blocks("peer", &[from], now, |h| held.contains(h));
+                    let _ = a.on_blocks("peer", &served, now, |h| held.contains(h));
                     assert!(!a.owns_sync(), "the body answer is in");
                 }
                 None => {}
