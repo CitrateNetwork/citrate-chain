@@ -488,6 +488,32 @@ impl RocksDB {
             .filter_map(move |item| Self::map_iter_item(&cipher, &cf_name, item)))
     }
 
+    /// Visit one borrowed row at a time in key order. A failed read, failed
+    /// decryption or visitor error aborts the scan. Use this for full history
+    /// restores where skipping a row would silently change the recovered state.
+    pub fn for_each_strict_cf(
+        &self,
+        cf: &str,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let cf_handle = self.cf_handle(cf)?;
+        // A sequential restore should not evict the working set of hot reads.
+        let mut options = rocksdb::ReadOptions::default();
+        options.fill_cache(false);
+        let mut iter = self.db.raw_iterator_cf_opt(cf_handle, options);
+        iter.seek_to_first();
+        while let Some((key, stored)) = iter.item() {
+            match &self.cipher {
+                Some(cipher) => visit(key, &cipher.open_value(cf, key, stored)?)?,
+                None => visit(key, stored)?,
+            }
+            iter.next();
+        }
+        // A raw iterator is invalid on both EOF and error.
+        iter.status()?;
+        Ok(())
+    }
+
     /// Get iterator with prefix for a column family (values decrypted when
     /// encryption is on)
     pub fn prefix_iter_cf(
@@ -661,6 +687,45 @@ impl Clone for RocksDB {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn strict_scan_stops_on_visitor_failure_and_bad_ciphertext() {
+        let dir = TempDir::new().expect("tempdir");
+        let db =
+            RocksDB::open_encrypted(dir.path(), &EncryptionAtRestConfig::with_raw_key([7u8; 32]))
+                .expect("open");
+        let name = "dag_blocks";
+        db.put_cf(name, b"a", b"first").expect("seal first");
+        db.put_cf(name, b"b", b"second").expect("seal second");
+        db.put_cf(name, b"c", b"third").expect("seal third");
+        let mut visited = 0;
+        let err = db
+            .for_each_strict_cf(name, |key, value| {
+                visited += 1;
+                assert_eq!(key, b"a");
+                assert_eq!(value, b"first");
+                anyhow::bail!("stop scan")
+            })
+            .expect_err("visitor must abort the scan");
+        assert_eq!(err.to_string(), "stop scan");
+        assert_eq!(visited, 1);
+
+        let cf = db.cf_handle(name).expect("cf");
+        let mut damaged = db.db.get_cf(cf, b"b").expect("read").expect("present");
+        *damaged.last_mut().expect("sealed record") ^= 1;
+        db.db
+            .put_cf(cf, b"b", &damaged)
+            .expect("write damaged value");
+        let mut seen = Vec::new();
+        let err = db
+            .for_each_strict_cf(name, |key, _| {
+                seen.push(key.to_vec());
+                Ok(())
+            })
+            .expect_err("must not skip a failed decryption");
+        assert!(err.is::<AtRestError>());
+        assert_eq!(seen, [b"a".to_vec()]);
+    }
 
     /// a signed-vote value that does not decrypt must
     /// fail the export, never vanish from it (a missing vote is a vote this

@@ -171,6 +171,46 @@ async fn restart_loads_skeletons_and_reloads_bodies() {
 }
 
 #[tokio::test]
+async fn archived_learning_block_keeps_its_header_and_reloads_all_sidecars() {
+    let kv = Arc::new(MemKv::default());
+    let mut b = block(1, Hash::default(), 2);
+    b.learning_confidence = Some(vec![0.75; 16]);
+    b.gradient_commitment = Some([0xAB; 32]);
+    b.learning_root = Hash::new([0x55; 32]);
+    b.signature = citrate_consensus::types::Signature::new([0x42; 64]);
+    let hash = b.hash();
+    let store = DagStore::persistent_with_strict_vrf(kv.clone(), false)
+        .expect("store")
+        .with_resident_body_cap(0);
+    store
+        .store_block(b.clone())
+        .await
+        .expect("store learning block");
+    assert_eq!(
+        bytes(&store.get_block(&hash).await.expect("evicted")),
+        bytes(&b)
+    );
+    drop(store);
+
+    let reopened = DagStore::persistent_with_strict_vrf(kv.clone(), false).expect("restart");
+    assert_eq!(
+        bytes(&reopened.get_block(&hash).await.expect("reloaded")),
+        bytes(&b)
+    );
+    kv.kv_delete(cf::DAG_BLOCKS, hash.as_bytes())
+        .expect("remove body");
+    let header = reopened.get_header(&hash).await.expect("in-memory header");
+    assert_eq!(
+        bincode::serialize(&header).expect("header"),
+        bincode::serialize(&b.header).expect("original")
+    );
+    let tips = reopened.get_tips().await;
+    assert_eq!(tips.len(), 1);
+    assert_eq!(tips[0].hash, hash);
+    assert!(reopened.get_block(&hash).await.is_err());
+}
+
+#[tokio::test]
 async fn missing_backend_body_fails_closed() {
     let kv = Arc::new(MemKv::default());
     let store = DagStore::persistent_with_strict_vrf(kv.clone(), false)

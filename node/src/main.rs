@@ -2820,29 +2820,25 @@ async fn start_node(config: NodeConfig, prepared: PreparedChainDb) -> Result<()>
 
     let shared_dag_store = {
         let kv = Arc::new(persistent_dag::RocksDbKvStore::new(storage.db.clone()));
-        match DagStore::persistent_with_strict_vrf(kv, strict_vrf) {
-            Ok(store) => {
-                // VALIDATOR-S1: attach the shared selector + fleet-wide activation height so
-                // admission enforces membership at/above the cutover. Empty until first sync.
-                let store = match (&validator_selector, &validator_registry) {
-                    (Some(sel), Some((_, activation))) => store
-                        .with_proposer_selector(sel.clone())
-                        .with_enforcement_activation_height(*activation),
-                    _ => store,
-                };
-                let resident_bodies = memory_bounds::dag_resident_bodies();
-                let store = store.with_resident_body_cap(resident_bodies);
-                info!(
-                    "DAG store created with strict_vrf={} resident_bodies={}",
-                    strict_vrf, resident_bodies
-                );
-                Arc::new(store)
-            }
-            Err(e) => {
-                warn!("Failed to load persistent DAG, starting fresh: {}", e);
-                Arc::new(DagStore::new())
-            }
-        }
+        // A new database already loads as an empty persistent DAG. A read
+        // failure must stop startup before admitting or producing any blocks.
+        let store = DagStore::persistent_with_strict_vrf(kv, strict_vrf)
+            .map_err(|e| anyhow::anyhow!("Failed to load persistent DAG: {e}"))?;
+        // VALIDATOR-S1: attach the shared selector + fleet-wide activation height so
+        // admission enforces membership at/above the cutover. Empty until first sync.
+        let store = match (&validator_selector, &validator_registry) {
+            (Some(sel), Some((_, activation))) => store
+                .with_proposer_selector(sel.clone())
+                .with_enforcement_activation_height(*activation),
+            _ => store,
+        };
+        let resident_bodies = memory_bounds::dag_resident_bodies();
+        let store = store.with_resident_body_cap(resident_bodies);
+        info!(
+            "DAG store created with strict_vrf={} resident_bodies={}",
+            strict_vrf, resident_bodies
+        );
+        Arc::new(store)
     };
     // PIL-42's genesis DAG seed moved into `BlockAdmission::seed_genesis` (see
     // SYNC-S1 D2 below) so that every chain-store/DAG-store consistency concern
