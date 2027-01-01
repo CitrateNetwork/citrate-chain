@@ -33,6 +33,8 @@ rpc-historical-state | scripts/producers/tests/test_verify_producer.py | fail_me
 rpc-historical-state | scripts/ops/r1006_bringup.sh | --fork-block-number | chain#425 (operator window) | smoke admins pins forge 10 blocks below the head of the operator host, the one host whose node.toml sets [rpc] serve_recent_state_tags (up to 1024) and so serves those recent executed blocks; pinning to the head itself fails on a one-block sibling reorg. Every other host stays strict
 rpc-historical-state | scripts/ops/tests/test_r1006_bringup.py | --fork-block-number | chain#425 (operator window) | the test asserts the pin above against a fake forge; nothing reads a node
 rpc-historical-state | scripts/ci/srp_coldsync_gate.sh | eth_get | board:QA-T | balance/storage rows compare producer and follower "at H" while the producer keeps mining; both answer latest, so those rows can compare different heads. The stateRoot row (block lookup by number) is the authoritative check; stop the producer before the balance rows
+rpc-historical-state | packages/supply-dashboard/src/rpc.ts | "eth_getBalance", | TOK1B N2-2 (chain#560) | READ_METHODS, the method-name allowlist of the read-only guard; not a read. The adapter reads state with "latest" and checks the head before and after (adapter.ts)
+rpc-historical-state | packages/supply-dashboard/src/rpc.ts | "eth_call", | TOK1B N2-2 (chain#560) | same READ_METHODS allowlist entry; not a read
 
 # ── rpc-finality-height-index: finalized/safe and log ranges through the height index ────────
 rpc-finality-height-index | core/api/src/eth_rpc.rs | [eth_getBlockByNumber] | chain#328 (board:C3-L) | finalized/safe resolve to a height, then the height index; chain#328 resolves them by certified hash
