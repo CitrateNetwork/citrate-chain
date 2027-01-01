@@ -185,6 +185,7 @@ consensus_tripwires() {
     "scripts/ci/mempool_lock_order_tripwire.sh" \
     "scripts/ci/rpc_state_tag_guard_tripwire.sh" \
     "scripts/ci/rpc_by_number_canonical_tripwire.sh" \
+    "scripts/ci/sequencer_devnet_tripwire.py" \
   ; do
     if [ ! -x "$t" ]; then
       echo "missing/!executable tripwire: $t"; rc=1; continue
